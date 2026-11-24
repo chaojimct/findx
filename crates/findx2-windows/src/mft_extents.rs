@@ -593,6 +593,33 @@ mod imp {
     /// 背景：实测某卷 runs 14/15 的 LCN 读出全零（坏 magic 20 万），VCN 链本身连续，
     /// 说明 runlist 条目可能过期/损坏；不校验就会静默漏掉整个段（2026-11-24 FRN diff 实证）。
     /// 代价：每 run 3 次 4KB 读，可忽略。
+    /// run 内 head/mid/tail 三个采样点的 (记录号, 卷字节偏移)。
+    /// kk 单位是簇：记录号 = (vcn+kk)*每簇记录数；偏移 = lcn*簇字节 + kk*簇字节（读该簇首记录）。
+    /// 教训（2026-11-25 法医）：曾误写成 `(kk % records_per_cluster) * record_size`，
+    /// 中/尾采样点全落在 run 头部 4K 内——头部的已删记录小片区直接判死整个 200MB run。
+    /// 法医铁证：vcn=818048/1151297 的头记录 magic+ordinal 全对（seq=23/3），
+    /// 挂在 not-in-use/无 FN 上；三个采样点实为相邻 3 记录，无 spread 可言。
+    fn sample_points(
+        vcn: u64,
+        lcn: u64,
+        len_clusters: u64,
+        records_per_cluster: u64,
+        bytes_per_cluster: u64,
+    ) -> [(u64, u64); 3] {
+        let mut out = [(0u64, 0u64); 3];
+        for (i, kk) in [0, len_clusters / 2, len_clusters.saturating_sub(1)]
+            .iter()
+            .enumerate()
+        {
+            let k = (*kk).min(len_clusters.saturating_sub(1));
+            out[i] = (
+                (vcn + k) * records_per_cluster,
+                lcn * bytes_per_cluster + k * bytes_per_cluster,
+            );
+        }
+        out
+    }
+
     fn validate_runs(
         vol_h: HANDLE,
         runs: &[(u64, u64, u64)],
@@ -604,11 +631,14 @@ mod imp {
         let mut probe = vec![0u8; 4096];
         for &(vcn, lcn, len) in runs {
             let mut ok = false;
-            // 采样点：首记录、中间记录、末记录（VCN 算记录号，全程 corroborated 校验）。
-            for &k in &[0u64, len / 2, len.saturating_sub(1)] {
-                let kk = k.min(len.saturating_sub(1));
-                let rec_no = (vcn + kk) * records_per_cluster;
-                let byte_off = lcn * bytes_per_cluster + (kk % records_per_cluster.max(1)) * record_size as u64;
+            // 采样点：首簇、中间簇、末簇的首记录（VCN 算记录号，全程 corroborated 校验）。
+            for &(rec_no, byte_off) in &sample_points(
+                vcn,
+                lcn,
+                len,
+                records_per_cluster,
+                bytes_per_cluster,
+            ) {
                 let r = unsafe {
                     let mut new_pos: i64 = 0;
                     SetFilePointerEx(vol_h, byte_off as i64, Some(&mut new_pos), FILE_BEGIN)
@@ -911,6 +941,20 @@ mod imp {
                 assert_eq!(mft_path_for_volume(v), "C:\\$MFT", "input={v}");
             }
             assert_eq!(mft_path_for_volume("D:"), "D:\\$MFT");
+        }
+
+        #[test]
+        fn sample_points_spread_across_run() {
+            // 回归：采样点必须 spread 到 run 的首/中/尾簇（曾全挤在头部 4K 内）。
+            // 法医向量：vcn=818048 lcn=210652292 len=51228簇，rpc=4，bpc=4096。
+            let pts = sample_points(818048, 210652292, 51228, 4, 4096);
+            assert_eq!(pts[0], (3272192, 862831788032)); // head
+            assert_eq!(pts[1], ((818048 + 25614) * 4, 862831788032 + 25614 * 4096)); // mid
+            assert_eq!(pts[2], ((818048 + 51227) * 4, 862831788032 + 51227 * 4096)); // tail
+            // 退化 run（len=1）：三点重合，不越界。
+            let one = sample_points(1151297, 202521239, 1, 4, 4096);
+            assert_eq!(one[0], one[1]);
+            assert_eq!(one[1], one[2]);
         }
 
         /// 构造一条最小合法 MFT 记录：SI + 一个 $FILE_NAME + 未命名 $DATA（常驻）。
