@@ -271,6 +271,9 @@ mod imp {
         let mut ctime: u64 = 0;
         let mut attrs: u32 = 0;
         let mut found_si = false;
+        // $INDEX_ROOT 存在即目录（SI FileAttributes 在真实卷上可能缺 DIRECTORY 位，
+        // 实测 C:\ 根目录 SI attrs=0x6，但记录头 flags=0x3 含目录位）。
+        let mut has_index_root = false;
         // (parent_ref, name, namespace)
         let mut names: Vec<(u64, Vec<u16>, u8)> = Vec::new();
 
@@ -323,6 +326,10 @@ mod imp {
                         }
                     }
                 }
+                0x90 => {
+                    // $INDEX_ROOT 存在即目录（三信号之一，见 is_dir 判定）。
+                    has_index_root = true;
+                }
                 0x80 => {
                     // 未命名 $DATA：常驻取内容长，非驻留取 real size；具名流（ADS）忽略。
                     let name_len = record[off + 9] as usize;
@@ -356,7 +363,14 @@ mod imp {
         if name == "." || name == ".." || name.is_empty() {
             return None;
         }
-        let is_dir = (attrs & 0x10) != 0;
+        // 目录判定三信号（任一即是）：
+        // 1) 记录头 flags 目录位（最根本；实测根目录 flags=0x3）；
+        // 2) $INDEX_ROOT 存在；
+        // 3) SI FileAttributes DIRECTORY 位。
+        // 注意不能只看 SI：真实卷上大量目录 SI attrs 缺 0x10（如根目录 attrs=0x6），
+        // 会导致数十万目录被误判为文件（2026-11-24 实测）。
+        let rec_flags = u16::from_le_bytes(record[22..24].try_into().unwrap_or([0, 0]));
+        let is_dir = (rec_flags & 0x2) != 0 || has_index_root || (attrs & 0x10) != 0;
         Some(RawEntry {
             file_id,
             file_id_128: None,
@@ -752,7 +766,15 @@ mod imp {
             let mut b = vec![0u8; 1024];
             b[0..4].copy_from_slice(b"FILE");
             b[16..18].copy_from_slice(&seq.to_le_bytes());
-            b[22..24].copy_from_slice(&(if in_use { 1u16 } else { 0u16 }).to_le_bytes());
+            // 记录头 flags：bit0 在用，bit1 目录（与真实 NTFS 一致；SI attrs 可能缺 DIRECTORY 位）
+            let rec_flags: u16 = if !in_use {
+                0
+            } else if is_dir {
+                0x03
+            } else {
+                0x01
+            };
+            b[22..24].copy_from_slice(&rec_flags.to_le_bytes());
             b[44..48].copy_from_slice(&ordinal.to_le_bytes());
             let mut off = 48usize;
             // 0x10 $STANDARD_INFORMATION（常驻，内容 48B）
@@ -814,6 +836,42 @@ mod imp {
             assert_eq!(first_uncovered_vcn(&[]), 0);
             // 重叠 run 不影响缺口判定（取 max 推进）
             assert_eq!(first_uncovered_vcn(&[(0, 10, 100), (50, 11, 100)]), 150);
+        }
+
+        #[test]
+        fn dir_detected_without_si_directory_bit() {
+            // 真实卷行为：大量目录 SI attrs 缺 0x10（如根目录 attrs=0x6），
+            // 靠记录头目录位 + $INDEX_ROOT 识别。
+            let mut rec = synthetic_record(200, 5, true, "realdir", 1, 5, false, 0);
+            // 把它改成"目录但 SI 无 0x10、记录头有目录位"：
+            rec[22..24].copy_from_slice(&0x03u16.to_le_bytes());
+            // SI attrs 清掉 0x10（模拟真实卷）
+            let mut off = 48usize;
+            assert_eq!(u32::from_le_bytes(rec[off..off + 4].try_into().unwrap()), 0x10);
+            rec[off + 24 + 32..off + 24 + 36].copy_from_slice(&0x06u32.to_le_bytes());
+            // 再补一个最小 $INDEX_ROOT（type 0x90，常驻空内容）
+            let mut end = off;
+            while end + 8 <= 1024 {
+                let at = u32::from_le_bytes(rec[end..end + 4].try_into().unwrap());
+                if at == 0xFFFF_FFFF {
+                    break;
+                }
+                let al = u32::from_le_bytes(rec[end + 4..end + 8].try_into().unwrap()) as usize;
+                end += al.max(8);
+            }
+            if end + 24 <= 1024 {
+                rec[end..end + 4].copy_from_slice(&0x90u32.to_le_bytes());
+                rec[end + 4..end + 8].copy_from_slice(&24u32.to_le_bytes());
+                // non-res/name_len/csize/coff 均为 0（vec 初始化即 0）：常驻、无名、空内容。
+                rec[end + 16..end + 20].copy_from_slice(&0u32.to_le_bytes());
+                rec[end + 20..end + 22].copy_from_slice(&24u16.to_le_bytes());
+            }
+            let e = parse_mft_record_full(&rec, 200).expect("目录应被识别");
+            assert!(e.is_dir, "记录头目录位 + INDEX_ROOT 必须判为目录");
+            // 只剩 INDEX_ROOT（清掉记录头目录位）也必须是目录
+            rec[22..24].copy_from_slice(&0x01u16.to_le_bytes());
+            let e2 = parse_mft_record_full(&rec, 200).expect("目录应被识别");
+            assert!(e2.is_dir, "仅 INDEX_ROOT 也必须判为目录");
         }
 
         #[test]
