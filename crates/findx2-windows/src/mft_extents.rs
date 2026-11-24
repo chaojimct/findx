@@ -18,8 +18,8 @@ mod imp {
     use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType, OpenFileById, ReadFile, SetFilePointerEx,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, ReadFile, SetFilePointerEx,
         OPEN_EXISTING,
     };
     use windows::Win32::System::IO::DeviceIoControl;
@@ -106,64 +106,51 @@ mod imp {
         }
     }
 
-    /// 打开 `$MFT` 本体：OpenFileById(FRN=0)（与 open_by_id.rs 生产调用同 flags）。
-    /// 实测结论：$MFT（FRN 0）与根目录（FRN 5）被 NTFS 元文件保护拒绝（0x57），
-    /// 而 FRN 3（$Volume）同样代码可开——与特权/上下文无关。失败是预期内，
-    /// 调用方回退 record0-runlist 解析（纯扇区读，用户态可用）。
-    /// 附带 FRN 5/3 对照探测（诊断用）。
-    fn open_mft(vol_h: HANDLE) -> findx2_core::Result<HANDLE> {
-        let priv_ok = enable_backup_privilege();
-        progress!("SeBackupPrivilege/SeRestorePrivilege 启用：{priv_ok}");
-        // 对照探测：同样代码打开 FRN 5（根目录）/ 3（卷），区分代码 bug 与元文件保护。
-        for probe in [5u64, 3u64] {
-            let mut pd = FILE_ID_DESCRIPTOR::default();
-            pd.dwSize = size_of::<FILE_ID_DESCRIPTOR>() as u32;
-            pd.Type = FileIdType;
-            pd.Anonymous.FileId = probe as i64;
-            let pr = unsafe {
-                OpenFileById(
-                    vol_h,
-                    &pd,
-                    FILE_READ_ATTRIBUTES.0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    None,
-                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                )
-            };
-            match pr {
-                Ok(h) if !h.is_invalid() => {
-                    progress!("对照探测：FRN {probe} 打开成功");
-                    unsafe {
-                        let _ = CloseHandle(h);
-                    }
-                }
-                Ok(_) => progress!("对照探测：FRN {probe} 返回无效句柄"),
-                Err(e) => progress!("对照探测：FRN {probe} 失败 {:#x}", e.code().0 as u32),
-            }
-        }
-        let mut desc = FILE_ID_DESCRIPTOR::default();
-        desc.dwSize = size_of::<FILE_ID_DESCRIPTOR>() as u32;
-        desc.Type = FileIdType;
-        // Anonymous union：FileId = 0（MFT 自身）
-        desc.Anonymous.FileId = 0;
+    /// 打开 `$MFT` 本体（Listary 同款：`C:\X:\$MFT` 路径 + FILE_READ_ATTRIBUTES）。
+    /// 禁区清单（实测）：
+    /// - `\\.\C:\$MFT` 形式 → 0x03（命名空间根本无此路径）；
+    /// - GENERIC_READ（任何 $MFT 路径）→ 0x5（拒绝访问）；
+    /// - OpenFileById(FRN=0)（任何上下文，含 SYSTEM）→ 0x57（元文件保护）。
+    /// 正确姿势（handle.exe 实证：Listary.exe 非提权进程直接握着两个 `C:\$MFT` 句柄）：
+    /// `CreateFileW("C:\$MFT", FILE_READ_ATTRIBUTES, share-all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS)`，
+    /// admin 上下文一次成功；非提权上下文由 SYSTEM 服务代开后 DuplicateHandle（P3-1 既定架构）。
+    fn open_mft(_vol_h: HANDLE, volume: &str) -> findx2_core::Result<HANDLE> {
+        let v = volume.trim().trim_end_matches(['\\', ':']);
+        let drive = if v.len() == 1 && v.chars().all(|c| c.is_ascii_alphabetic()) {
+            format!("{}\\", v.to_ascii_uppercase())
+        } else {
+            format!("{}\\", v.trim_start_matches("\\\\.\\"))
+        };
+        let raw: Vec<u16> = {
+            let mut s = drive.clone();
+            s.push('$');
+            s.push_str("MFT");
+            s.encode_utf16().chain(Some(0)).collect()
+        };
         let r = unsafe {
-            OpenFileById(
-                vol_h,
-                &desc,
+            CreateFileW(
+                PCWSTR(raw.as_ptr()),
                 FILE_READ_ATTRIBUTES.0,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
-                // 与 open_by_id.rs 的工作调用完全一致：BACKUP_SEMANTICS + OPEN_REPARSE_POINT。
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
             )
         };
         match r {
-            Ok(h) if !h.is_invalid() => Ok(h),
-            Ok(_) => Err(findx2_core::Error::Platform(
-                "$MFT 打开返回无效句柄".to_string(),
-            )),
+            Ok(h) if !h.is_invalid() => {
+                progress!("$MFT 打开成功（路径 + FILE_READ_ATTRIBUTES）");
+                Ok(h)
+            }
+            Ok(h) => {
+                let _ = unsafe { CloseHandle(h) };
+                Err(findx2_core::Error::Platform(
+                    "$MFT 打开返回无效句柄".to_string(),
+                ))
+            }
             Err(e) => Err(findx2_core::Error::Platform(format!(
-                "$MFT 打开失败（元文件保护，预期内）：{e} code={:#x}",
+                "$MFT 路径打开失败: {e} code={:#x}",
                 e.code().0 as u32
             ))),
         }
@@ -715,7 +702,7 @@ mod imp {
         }
 
         // extent 来源：RETRIEVAL 优先（权威），失败则 record0 解析回退。
-        let (extents, via) = match open_mft(vol_h) {
+        let (extents, via) = match open_mft(vol_h, root) {
             Ok(mft_h) => {
                 let e = retrieval_extents(mft_h)?;
                 unsafe {
