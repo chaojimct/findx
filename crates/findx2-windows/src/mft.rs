@@ -129,6 +129,61 @@ mod imp {
         scan_volume_inner(root, true)
     }
 
+    /// 从指定 FRN 开始的 ENUM 断点续扫（P1-0 extent 补尾用：只扫缺口，不回退、不注入根）。
+    /// V0 单次；失败直接返回 Err（调用方决定回退策略）。
+    pub fn scan_volume_from_frn(
+        root: &str,
+        start_frn: u64,
+    ) -> findx2_core::Result<(Vec<RawEntry>, Vec<RawEntry>)> {
+        let path = volume_path(root);
+        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let access = GENERIC_READ.0 | GENERIC_WRITE.0;
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        };
+        let h = match h {
+            Ok(handle) if !handle.is_invalid() => handle,
+            _ => {
+                return Err(findx2_core::Error::Platform(format!(
+                    "补尾枚举：无法打开卷 {path}"
+                )));
+            }
+        };
+        let high_usn = match unsafe { crate::usn::query_usn_journal(h) } {
+            Ok(jd) => jd.NextUsn,
+            Err(_) => -1i64,
+        };
+        let v0 = MFT_ENUM_DATA_V0 {
+            StartFileReferenceNumber: 0,
+            LowUsn: 0,
+            HighUsn: high_usn,
+        };
+        let enum_buf = if crate::volume_incurs_seek_penalty(root) {
+            BUF_SIZE_HDD
+        } else {
+            BUF_SIZE_SSD
+        };
+        let r = enum_usn_data_loop(
+            h,
+            v0,
+            std::mem::size_of::<MFT_ENUM_DATA_V0>() as u32,
+            "V0-tail",
+            enum_buf,
+            start_frn,
+        );
+        let _ = unsafe { CloseHandle(h) };
+        let (files, dirs, _) = r?;
+        Ok((files, dirs))
+    }
+
     /// 返回 `(files, dirs)`；`fast` 为真时跳过元数据以加速首遍建库。
     fn scan_volume_inner(
         root: &str,
@@ -231,6 +286,7 @@ mod imp {
             std::mem::size_of::<MFT_ENUM_DATA_V0>() as u32,
             "V0",
             enum_buf,
+            0,
         );
         let (mut files, mut dirs, ok) = r?;
 
@@ -253,6 +309,7 @@ mod imp {
                 std::mem::size_of::<MFT_ENUM_DATA_V1>() as u32,
                 "V1",
                 enum_buf,
+                0,
             );
             if let Ok((f, d, ok2)) = r2 {
                 if ok2 && (!f.is_empty() || !d.is_empty()) {
@@ -528,7 +585,16 @@ mod imp {
         input_len: u32,
         stage: &'static str,
         buf_size: usize,
+        start_frn: u64,
     ) -> findx2_core::Result<(Vec<RawEntry>, Vec<RawEntry>, bool)> {
+        // 起始 FRN（两种输入结构前 8 字节均为 StartFileReferenceNumber）。
+        // P1-0 extent 补尾用：从缺口 FRN 开始枚举，避免全量重扫。
+        {
+            let p = (&mut input as *mut T) as *mut u64;
+            unsafe {
+                *p = start_frn;
+            }
+        }
         let mut files = Vec::new();
         let mut dirs = Vec::new();
         let mut had_enum_batch = false;

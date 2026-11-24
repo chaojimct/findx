@@ -17,9 +17,10 @@ mod imp {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_ID_DESCRIPTOR, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileIdType, OpenFileById, ReadFile, SetFilePointerEx, OPEN_EXISTING,
+        CreateFileW, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType, OpenFileById, ReadFile, SetFilePointerEx,
+        OPEN_EXISTING,
     };
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Ioctl::{
@@ -62,10 +63,49 @@ mod imp {
         }
     }
 
-    /// 打开 `$MFT` 本体。需要 SYSTEM（service 上下文）或等价特权；
-    /// 普通用户态（哪怕提权）会被 NTFS 元文件保护拒绝——这正是 Listary 跑 service 的原因。
-    /// 注意 access 必须带 `FILE_READ_ATTRIBUTES`，否则后续 DeviceIoControl 报 ACCESS_DENIED。
-    fn open_mft(vol_h: HANDLE) -> findx2_core::Result<HANDLE> {
+    /// 打开 `$MFT` 本体。按顺序尝试：
+    /// 1) 路径打开 `\\.\X:\$MFT`（备份软件路线，需 BACKUP_SEMANTICS）；
+    /// 2) `OpenFileById(FRN=0)`（与 open_by_id.rs 工作调用同 flags）。
+    /// 用户态（哪怕提权）大概率全灭——这是 Listary 跑 SYSTEM service 的原因。
+    fn open_mft(vol_h: HANDLE, volume: &str) -> findx2_core::Result<HANDLE> {
+        // -- 路径 1：备份软件路线
+        let v = volume.trim().trim_end_matches(['\\', ':']);
+        let drive = if v.len() == 1 && v.chars().all(|c| c.is_ascii_alphabetic()) {
+            format!("{}\\", v.to_ascii_uppercase())
+        } else {
+            format!("{}\\", v.trim_start_matches(r"\\.\"))
+        };
+        let p: Vec<u16> = format!(r"\\.\{drive}$MFT")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let r = unsafe {
+            CreateFileW(
+                PCWSTR(p.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        };
+        match r {
+            Ok(h) if !h.is_invalid() => {
+                progress!("$MFT 打开成功（路径 $MFT + BACKUP_SEMANTICS）");
+                return Ok(h);
+            }
+            Ok(h) => {
+                let _ = unsafe { CloseHandle(h) };
+            }
+            Err(e) => {
+                progress!(
+                    "$MFT 路径打开失败（{e} {:#x}），试 OpenFileById(FRN=0)…",
+                    e.code().0 as u32
+                );
+            }
+        }
+        // -- 路径 2：按 ID 打开
         let mut desc = FILE_ID_DESCRIPTOR::default();
         desc.dwSize = size_of::<FILE_ID_DESCRIPTOR>() as u32;
         desc.Type = FileIdType;
@@ -78,14 +118,20 @@ mod imp {
                 FILE_READ_ATTRIBUTES.0,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
-                FILE_ATTRIBUTE_NORMAL,
+                // 与 open_by_id.rs 的工作调用完全一致：BACKUP_SEMANTICS + OPEN_REPARSE_POINT。
+                // 之前用 FILE_ATTRIBUTE_NORMAL 会报 0x57（ERROR_INVALID_PARAMETER）。
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             )
         };
         match r {
             Ok(h) if !h.is_invalid() => Ok(h),
-            _ => Err(findx2_core::Error::Platform(
-                "$MFT 打开失败（需要 SYSTEM service 上下文）".to_string(),
+            Ok(_) => Err(findx2_core::Error::Platform(
+                "$MFT 打开返回无效句柄".to_string(),
             )),
+            Err(e) => Err(findx2_core::Error::Platform(format!(
+                "$MFT 打开失败（需要 SYSTEM service 上下文）：{e} code={:#x}",
+                e.code().0 as u32
+            ))),
         }
     }
 
@@ -296,13 +342,64 @@ mod imp {
         move |e| findx2_core::Error::Platform(format!("{action} 失败: {e}"))
     }
 
+    /// 读 record 0 的 $DATA 头 end_vcn（覆盖自检用；纯扇区读，无需 $MFT 句柄）。
+    /// 返回文件总 VCN 数 - 1。解析失败返回 Err（调用方跳过自检）。
+    fn read_mft_data_end_vcn(vol_h: HANDLE, mft_offset: u64) -> findx2_core::Result<u64> {
+        let mut rec = vec![0u8; 4096];
+        unsafe {
+            let mut new_pos: i64 = 0;
+            SetFilePointerEx(vol_h, mft_offset as i64, Some(&mut new_pos), FILE_BEGIN)
+                .map_err(w2e("end_vcn seek"))?;
+            let mut got: u32 = 0;
+            ReadFile(vol_h, Some(rec.as_mut_slice()), Some(&mut got), None)
+                .map_err(w2e("end_vcn 读"))?;
+        }
+        if rec.len() < 48 || &rec[0..4] != b"FILE" {
+            return Err(findx2_core::Error::Platform(
+                "record 0 非 MFT 记录".to_string(),
+            ));
+        }
+        let rec_size = u32::from_le_bytes(rec[0x1C..0x20].try_into().unwrap()) as usize;
+        if !(MIN_RECORD_SIZE..=MAX_RECORD_SIZE).contains(&rec_size) {
+            return Err(findx2_core::Error::Platform(
+                "record 0 大小非法".to_string(),
+            ));
+        }
+        let mut off = u16::from_le_bytes(rec[0x14..0x16].try_into().unwrap()) as usize;
+        while off + 8 <= rec_size {
+            let atype = u32::from_le_bytes(rec[off..off + 4].try_into().unwrap());
+            if atype == 0 || atype == 0xFFFF_FFFF {
+                break;
+            }
+            let alen = u32::from_le_bytes(rec[off + 4..off + 8].try_into().unwrap()) as usize;
+            if alen < 24 || off + alen > rec_size {
+                break;
+            }
+            // 未命名非驻留 $DATA：start_vcn(+16)/end_vcn(+24)。
+            if atype == 0x80 && rec[off + 8] == 1 && rec[off + 9] == 0 {
+                let end_vcn = u64::from_le_bytes(rec[off + 24..off + 32].try_into().unwrap());
+                return Ok(end_vcn);
+            }
+            off += alen;
+        }
+        Err(findx2_core::Error::Platform(
+            "$DATA end_vcn 未找到".to_string(),
+        ))
+    }
+
     /// extent 直读全量扫描。成功则自带完整元数据；任何失败返回 Err（调用方回退 ENUM）。
+    ///
+    /// 成功路径：OpenFileById(FRN=0) + RETRIEVAL_POINTERS（驱动权威 extent 表）。
+    /// 失败路径：直接 Err → 调用方走全量 ENUM（现状）。record-0 runlist + ENUM 补尾
+    /// 留作备用（bench 已验证 83%，见 T121），仅当 SYSTEM 下 OpenFileById 也失败时再接入
+    /// （`scan_volume_from_frn` 已备好做补尾用）。
+    /// 成功后做覆盖自检：$DATA 头 end_vcn vs extent 总和，不一致则告警（继续用权威表）。
     pub fn scan_volume_extents(
         root: &str,
     ) -> findx2_core::Result<(Vec<RawEntry>, Vec<RawEntry>)> {
         let vol_h = open_volume(root)?;
-        // 卷信息：簇大小（VCN→字节换算）+ record size 探测。
-        let (bytes_per_cluster, record_size) = unsafe {
+        // 卷信息：簇大小（VCN→字节换算）+ record size 探测 + MFT 起始偏移（覆盖自检用）。
+        let (bytes_per_cluster, record_size, mft_offset) = unsafe {
             let mut buf = vec![0u8; size_of::<NTFS_VOLUME_DATA_BUFFER>() + 256];
             let mut ret: u32 = 0;
             let r = DeviceIoControl(
@@ -338,15 +435,37 @@ mod imp {
             } else {
                 1024
             };
-            (bps, rs)
+            (bps, rs, probe_off)
         };
 
-        let mft_h = open_mft(vol_h)?;
+        let mft_h = open_mft(vol_h, root)?;
         let extents = retrieval_extents(mft_h)?;
         unsafe {
             let _ = CloseHandle(mft_h);
         }
         let total_bytes: u64 = extents.iter().map(|&(_, _, n)| n * bytes_per_cluster).sum();
+        // 覆盖自检：读 record 0 的 $DATA 头 end_vcn，与 extent 总和对照。
+        // 若权威表反而更短（理论上不应发生），告警但继续（RETRIEVAL 是驱动权威值）。
+        match read_mft_data_end_vcn(vol_h, mft_offset) {
+            Ok(end_vcn) => {
+                let covered_clusters: u64 = extents.iter().map(|&(_, _, n)| n).sum();
+                progress!(
+                    "MFT extent 覆盖自检：extent 共 {} 簇，$DATA end_vcn={}（{}簇）。",
+                    covered_clusters,
+                    end_vcn,
+                    end_vcn + 1
+                );
+                if covered_clusters + 1 < end_vcn + 1 {
+                    progress!(
+                        "警告：extent 覆盖少于 $DATA end_vcn（缺 {} 簇），可能漏记录；本次仍以权威表为准。",
+                        (end_vcn + 1).saturating_sub(covered_clusters)
+                    );
+                }
+            }
+            Err(e) => {
+                progress!("覆盖自检跳过（record 0 不可读：{e}），继续用权威表。");
+            }
+        }
         progress!(
             "MFT extent 直读：{} 个 extent，共 {}MB，record_size={} …",
             extents.len(),

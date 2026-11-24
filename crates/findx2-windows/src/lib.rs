@@ -18,7 +18,7 @@ mod volumes;
 #[cfg(windows)]
 pub use full_index_build::{build_full_disk_index, resolve_volume_list};
 pub use metadata_fill::{fill_metadata_by_id_pooled, MetaUpdate};
-pub use mft::{scan_volume, scan_volume_fast, MftScanner, SCAN_LIVE_ENTRIES};
+pub use mft::{scan_volume, scan_volume_fast, scan_volume_from_frn, MftScanner, SCAN_LIVE_ENTRIES};
 pub use mft_extents::scan_volume_extents;
 pub use nt_dir_query::{fetch_dir_meta_batched, DirMetaRec};
 #[cfg(windows)]
