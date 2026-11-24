@@ -115,6 +115,7 @@ mod imp {
     /// `CreateFileW("C:\$MFT", FILE_READ_ATTRIBUTES, share-all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS)`，
     /// admin 上下文一次成功；非提权上下文由 SYSTEM 服务代开后 DuplicateHandle（P3-1 既定架构）。
     fn open_mft(_vol_h: HANDLE, volume: &str) -> findx2_core::Result<HANDLE> {
+        const BUILD_TAG: &str = "PATHOPENv2";
         let v = volume.trim().trim_end_matches(['\\', ':']);
         let drive = if v.len() == 1 && v.chars().all(|c| c.is_ascii_alphabetic()) {
             format!("{}\\", v.to_ascii_uppercase())
@@ -125,6 +126,7 @@ mod imp {
             let mut s = drive.clone();
             s.push('$');
             s.push_str("MFT");
+            progress!("open_mft 路径=[{}] ({})", s, BUILD_TAG);
             s.encode_utf16().chain(Some(0)).collect()
         };
         let r = unsafe {
