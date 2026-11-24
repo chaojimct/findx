@@ -255,6 +255,7 @@ mod imp {
         zero_seq: std::sync::atomic::AtomicU64,
         header_mismatch: std::sync::atomic::AtomicU64,
         no_si: std::sync::atomic::AtomicU64,
+        no_si_with_fn: std::sync::atomic::AtomicU64,
         no_fn: std::sync::atomic::AtomicU64,
         empty_name: std::sync::atomic::AtomicU64,
         dot_name: std::sync::atomic::AtomicU64,
@@ -265,6 +266,7 @@ mod imp {
         zero_seq: std::sync::atomic::AtomicU64::new(0),
         header_mismatch: std::sync::atomic::AtomicU64::new(0),
         no_si: std::sync::atomic::AtomicU64::new(0),
+        no_si_with_fn: std::sync::atomic::AtomicU64::new(0),
         no_fn: std::sync::atomic::AtomicU64::new(0),
         empty_name: std::sync::atomic::AtomicU64::new(0),
         dot_name: std::sync::atomic::AtomicU64::new(0),
@@ -388,7 +390,11 @@ mod imp {
             off += alen;
         }
         if !found_si {
-            drop_count!(no_si);
+            if names.is_empty() {
+                drop_count!(no_si);
+            } else {
+                drop_count!(no_si_with_fn);
+            }
             return None;
         }
         if names.is_empty() {
@@ -664,6 +670,13 @@ mod imp {
         };
         let mut extents = extents;
         extents.sort_by_key(|r| r.0);
+        // LCN 去重：同一 LCN 只读一次。被跳过的 run 其 VCN 视为未覆盖，
+        // 由下面的缺口扫描发现并用 ENUM 补尾（0x80 案：零位移 run 即属此类）。
+        // 注意：必须在缺口扫描之前去重，否则幽灵 run 会掩盖缺口。
+        {
+            let mut seen = std::collections::HashSet::new();
+            extents.retain(|&(_, lcn, _)| seen.insert(lcn));
+        }
         let total_bytes: u64 = extents.iter().map(|&(_, _, n)| n * bytes_per_cluster).sum();
         progress!(
             "MFT extent 直读（{via}）：{} 个 extent，共 {}MB，record_size={} …",
@@ -697,13 +710,7 @@ mod imp {
 
         let mut files: Vec<RawEntry> = Vec::new();
         let mut dirs: Vec<RawEntry> = Vec::new();
-        // LCN 起点去重：同一 LCN 重复出现（如 record0 解析的零位移 run）只读一次，
-        // 避免重复解析（corroboration 本就会过滤，但省掉 IO 更干净）。
-        let mut seen_lcn = std::collections::HashSet::new();
         for &(start_vcn, lcn, len_clusters) in &extents {
-            if !seen_lcn.insert(lcn) {
-                continue;
-            }
             let ext_offset = lcn * bytes_per_cluster;
             let mut remaining = len_clusters * bytes_per_cluster;
             unsafe {
@@ -789,12 +796,13 @@ mod imp {
             use std::sync::atomic::Ordering::Relaxed;
             let g = |v: &std::sync::atomic::AtomicU64| v.load(Relaxed);
             progress!(
-                "extent 解析丢弃统计：bad_magic={} zero_seq={} not_in_use={} header_mismatch={} no_si={} no_fn={} empty_name={} dot_name={}",
+                "extent 解析丢弃统计：bad_magic={} zero_seq={} not_in_use={} header_mismatch={} no_si={} no_si_with_fn={} no_fn={} empty_name={} dot_name={}",
                 g(&DROP_STATS.bad_magic),
                 g(&DROP_STATS.zero_seq),
                 g(&DROP_STATS.not_in_use),
                 g(&DROP_STATS.header_mismatch),
                 g(&DROP_STATS.no_si),
+                g(&DROP_STATS.no_si_with_fn),
                 g(&DROP_STATS.no_fn),
                 g(&DROP_STATS.empty_name),
                 g(&DROP_STATS.dot_name)
