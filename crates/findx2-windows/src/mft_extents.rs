@@ -254,7 +254,6 @@ mod imp {
         not_in_use: std::sync::atomic::AtomicU64,
         zero_seq: std::sync::atomic::AtomicU64,
         header_mismatch: std::sync::atomic::AtomicU64,
-        no_si: std::sync::atomic::AtomicU64,
         no_si_with_fn: std::sync::atomic::AtomicU64,
         no_fn: std::sync::atomic::AtomicU64,
         empty_name: std::sync::atomic::AtomicU64,
@@ -265,7 +264,6 @@ mod imp {
         not_in_use: std::sync::atomic::AtomicU64::new(0),
         zero_seq: std::sync::atomic::AtomicU64::new(0),
         header_mismatch: std::sync::atomic::AtomicU64::new(0),
-        no_si: std::sync::atomic::AtomicU64::new(0),
         no_si_with_fn: std::sync::atomic::AtomicU64::new(0),
         no_fn: std::sync::atomic::AtomicU64::new(0),
         empty_name: std::sync::atomic::AtomicU64::new(0),
@@ -310,11 +308,12 @@ mod imp {
         let mut ctime: u64 = 0;
         let mut attrs: u32 = 0;
         let mut found_si = false;
+        // $FILE_NAME 回退字段已并入 names 元组（mtime/ctime/flags），此处无需独立变量。
         // $INDEX_ROOT 存在即目录（SI FileAttributes 在真实卷上可能缺 DIRECTORY 位，
         // 实测 C:\ 根目录 SI attrs=0x6，但记录头 flags=0x3 含目录位）。
         let mut has_index_root = false;
-        // (parent_ref, name, namespace)
-        let mut names: Vec<(u64, Vec<u16>, u8)> = Vec::new();
+        // (parent_ref, name, namespace, mtime, ctime, flags)
+        let mut names: Vec<(u64, Vec<u16>, u8, u64, u64, u32)> = Vec::new();
 
         let mut off = first_attr;
         while off + 8 <= rec_end {
@@ -351,6 +350,13 @@ mod imp {
                     if csize >= 66 && coff + 66 <= alen {
                         let base = off + coff;
                         let parent = u64::from_le_bytes(record[base..base + 8].try_into().ok()?);
+                        // FN 时间戳与 flags（SI 缺失时的回退源；flags 0x10 同样是目录证据）。
+                        let f_ctime =
+                            u64::from_le_bytes(record[base + 8..base + 16].try_into().ok()?);
+                        let f_mtime =
+                            u64::from_le_bytes(record[base + 16..base + 24].try_into().ok()?);
+                        let f_flags =
+                            u32::from_le_bytes(record[base + 56..base + 60].try_into().ok()?);
                         let name_len = record[base + 64] as usize;
                         let ns = record[base + 65];
                         let end = base + 66 + name_len * 2;
@@ -361,7 +367,7 @@ mod imp {
                                     record[base + 66 + i * 2..base + 68 + i * 2].try_into().ok()?,
                                 ));
                             }
-                            names.push((parent, w, ns));
+                            names.push((parent, w, ns, f_mtime, f_ctime, f_flags));
                         }
                     }
                 }
@@ -389,24 +395,23 @@ mod imp {
             }
             off += alen;
         }
-        if !found_si {
-            if names.is_empty() {
-                drop_count!(no_si);
-            } else {
-                drop_count!(no_si_with_fn);
-            }
-            return None;
-        }
         if names.is_empty() {
             drop_count!(no_fn);
             return None;
         }
         // Win32 可见名优先（1=Win32，3=Win32&DOS），回退其它；与 ENUM 的 NTFS 可见名对齐。
-        names.sort_by_key(|&(_, _, ns)| match ns {
+        names.sort_by_key(|&(_, _, ns, _, _, _)| match ns {
             1 | 3 => 0,
             _ => 1,
         });
-        let (parent_id, wname, _) = names.into_iter().next()?;
+        let (parent_id, wname, _, f_mtime, f_ctime, f_flags) = names.into_iter().next()?;
+        if !found_si {
+            // SI 缺失：用所选 $FILE_NAME 的时间戳/flags 兜底（扩展记录外的极少数真实记录）。
+            drop_count!(no_si_with_fn);
+            mtime = f_mtime;
+            ctime = f_ctime;
+            attrs = f_flags;
+        }
         let name = OsString::from_wide(&wname).to_string_lossy().into_owned();
         if name == "." || name == ".." {
             drop_count!(dot_name);
@@ -423,7 +428,10 @@ mod imp {
         // 注意不能只看 SI：真实卷上大量目录 SI attrs 缺 0x10（如根目录 attrs=0x6），
         // 会导致数十万目录被误判为文件（2026-11-24 实测）。
         let rec_flags = u16::from_le_bytes(record[22..24].try_into().unwrap_or([0, 0]));
-        let is_dir = (rec_flags & 0x2) != 0 || has_index_root || (attrs & 0x10) != 0;
+        // 四信号任一即目录：记录头目录位 / $INDEX_ROOT / SI 位 / 所选 $FILE_NAME flags 位。
+        // （USN 侧的 attrs 语义最接近 $FILE_NAME flags。）
+        let is_dir =
+            (rec_flags & 0x2) != 0 || has_index_root || (attrs & 0x10) != 0 || (f_flags & 0x10) != 0;
         Some(RawEntry {
             file_id,
             file_id_128: None,
@@ -796,12 +804,11 @@ mod imp {
             use std::sync::atomic::Ordering::Relaxed;
             let g = |v: &std::sync::atomic::AtomicU64| v.load(Relaxed);
             progress!(
-                "extent 解析丢弃统计：bad_magic={} zero_seq={} not_in_use={} header_mismatch={} no_si={} no_si_with_fn={} no_fn={} empty_name={} dot_name={}",
+                "extent 解析丢弃统计：bad_magic={} zero_seq={} not_in_use={} header_mismatch={} no_si_with_fn={} no_fn={} empty_name={} dot_name={}",
                 g(&DROP_STATS.bad_magic),
                 g(&DROP_STATS.zero_seq),
                 g(&DROP_STATS.not_in_use),
                 g(&DROP_STATS.header_mismatch),
-                g(&DROP_STATS.no_si),
                 g(&DROP_STATS.no_si_with_fn),
                 g(&DROP_STATS.no_fn),
                 g(&DROP_STATS.empty_name),
@@ -906,6 +913,18 @@ mod imp {
             assert_eq!(first_uncovered_vcn(&[]), 0);
             // 重叠 run 不影响缺口判定（取 max 推进）
             assert_eq!(first_uncovered_vcn(&[(0, 10, 100), (50, 11, 100)]), 150);
+        }
+
+        #[test]
+        fn fn_fallback_recovers_record_without_si() {
+            // 无 SI 但有 $FILE_NAME：用 FN 时间戳/flags 兜底，不丢弃。
+            let mut rec = synthetic_record(300, 9, true, "nofile.txt", 1, 5, false, 42);
+            // 把 SI 的 type 改掉（模拟缺失），保留 FN。
+            rec[48..52].copy_from_slice(&0xB0u32.to_le_bytes());
+            let e = parse_mft_record_full(&rec, 300).expect("FN 兜底应解析");
+            assert_eq!(e.name, "nofile.txt");
+            assert_eq!(e.size, 42);
+            assert!(!e.is_dir);
         }
 
         #[test]
