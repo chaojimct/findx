@@ -279,7 +279,7 @@ mod imp {
     /// `ordinal` 为全局 MFT 记录号（VCN 推导），用于 corroboration。
     /// 返回 `None` 表示跳过（BAAD/未分配/seq0/无可用名/`.`/`..`）。
     fn parse_mft_record_full(record: &[u8], ordinal: u64) -> Option<RawEntry> {
-        if record.len() < 48 || &record[0..4] != b"FILE" || ordinal == 0 {
+        if record.len() < 48 || &record[0..4] != b"FILE" {
             drop_count!(bad_magic);
             return None;
         }
@@ -811,11 +811,17 @@ mod imp {
                 }
                 let usable = got / record_size * record_size;
                 let base_rec_no = vcn * records_per_cluster as u64;
-                // 并行解析：纯函数，记录间无依赖。
+                // 并行解析：纯函数，记录间无依赖。跳过 ordinal 0（$MFT 自身；ENUM 同样不含它）。
                 let mut parsed: Vec<RawEntry> = buf[..usable]
                     .par_chunks_exact(record_size)
                     .enumerate()
-                    .filter_map(|(i, rec)| parse_mft_record_full(rec, base_rec_no + i as u64))
+                    .filter_map(|(i, rec)| {
+                        let ord = base_rec_no + i as u64;
+                        if ord == 0 {
+                            return None;
+                        }
+                        parse_mft_record_full(rec, ord)
+                    })
                     .collect();
                 let n = parsed.len() as u64;
                 for e in parsed.drain(..) {
@@ -836,6 +842,8 @@ mod imp {
         }
 
         // 尾部补齐：从缺口 FRN 起 ENUM（天然断点续扫），size=0/fast 时间戳，调用方回填。
+        // 去重：bulk 已含的 FRN 不再追加（覆盖段重叠时保 bulk：自带完整元数据）。
+        // （正常情况二者按 VCN/FRN 天然不交；该集合只在重叠边界生效。）
         let mut tail_file_idx = Vec::new();
         let mut tail_dir_idx = Vec::new();
         if let Some(start_frn) = tail_start_rec {
@@ -846,17 +854,25 @@ mod imp {
                 tfiles.len(),
                 tdirs.len()
             );
-            // tail 条目追加在后；调用方 selective backfill 只补这些下标。
+            let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            for e in files.iter().chain(dirs.iter()) {
+                seen.insert(e.file_id);
+            }
             let f0 = files.len();
-            files.append(&mut tfiles);
+            files.extend(tfiles.into_iter().filter(|e| seen.insert(e.file_id)));
             for i in f0..files.len() {
                 tail_file_idx.push(i);
             }
             let d0 = dirs.len();
-            dirs.append(&mut tdirs);
+            dirs.extend(tdirs.into_iter().filter(|e| seen.insert(e.file_id)));
             for i in d0..dirs.len() {
                 tail_dir_idx.push(i);
             }
+            progress!(
+                "尾部去重后新增：文件 {}，目录 {}。",
+                tail_file_idx.len(),
+                tail_dir_idx.len()
+            );
         }
 
         unsafe {
