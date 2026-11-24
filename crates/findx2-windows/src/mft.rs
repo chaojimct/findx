@@ -134,6 +134,33 @@ mod imp {
         root: &str,
         fast: bool,
     ) -> findx2_core::Result<(Vec<RawEntry>, Vec<RawEntry>)> {
+        // P1-0 extent 直读优先：自带完整元数据，一次 IO 全拿；失败则走 ENUM 原路。
+        // FINDX2_MFT_SOURCE=enum 强制 ENUM，=extents 强制 extent（失败即报错），默认 auto。
+        let mft_source = std::env::var("FINDX2_MFT_SOURCE").unwrap_or_else(|_| "auto".into());
+        if mft_source != "enum" {
+            match crate::mft_extents::scan_volume_extents(root) {
+                Ok((mut files, mut dirs)) => {
+                    ensure_root_dir_entry(root, &mut dirs);
+                    findx2_core::progress!(
+                        "MFT extent 直读完成：文件 {}，目录 {}（自带完整元数据，无需回填）。",
+                        files.len(),
+                        dirs.len()
+                    );
+                    // extent 路径的 size/mtime/ctime 已是最终值：fast 占位逻辑不适用。
+                    let _ = fast;
+                    let _ = &mut files;
+                    return Ok((files, dirs));
+                }
+                Err(e) => {
+                    findx2_core::progress!(
+                        "MFT extent 直读不可用（{e}），回退 FSCTL_ENUM_USN_DATA …"
+                    );
+                    if mft_source == "extents" {
+                        return Err(e);
+                    }
+                }
+            }
+        }
         let path = volume_path(root);
         findx2_core::progress!("索引：打开卷 {path} …");
         let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
@@ -241,34 +268,7 @@ mod imp {
             return scan_volume_walk_fallback(root, fast);
         }
 
-        // FSCTL_ENUM_USN_DATA 通常**不**把「卷根目录」本身作为一条记录吐出；若 dirs 里没有
-        // 这条，则 `C:\` 根下文件的 `parent_id` 在 `index.rs::build_from_raw` 里对不上
-        // `dir_index_build`，会被 `unwrap_or(0)` 挂到错误的 dir_idx，路径变成
-        // `\其它目录\…`，甚至搜不到根下文件。
-        //
-        // 注意：NTFS 的 FileReferenceNumber 是「MFT 记录号 + 序列号」等拼成的完整 64 位值，
-        // USN 里的 parent_id 也是这个完整值，**绝不是**裸常量 5。必须用与 walk 回退相同
-        // 的方式打开 `X:\` 取 `BY_HANDLE_FILE_INFORMATION` 里的真实 FRN，才能与枚举一致。
-        let root_folder = volume_to_folder_root(root);
-        if let Some(root_frn) = file_id_from_path(Path::new(&root_folder)) {
-            if !dirs.iter().any(|d| d.file_id == root_frn) {
-                dirs.push(RawEntry {
-                    file_id: root_frn,
-                    file_id_128: None,
-                    parent_id: 0,
-                    name: String::new(),
-                    size: 0,
-                    mtime: 0,
-                    ctime: 0,
-                    attrs: 0x10,
-                    is_dir: true,
-                });
-                findx2_core::progress!(
-                    "索引：补注入卷根伪目录（FRN={:#018x}），用于挂载根下文件。",
-                    root_frn
-                );
-            }
-        }
+        ensure_root_dir_entry(root, &mut dirs);
 
         findx2_core::progress!("MFT 枚举完成：文件 {}，目录 {}。", files.len(), dirs.len());
 
@@ -396,6 +396,39 @@ mod imp {
         }
 
         Ok((files, dirs))
+    }
+
+    /// 卷根伪目录注入（ENUM 通常不吐出根记录；extent 路径 record 5 名 "." 被跳过，同理）。
+    /// 若 dirs 里已有该 FRN 则不动；否则压入空名根，保证根下文件的 parent_id 能挂上。
+    fn ensure_root_dir_entry(root: &str, dirs: &mut Vec<RawEntry>) {
+        // FSCTL_ENUM_USN_DATA 通常**不**把「卷根目录」本身作为一条记录吐出；若 dirs 里没有
+        // 这条，则 `C:\` 根下文件的 `parent_id` 在 `index.rs::build_from_raw` 里对不上
+        // `dir_index_build`，会被 `unwrap_or(0)` 挂到错误的 dir_idx，路径变成
+        // `\其它目录\…`，甚至搜不到根下文件。
+        //
+        // 注意：NTFS 的 FileReferenceNumber 是「MFT 记录号 + 序列号」等拼成的完整 64 位值，
+        // USN 里的 parent_id 也是这个完整值，**绝不是**裸常量 5。必须用与 walk 回退相同
+        // 的方式打开 `X:\` 取 `BY_HANDLE_FILE_INFORMATION` 里的真实 FRN，才能与枚举一致。
+        let root_folder = volume_to_folder_root(root);
+        if let Some(root_frn) = file_id_from_path(Path::new(&root_folder)) {
+            if !dirs.iter().any(|d| d.file_id == root_frn) {
+                dirs.push(RawEntry {
+                    file_id: root_frn,
+                    file_id_128: None,
+                    parent_id: 0,
+                    name: String::new(),
+                    size: 0,
+                    mtime: 0,
+                    ctime: 0,
+                    attrs: 0x10,
+                    is_dir: true,
+                });
+                findx2_core::progress!(
+                    "索引：补注入卷根伪目录（FRN={:#018x}），用于挂载根下文件。",
+                    root_frn
+                );
+            }
+        }
     }
 
     /// MFT 直读失败时的回退：NtQueryDirectoryFile（逐目录）+ OpenFileById（逐文件）
