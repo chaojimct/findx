@@ -53,5 +53,30 @@ fn main() {
     for f in sorted.iter().take(30) {
         println!("  rec={} seq={}", f & 0x0000_FFFF_FFFF_FFFF, f >> 48);
     }
+    // 落盘全量缺失/多余 FRN 供进一步分析
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create("missing_frn.txt").unwrap();
+        for x in &sorted {
+            writeln!(f, "{x}").unwrap();
+        }
+        let mut g = std::fs::File::create("extra_frn.txt").unwrap();
+        let mut extra: Vec<u64> = only_a.into_iter().collect();
+        extra.sort_unstable();
+        for x in &extra {
+            writeln!(g, "{x}").unwrap();
+        }
+    }
+    println!("DONE_DUMP");
+    // 缺失按记录号区间统计（每 10 万），对照 run 覆盖
+    let mut per100k = std::collections::BTreeMap::new();
+    for &f in &sorted {
+        let rec = f & 0x0000_FFFF_FFFF_FFFF;
+        *per100k.entry(rec / 100_000).or_insert(0u64) += 1;
+    }
+    println!("--- 缺失按记录号区间（每 10 万） ---");
+    for (k, v) in &per100k {
+        println!("bucket {} count {}", k, v);
+    }
     let _ = PathBuf::from("x");
 }

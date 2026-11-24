@@ -589,6 +589,58 @@ mod imp {
 
     /// 按 VCN 找第一个缺口：返回缺口起始 VCN（无缺口则返回覆盖末端的下一 VCN）。
     /// runs 需按 vcn 排序（RETRIEVAL/record0 天然有序）。
+    /// 已通过 validate_runs 的 runs 可直接用；未校验的 runs 建议先 validate
+    ///（坏 LCN 会静默漏段，2026-11-24 FRN diff 实证）。
+    /// 逐 run 校验：读每个 run 的首/中/尾记录，任一通过完整解析即视为有效 run；
+    /// 否则该 VCN 段判为缺口（由尾部 ENUM 补齐）。
+    /// 背景：实测某卷 runs 14/15 的 LCN 读出全零（坏 magic 20 万），VCN 链本身连续，
+    /// 说明 runlist 条目可能过期/损坏；不校验就会静默漏掉整个段（2026-11-24 FRN diff 实证）。
+    /// 代价：每 run 3 次 4KB 读，可忽略。
+    fn validate_runs(
+        vol_h: HANDLE,
+        runs: &[(u64, u64, u64)],
+        record_size: usize,
+        records_per_cluster: u64,
+        bytes_per_cluster: u64,
+    ) -> Vec<(u64, u64, u64)> {
+        let mut good = Vec::with_capacity(runs.len());
+        let mut probe = vec![0u8; 4096];
+        for &(vcn, lcn, len) in runs {
+            let mut ok = false;
+            // 采样点：首记录、中间记录、末记录（VCN 算记录号，全程 corroborated 校验）。
+            for &k in &[0u64, len / 2, len.saturating_sub(1)] {
+                let kk = k.min(len.saturating_sub(1));
+                let rec_no = (vcn + kk) * records_per_cluster;
+                let byte_off = lcn * bytes_per_cluster + (kk % records_per_cluster.max(1)) * record_size as u64;
+                let r = unsafe {
+                    let mut new_pos: i64 = 0;
+                    SetFilePointerEx(vol_h, byte_off as i64, Some(&mut new_pos), FILE_BEGIN)
+                        .and_then(|_| {
+                            let mut got: u32 = 0;
+                            ReadFile(vol_h, Some(&mut probe[..record_size]), Some(&mut got), None)
+                                .map(|_| got)
+                        })
+                };
+                if r.map(|got| (got as usize) >= record_size).unwrap_or(false)
+                    && parse_mft_record_full(&probe[..record_size], rec_no).is_some()
+                {
+                    ok = true;
+                    break;
+                }
+            }
+            if ok {
+                good.push((vcn, lcn, len));
+            } else {
+                progress!(
+                    "extent 校验失败（3 采样点均未通过 corroboration），判为缺口：vcn={} len={}簇",
+                    vcn,
+                    len
+                );
+            }
+        }
+        good
+    }
+
     fn first_uncovered_vcn(runs: &[(u64, u64, u64)]) -> u64 {
         let mut expected: u64 = 0;
         for &(v, _, n) in runs {
@@ -685,6 +737,16 @@ mod imp {
             let mut seen = std::collections::HashSet::new();
             extents.retain(|&(_, lcn, _)| seen.insert(lcn));
         }
+        // 逐 run 采样校验：LCN 指向全零/垃圾区的 run 直接判为缺口（2026-11-25 FRN diff 实证：
+        // runs 14/15 段 200+MB 读出全零，VCN 链本身连续，runlist 条目不可信）。
+        // 校验通过的 runs 才参与后续读取与缺口计算。
+        let extents = validate_runs(
+            vol_h,
+            &extents,
+            record_size,
+            records_per_cluster as u64,
+            bytes_per_cluster,
+        );
         let total_bytes: u64 = extents.iter().map(|&(_, _, n)| n * bytes_per_cluster).sum();
         progress!(
             "MFT extent 直读（{via}）：{} 个 extent，共 {}MB，record_size={} …",
