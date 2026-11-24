@@ -194,16 +194,33 @@ mod imp {
         let mft_source = std::env::var("FINDX2_MFT_SOURCE").unwrap_or_else(|_| "auto".into());
         if mft_source != "enum" {
             match crate::mft_extents::scan_volume_extents(root) {
-                Ok((mut files, mut dirs)) => {
+                Ok((mut files, mut dirs, tail_file_idx, tail_dir_idx)) => {
                     ensure_root_dir_entry(root, &mut dirs);
+                    if tail_file_idx.is_empty() && tail_dir_idx.is_empty() {
+                        findx2_core::progress!(
+                            "MFT extent 直读完成：文件 {}，目录 {}（自带完整元数据，无需回填）。",
+                            files.len(),
+                            dirs.len()
+                        );
+                        let _ = fast;
+                        return Ok((files, dirs));
+                    }
+                    // 混合路径：tail 条目缺元数据，只回填这些下标（bulk 不动）。
                     findx2_core::progress!(
-                        "MFT extent 直读完成：文件 {}，目录 {}（自带完整元数据，无需回填）。",
+                        "MFT extent 直读完成：文件 {}，目录 {}（尾部待回填文件 {}，目录 {}）…",
                         files.len(),
-                        dirs.len()
+                        dirs.len(),
+                        tail_file_idx.len(),
+                        tail_dir_idx.len()
                     );
-                    // extent 路径的 size/mtime/ctime 已是最终值：fast 占位逻辑不适用。
+                    let path = volume_path(root);
+                    if !tail_file_idx.is_empty() {
+                        fill_files_metadata_open_by_indices(&path, &mut files, &tail_file_idx);
+                    }
+                    if !tail_dir_idx.is_empty() {
+                        fill_files_metadata_open_by_indices(&path, &mut dirs, &tail_dir_idx);
+                    }
                     let _ = fast;
-                    let _ = &mut files;
                     return Ok((files, dirs));
                 }
                 Err(e) => {
