@@ -248,18 +248,55 @@ mod imp {
         Ok(extents)
     }
 
+    /// 解析丢弃原因计数（A/B gap 归因用；Relaxed 原子，热路径可忽略）。
+    struct DropStats {
+        bad_magic: std::sync::atomic::AtomicU64,
+        not_in_use: std::sync::atomic::AtomicU64,
+        zero_seq: std::sync::atomic::AtomicU64,
+        header_mismatch: std::sync::atomic::AtomicU64,
+        no_si: std::sync::atomic::AtomicU64,
+        no_fn: std::sync::atomic::AtomicU64,
+        empty_name: std::sync::atomic::AtomicU64,
+        dot_name: std::sync::atomic::AtomicU64,
+    }
+    static DROP_STATS: DropStats = DropStats {
+        bad_magic: std::sync::atomic::AtomicU64::new(0),
+        not_in_use: std::sync::atomic::AtomicU64::new(0),
+        zero_seq: std::sync::atomic::AtomicU64::new(0),
+        header_mismatch: std::sync::atomic::AtomicU64::new(0),
+        no_si: std::sync::atomic::AtomicU64::new(0),
+        no_fn: std::sync::atomic::AtomicU64::new(0),
+        empty_name: std::sync::atomic::AtomicU64::new(0),
+        dot_name: std::sync::atomic::AtomicU64::new(0),
+    };
+    macro_rules! drop_count {
+        ($f:ident) => {
+            DROP_STATS.$f.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        };
+    }
+
     /// 从一条 MFT 记录提取完整 RawEntry（语义与 ENUM 路径对齐）。
     /// `ordinal` 为全局 MFT 记录号（VCN 推导），用于 corroboration。
     /// 返回 `None` 表示跳过（BAAD/未分配/seq0/无可用名/`.`/`..`）。
     fn parse_mft_record_full(record: &[u8], ordinal: u64) -> Option<RawEntry> {
         if record.len() < 48 || &record[0..4] != b"FILE" || ordinal == 0 {
+            drop_count!(bad_magic);
             return None;
         }
         let seq = u16::from_le_bytes(record[16..18].try_into().ok()?);
         let flags = u16::from_le_bytes(record[22..24].try_into().ok()?);
         let header_no = u32::from_le_bytes(record[44..48].try_into().ok()?);
         // corroborated identity：沿用 mft_read.rs 的规则（seq!=0、在用、header==ordinal）。
-        if seq == 0 || (flags & 1) == 0 || header_no != ordinal as u32 {
+        if seq == 0 {
+            drop_count!(zero_seq);
+            return None;
+        }
+        if (flags & 1) == 0 {
+            drop_count!(not_in_use);
+            return None;
+        }
+        if header_no != ordinal as u32 {
+            drop_count!(header_mismatch);
             return None;
         }
         let file_id = ((seq as u64) << 48) | ordinal;
@@ -350,7 +387,12 @@ mod imp {
             }
             off += alen;
         }
-        if !found_si || names.is_empty() {
+        if !found_si {
+            drop_count!(no_si);
+            return None;
+        }
+        if names.is_empty() {
+            drop_count!(no_fn);
             return None;
         }
         // Win32 可见名优先（1=Win32，3=Win32&DOS），回退其它；与 ENUM 的 NTFS 可见名对齐。
@@ -360,7 +402,12 @@ mod imp {
         });
         let (parent_id, wname, _) = names.into_iter().next()?;
         let name = OsString::from_wide(&wname).to_string_lossy().into_owned();
-        if name == "." || name == ".." || name.is_empty() {
+        if name == "." || name == ".." {
+            drop_count!(dot_name);
+            return None;
+        }
+        if name.is_empty() {
+            drop_count!(empty_name);
             return None;
         }
         // 目录判定三信号（任一即是）：
@@ -737,6 +784,21 @@ mod imp {
 
         unsafe {
             let _ = CloseHandle(vol_h);
+        }
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let g = |v: &std::sync::atomic::AtomicU64| v.load(Relaxed);
+            progress!(
+                "extent 解析丢弃统计：bad_magic={} zero_seq={} not_in_use={} header_mismatch={} no_si={} no_fn={} empty_name={} dot_name={}",
+                g(&DROP_STATS.bad_magic),
+                g(&DROP_STATS.zero_seq),
+                g(&DROP_STATS.not_in_use),
+                g(&DROP_STATS.header_mismatch),
+                g(&DROP_STATS.no_si),
+                g(&DROP_STATS.no_fn),
+                g(&DROP_STATS.empty_name),
+                g(&DROP_STATS.dot_name)
+            );
         }
         progress!(
             "MFT extent 直读完成：文件 {}，目录 {}（尾部待回填文件 {}，目录 {}）。",
