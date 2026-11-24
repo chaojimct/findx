@@ -114,18 +114,26 @@ mod imp {
     /// 正确姿势（handle.exe 实证：Listary.exe 非提权进程直接握着两个 `C:\$MFT` 句柄）：
     /// `CreateFileW("C:\$MFT", FILE_READ_ATTRIBUTES, share-all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS)`，
     /// admin 上下文一次成功；非提权上下文由 SYSTEM 服务代开后 DuplicateHandle（P3-1 既定架构）。
-    fn open_mft(_vol_h: HANDLE, volume: &str) -> findx2_core::Result<HANDLE> {
-        const BUILD_TAG: &str = "PATHOPENv2";
-        let v = volume.trim().trim_end_matches(['\\', ':']);
+    /// 由 volume（"C:" / "C" / "\\.\C:" / "\\.\C"）拼出 `X:\$MFT` 路径。
+    /// 冒号必须保留：`C\$MFT`（无冒号）是盘符相对路径，CreateFileW 报 0x03。
+    fn mft_path_for_volume(volume: &str) -> String {
+        let v = volume.trim().trim_end_matches(['\\', '/']);
         let drive = if v.len() == 1 && v.chars().all(|c| c.is_ascii_alphabetic()) {
-            format!("{}\\", v.to_ascii_uppercase())
+            v.to_ascii_uppercase()
         } else {
-            format!("{}\\", v.trim_start_matches("\\\\.\\"))
+            let t = v.trim_start_matches("\\\\.\\");
+            t.trim_end_matches(':').to_ascii_uppercase()
         };
+        format!("{}:\\$MFT", drive)
+    }
+
+    fn open_mft(_vol_h: HANDLE, volume: &str) -> findx2_core::Result<HANDLE> {
+        const BUILD_TAG: &str = "PATHOPENv3";
+        // 教训（2026-11-25）：trim_end_matches(['\\', ':']) 吃掉盘符冒号，
+        // 把 "\\.\C:" 变成 "C"，拼出 "C\$MFT"（相对路径）→ 0x03 PATH_NOT_FOUND。
+        // 探针 PATH-BYTES 实证：必须 `C : \ $`（43 00 3a 00 5c 00 24）。
+        let s = mft_path_for_volume(volume);
         let raw: Vec<u16> = {
-            let mut s = drive.clone();
-            s.push('$');
-            s.push_str("MFT");
             progress!("open_mft 路径=[{}] ({})", s, BUILD_TAG);
             s.encode_utf16().chain(Some(0)).collect()
         };
@@ -895,6 +903,15 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn mft_path_keeps_drive_colon() {
+            // 回归：冒号丢失会拼出 "C\$MFT"（盘符相对路径）→ CreateFileW 0x03。
+            for v in ["C:", "C", "c:", "\\\\.\\C:", "\\\\.\\C", "C:\\"] {
+                assert_eq!(mft_path_for_volume(v), "C:\\$MFT", "input={v}");
+            }
+            assert_eq!(mft_path_for_volume("D:"), "D:\\$MFT");
+        }
 
         /// 构造一条最小合法 MFT 记录：SI + 一个 $FILE_NAME + 未命名 $DATA（常驻）。
         fn synthetic_record(
