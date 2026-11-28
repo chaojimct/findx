@@ -382,7 +382,11 @@ pub fn format_meta_line(meta: &PreviewMeta) -> String {
     if !meta.kind_label.is_empty() {
         parts.push(meta.kind_label.clone());
     }
-    let size = format_size(meta.size, meta.is_directory);
+    let size = crate::search_logic::format_size_known(
+        meta.size,
+        meta.mtime,
+        meta.is_directory,
+    );
     if !size.is_empty() {
         parts.push(size);
     }

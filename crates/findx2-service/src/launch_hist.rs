@@ -194,7 +194,7 @@ mod launch_hist_tests {
 
     #[test]
     fn score_prefers_frequent_and_recent() {
-        let now = 1_000_000;
+        let now = 1_700_000_000u64;
         let hot = score_for(
             Some(LaunchRec {
                 count: 100,

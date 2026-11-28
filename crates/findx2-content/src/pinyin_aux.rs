@@ -557,31 +557,29 @@ fn rebuild_chars(tokpos: &[(u32, u32)], terms: &[String]) -> Option<Vec<char>> {
     if tokpos.is_empty() {
         return None;
     }
+    // v4 之后 postings 里的 position 是**序号**（0,1,2…），不是字符偏移。
+    // 旧实现按“字符偏移 + 覆盖区间”去重，会把每隔一个 token 丢掉
+    //（全文搜索测试文档 → 只剩 全文/测试），拼音辅库因此漏词。
     let mut v: Vec<(u32, u32)> = tokpos.to_vec();
-    // 同一起点取最长，起点升序。
-    v.sort_by(|a, b| {
-        a.0.cmp(&b.0).then_with(|| {
-            let la = terms.get(a.1 as usize).map(|s| s.chars().count()).unwrap_or(0);
-            let lb = terms.get(b.1 as usize).map(|s| s.chars().count()).unwrap_or(0);
-            lb.cmp(&la)
-        })
+    v.sort_by_key(|(pos, ti)| {
+        (
+            *pos,
+            // 同序号理论上不会出现两个 token；若出现取更长者，保持稳定。
+            std::cmp::Reverse(terms.get(*ti as usize).map(|s| s.chars().count()).unwrap_or(0)),
+        )
     });
+    v.dedup_by_key(|(pos, _)| *pos);
     let mut out = String::new();
-    let mut covered = 0u32;
-    for (pos, ti) in v {
+    for (_, ti) in v {
         let t = terms.get(ti as usize)?;
-        let clen = t.chars().count() as u32;
-        if pos < covered {
-            continue;
-        }
-        // 缺口（被丢弃的标点/超长 token）：直接跳过，不补。
         out.push_str(t);
-        covered = pos + clen;
     }
-    if out.is_empty() {
-        return None;
+    let chars: Vec<char> = out.chars().filter(|c| is_cjk(*c)).collect();
+    if chars.is_empty() {
+        None
+    } else {
+        Some(chars)
     }
-    Some(out.chars().filter(|c| is_cjk(*c)).collect())
 }
 
 #[cfg(test)]
@@ -614,6 +612,27 @@ mod split_tests {
         assert!(split_pinyin_query("ma").is_none(), "单音节走原单 token 路");
         assert!(split_pinyin_query("").is_none());
         assert!(split_pinyin_query("QuanWen").is_none(), "非全小写不切分");
+    }
+
+
+    /// v4 的 position 是 token 序号：同一条文档的每个 token 都必须参与重建，
+    /// 不能像旧的“字符偏移 + 覆盖”逻辑那样隔一个丢一个。
+    #[test]
+    fn rebuild_chars_keeps_every_token() {
+        let terms = vec![
+            "全文".to_string(),
+            "搜索".to_string(),
+            "测试".to_string(),
+            "文档".to_string(),
+        ];
+        let tokpos = vec![(0u32, 0u32), (1, 1), (2, 2), (3, 3)];
+        let chars = super::rebuild_chars(&tokpos, &terms).expect("chars");
+        let text: String = chars.into_iter().collect();
+        assert_eq!(text, "全文搜索测试文档");
+        // 乱序输入也按序号排好
+        let shuffled = vec![(2u32, 2u32), (0, 0), (3, 3), (1, 1)];
+        let chars = super::rebuild_chars(&shuffled, &terms).expect("chars");
+        assert_eq!(chars.into_iter().collect::<String>(), "全文搜索测试文档");
     }
 
     #[test]

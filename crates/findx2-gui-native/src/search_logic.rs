@@ -606,6 +606,18 @@ pub fn build_full_query(
     parts.join(" ")
 }
 
+/// 结果列表/预览头用：`size == 0 && mtime == 0` 表示索引里没有元数据
+///（非管理员 MFT 扫描或未回填），显示“—”而不是误导性的 0 B。
+pub fn format_size_known(size: u64, mtime: u64, is_dir: bool) -> String {
+    if is_dir {
+        return String::new();
+    }
+    if size == 0 && mtime == 0 {
+        return "—".to_string();
+    }
+    format_size(size, is_dir)
+}
+
 pub fn format_size(n: u64, is_dir: bool) -> String {
     if is_dir {
         return String::new();

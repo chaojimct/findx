@@ -1,6 +1,6 @@
 //! Virtualized Kit table: shared header/body geometry, resize handles and two scrollbars.
 use super::main_window::MainWindow;
-use crate::search_logic::{format_size, format_time, highlight_segments};
+use crate::search_logic::{format_size_known, format_time, highlight_segments};
 use findx2_ipc::SearchHitDto;
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -127,7 +127,7 @@ impl TableDelegate for ResultsTable {
             match col {
                 0 => hit.name.clone(),
                 1 => hit.path.clone(),
-                2 => format_size(hit.size, hit.is_directory),
+                2 => format_size_known(hit.size, hit.mtime, hit.is_directory),
                 _ => format_time(hit.mtime),
             }
             .into(),
@@ -210,7 +210,7 @@ impl TableDelegate for ResultsTable {
         }
         let text = match col {
             1 => hit.path.clone(),
-            2 => format_size(hit.size, hit.is_directory),
+            2 => format_size_known(hit.size, hit.mtime, hit.is_directory),
             _ => format_time(hit.mtime),
         };
         div()

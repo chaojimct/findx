@@ -1434,7 +1434,7 @@ mod fingerprint_tests {
 #[cfg(test)]
 mod merged_search_tests {
     use super::*;
-    use findx2_core::ContentSearch;
+    use findx2_core::{ContentMatchMode, ContentSearch};
 
     fn tiny_index(
         dir: &std::path::Path,
@@ -1476,17 +1476,17 @@ mod merged_search_tests {
             full: Some(full),
         };
         // 中文直查命中主库。
-        let zh = merged.search_content("全文", 50).unwrap();
+        let zh = merged.search_content("全文", 50, ContentMatchMode::All).unwrap();
         assert!(zh.iter().any(|(_, f)| *f == 7), "{zh:?}");
         // 首字母命中（主库亦有 ascii qw，去重后只出现一次）。
-        let py = merged.search_content("qw", 50).unwrap();
+        let py = merged.search_content("qw", 50, ContentMatchMode::All).unwrap();
         assert!(py.iter().any(|(_, f)| *f == 7), "{py:?}");
         assert_eq!(py.iter().filter(|(_, f)| *f == 7).count(), 1, "{py:?}");
         // 全拼命中。
-        let qp = merged.search_content("quan wen", 50).unwrap();
+        let qp = merged.search_content("quan wen", 50, ContentMatchMode::All).unwrap();
         assert!(qp.iter().any(|(_, f)| *f == 7), "{qp:?}");
         // 非 ASCII 查询不走辅库、不 panic。
-        let _ = merged.search_content("全文搜索", 50).unwrap();
+        let _ = merged.search_content("全文搜索", 50, ContentMatchMode::All).unwrap();
     }
 
     #[test]
@@ -1498,7 +1498,7 @@ mod merged_search_tests {
             ini: None,
             full: None,
         };
-        let hits = merged.search_content("hello", 50).unwrap();
+        let hits = merged.search_content("hello", 50, ContentMatchMode::All).unwrap();
         assert!(hits.iter().any(|(_, f)| *f == 9), "{hits:?}");
         // 无辅库时拼音查中文为空（不回退慢路径、不 panic）。
         let main2 = tiny_index(&case.path().join("m2"), &[("v", 10, "全文")]);
@@ -1507,6 +1507,6 @@ mod merged_search_tests {
             ini: None,
             full: None,
         };
-        assert!(merged2.search_content("qw", 50).unwrap().is_empty());
+        assert!(merged2.search_content("qw", 50, ContentMatchMode::All).unwrap().is_empty());
     }
 }
