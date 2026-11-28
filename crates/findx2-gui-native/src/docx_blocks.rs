@@ -108,7 +108,6 @@ pub struct DocxDoc {
     pub plain: String,
     /// 每块在 `plain` 中的字节起点。
     pub block_starts: Vec<usize>,
-    pub truncated: bool,
 }
 
 impl DocxDoc {
@@ -176,8 +175,6 @@ impl DocxDoc {
 
 }
 
-const MAX_BLOCKS: usize = 4000;
-const MAX_PLAIN: usize = 1 << 20; // 1 MiB 纯文本上限
 
 /// 解析 docx。失败返回 Err（调用方降级文字摘录）。
 pub fn parse(path: &str) -> Result<DocxDoc, String> {
@@ -203,10 +200,6 @@ pub fn parse_legacy_doc(path: &str) -> Result<DocxDoc, String> {
     let mut out = DocxDoc::default();
     let mut plain = String::new();
     for block in &model.blocks {
-        if out.blocks.len() >= MAX_BLOCKS || plain.len() >= MAX_PLAIN {
-            out.truncated = true;
-            break;
-        }
         match block {
             rwml::Block::Paragraph(p) => {
                 let para = convert_rwml_paragraph(p);
@@ -343,10 +336,6 @@ fn parse_document(doc: &Document) -> Result<DocxDoc, String> {
     let mut out = DocxDoc::default();
     let mut plain = String::new();
     for item in doc.body_items() {
-        if out.blocks.len() >= MAX_BLOCKS || plain.len() >= MAX_PLAIN {
-            out.truncated = true;
-            break;
-        }
         match item {
             rdocx::BodyItemRef::Paragraph(p) => {
                 let para = convert_paragraph(doc, &p);
@@ -421,8 +410,8 @@ fn convert_paragraph(doc: &Document, p: &rdocx::ParagraphRef<'_>) -> StyledParag
 fn convert_table(doc: &Document, t: &rdocx::TableRef<'_>) -> TableBlock {
     let rows_n = t.row_count();
     let cols_n = t.column_count();
-    let mut rows = Vec::with_capacity(rows_n.min(200));
-    for r in 0..rows_n.min(200) {
+    let mut rows = Vec::with_capacity(rows_n);
+    for r in 0..rows_n {
         let Some(row) = t.row(r) else { continue };
         let mut cells = Vec::with_capacity(cols_n);
         for c in 0..cols_n {
@@ -551,9 +540,6 @@ pub fn match_hits_multi(text: &str, needles: &[String]) -> Vec<std::ops::Range<u
     let mut all: Vec<std::ops::Range<usize>> = Vec::new();
     for n in needles {
         all.extend(match_hits(text, n));
-        if all.len() >= 4000 {
-            break;
-        }
     }
     all.sort_by_key(|r| r.start);
     let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(all.len());
@@ -566,7 +552,6 @@ pub fn match_hits_multi(text: &str, needles: &[String]) -> Vec<std::ops::Range<u
         }
         merged.push(r);
     }
-    merged.truncate(2000);
     merged
 }
 
@@ -590,9 +575,6 @@ pub fn match_hits(text: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
             out.push(a..b);
         }
         from = b.max(a + 1);
-        if out.len() >= 2000 {
-            break;
-        }
     }
     if !out.is_empty() {
         return out;
@@ -608,7 +590,6 @@ pub fn match_hits(text: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
 /// 逐字尝试「全拼」或「首字母」两种消费方式，命中连续区间。
 fn pinyin_hits(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     use pinyin::ToPinyin;
-    const MAX_SCAN: usize = 2 << 20; // 2 MiB 扫描上限（超长文档只标前面）
     struct Item {
         start: usize,
         end: usize,
@@ -616,8 +597,7 @@ fn pinyin_hits(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
         first: u8,
     }
     let mut seq: Vec<Item> = Vec::new();
-    let scan_end = text.len().min(MAX_SCAN);
-    for (i, ch) in text[..scan_end].char_indices() {
+    for (i, ch) in text.char_indices() {
         if let Some(py) = ch.to_pinyin() {
             let full = py.plain();
             let first = full.as_bytes().first().copied().unwrap_or(b' ');
@@ -654,9 +634,6 @@ fn pinyin_hits(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
         }
         if qi == qb.len() && j > i {
             out.push(seq[i].start..seq[j - 1].end);
-            if out.len() >= 2000 {
-                break;
-            }
             i = j;
         } else {
             i += 1;
@@ -777,10 +754,11 @@ mod tests {
         assert_eq!(d.block_of_offset(9), Some(2));
     }
 
-    /// 超过 MAX_BLOCKS 的文档必须显式置 `truncated`（GUI 靠它显示截断提示）。
+    /// 虚拟列表没有段数上限：4000 段以上的文档必须整篇解析，不截断。
     #[test]
-    fn huge_docx_sets_truncated() {
+    fn huge_docx_parses_every_block() {
         use std::io::Write as _;
+        const N: usize = 4200;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.docx");
         let f = std::fs::File::create(&path).unwrap();
@@ -798,8 +776,8 @@ mod tests {
         )
         .unwrap();
         zip.start_file("word/document.xml", opt).unwrap();
-        let mut body = String::with_capacity(MAX_BLOCKS * 80);
-        for i in 0..(MAX_BLOCKS + 5) {
+        let mut body = String::with_capacity(N * 80);
+        for i in 0..N {
             body.push_str(&format!(
                 "<w:p><w:r><w:t>段{i}</w:t></w:r></w:p>"
             ));
@@ -814,8 +792,7 @@ mod tests {
         zip.finish().unwrap();
 
         let doc = parse(path.to_str().unwrap()).unwrap();
-        assert!(doc.truncated, "must flag truncation");
-        assert_eq!(doc.blocks.len(), MAX_BLOCKS);
-        assert!(!doc.plain.trim().is_empty());
+        assert_eq!(doc.blocks.len(), N);
+        assert!(doc.plain.contains(&format!("段{}", N - 1)));
     }
 }

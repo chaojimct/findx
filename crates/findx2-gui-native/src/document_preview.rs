@@ -6,10 +6,12 @@ use std::{
     io::{Read, Seek},
     path::Path,
 };
-const MAX_FILE: u64 = 32 * 1024 * 1024;
-const MAX_PART: u64 = 4 * 1024 * 1024;
-const MAX_PARTS: usize = 100;
-const MAX_OUTPUT: usize = 256 * 1024;
+// 只做防炸（防止把整个内存吃光），不再按“预览窗口”截断：
+// 正常文档（哪怕几十 MB）都要整篇出文本。
+const MAX_FILE: u64 = 512 * 1024 * 1024;
+const MAX_PART: u64 = 256 * 1024 * 1024;
+const MAX_PARTS: usize = 10_000;
+const MAX_OUTPUT: usize = 256 * 1024 * 1024;
 
 pub fn supported(ext: &str) -> bool {
     matches!(ext, "docx" | "xlsx" | "pptx" | "rtf" | "pdf")

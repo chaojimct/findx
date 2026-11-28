@@ -226,7 +226,6 @@ struct ListGroup {
 }
 
 /// 编号列表最多缓存多少条命中行（虚拟滚动，只渲染可见行）。
-const LIST_ROWS_CAP: usize = 8000;
 /// 编号列表行高（px，uniform_list 固定行高）。
 const LIST_ROW_H: f32 = 20.0;
 
@@ -2726,9 +2725,6 @@ impl MainWindow {
                         exact: false,
                     });
                     window += 1;
-                    if window >= LIST_ROWS_CAP {
-                        break 'sheets;
-                    }
                 }
             }
             return (window, out);
@@ -2841,10 +2837,8 @@ impl MainWindow {
                 .collect();
             (self.snippet_total as usize, rows)
         };
-        let total = total.min(LIST_ROWS_CAP);
         let rows = rows
             .into_iter()
-            .take(LIST_ROWS_CAP)
             .map(|(window, text, ranges, exact)| HitListRow::Hit {
                 window,
                 text,
@@ -3432,17 +3426,8 @@ impl MainWindow {
     fn fetch_sheet(&mut self, path: String, cx: &mut Context<Self>) {
         self.sheet_book = None;
         self.content_loading = true;
-        // 命中词与索引同口径：只取 content: 里的空格分隔词（不再扩二元组）。
-        let keep_words = {
-            let q = self.effective_query(cx);
-            let mut out = crate::docx_blocks::content_needles_of(&q);
-            out.sort();
-            out.dedup();
-            out
-        };
-
         // 阶段一：首屏快照（只读前 1200 行），立刻出表格。
-        // 阶段二：后台全扫（大表十几秒），补齐深层命中行。
+        // 阶段二：后台全量（大表十几秒），把整张表补全（不截断）。
         let model_gen_at_req = self.model_gen;
         // 老式 .xls（BIFF8）：calamine 一次读完，直接进同一套表格视图。
         if path.to_ascii_lowercase().ends_with(".xls") {
@@ -3496,7 +3481,7 @@ impl MainWindow {
 
             let (tx2, rx2) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
-                let _ = tx2.send(crate::xlsx_blocks::parse_full(&path_full, &keep_words));
+                let _ = tx2.send(crate::xlsx_blocks::parse_full(&path_full));
             });
             let full = rx2.await;
             let _ = this.update(cx, |this, cx| {
@@ -4732,8 +4717,6 @@ impl MainWindow {
                 cx.notify();
             }
         }
-        let block_count = doc.blocks.len();
-        let doc_truncated = doc.truncated;
         let hits = std::rc::Rc::new(self.docx_hits.clone());
         let list = gpui_kit::list(self.docx_list.clone(), move |ix, _w, _cx| {
             let hits = hits.clone();
@@ -4753,65 +4736,40 @@ impl MainWindow {
         // List 必须显式给满尺寸，否则在 flex 列里高度塌成 0（只闪一下）。
         .size_full()
         .min_h_0();
-        v_flex()
+        div()
+            .relative()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            // 截断提示：解析上限（4000 段 / 1MB 正文）之后的内容既不显示也搜不到，
-            // 必须显式告诉用户，不能静默半篇。
-            .when(doc_truncated, |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .px_3()
-                        .py_1()
-                        .text_xs()
-                        .text_color(tokens.warning)
-                        .child(format!(
-                            "文档过大：仅解析/显示前 {} 段（超出 4000 段或 1MB 正文的部分不参与检索与高亮）",
-                            block_count
-                        )),
-                )
-            })
+            // 正文左右留白：左 12px，右侧给滚动条留 14px（12px 条 + 2px 间隙），
+            // 这样文字不会压在滚动条下面，左右观感基本对称。
             .child(
                 div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    // 正文左右留白：左 12px，右侧给滚动条留 14px（12px 条 + 2px 间隙），
-                    // 这样文字不会压在滚动条下面，左右观感基本对称。
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(12.))
+                    .bottom(px(0.))
+                    .right(px(14.))
+                    .child(list),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .w(px(12.))
                     .child(
-                        div()
-                            .absolute()
-                            .top(px(0.))
-                            .left(px(12.))
-                            .bottom(px(0.))
-                            .right(px(14.))
-                            .child(list),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(0.))
-                            .right(px(0.))
-                            .bottom(px(0.))
-                            .w(px(12.))
-                            .child(
-                                Scrollbar::vertical(&self.docx_list)
-                                    .viewport_from_layout()
-                                    .mode(ScrollbarMode::Always)
-                                    .styles(|styles| {
-                                        styles
-                                            .track(|style| style.bg(tokens.border_soft))
-                                            .thumb(|style| style.bg(tokens.text_tertiary))
-                                            .thumb_hover(|style| {
-                                                style.bg(tokens.text_secondary)
-                                            })
-                                            .thumb_active(|style| style.bg(tokens.accent))
-                                    }),
-                            ),
+                        Scrollbar::vertical(&self.docx_list)
+                            .viewport_from_layout()
+                            .mode(ScrollbarMode::Always)
+                            .styles(|styles| {
+                                styles
+                                    .track(|style| style.bg(tokens.border_soft))
+                                    .thumb(|style| style.bg(tokens.text_tertiary))
+                                    .thumb_hover(|style| style.bg(tokens.text_secondary))
+                                    .thumb_active(|style| style.bg(tokens.accent))
+                            }),
                     ),
             )
             .into_any_element()

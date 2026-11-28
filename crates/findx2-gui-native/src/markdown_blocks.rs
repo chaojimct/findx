@@ -68,18 +68,14 @@ impl MdDoc {
     }
 }
 
-const MAX_BLOCKS: usize = 2000;
-const MAX_TEXT: usize = 256 * 1024;
-
-/// 解析 md 文本为块模型（超限截断，保证预览有界）。
+/// 解析 md 文本为块模型（不截断：渲染走滚动，整篇都要能看/能命中）。
 pub fn parse(text: &str) -> MdDoc {
     use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
-    let text = truncate(text);
-    let parser = Parser::new_ext(&text, opts);
+    let parser = Parser::new_ext(text, opts);
     let mut doc = MdDoc::default();
     let mut cur_text = String::new();
     let mut cur_heading: Option<u8> = None;
@@ -96,7 +92,7 @@ pub fn parse(text: &str) -> MdDoc {
     let flush_para = |doc: &mut MdDoc, cur_text: &mut String| {
         let t = cur_text.trim().to_string();
         cur_text.clear();
-        if !t.is_empty() && doc.blocks.len() < MAX_BLOCKS {
+        if !t.is_empty() {
             doc.blocks.push(MdBlock::Paragraph { text: t });
         }
     };
@@ -120,7 +116,7 @@ pub fn parse(text: &str) -> MdDoc {
                 if let Some(lv) = cur_heading.take() {
                     let t = cur_text.trim().to_string();
                     cur_text.clear();
-                    if !t.is_empty() && doc.blocks.len() < MAX_BLOCKS {
+                    if !t.is_empty() {
                         doc.blocks.push(MdBlock::Heading { level: lv, text: t });
                     }
                 }
@@ -138,12 +134,10 @@ pub fn parse(text: &str) -> MdDoc {
                 in_code = false;
                 let t = cur_text.clone();
                 cur_text.clear();
-                if doc.blocks.len() < MAX_BLOCKS {
-                    doc.blocks.push(MdBlock::Code {
-                        lang: cur_code_lang.take().unwrap_or_default(),
-                        text: t.trim_end().to_string(),
-                    });
-                }
+                doc.blocks.push(MdBlock::Code {
+                    lang: cur_code_lang.take().unwrap_or_default(),
+                    text: t.trim_end().to_string(),
+                });
             }
             Event::Start(Tag::List(first)) => {
                 flush_para(&mut doc, &mut cur_text);
@@ -151,7 +145,7 @@ pub fn parse(text: &str) -> MdDoc {
             }
             Event::End(TagEnd::List(_)) => {
                 if let Some((ordered, items)) = list_stack.pop() {
-                    if !items.is_empty() && doc.blocks.len() < MAX_BLOCKS {
+                    if !items.is_empty() {
                         doc.blocks.push(MdBlock::List { ordered, items });
                     }
                 }
@@ -164,10 +158,8 @@ pub fn parse(text: &str) -> MdDoc {
                 cur_text.clear();
                 if !t.is_empty() {
                     if let Some((_, items)) = list_stack.last_mut() {
-                        if items.len() < 500 {
-                            items.push(t);
-                        }
-                    } else if doc.blocks.len() < MAX_BLOCKS {
+                        items.push(t);
+                    } else {
                         doc.blocks.push(MdBlock::List {
                             ordered: false,
                             items: vec![t],
@@ -182,12 +174,10 @@ pub fn parse(text: &str) -> MdDoc {
             }
             Event::End(TagEnd::Table) => {
                 if let Some(h) = table_headers.take() {
-                    if doc.blocks.len() < MAX_BLOCKS {
-                        doc.blocks.push(MdBlock::Table {
-                            headers: h,
-                            rows: std::mem::take(&mut table_rows),
-                        });
-                    }
+                    doc.blocks.push(MdBlock::Table {
+                        headers: h,
+                        rows: std::mem::take(&mut table_rows),
+                    });
                 }
                 table_row.clear();
             }
@@ -204,9 +194,6 @@ pub fn parse(text: &str) -> MdDoc {
             Event::End(TagEnd::TableRow) => {
                 if !in_table_head {
                     table_rows.push(std::mem::take(&mut table_row));
-                    if table_rows.len() > 500 {
-                        table_rows.truncate(500);
-                    }
                 }
             }
             Event::Start(Tag::TableCell) => {
@@ -236,11 +223,7 @@ pub fn parse(text: &str) -> MdDoc {
                 if in_table_cell {
                     table_cell.push_str(&t);
                 } else {
-                    if in_code {
-                        cur_text.push_str(&t);
-                    } else if cur_text.len() < MAX_TEXT {
-                        cur_text.push_str(&t);
-                    }
+                    cur_text.push_str(&t);
                     // 软换行保留空格，避免词粘连。
                     if matches!(t.chars().last(), Some('\n')) {
                         cur_text.push(' ');
@@ -256,9 +239,7 @@ pub fn parse(text: &str) -> MdDoc {
             }
             Event::Rule => {
                 flush_para(&mut doc, &mut cur_text);
-                if doc.blocks.len() < MAX_BLOCKS {
-                    doc.blocks.push(MdBlock::Rule);
-                }
+                doc.blocks.push(MdBlock::Rule);
             }
             _ => {}
         }
@@ -268,16 +249,6 @@ pub fn parse(text: &str) -> MdDoc {
     doc
 }
 
-fn truncate(s: &str) -> &str {
-    if s.len() <= MAX_TEXT {
-        return s;
-    }
-    let mut n = MAX_TEXT;
-    while !s.is_char_boundary(n) {
-        n -= 1;
-    }
-    &s[..n]
-}
 
 #[cfg(test)]
 mod tests {
@@ -296,7 +267,7 @@ mod tests {
         assert!(doc.blocks.iter().any(|b| matches!(b, MdBlock::Code { .. })));
     }
     #[test]
-    fn huge_input_bounded() {
+    fn huge_input_not_truncated() {
         let big = "x".repeat(600 * 1024);
         let doc = parse(&big);
         let total: usize = doc
@@ -307,6 +278,6 @@ mod tests {
                 _ => 0,
             })
             .sum();
-        assert!(total <= MAX_TEXT + 1024);
+        assert_eq!(total, 600 * 1024, "markdown must not be truncated");
     }
 }

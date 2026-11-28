@@ -12,8 +12,9 @@ use crate::search_logic::{format_size, format_time};
 
 pub const MAX_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
 pub const MAX_IMAGE_EDGE: u32 = 2048;
-pub const MAX_TEXT_BYTES: usize = 256 * 1024;
-pub const MAX_TEXT_LINES: usize = 2000;
+/// 文本预览读取上限：与 service 全文通道（64MB）一致，整篇读进来，
+/// 不再按 256KB / 2000 行截断（渲染侧是虚拟列表，能承受大文本）。
+pub const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DIR_ENTRIES: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -770,8 +771,7 @@ fn load_text(path: &Path) -> Result<LoadedText, String> {
         }
     }
     let (mut text, encoding) = decode_text_bytes(&buf);
-    let line_truncated = truncate_lines(&mut text, MAX_TEXT_LINES);
-    truncated = truncated || line_truncated || text.len() > MAX_TEXT_BYTES;
+    truncated = truncated || text.len() > MAX_TEXT_BYTES;
     if text.len() > MAX_TEXT_BYTES {
         // keep a valid UTF-8 prefix
         let mut end = MAX_TEXT_BYTES;
@@ -822,25 +822,6 @@ pub fn decode_text_bytes(bytes: &[u8]) -> (String, &'static str) {
     (String::from_utf8_lossy(bytes).into_owned(), "UTF-8（替换）")
 }
 
-pub fn truncate_lines(text: &mut String, max_lines: usize) -> bool {
-    let mut lines = 0usize;
-    let mut end = text.len();
-    for (idx, _) in text.match_indices('\n') {
-        lines += 1;
-        if lines >= max_lines {
-            end = idx + 1;
-            break;
-        }
-    }
-    if end < text.len() {
-        text.truncate(end);
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        return true;
-    }
-    false
-}
 
 fn load_directory(path: &Path) -> Result<(Vec<DirEntryPreview>, usize, bool), String> {
     let display = path.display().to_string();
@@ -901,14 +882,6 @@ mod tests {
         assert_eq!(enc, "UTF-16 LE");
     }
 
-    #[test]
-    fn text_line_cap_truncates() {
-        let mut text = (0..10).map(|i| format!("L{i}\n")).collect::<String>();
-        assert!(truncate_lines(&mut text, 3));
-        assert_eq!(text.matches('\n').count(), 3);
-        let mut short = "a\nb\n".to_string();
-        assert!(!truncate_lines(&mut short, 10));
-    }
 
     #[test]
     fn nul_bytes_look_binary() {

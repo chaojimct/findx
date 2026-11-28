@@ -54,23 +54,20 @@ pub struct Workbook {
     pub focus_sheet: usize,
 }
 
-/// 每页最多解析的行数：虚拟滚动负责渲染，这里只限制内存与解析时间。
-const MAX_ROWS: usize = 5000;
-const MAX_COLS: usize = 100;
-
 /// 首屏快照：只读每页前 1200 行，毫秒级返回（用于立刻出内容）。
+/// 注意这只是**加载阶段**：紧接着 `parse_full` 会把整张表补全，不做截断。
 pub fn parse_fast(path: &str) -> Result<Workbook, String> {
-    parse_inner(path, &[], 1200)
+    parse_inner(path, Some(1200))
 }
 
-/// 全扫：读全表并保留「前 1200 行 + 含命中词的行」，用于补齐命中与深层跳转。
+/// 全扫：整张表所有行/列都读进来（虚拟滚动负责渲染）。
 /// 大表（3 万行/70MB）需要十几秒，必须放后台线程，不能阻塞首屏。
-pub fn parse_full(path: &str, keep_words: &[String]) -> Result<Workbook, String> {
-    parse_inner(path, keep_words, 1200)
+pub fn parse_full(path: &str) -> Result<Workbook, String> {
+    parse_inner(path, None)
 }
 
-/// 解析工作簿（流式）。
-pub fn parse_inner(path: &str, keep_words: &[String], base_rows: usize) -> Result<Workbook, String> {
+/// 解析工作簿（流式）。`first_screen = None` 表示全量（不截断）。
+pub fn parse_inner(path: &str, first_screen: Option<usize>) -> Result<Workbook, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if len > 128 * 1024 * 1024 {
@@ -93,15 +90,21 @@ pub fn parse_inner(path: &str, keep_words: &[String], base_rows: usize) -> Resul
     for (i, name) in names.iter().enumerate() {
         let part = format!("xl/worksheets/sheet{}.xml", i + 1);
         let sz = zip.by_name(&part).map(|f| f.size() as usize).unwrap_or(0);
-        // 首屏行数：小表多读（一次给全），大表少读（快出内容）。
-        let max_rows = if sz > 8 * 1024 * 1024 {
-            base_rows
-        } else if sz > 2 * 1024 * 1024 {
-            base_rows.max(3000)
-        } else {
-            MAX_ROWS
+        // 首屏行数：小表多读（一次给全），大表少读（快出内容）；
+        // 全量阶段（None）读所有行。
+        let max_rows = match first_screen {
+            None => usize::MAX,
+            Some(base_rows) => {
+                if sz > 8 * 1024 * 1024 {
+                    base_rows
+                } else if sz > 2 * 1024 * 1024 {
+                    base_rows.max(3000)
+                } else {
+                    5000
+                }
+            }
         };
-        let (rows, total_rows) = match read_sheet_rows(&mut zip, &part, &shared, max_rows, keep_words) {
+        let (rows, total_rows) = match read_sheet_rows(&mut zip, &part, &shared, max_rows) {
             Ok(v) => v,
             Err(_) => continue,
         };
@@ -261,20 +264,20 @@ fn unescape_xml(s: &str) -> String {
     out
 }
 
-/// 流式读 sheet 前 MAX_ROWS 行。返回 (rows, total_rows_seen)。
+/// 流式读 sheet 行（`max_rows` 为加载阶段上限，全量阶段传 usize::MAX）。
+/// 返回 (rows, total_rows_seen)。
 fn read_sheet_rows(
     zip: &mut zip::ZipArchive<std::fs::File>,
     part: &str,
     shared: &[String],
     max_rows: usize,
-    keep_words: &[String],
 ) -> Result<(Vec<Vec<String>>, usize), String> {
     let f = zip.by_name(part).map_err(|e| format!("缺少 {part}: {e}"))?;
-    Ok(parse_rows(BufReader::new(f), shared, max_rows, keep_words))
+    Ok(parse_rows(BufReader::new(f), shared, max_rows))
 }
 
 /// 老式 .xls（BIFF8）：calamine 原生支持，转成与 xlsx 同一套 Workbook 模型。
-/// 只取前 `MAX_ROWS` 行 / `MAX_COLS` 列，保证预览不因巨表卡死。
+/// 全量转换（calamine 本来就把 range 读在内存里），不做行列截断。
 pub fn parse_xls(path: &str) -> Result<Workbook, String> {
     use calamine::{open_workbook_auto, Data, Reader};
     let mut book = open_workbook_auto(path).map_err(|e| format!("xls 打开失败: {e}"))?;
@@ -285,13 +288,10 @@ pub fn parse_xls(path: &str) -> Result<Workbook, String> {
             continue;
         };
         let total_rows = range.height();
-        let mut rows: Vec<Vec<String>> = Vec::with_capacity(total_rows.min(MAX_ROWS));
-        for (r, row) in range.rows().enumerate() {
-            if r >= MAX_ROWS {
-                break;
-            }
-            let mut cells: Vec<String> = Vec::with_capacity(row.len().min(MAX_COLS));
-            for cell in row.iter().take(MAX_COLS) {
+        let mut rows: Vec<Vec<String>> = Vec::with_capacity(total_rows);
+        for row in range.rows() {
+            let mut cells: Vec<String> = Vec::with_capacity(row.len());
+            for cell in row.iter() {
                 cells.push(match cell {
                     Data::Empty => String::new(),
                     other => other.to_string(),
@@ -322,21 +322,12 @@ pub fn parse_xls(path: &str) -> Result<Workbook, String> {
 
 /// 通用流式行解析（正式路径与单测共用，避免两套逻辑不一致）。
 ///
-/// `keep_words`：命中词（宽匹配，用于判断"这行要不要保留"）。
-/// 行保留规则：**前 max_rows 行** 或 **含命中词的行**（无论多靠后）。
-/// 结果按行号稀疏填充（未保留的行是空 Vec），渲染时空行显示占位，
-/// 这样 3 万行的表也能：首屏有内容 + 命中行可跳转，且不做整表驻留。
+/// 行保留：前 `max_rows` 行；全量阶段传 `usize::MAX`，整表（所有列）都保留。
 fn parse_rows<R: std::io::BufRead>(
     src: R,
     shared: &[String],
     max_rows: usize,
-    keep_words: &[String],
 ) -> (Vec<Vec<String>>, usize) {
-    let lows: Vec<String> = keep_words
-        .iter()
-        .map(|w| w.trim().to_ascii_lowercase())
-        .filter(|w| !w.is_empty())
-        .collect();
     let mut reader = Reader::from_reader(src);
     let mut rows: Vec<Vec<String>> = Vec::with_capacity(max_rows.min(256));
     let mut total_rows = 0usize;
@@ -384,9 +375,7 @@ fn parse_rows<R: std::io::BufRead>(
                     } else {
                         cell_text.clone()
                     };
-                    if cur_row.len() < MAX_COLS {
-                        cur_row.push(text.trim().to_string());
-                    }
+                    cur_row.push(text.trim().to_string());
                     ctype = 0;
                     is_inline = false;
                     in_v = false;
@@ -400,21 +389,7 @@ fn parse_rows<R: std::io::BufRead>(
                     while row.last().is_some_and(|s| s.is_empty()) {
                         row.pop();
                     }
-                    // 行级一次小写 + 子串比较：每行 1 次分配，避免逐格分配
-                    // （3 万行 × 60 列时逐格 to_ascii_lowercase 会要 20 秒+）。
-                    let is_hit = !lows.is_empty() && {
-                        let mut joined = String::new();
-                        for c in &row {
-                            if c.is_empty() {
-                                continue;
-                            }
-                            joined.push_str(c);
-                            joined.push('\u{1}');
-                        }
-                        let joined_low = joined.to_ascii_lowercase();
-                        lows.iter().any(|w| joined_low.contains(w.as_str()))
-                    };
-                    let keep = r < max_rows || is_hit;
+                    let keep = r < max_rows;
                     if keep {
                         // 稀疏填充到行号 r
                         while rows.len() < r {
@@ -425,8 +400,6 @@ fn parse_rows<R: std::io::BufRead>(
                         } else {
                             rows[r] = row;
                         }
-                    } else if r >= max_rows && !is_hit {
-                        // 既不在首屏、又没命中：跳过（不再累积空行，避免 3 万个空 Vec）
                     }
                 }
                 "v" => in_v = false,
@@ -545,7 +518,7 @@ mod tests {
         </sheetData></worksheet>"#;
         // 直接测 XML 解析核心（不经 zip）
         let shared = vec!["甲乙".to_string(), "丙丁".to_string()];
-        let (rows, total) = parse_rows(std::io::Cursor::new(xml.as_bytes()), &shared, MAX_ROWS, &[]);
+        let (rows, total) = parse_rows(std::io::Cursor::new(xml.as_bytes()), &shared, usize::MAX);
         assert_eq!(total, 2);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], vec!["甲乙".to_string(), "丙丁".to_string()]);

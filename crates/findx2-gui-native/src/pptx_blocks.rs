@@ -143,9 +143,6 @@ pub fn locate(&self, off: usize) -> Option<(usize, usize)> {
     }
 }
 
-const MAX_SLIDES: usize = 60;
-const MAX_PARA: usize = 400;
-const MAX_PARA_CHARS: usize = 2000;
 
 /// 解析 pptx。失败返回 Err（调用方降级文字摘录）。
 pub fn parse(path: &str) -> Result<Deck, String> {
@@ -177,7 +174,7 @@ pub fn parse(path: &str) -> Result<Deck, String> {
 
     let mut deck = Deck::default();
     let mut plain = String::new();
-    for (i, name) in names.iter().take(MAX_SLIDES).enumerate() {
+    for (i, name) in names.iter().enumerate() {
         let mut xml = String::new();
         {
             let mut f = zip
@@ -198,8 +195,8 @@ pub fn parse(path: &str) -> Result<Deck, String> {
             number: i + 1,
             paragraphs: Vec::new(),
         };
-        for p in paragraphs.into_iter().take(MAX_PARA) {
-            let t: String = p.chars().take(MAX_PARA_CHARS).collect();
+        for p in paragraphs {
+            let t = p;
             if t.trim().is_empty() {
                 continue;
             }
