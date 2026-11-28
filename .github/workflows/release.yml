@@ -186,6 +186,9 @@ jobs:
        (needs.meta.outputs.version != '2.5.3' && needs.build-windows.result == 'success'))
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout (asset validation scripts)
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
