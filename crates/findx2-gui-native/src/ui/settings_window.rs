@@ -2734,21 +2734,98 @@ impl SettingsWindow {
         };
         self.session.update(cx, |s, _| {
             s.update_state.busy = true;
+            s.update_state.progress = None;
         });
-        self.hint = "正在安装更新；请确认系统提权提示。取消会保留当前安装。".into();
+        self.hint = "正在安装更新（会弹出系统权限确认）…".into();
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { start_silent_setup(std::path::Path::new(&path)) })
+
+        #[cfg(windows)]
+        {
+            use crate::update_logic::{InstallStage, SetupOutcome, run_setup_and_wait};
+            enum Ev {
+                Stage(InstallStage),
+                Done(SetupOutcome),
+            }
+            let (tx, rx) = std::sync::mpsc::channel::<Ev>();
+            let stage_tx = tx.clone();
+            std::thread::spawn(move || {
+                let current = env!("CARGO_PKG_VERSION");
+                let outcome = run_setup_and_wait(
+                    std::path::Path::new(&path),
+                    current,
+                    move |stage| {
+                        let _ = stage_tx.send(Ev::Stage(stage));
+                    },
+                    crate::update_logic::SETUP_WAIT_TIMEOUT,
+                );
+                let _ = tx.send(Ev::Done(outcome));
+            });
+            cx.spawn(async move |this, cx| loop {
+                let mut stage = None;
+                let mut done = None;
+                loop {
+                    match rx.try_recv() {
+                        Ok(Ev::Stage(s)) => stage = Some(s),
+                        Ok(Ev::Done(o)) => {
+                            done = Some(o);
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
+                if let Some(stage) = stage {
+                    let _ = this.update(cx, |this, cx| {
+                        this.session.update(cx, |s, _| {
+                            s.update_state.install_stage = Some(stage);
+                        });
+                        cx.notify();
+                    });
+                }
+                if let Some(outcome) = done {
+                    let _ = this.update(cx, |this, cx| {
+                        this.session.update(cx, |s, _| {
+                            s.update_state.busy = false;
+                            s.update_state.install_stage = None;
+                        });
+                        this.hint = match outcome {
+                            SetupOutcome::Committed => {
+                                "安装完成。重新打开 FindX 即可使用新版本。".into()
+                            }
+                            SetupOutcome::RolledBack => {
+                                "安装已回滚（安装程序返回 80），当前版本未变。".into()
+                            }
+                            SetupOutcome::Timeout => {
+                                "安装等待超时（15 分钟），请到下载页手动安装。".into()
+                            }
+                            SetupOutcome::Failed(e) => format!("安装失败：{e}"),
+                        }
+                        .into();
+                        cx.notify();
+                    });
+                    break;
+                }
+                cx.background_spawn(async {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                this.session.update(cx, |s, _| {
-                    s.update_state.busy = false;
-                });
-                match result {
-                    Ok(()) => {
-                        #[cfg(unix)]
-                        {
+            })
+            .detach();
+        }
+
+        #[cfg(not(windows))]
+        {
+            let path = path.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_spawn(async move { start_silent_setup(std::path::Path::new(&path)) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.session.update(cx, |s, _| {
+                        s.update_state.busy = false;
+                    });
+                    match result {
+                        Ok(()) => {
                             let launch = if cfg!(target_os = "macos") {
                                 std::process::Command::new("/usr/bin/open")
                                     .args(["-n", "/Applications/FindX.app"])
@@ -2760,27 +2837,23 @@ impl SettingsWindow {
                                 Ok(_) => cx.quit(),
                                 Err(e) => {
                                     this.hint = format!(
-                                        "更新已安装，但重新启动失败：{e}。请手动重新打开 FindX。"
+                                        "更新已安装，但重新启动失败：{e}；请手动重新打开 FindX。"
                                     )
                                     .into();
                                 }
                             }
                         }
-                        #[cfg(windows)]
-                        {
-                            this.hint =
-                                "已启动安装程序，请确认 UAC；安装器完成后重新打开应用。".into();
+                        Err(e) => {
+                            this.hint = format!("安装未完成：{e}").into();
                         }
                     }
-                    Err(e) => {
-                        this.hint = format!("安装未完成：{e}").into();
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
+
 
     fn render_about(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();

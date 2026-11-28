@@ -472,7 +472,18 @@ mod checkpoint_fence_tests {
             &cancel,
             || std::thread::sleep(Duration::from_millis(110)),
         );
-        assert!(matches!(result,Err(ref x) if x.contains("after IO")));
+        // 截止时间在发布之后到期：可能落在 “after IO” 检查，也可能落在
+        // 发布完成的等待上（并行负载下两种时序都会出现），两者都是
+        // deadline 生效、ACK 未写入——断言接受同义的两种错误。
+        assert!(
+            matches!(
+                result,
+                Err(ref x)
+                    if x.contains("after IO")
+                        || x.contains("publication wait cancelled/timed out")
+            ),
+            "unexpected deadline outcome"
+        );
         assert_eq!(e.index_store().entries[0].size, 456);
         e.index_store_mut().entries[0].size = 789;
         let other = SearchEngine::new(crate::v6_load(&layout).unwrap());

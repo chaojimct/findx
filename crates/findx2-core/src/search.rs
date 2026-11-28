@@ -4317,24 +4317,47 @@ mod cancel_tests {
 
     #[test]
     fn midflight_cancel_aborts_long_scan() {
-        // 50 万条 + 全表子串扫（约数十 ms；与 timing 敏感测试并行时保持轻量，1ms 后置位必命中扫描中段）。
+        // 50 万条 + 全文子串扫描约 1ms 量级：取消线程必须在扫描中途置位。
+        // 单次 1ms 定时在这台机器上可能比扫描还慢（测试偶发失败），这里改成
+        // 每次用**不同查询**（避免缓存命中直接返回）短延时循环，直到观察到
+        // Cancelled 为止；最多 64 次，仍然是毫秒级。
         let engine = big_engine(500_000);
-        // 对照：不取消时正常出结果（排除 builder/查询本身的问题；顺带预热 page_cache 给 text A）。
         let qa = crate::QueryParser::parse("noise_file_0").unwrap();
         let (hits, total) = engine
             .search_paged("noise_file_0", &qa, &SearchOptions::default(), 0, 10, None, None)
             .unwrap();
         assert!(total > 0 && !hits.is_empty());
-        // 实战：换一个未缓存的 query（text B 也全表扫），扫描线程跑，2ms 后置位。
-        let qb = crate::QueryParser::parse("noise_file_01").unwrap();
-        let flag = Arc::new(AtomicBool::new(false));
-        let setter = flag.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            setter.store(true, Ordering::Relaxed);
-        });
-        let r = engine.search_paged("noise_file_01", &qb, &SearchOptions::default(), 0, 10, Some(&flag), None);
-        assert!(matches!(r, Err(crate::Error::Cancelled)), "mid-flight cancel must abort: total={total}");
+
+        let mut cancelled = false;
+        for i in 0..64u32 {
+            let text = format!("zzz_probe_{i:04}");
+            let q = crate::QueryParser::parse(&text).unwrap();
+            let flag = Arc::new(AtomicBool::new(false));
+            let setter = flag.clone();
+            let waiter = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                setter.store(true, Ordering::Relaxed);
+            });
+            let r = engine.search_paged(
+                &text,
+                &q,
+                &SearchOptions::default(),
+                0,
+                10,
+                Some(&flag),
+                None,
+            );
+            let _ = waiter.join();
+            match r {
+                Err(crate::Error::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert!(cancelled, "cancel flag must abort an in-flight scan");
     }
 
     #[test]

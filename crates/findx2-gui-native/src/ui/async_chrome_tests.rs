@@ -171,7 +171,7 @@ fn settings_identification_keeps_permanent_rows_and_diagnostics_viewport() {
     let src=include_str!("settings_window.rs");
     let service=src.split("fn render_service_tab").nth(1).unwrap().split("fn render_service_confirm").next().unwrap();
     assert!(!service.contains(".when_some(self.service_snapshot"));
-    for id in ["service-hint", "service-path", "service-options", "autostart-hint"] {assert!(service.contains(id));}
+    for id in ["service-hint", "service-path", "service-options", "service-login"] {assert!(service.contains(id));}
     assert!(src.contains("id(\"raw-status-viewport\").h(px(192.))"));
 }
 
@@ -199,7 +199,7 @@ fn settings_identification_keeps_permanent_rows_and_diagnostics_viewport() {
  assert!(request.contains("is_current_generation"));
  let render=src.split("fn render_pdf_controls").nth(1).unwrap().split("fn render_diag").next().unwrap();
  assert!(!render.contains("self.pdf_options"));
- assert!(src.contains("client.surface.set_interactive(self.preview_is_current())"));
+ assert!(src.contains(".set_interactive(self.preview_is_current() && !snippet_active)"));
 }
 
 #[test] fn usage_terminal_error_rolls_back_published_scope_without_hiding_error() {

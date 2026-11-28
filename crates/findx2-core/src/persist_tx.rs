@@ -57,6 +57,9 @@ pub enum PersistFault {
     Barrier(PathBuf),
 }
 
+// 故障注入是进程级的：service/runtime 的故障测试会跨线程观察同一个注入点。
+// 因此测试必须串行跑（CI：`cargo test … -- --test-threads=1`），否则一个测试
+// 注入 DiskFull 会让并行运行的其他写盘测试一起报 injected quota。
 static FAULT: Mutex<PersistFault> = Mutex::new(PersistFault::None);
 static WRITTEN: Mutex<u64> = Mutex::new(0);
 
