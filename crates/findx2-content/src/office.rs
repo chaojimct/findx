@@ -23,12 +23,37 @@ fn is_text_element(name: &str) -> bool {
 
 /// 从 zip 包内的 XML 文件收集所有文本节点（流式，不全量建 DOM）。
 fn collect_zip_xml_text(zip_path: &Path, inner_names: &[&str]) -> Result<String> {
+    collect_zip_xml_text_any(zip_path, inner_names, &[])
+}
+
+/// 固定 part + 按**前缀**匹配的 part 一起收集：
+/// 页眉页脚（header4+ 等编号不固定）、脚注尾注、批注、图表/SmartArt 文本。
+fn collect_zip_xml_text_any(
+    zip_path: &Path,
+    fixed: &[&str],
+    prefixes: &[&str],
+) -> Result<String> {
     let f = std::fs::File::open(zip_path)
         .map_err(|e| Error::Io(zip_path.display().to_string(), e))?;
     let mut zip = zip::ZipArchive::new(f)
         .map_err(|e| Error::Extract(zip_path.display().to_string(), format!("zip 打开失败: {e}")))?;
+    let mut names: Vec<String> = fixed.iter().map(|s| (*s).to_string()).collect();
+    if !prefixes.is_empty() {
+        let mut matched: Vec<String> = zip
+            .file_names()
+            .filter_map(|n| n.ok())
+            .filter(|n| prefixes.iter().any(|p| n.starts_with(p)))
+            .map(|s| s.to_string())
+            .collect();
+        matched.sort();
+        for n in matched {
+            if !names.iter().any(|x| x == &n) {
+                names.push(n);
+            }
+        }
+    }
     let mut out = String::new();
-    for inner in inner_names {
+    for inner in &names {
         let mut entry = match zip.by_name(inner) {
             Ok(e) => e,
             Err(_) => continue, // 缺某个 part（如无 sharedStrings）是合法现象，跳过
@@ -109,18 +134,20 @@ fn collect_xml_text(xml: &str, out: &mut String) -> std::result::Result<(), Stri
 }
 
 pub fn extract_docx(path: &Path) -> Result<String> {
-    // 正文 + 页眉页脚 + 批注（批注常含评审意见，值得搜）。
-    let t = collect_zip_xml_text(
+    // 正文 + **所有**页眉页脚（header4..N 编号不固定）+ 脚注/尾注 + 批注
+    // + 图表/SmartArt 文本。此前只收 header1-3/footer1-3，页码靠后的
+    // 页眉页脚和脚注尾注都搜不到。
+    let t = collect_zip_xml_text_any(
         path,
+        &["word/document.xml"],
         &[
-            "word/document.xml",
-            "word/header1.xml",
-            "word/header2.xml",
-            "word/header3.xml",
-            "word/footer1.xml",
-            "word/footer2.xml",
-            "word/footer3.xml",
-            "word/comments.xml",
+            "word/header",
+            "word/footer",
+            "word/footnotes",
+            "word/endnotes",
+            "word/comments",
+            "word/charts/",
+            "word/diagrams/",
         ],
     )?;
     if t.trim().is_empty() {
@@ -175,6 +202,18 @@ pub(crate) fn extract_sheet_book(path: &Path) -> Result<String> {
                 )
             })?;
             dump_sheet_book(&mut xb, &mut out);
+        }
+    }
+    // 批注 / 批注线程 / 表内文本框：评审意见常写在批注里，此前完全没索引。
+    // 老 BIFF .xls 不是 zip，这里会失败 → 忽略（单元格值已覆盖）。
+    if let Ok(extra) = collect_zip_xml_text_any(
+        path,
+        &[],
+        &["xl/comments", "xl/threadedComments/", "xl/drawings/"],
+    ) {
+        if !extra.trim().is_empty() {
+            out.push('\n');
+            out.push_str(&extra);
         }
     }
     // 工作表名也可搜（旧行为保留）。
@@ -240,7 +279,12 @@ pub fn extract_pptx(path: &Path) -> Result<String> {
     let slides: Vec<String> = zip
         .file_names()
         .filter_map(|n| n.ok())
-        .filter(|n| n.starts_with("ppt/slides/slide") || n.starts_with("ppt/notesSlides/notesSlide"))
+        .filter(|n| {
+            n.starts_with("ppt/slides/slide")
+                || n.starts_with("ppt/notesSlides/notesSlide")
+                || n.starts_with("ppt/charts/")
+                || n.starts_with("ppt/diagrams/")
+        })
         .map(|s| s.into_owned())
         .collect();
     if slides.is_empty() {
@@ -395,6 +439,47 @@ mod tests {
         assert!(extract_docx(&p).is_err());
     }
 
+    /// 页眉页脚编号不固定（header4 起）、脚注/尾注/批注也要进索引。
+    #[test]
+    fn docx_header_footnote_endnote_comment_indexed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("parts.docx");
+        let f = std::fs::File::create(&p).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opt = zip::write::SimpleFileOptions::default();
+        let parts = [
+            (
+                "word/document.xml",
+                r#"<?xml version="1.0"?><w:document xmlns:w="x"><w:body><w:p><w:r><w:t>正文</w:t></w:r></w:p></w:body></w:document>"#,
+            ),
+            (
+                "word/header4.xml",
+                r#"<?xml version="1.0"?><w:hdr xmlns:w="x"><w:p><w:r><w:t>第四页眉秘密词</w:t></w:r></w:p></w:hdr>"#,
+            ),
+            (
+                "word/footnotes.xml",
+                r#"<?xml version="1.0"?><w:footnotes xmlns:w="x"><w:footnote><w:p><w:r><w:t>脚注甲</w:t></w:r></w:p></w:footnote></w:footnotes>"#,
+            ),
+            (
+                "word/endnotes.xml",
+                r#"<?xml version="1.0"?><w:endnotes xmlns:w="x"><w:endnote><w:p><w:r><w:t>尾注乙</w:t></w:r></w:p></w:endnote></w:endnotes>"#,
+            ),
+            (
+                "word/comments.xml",
+                r#"<?xml version="1.0"?><w:comments xmlns:w="x"><w:comment><w:p><w:r><w:t>批注丙</w:t></w:r></w:p></w:comment></w:comments>"#,
+            ),
+        ];
+        for (n, body) in parts {
+            zip.start_file(n, opt).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let t = extract_docx(&p).unwrap();
+        for want in ["正文", "第四页眉秘密词", "脚注甲", "尾注乙", "批注丙"] {
+            assert!(t.contains(want), "missing {want}: {t}");
+        }
+    }
+
     #[test]
     fn broken_zip_is_error_not_panic() {
         let d = tempfile::tempdir().unwrap();
@@ -418,6 +503,15 @@ mod tests {
     /// 内存合成最小 xlsx（sharedStrings + sheet + workbook），验证 calamine 路：
     /// 共享字符串/数字原样、A1 地址、表名可搜。
     fn make_xlsx(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        make_xlsx_parts(dir, name, &[])
+    }
+
+    /// 同 `make_xlsx`，可追加额外 part（批注/绘图等）。
+    fn make_xlsx_parts(
+        dir: &std::path::Path,
+        name: &str,
+        extra: &[(&str, &str)],
+    ) -> std::path::PathBuf {
         let p = dir.join(name);
         let f = std::fs::File::create(&p).unwrap();
         let mut zip = zip::ZipWriter::new(f);
@@ -433,6 +527,10 @@ mod tests {
         for (n, body) in parts {
             zip.start_file(n, opt).unwrap();
             use std::io::Write;
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        for (n, body) in extra {
+            zip.start_file(*n, opt).unwrap();
             zip.write_all(body.as_bytes()).unwrap();
         }
         zip.finish().unwrap();
@@ -455,6 +553,51 @@ mod tests {
         let p = d.path().join("bad.xls");
         std::fs::write(&p, b"not a BIFF stream at all").unwrap();
         assert!(extract_xls(&p).is_err());
+    }
+
+    /// xlsx 批注（xl/comments1.xml）也要可搜。
+    #[test]
+    fn xlsx_comments_indexed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = make_xlsx_parts(
+            d.path(),
+            "c.xlsx",
+            &[(
+                "xl/comments1.xml",
+                r#"<?xml version="1.0"?><comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><commentList><comment ref="A1"><text><t>批注丁</t></text></comment></commentList></comments>"#,
+            )],
+        );
+        let t = extract_xlsx(&p).unwrap();
+        assert!(t.contains("批注丁"), "{t}");
+        assert!(t.contains("A1: 全文搜索"), "{t}");
+    }
+
+    /// pptx 备注页（notesSlide）也要可搜（此前只索引 slides）。
+    #[test]
+    fn pptx_notes_indexed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("n.pptx");
+        let f = std::fs::File::create(&p).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opt = zip::write::SimpleFileOptions::default();
+        let parts = [
+            (
+                "ppt/slides/slide1.xml",
+                r#"<?xml version="1.0"?><p:sld xmlns:p="p" xmlns:a="a"><a:t>幻灯片标题</a:t></p:sld>"#,
+            ),
+            (
+                "ppt/notesSlides/notesSlide1.xml",
+                r#"<?xml version="1.0"?><p:notes xmlns:p="p" xmlns:a="a"><a:t>讲稿备注戊</a:t></p:notes>"#,
+            ),
+        ];
+        for (n, body) in parts {
+            zip.start_file(n, opt).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let t = extract_pptx(&p).unwrap();
+        assert!(t.contains("幻灯片标题"), "{t}");
+        assert!(t.contains("讲稿备注戊"), "{t}");
     }
 
     #[test]
