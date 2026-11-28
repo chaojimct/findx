@@ -1826,7 +1826,7 @@ impl SettingsWindow {
                     .child(
                         Button::new("content-build")
                             .label("构建索引")
-                            .disabled(building)
+                            .disabled(building || !self.settings.content_enabled)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.request_content_build(false, cx)
                             })),
@@ -1834,7 +1834,7 @@ impl SettingsWindow {
                     .child(
                         Button::new("content-rebuild")
                             .label("重建")
-                            .disabled(building)
+                            .disabled(building || !self.settings.content_enabled)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.request_content_build(true, cx)
                             })),
@@ -1869,6 +1869,18 @@ impl SettingsWindow {
                 |this, on, cx| {
                     this.settings.content_enabled = *on;
                     this.apply_settings(cx);
+                    if *on {
+                        // 首次开启：索引缺失/过期才算“创建”，已就绪不重复构建。
+                        let st = this.session.read(cx).content_index.clone();
+                        let missing = st.state.is_empty()
+                            || st.state == findx2_ipc::content_state::MISSING
+                            || st.state == findx2_ipc::content_state::FAILED;
+                        let stale = st.state == findx2_ipc::content_state::STALE;
+                        if missing || stale {
+                            this.request_content_build(stale, cx);
+                            this.hint = "已开启全文检索，正在后台创建索引…".into();
+                        }
+                    }
                     cx.notify();
                 },
             ))

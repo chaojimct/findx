@@ -350,6 +350,17 @@ impl MainWindow {
                     }
                 }),
             )
+            .when(!content_enabled, |view| {
+                view.child(
+                    Button::new("enable-content-search")
+                        .ghost()
+                        .label("开启全文检索")
+                        .tooltip("全文检索默认关闭；点击到设置里开启后即可使用全文 / 混合搜索")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            crate::ui::open_settings_window(this.session.clone(), cx);
+                        })),
+                )
+            })
             .child(self.tool_button("search-preview", "预览", 0, preview, cx))
     }
 

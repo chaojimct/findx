@@ -7,6 +7,45 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 /// Native WM_CLOSE is important: unlike remove_window(), it runs the settings dirty-close guard.
+
+/// 清除窗口的 WS_EX_TOPMOST。
+///
+/// FindX 自己从不设置置顶；但如果窗口被外部工具/脚本设成 topmost，
+/// 它会一直压在其他窗口上面（看起来像“强制最前”）。启动时清一次。
+#[cfg(windows)]
+pub fn ensure_not_topmost(window: &mut Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(window) {
+        if let RawWindowHandle::Win32(h) = handle.as_raw() {
+            use windows::Win32::{
+                Foundation::HWND,
+                UI::WindowsAndMessaging::{
+                    GWL_EXSTYLE, GetWindowLongW, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+                    SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+                },
+            };
+            let hwnd = HWND(h.hwnd.get() as *mut _);
+            unsafe {
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                if ex & (WS_EX_TOPMOST.0 as i32) != 0 {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_NOTOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn ensure_not_topmost(_: &mut Window) {}
+
 fn request_close(window: &mut Window) {
     #[cfg(windows)]
     {

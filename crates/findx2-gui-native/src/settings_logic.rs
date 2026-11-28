@@ -310,7 +310,9 @@ impl FindxGuiSettings {
             save_interval_secs: 30,
             auto_start_app: false,
             auto_check_update: false,
-            content_enabled: true,
+            // 新装默认关闭全文索引（引导页里显式开启）；老配置缺字段时由
+            // serde default_true 保持开启，不影响已建索引的用户。
+            content_enabled: false,
             content_default_mode: ContentDefaultMode::Name,
             content_snippet: true,
             preview_wrap: true,
@@ -536,7 +538,7 @@ mod tests {
     #[test]
     fn content_settings_default_and_back_compat() {
         let s = sample();
-        assert!(s.content_enabled);
+        assert!(!s.content_enabled);
         assert_eq!(s.content_default_mode, ContentDefaultMode::Name);
         assert!(s.content_snippet);
         assert!(s.content_pinyin_initials);
@@ -557,6 +559,7 @@ mod tests {
             "pinyinDefault": true
         });
         let s: FindxGuiSettings = serde_json::from_value(old).unwrap();
+        // 老配置没有 contentEnabled 字段：保持开启（不动已建索引的用户）
         assert!(s.content_enabled);
         assert!(s.content_pinyin_initials);
         assert!(s.content_pinyin_full);

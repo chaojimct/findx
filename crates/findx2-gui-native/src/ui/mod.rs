@@ -4,6 +4,7 @@ pub(crate) mod motion;
 pub(super) mod chrome;
 mod file_icon;
 pub mod main_window;
+pub mod welcome_window;
 mod native_focus;
 mod result_table;
 pub mod rich_view;
@@ -103,6 +104,17 @@ pub fn start(opts: LaunchOptions) {
 
             if crate::isolation::development_var_os("FINDX_NATIVE_OPEN_ABOUT").is_some() {
                 open_settings_window(session.clone(), cx);
+            }
+
+            // 首次启动引导（跳过/完成后写 onboarding_version，不再打扰）。
+            let first_run = session.read(cx).prefs.onboarding_version
+                < welcome_window::ONBOARDING_VERSION;
+            if first_run
+                && !crate::installer_health::active()
+                && crate::isolation::development_var_os("FINDX_NATIVE_USAGE_OPEN").is_none()
+                && crate::isolation::development_var_os("FINDX_NATIVE_SKIP_ONBOARDING").is_none()
+            {
+                welcome_window::open(session.clone(), cx);
             }
 
             if opts.official_product {

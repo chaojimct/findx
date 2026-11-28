@@ -73,6 +73,9 @@ pub struct LocalPrefs {
     /// Chrome translucency for backdrop materials, 0.25..=1.0. Solid ignores it.
     #[serde(default = "default_material_opacity")]
     pub material_opacity: f32,
+    /// 引导页版本：0 = 未完成；完成/跳过后写成当前 `ONBOARDING_VERSION`。
+    #[serde(default)]
+    pub onboarding_version: u32,
 }
 
 fn default_usage_depth()->usize{3}
@@ -115,6 +118,7 @@ impl Default for LocalPrefs {
             last_official_update_check_unix: 0,
             window_material: crate::window_material::WindowMaterial::default(),
             material_opacity: default_material_opacity(),
+            onboarding_version: 0,
         }
     }
 }
