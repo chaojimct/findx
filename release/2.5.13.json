@@ -1,0 +1,65 @@
+{
+  "version": "2.5.13",
+  "baseline": "2.5.12",
+  "channel": "stable",
+  "publish_ready": true,
+  "windows_gui": "native",
+  "gates": [
+    {
+      "id": "engine-io-storm-fixed",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "wal-crash-recovery",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "persist-test-suites",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "fold-quiescence-in-prod",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "legacy-2-4-multivolume-index-loads",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "installer-live-handoff",
+      "priority": "P1",
+      "required": false,
+      "passed": false
+    },
+    {
+      "id": "strict-protocol2-stop-receipt",
+      "priority": "P1",
+      "required": false,
+      "passed": false
+    },
+    {
+      "id": "macos-linux-native-packaging",
+      "priority": "P2",
+      "required": false,
+      "passed": false
+    }
+  ],
+  "engine_binary_baseline": "index.bin v6 unchanged (no migration); content index is a separate <index>.content/ store. This release fixes the pinyin-aux decoder to read v4 ordinal token positions (regression test added), repairs Windows in-app update install via run_setup_and_wait, adds first-run onboarding and content-preview fidelity (docx tables/lists, xlsx formats/merges/comments, pptx notes, legacy .ppt page split), and removes content truncation limits. Official GitHub Release artifacts are produced by release.yml on tag v2.5.13 (Windows native only) and are not byte-identical to any local build.",
+  "gate_evidence": "release/2.5.13.md",
+  "limitations": [
+    "Existing content index and pinyin aux need a rebuild to benefit from the extraction/pinyin fixes; the file index is untouched.",
+    "OCR for scanned PDFs/images is still not implemented.",
+    "Legacy .ppt slide split is heuristic (SlideListWithText); decks without that structure still show one text page.",
+    "Official CI packages are a rebuild and not byte-identical to local output."
+  ]
+}

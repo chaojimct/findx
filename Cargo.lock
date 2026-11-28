@@ -2005,7 +2005,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "findx2-cli"
-version = "2.5.12"
+version = "2.5.13"
 dependencies = [
  "chrono",
  "clap",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-content"
-version = "2.5.12"
+version = "2.5.13"
 dependencies = [
  "calamine",
  "encoding_rs",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-core"
-version = "2.5.12"
+version = "2.5.13"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-gui-native"
-version = "2.5.12"
+version = "2.5.13"
 dependencies = [
  "calamine",
  "cfb",
@@ -2110,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-ipc"
-version = "2.5.12"
+version = "2.5.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -2118,7 +2118,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-linux"
-version = "2.5.12"
+version = "2.5.13"
 dependencies = [
  "findx2-core",
  "libc",
@@ -2128,7 +2128,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-macos"
-version = "2.5.12"
+version = "2.5.13"
 dependencies = [
  "findx2-core",
  "libc",
@@ -2137,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-service"
-version = "2.5.12"
+version = "2.5.13"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2163,7 +2163,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-windows"
-version = "2.5.12"
+version = "2.5.13"
 dependencies = [
  "findx2-core",
  "rayon",
