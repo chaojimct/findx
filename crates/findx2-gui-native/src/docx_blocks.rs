@@ -25,6 +25,8 @@ pub struct StyledRun {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// 删除线（w:strike）。
+    pub strike: bool,
     /// 字号（pt）。Word 内部用半磅，这里换算成 pt。
     pub size_pt: f32,
     /// 文本颜色（RGB），None = 主题默认。
@@ -38,6 +40,7 @@ impl StyledRun {
             bold: false,
             italic: false,
             underline: false,
+            strike: false,
             size_pt: 0.0,
             color: None,
         }
@@ -50,6 +53,8 @@ pub struct TableCell {
     pub paragraphs: Vec<StyledParagraph>,
     /// 跨列数（gridSpan），1 = 不跨。
     pub colspan: usize,
+    /// 单元格底色（RGB），None = 无底纹。
+    pub shading: Option<u32>,
 }
 
 /// 表格（行列 + 列宽比例）。
@@ -291,6 +296,7 @@ fn convert_rwml_paragraph(p: &rwml::Paragraph) -> StyledParagraph {
             bold: r.props.bold,
             italic: r.props.italic,
             underline: r.props.underline,
+            strike: r.props.strike,
             size_pt: r
                 .props
                 .size_half_pt
@@ -322,6 +328,10 @@ fn convert_rwml_table(t: &rwml::Table) -> TableBlock {
             cells.push(TableCell {
                 paragraphs,
                 colspan: cell.col_span.max(1) as usize,
+                shading: cell
+                    .shading
+                    .as_ref()
+                    .map(|c| ((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32),
             });
         }
         rows.push(cells);
@@ -396,6 +406,7 @@ fn convert_paragraph(doc: &Document, p: &rdocx::ParagraphRef<'_>) -> StyledParag
             bold: rpr.bold.unwrap_or(false),
             italic: rpr.italic.unwrap_or(false),
             underline: rpr.underline.is_some(),
+            strike: rpr.strike.unwrap_or(false),
             size_pt: rpr
                 .sz
                 .as_ref()
@@ -409,33 +420,58 @@ fn convert_paragraph(doc: &Document, p: &rdocx::ParagraphRef<'_>) -> StyledParag
 
 fn convert_table(doc: &Document, t: &rdocx::TableRef<'_>) -> TableBlock {
     let rows_n = t.row_count();
-    let cols_n = t.column_count();
-    let mut rows = Vec::with_capacity(rows_n);
+    let grid_cols = t.column_count().max(1);
+    let mut rows: Vec<Vec<TableCell>> = Vec::with_capacity(rows_n);
+    // 列宽（twips，按网格列取每行最大值）：Word 的 tblGrid 不直接暴露，
+    // 用每个 cell 的 width 按 gridSpan 均摊回各列。
+    let mut widths: Vec<f32> = vec![0.0; grid_cols];
     for r in 0..rows_n {
         let Some(row) = t.row(r) else { continue };
-        let mut cells = Vec::with_capacity(cols_n);
-        for c in 0..cols_n {
-            let Some(cell) = row.cell(c) else { continue };
-            let mut paragraphs = Vec::new();
-            for cp in cell.paragraphs() {
-                let para = convert_paragraph(doc, &cp);
-                if !para.is_empty() {
-                    paragraphs.push(para);
+        let mut cells: Vec<TableCell> = Vec::with_capacity(row.cell_count());
+        let mut col = 0usize;
+        for ci in 0..row.cell_count() {
+            let Some(cell) = row.cell(ci) else { continue };
+            let span = cell.grid_span().unwrap_or(1).max(1) as usize;
+            // 纵向合并的后续格在 Word 里不出内容，跳过（文本保留在起始行）。
+            let cont = matches!(cell.v_merge(), Some(rdocx::VMerge::Continue));
+            if !cont {
+                let mut paragraphs = Vec::new();
+                for cp in cell.paragraphs() {
+                    let para = convert_paragraph(doc, &cp);
+                    if !para.is_empty() {
+                        paragraphs.push(para);
+                    }
+                }
+                cells.push(TableCell {
+                    paragraphs,
+                    colspan: span,
+                    shading: cell.shading_fill().and_then(parse_hex_color),
+                });
+            }
+            if let Some(w) = cell.width() {
+                let tw = w.to_twips() as f32;
+                if tw > 0.0 {
+                    let per = tw / span as f32;
+                    for k in 0..span {
+                        if let Some(slot) = widths.get_mut(col + k) {
+                            *slot = slot.max(per);
+                        }
+                    }
                 }
             }
-            cells.push(TableCell {
-                paragraphs,
-                colspan: 1,
-            });
+            col += span;
         }
         if !cells.is_empty() {
             rows.push(cells);
         }
     }
-    TableBlock {
-        rows,
-        col_weights: Vec::new(),
-    }
+    let total: f32 = widths.iter().sum();
+    let col_weights = if total > 0.0 {
+        widths.iter().map(|w| w / total).collect()
+    } else {
+        Vec::new()
+    };
+    TableBlock { rows, col_weights }
 }
 
 fn convert_align(jc: Option<rdocx_oxml::ST_Jc>) -> Align {
@@ -794,5 +830,63 @@ mod tests {
         let doc = parse(path.to_str().unwrap()).unwrap();
         assert_eq!(doc.blocks.len(), N);
         assert!(doc.plain.contains(&format!("段{}", N - 1)));
+    }
+
+    /// 表格还原：gridSpan（跨列）、vMerge（纵向合并跳过续格）、列宽比例、底纹。
+    #[test]
+    fn docx_table_grid_span_vmerge_width_shading() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("table.docx");
+        let f = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opt = zip::write::SimpleFileOptions::default();
+        zip.start_file("[Content_Types].xml", opt).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        )
+        .unwrap();
+        zip.start_file("_rels/.rels", opt).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("word/document.xml", opt).unwrap();
+        zip.write_all(
+            r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>
+<w:tblPr><w:tblW w:w="5000" w:type="pct"/></w:tblPr>
+<w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="1000"/></w:tblGrid>
+<w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/><w:shd w:val="clear" w:fill="FFEE00"/></w:tcPr><w:p><w:r><w:t>合并表头</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>甲</w:t></w:r></w:p></w:tc>
+<w:tc><w:tcPr><w:tcW w:w="1000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>乙</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p></w:p></w:tc>
+<w:tc><w:tcPr><w:tcW w:w="1000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>丙</w:t></w:r></w:p></w:tc></w:tr>
+</w:tbl></w:body></w:document>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        zip.finish().unwrap();
+
+        let doc = parse(path.to_str().unwrap()).unwrap();
+        let table = doc
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                DocxBlock::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("table block");
+        assert_eq!(table.rows.len(), 3);
+        // 第一行：跨 2 列 + 底纹
+        assert_eq!(table.rows[0].len(), 1);
+        assert_eq!(table.rows[0][0].colspan, 2);
+        assert_eq!(table.rows[0][0].shading, Some(0xFFEE00));
+        // 第三行：vMerge 续格被跳过，只剩「丙」
+        assert_eq!(table.rows[2].len(), 1);
+        assert_eq!(table.rows[2][0].paragraphs[0].text(), "丙");
+        // 列宽比例 ≈ 3:1
+        assert_eq!(table.col_weights.len(), 2);
+        assert!((table.col_weights[0] - 0.75).abs() < 0.01, "{:?}", table.col_weights);
+        assert!((table.col_weights[1] - 0.25).abs() < 0.01, "{:?}", table.col_weights);
     }
 }

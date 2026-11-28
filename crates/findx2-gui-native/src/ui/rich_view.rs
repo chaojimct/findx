@@ -816,6 +816,12 @@ fn run_highlight_style(run: &StyledRun, tokens: &FindxTokens) -> HighlightStyle 
             wavy: false,
         });
     }
+    if run.strike {
+        style.strikethrough = Some(StrikethroughStyle {
+            thickness: px(1.0),
+            color: None,
+        });
+    }
     if let Some(rgb) = run.color {
         let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
         let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
@@ -836,15 +842,33 @@ fn render_table(
     let mut off = plain_start;
     for row in &t.rows {
         let mut row_el = h_flex().w_full();
+        let mut col = 0usize;
         for cell in row {
+            // 跨列：flex_grow 按网格列权重求和；无权重时按 colspan 均分。
+            let span = cell.colspan.max(1);
+            let grow = if t.col_weights.is_empty() {
+                span as f32
+            } else {
+                (0..span)
+                    .map(|k| t.col_weights.get(col + k).copied().unwrap_or(0.0))
+                    .sum::<f32>()
+                    .max(0.05)
+            };
             let mut cell_el = div()
-                .flex_1()
+                .flex_grow(grow)
+                .flex_basis(px(0.))
                 .min_w_0()
                 .px_2()
                 .py_1()
                 .border_r_1()
                 .border_b_1()
                 .border_color(tokens.border_soft);
+            if let Some(rgb) = cell.shading {
+                let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+                let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+                let b = (rgb & 0xFF) as f32 / 255.0;
+                cell_el = cell_el.bg(gpui_kit::hsla(r, g, b, 1.0));
+            }
             if cell.paragraphs.is_empty() {
                 cell_el = cell_el.child(div().h(px(BASE_PX)));
             } else {
@@ -855,9 +879,10 @@ fn render_table(
                 }
             }
             row_el = row_el.child(cell_el);
+            col += span;
         }
         table = table.child(row_el);
-        off += 1; // 行末 \n
+        off += 1;
     }
     table.into_any_element()
 }
