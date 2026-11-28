@@ -101,6 +101,9 @@ pub enum IpcRequest {
         /// 纯文本单文件上限（MB），0/缺省 = 用服务内置默认值。
         #[serde(default)]
         max_file_mb: u64,
+        /// 索引类型掩码：1=Office，2=PDF，4=代码与文本；0/缺省 = 全部。
+        #[serde(default)]
+        index_kinds: u8,
     },
     /// 取消正在进行的 `ContentBuild`（无构建在跑 → Pong 空操作）。
     ContentCancel,
@@ -516,10 +519,12 @@ mod tests {
             IpcRequest::ContentBuild {
                 rebuild: false,
                 max_file_mb: 64,
+                index_kinds: 7,
             },
             IpcRequest::ContentBuild {
                 rebuild: true,
                 max_file_mb: 64,
+                index_kinds: 7,
             },
             IpcRequest::ContentCancel,
         ] {
@@ -530,14 +535,17 @@ mod tests {
             IpcRequest::ContentBuild {
                 rebuild: a,
                 max_file_mb: c,
+                index_kinds: e,
             },
             IpcRequest::ContentBuild {
                 rebuild: b,
                 max_file_mb: d,
+                index_kinds: f,
             },
         ) => {
                     assert_eq!(a, b);
                     assert_eq!(c, d);
+                    assert_eq!(e, f);
                 }
                 (IpcRequest::ContentCancel, IpcRequest::ContentCancel) => {}
                 _ => panic!("content request roundtrip mismatch: {j}"),

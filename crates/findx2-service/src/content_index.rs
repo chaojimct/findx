@@ -593,9 +593,14 @@ pub(crate) fn notify_applied(volume: u8, events: &[ChangeEvent]) {
 
 /// 开始后台构建。`rebuild=true` 删旧全量重建；否则复用追加（旧索引在构建期间照常服务）。
 /// 已在构建 → Err。调用方（IPC）立即返回，进度走 `status_snapshot` 轮询。
-pub(crate) fn start_build(rebuild: bool, max_file_mb: u64) -> Result<String, String> {
-    // 纯文本单文件上限由 GUI 设置驱动（0 = 服务内置默认值）。
+pub(crate) fn start_build(
+    rebuild: bool,
+    max_file_mb: u64,
+    index_kinds: u8,
+) -> Result<String, String> {
+    // 单文件上限与索引类型由 GUI 设置驱动（0 = 服务内置默认值）。
     findx2_content::set_max_text_mb(max_file_mb);
+    findx2_content::set_index_kinds(index_kinds);
     let (engine, index_bin, prev, cancel) = {
         let mut g = hub().lock().map_err(|_| "内容管理器锁中毒".to_string())?;
         if g.state == StateKind::Building {

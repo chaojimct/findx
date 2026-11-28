@@ -4,7 +4,7 @@
 //! - 超限/毒文件：返回 `Error::Extract`，由调用方计数跳过，绝不 panic。
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use crate::{Error, Result};
 
@@ -15,6 +15,32 @@ pub const MAX_EXTRACT_BYTES: u64 = 64 * 1024 * 1024;
 /// 这类文件体积大头是图片/嵌入对象，真正要索引的文本很少（zip 流式解包、
 /// PDF 按页抽）。给到 512MB，避免“几十 MB 的 Word 直接不索引”。
 pub const MAX_RICH_BYTES: u64 = 512 * 1024 * 1024;
+
+// ---- 建库“索引内容”开关：Office / PDF / 代码与文本 ----
+pub const INDEX_OFFICE: u8 = 1;
+pub const INDEX_PDF: u8 = 2;
+pub const INDEX_TEXT: u8 = 4;
+pub const INDEX_ALL: u8 = INDEX_OFFICE | INDEX_PDF | INDEX_TEXT;
+
+static INDEX_KINDS: AtomicU8 = AtomicU8::new(INDEX_ALL);
+
+/// 由 GUI/设置传下来的索引类型掩码（0 视为全部，避免全关后建空库）。
+pub fn set_index_kinds(mask: u8) {
+    INDEX_KINDS.store(if mask == 0 { INDEX_ALL } else { mask }, Ordering::Relaxed);
+}
+
+pub fn index_kinds() -> u8 {
+    INDEX_KINDS.load(Ordering::Relaxed)
+}
+
+/// 扩展名 → 索引类型位。
+pub fn kind_of_ext(ext: &str) -> u8 {
+    match ext {
+        "pdf" => INDEX_PDF,
+        "docx" | "xlsx" | "xls" | "pptx" | "doc" | "ppt" | "rtf" | "msg" => INDEX_OFFICE,
+        _ => INDEX_TEXT,
+    }
+}
 
 /// 富格式走专用抽取器（不是整文件读入后分词）。
 pub fn is_rich_ext(ext: &str) -> bool {
@@ -120,10 +146,22 @@ pub fn should_extract(path: &Path) -> Option<u64> {
         return None;
     }
     let meta = std::fs::metadata(path).ok()?;
-    let limit = match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) => max_bytes_for_ext(&ext.to_ascii_lowercase()),
-        None => max_text_bytes(),
+    let (ext, limit) = match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => {
+            let ext = ext.to_ascii_lowercase();
+            (ext.clone(), max_bytes_for_ext(&ext))
+        }
+        None => (String::new(), max_text_bytes()),
     };
+    // 索引类型开关（Office / PDF / 代码文本）
+    let kind = if ext.is_empty() {
+        INDEX_TEXT
+    } else {
+        kind_of_ext(&ext)
+    };
+    if index_kinds() & kind == 0 {
+        return None;
+    }
     if !meta.is_file() || meta.len() > limit || meta.len() == 0 {
         return None;
     }
@@ -347,5 +385,28 @@ mod tests {
         }
         assert!(should_extract(&txt).is_none(), "65MB txt should be skipped");
         assert!(should_extract(&docx).is_some(), "65MB docx should be indexed");
+    }
+
+    #[test]
+    fn index_kinds_filter_extensions() {
+        assert_eq!(kind_of_ext("docx"), INDEX_OFFICE);
+        assert_eq!(kind_of_ext("pdf"), INDEX_PDF);
+        assert_eq!(kind_of_ext("rs"), INDEX_TEXT);
+        // 关掉 PDF：pdf 不再计划，docx/rd 仍计划。
+        set_index_kinds(INDEX_OFFICE | INDEX_TEXT);
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("a.pdf");
+        let docx = dir.path().join("a.docx");
+        let txt = dir.path().join("a.txt");
+        for p in [&pdf, &docx, &txt] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        assert!(should_extract(&pdf).is_none(), "pdf disabled");
+        assert!(should_extract(&docx).is_some());
+        assert!(should_extract(&txt).is_some());
+        // 0 = 全部
+        set_index_kinds(0);
+        assert!(should_extract(&pdf).is_some());
+        set_index_kinds(INDEX_ALL);
     }
 }

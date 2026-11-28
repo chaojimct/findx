@@ -291,6 +291,21 @@ fn default_content_commit_secs() -> u64 {
     30
 }
 
+/// 索引类型掩码（与 service/findx2-content 的位定义一致）。
+pub fn content_kind_mask(s: &FindxGuiSettings) -> u8 {
+    let mut mask = 0u8;
+    if s.content_index_office {
+        mask |= 1;
+    }
+    if s.content_index_pdf {
+        mask |= 2;
+    }
+    if s.content_index_code {
+        mask |= 4;
+    }
+    mask
+}
+
 impl FindxGuiSettings {
     pub fn isolated_default(pipe_name: &str, index_path: String) -> Self {
         Self {

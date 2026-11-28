@@ -2,13 +2,14 @@
 //! → 完成。版本号写在 `LocalPrefs::onboarding_version`，跳过后不再打扰。
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::session::AppSession;
-use crate::settings_logic::{FindxGuiSettings, UiThemePref};
+use crate::settings_logic::{ContentDefaultMode, FindxGuiSettings};
 use crate::theme::{FindxTokens, ThemeStyle};
 
 /// 当前引导版本：改动引导内容后 +1 会重新弹一次。
@@ -25,6 +26,15 @@ pub struct WelcomeWindow {
     drives: Vec<String>,
     /// 全文检索开关（默认关）。
     content_enabled: bool,
+    /// 拼音辅助：首字母 / 全拼。
+    pinyin_initials: bool,
+    pinyin_full: bool,
+    /// 索引内容：Office / PDF / 代码与文本。
+    index_office: bool,
+    index_pdf: bool,
+    index_code: bool,
+    /// 开启全文后的默认搜索模式。
+    default_mode: ContentDefaultMode,
     hint: SharedString,
 }
 
@@ -41,9 +51,15 @@ impl WelcomeWindow {
             session,
             step: 0,
             style,
-            settings,
+            settings: settings.clone(),
             drives,
             content_enabled,
+            pinyin_initials: settings.content_pinyin_initials,
+            pinyin_full: settings.content_pinyin_full,
+            index_office: settings.content_index_office,
+            index_pdf: settings.content_index_pdf,
+            index_code: settings.content_index_code,
+            default_mode: settings.content_default_mode,
             hint: SharedString::default(),
         }
     }
@@ -56,8 +72,6 @@ impl WelcomeWindow {
         }
     }
 
-    fn _unused(&self, _: UiThemePref) {}
-
     /// 完成/跳过：写 settings + prefs；若开启全文则立刻创建索引。
     fn complete(&mut self, skipped: bool, window: &mut Window, cx: &mut Context<Self>) {
         let version = ONBOARDING_VERSION;
@@ -65,6 +79,12 @@ impl WelcomeWindow {
         if !skipped {
             settings.drives = self.drives.clone();
             settings.content_enabled = self.content_enabled;
+            settings.content_pinyin_initials = self.pinyin_initials;
+            settings.content_pinyin_full = self.pinyin_full;
+            settings.content_index_office = self.index_office;
+            settings.content_index_pdf = self.index_pdf;
+            settings.content_index_code = self.index_code;
+            settings.content_default_mode = self.default_mode;
         }
         let enable_content = !skipped && self.content_enabled;
         let session = self.session.clone();
@@ -78,6 +98,7 @@ impl WelcomeWindow {
         if enable_content {
             let (ipc, endpoint) = session.read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
             let max_file_mb = settings.content_max_file_mb;
+            let index_kinds = crate::settings_logic::content_kind_mask(&settings);
             cx.spawn(async move |_this, _cx| {
                 let _ = ipc
                     .request(
@@ -85,6 +106,7 @@ impl WelcomeWindow {
                         findx2_ipc::IpcRequest::ContentBuild {
                             rebuild: false,
                             max_file_mb,
+                            index_kinds,
                         },
                     )
                     .await;
@@ -107,6 +129,98 @@ impl WelcomeWindow {
             );
         }
         row
+    }
+
+    /// 全文检索的附属选项：索引内容 / 拼音辅助 / 默认模式。
+    fn content_options(
+        &self,
+        tokens: FindxTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        v_flex()
+            .w_full()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(tokens.border_soft)
+            .bg(tokens.surface_raised)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().w(px(72.)).text_xs().text_color(tokens.text_tertiary).child("索引内容"))
+                    .child(
+                        Checkbox::new("onboarding-kind-office")
+                            .label("Office 文档")
+                            .checked(self.index_office)
+                            .on_click(cx.listener(|this, on, _, cx| {
+                                this.index_office = *on;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("onboarding-kind-pdf")
+                            .label("PDF")
+                            .checked(self.index_pdf)
+                            .on_click(cx.listener(|this, on, _, cx| {
+                                this.index_pdf = *on;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("onboarding-kind-code")
+                            .label("代码与文本")
+                            .checked(self.index_code)
+                            .on_click(cx.listener(|this, on, _, cx| {
+                                this.index_code = *on;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().w(px(72.)).text_xs().text_color(tokens.text_tertiary).child("拼音辅助"))
+                    .child(
+                        Checkbox::new("onboarding-pinyin-initials")
+                            .label("首字母 qw")
+                            .checked(self.pinyin_initials)
+                            .on_click(cx.listener(|this, on, _, cx| {
+                                this.pinyin_initials = *on;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("onboarding-pinyin-full")
+                            .label("全拼 quan wen")
+                            .checked(self.pinyin_full)
+                            .on_click(cx.listener(|this, on, _, cx| {
+                                this.pinyin_full = *on;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().w(px(72.)).text_xs().text_color(tokens.text_tertiary).child("默认模式"))
+                    .children([ContentDefaultMode::Name, ContentDefaultMode::Content, ContentDefaultMode::Mix].into_iter().map(|m| {
+                        let active = self.default_mode == m;
+                        Button::new(SharedString::from(format!("onboarding-mode-{}", m.as_str())))
+                            .outline()
+                            .toggled(active)
+                            .label(m.label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.default_mode = m;
+                                cx.notify();
+                            }))
+                    })),
+            )
     }
 
     fn step_body(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
@@ -236,6 +350,9 @@ impl WelcomeWindow {
                         .text_color(tokens.text_tertiary)
                         .child("关闭时只搜索文件名和路径（最快）；开启后搜索框才会出现「全文 / 混合」模式。"),
                 )
+                .when(self.content_enabled, |v| {
+                    v.child(self.content_options(tokens, cx))
+                })
                 .into_any_element(),
             _ => {
                 let scope = if self.drives.is_empty() {
@@ -248,6 +365,40 @@ impl WelcomeWindow {
                 } else {
                     "关闭（只搜文件名，可随时在设置里开启）"
                 };
+                let kinds = if !self.content_enabled {
+                    "—".to_string()
+                } else {
+                    let mut v = Vec::new();
+                    if self.index_office {
+                        v.push("Office");
+                    }
+                    if self.index_pdf {
+                        v.push("PDF");
+                    }
+                    if self.index_code {
+                        v.push("代码与文本");
+                    }
+                    if v.is_empty() {
+                        "全部".to_string()
+                    } else {
+                        v.join(" / ")
+                    }
+                };
+                let pinyin = if !self.content_enabled {
+                    "—".to_string()
+                } else {
+                    match (self.pinyin_initials, self.pinyin_full) {
+                        (true, true) => "首字母 + 全拼".to_string(),
+                        (true, false) => "首字母".to_string(),
+                        (false, true) => "全拼".to_string(),
+                        (false, false) => "关闭".to_string(),
+                    }
+                };
+                let mode = if !self.content_enabled {
+                    "—".to_string()
+                } else {
+                    self.default_mode.label().to_string()
+                };
                 v_flex()
                     .gap_3()
                     .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("准备就绪"))
@@ -256,7 +407,10 @@ impl WelcomeWindow {
                             .gap_2()
                             .text_sm()
                             .child(format!("索引范围：{scope}"))
-                            .child(format!("全文检索：{content}")),
+                            .child(format!("全文检索：{content}"))
+                            .child(format!("索引内容：{kinds}"))
+                            .child(format!("拼音辅助：{pinyin}"))
+                            .child(format!("默认模式：{mode}")),
                     )
                     .child(
                         div()
@@ -286,7 +440,7 @@ impl Render for WelcomeWindow {
             .child(
                 v_flex()
                     .w(px(560.))
-                    .min_h(px(430.))
+                    .min_h(px(480.))
                     .p_6()
                     .gap_5()
                     .rounded_xl()
@@ -306,7 +460,7 @@ impl Render for WelcomeWindow {
                             )
                             .child(self.dots(tokens)),
                     )
-                    .child(div().flex_1().min_h(px(240.)).child(self.step_body(tokens, cx)))
+                    .child(div().flex_1().min_h(px(300.)).child(self.step_body(tokens, cx)))
                     .child(
                         h_flex()
                             .w_full()
@@ -366,10 +520,10 @@ impl Render for WelcomeWindow {
 
 /// 首次启动（onboarding_version 落后）时打开引导窗口。
 pub fn open(session: Entity<AppSession>, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(720.), px(560.)), cx);
+    let bounds = Bounds::centered(None, size(px(760.), px(660.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(560.), px(440.))),
+        window_min_size: Some(size(px(600.), px(540.))),
         ..gpui_kit::component::TitleBar::window_options()
     };
     let session_for_view = session.clone();

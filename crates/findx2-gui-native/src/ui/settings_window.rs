@@ -1693,6 +1693,7 @@ impl SettingsWindow {
             .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
         let label = if rebuild { "重建" } else { "构建" };
         let max_file_mb = self.settings.content_max_file_mb;
+        let index_kinds = crate::settings_logic::content_kind_mask(&self.settings);
         cx.spawn(async move |this, cx| {
             let result = ipc
                 .request(
@@ -1700,6 +1701,7 @@ impl SettingsWindow {
                     findx2_ipc::IpcRequest::ContentBuild {
                         rebuild,
                         max_file_mb,
+                        index_kinds,
                     },
                 )
                 .await
@@ -2067,7 +2069,7 @@ impl SettingsWindow {
                 },
             ))
             .child(settings_note(
-                "另支持 txt/md/csv/log 等纯文本；老 doc/xls、压缩包内文件、图片 OCR 跳过。",
+                "另支持 txt/md/csv/log 等纯文本；老 doc/xls、压缩包内文件、图片 OCR 跳过。索引类型的改动在下次构建/重建时生效。",
                 tokens,
             ))
     }
