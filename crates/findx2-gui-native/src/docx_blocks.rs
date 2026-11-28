@@ -776,4 +776,46 @@ mod tests {
         assert_eq!(d.block_of_offset(5), Some(1));
         assert_eq!(d.block_of_offset(9), Some(2));
     }
+
+    /// 超过 MAX_BLOCKS 的文档必须显式置 `truncated`（GUI 靠它显示截断提示）。
+    #[test]
+    fn huge_docx_sets_truncated() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.docx");
+        let f = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opt = zip::write::SimpleFileOptions::default();
+        // rdocx 走 OPC 包解析：[Content_Types].xml + _rels/.rels 必须有。
+        zip.start_file("[Content_Types].xml", opt).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        )
+        .unwrap();
+        zip.start_file("_rels/.rels", opt).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("word/document.xml", opt).unwrap();
+        let mut body = String::with_capacity(MAX_BLOCKS * 80);
+        for i in 0..(MAX_BLOCKS + 5) {
+            body.push_str(&format!(
+                "<w:p><w:r><w:t>段{i}</w:t></w:r></w:p>"
+            ));
+        }
+        zip.write_all(
+            format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        zip.finish().unwrap();
+
+        let doc = parse(path.to_str().unwrap()).unwrap();
+        assert!(doc.truncated, "must flag truncation");
+        assert_eq!(doc.blocks.len(), MAX_BLOCKS);
+        assert!(!doc.plain.trim().is_empty());
+    }
 }

@@ -4732,6 +4732,8 @@ impl MainWindow {
                 cx.notify();
             }
         }
+        let block_count = doc.blocks.len();
+        let doc_truncated = doc.truncated;
         let hits = std::rc::Rc::new(self.docx_hits.clone());
         let list = gpui_kit::list(self.docx_list.clone(), move |ix, _w, _cx| {
             let hits = hits.clone();
@@ -4751,40 +4753,65 @@ impl MainWindow {
         // List 必须显式给满尺寸，否则在 flex 列里高度塌成 0（只闪一下）。
         .size_full()
         .min_h_0();
-        div()
-            .relative()
+        v_flex()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            // 正文左右留白：左 12px，右侧给滚动条留 14px（12px 条 + 2px 间隙），
-            // 这样文字不会压在滚动条下面，左右观感基本对称。
+            // 截断提示：解析上限（4000 段 / 1MB 正文）之后的内容既不显示也搜不到，
+            // 必须显式告诉用户，不能静默半篇。
+            .when(doc_truncated, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .text_color(tokens.warning)
+                        .child(format!(
+                            "文档过大：仅解析/显示前 {} 段（超出 4000 段或 1MB 正文的部分不参与检索与高亮）",
+                            block_count
+                        )),
+                )
+            })
             .child(
                 div()
-                    .absolute()
-                    .top(px(0.))
-                    .left(px(12.))
-                    .bottom(px(0.))
-                    .right(px(14.))
-                    .child(list),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(0.))
-                    .right(px(0.))
-                    .bottom(px(0.))
-                    .w(px(12.))
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    // 正文左右留白：左 12px，右侧给滚动条留 14px（12px 条 + 2px 间隙），
+                    // 这样文字不会压在滚动条下面，左右观感基本对称。
                     .child(
-                        Scrollbar::vertical(&self.docx_list)
-                            .viewport_from_layout()
-                            .mode(ScrollbarMode::Always)
-                            .styles(|styles| {
-                                styles
-                                    .track(|style| style.bg(tokens.border_soft))
-                                    .thumb(|style| style.bg(tokens.text_tertiary))
-                                    .thumb_hover(|style| style.bg(tokens.text_secondary))
-                                    .thumb_active(|style| style.bg(tokens.accent))
-                            }),
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .left(px(12.))
+                            .bottom(px(0.))
+                            .right(px(14.))
+                            .child(list),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .right(px(0.))
+                            .bottom(px(0.))
+                            .w(px(12.))
+                            .child(
+                                Scrollbar::vertical(&self.docx_list)
+                                    .viewport_from_layout()
+                                    .mode(ScrollbarMode::Always)
+                                    .styles(|styles| {
+                                        styles
+                                            .track(|style| style.bg(tokens.border_soft))
+                                            .thumb(|style| style.bg(tokens.text_tertiary))
+                                            .thumb_hover(|style| {
+                                                style.bg(tokens.text_secondary)
+                                            })
+                                            .thumb_active(|style| style.bg(tokens.accent))
+                                    }),
+                            ),
                     ),
             )
             .into_any_element()

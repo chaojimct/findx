@@ -87,7 +87,22 @@ pub fn render_docx(
     let truncated_head = lo > 0;
     let truncated_tail = hi < total;
 
-    let mut out: Vec<AnyElement> = Vec::with_capacity(hi - lo + 2);
+    let mut out: Vec<AnyElement> = Vec::with_capacity(hi - lo + 3);
+    if doc.truncated {
+        out.push(
+            div()
+                .w_full()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(tokens.warning)
+                .child(format!(
+                    "文档过大：仅解析/显示前 {} 段（超出 4000 段或 1MB 正文的部分不参与检索与高亮）",
+                    total
+                ))
+                .into_any_element(),
+        );
+    }
     if truncated_head {
         out.push(
             div()
@@ -464,69 +479,92 @@ pub fn render_sheet(
     //   2) 横向滚动条（必须在滚动容器之外，否则会随内容一起滚走）
     //   3) 纵向滚动条（同样在滚动容器之外；top(24) 与表头同高，
     //      这样 Scrollbar::viewport_from_layout 拿到的视口正好是数据区）
-    div()
-        .relative()
+    let truncated_rows = sheet.total_rows > row_count;
+    v_flex()
         .w_full()
         .flex_1()
         .min_h_0()
         .min_w_0()
+        .when(truncated_rows, |d| {
+            d.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(tokens.warning)
+                    .child(format!(
+                        "表格过大：共 {} 行，仅加载前 {} 行（其余行不参与命中与预览）",
+                        sheet.total_rows, row_count
+                    )),
+            )
+        })
         .child(
             div()
-                .id("sheet-hscroll")
-                .size_full()
-                .track_scroll(hscroll)
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .child(
-                    v_flex()
-                        .w(px(total_w))
-                        .h_full()
-                        .min_h_0()
-                        .child(head)
-                        .child(list),
-                ),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(0.))
-                .right(px(0.))
-                .bottom(px(0.))
-                .h(px(12.))
-                .child(
-                    // 用 Scrollbar 组件 + viewport_from_layout：与文本预览同一套，
-                    // 内置 .horizontal_scrollbar() 在嵌套虚拟列表里拿不到真实视口。
-                    Scrollbar::horizontal(hscroll)
-                        .viewport_from_layout()
-                        .mode(ScrollbarMode::Always)
-                        .styles(|styles| {
-                            styles
-                                .track(|style| style.bg(tokens.border_soft))
-                                .thumb(|style| style.bg(tokens.text_tertiary))
-                                .thumb_hover(|style| style.bg(tokens.text_secondary))
-                                .thumb_active(|style| style.bg(tokens.accent))
-                        }),
-                ),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(24.))
-                .right(px(0.))
-                .bottom(px(12.))
-                .w(px(12.))
-                .child(
-                    Scrollbar::vertical(scroll)
-                        .viewport_from_layout()
-                        .mode(ScrollbarMode::Always)
-                        .styles(|styles| {
-                            styles
-                                .track(|style| style.bg(tokens.border_soft))
-                                .thumb(|style| style.bg(tokens.text_tertiary))
-                                .thumb_hover(|style| style.bg(tokens.text_secondary))
-                                .thumb_active(|style| style.bg(tokens.accent))
-                        }),
-                ),
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(
+                div()
+                    .id("sheet-hscroll")
+                    .size_full()
+                    .track_scroll(hscroll)
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(
+                        v_flex()
+                            .w(px(total_w))
+                            .h_full()
+                            .min_h_0()
+                            .child(head)
+                            .child(list),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .h(px(12.))
+                    .child(
+                        // 用 Scrollbar 组件 + viewport_from_layout：与文本预览同一套，
+                        // 内置 .horizontal_scrollbar() 在嵌套虚拟列表里拿不到真实视口。
+                        Scrollbar::horizontal(hscroll)
+                            .viewport_from_layout()
+                            .mode(ScrollbarMode::Always)
+                            .styles(|styles| {
+                                styles
+                                    .track(|style| style.bg(tokens.border_soft))
+                                    .thumb(|style| style.bg(tokens.text_tertiary))
+                                    .thumb_hover(|style| style.bg(tokens.text_secondary))
+                                    .thumb_active(|style| style.bg(tokens.accent))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(24.))
+                    .right(px(0.))
+                    .bottom(px(12.))
+                    .w(px(12.))
+                    .child(
+                        Scrollbar::vertical(scroll)
+                            .viewport_from_layout()
+                            .mode(ScrollbarMode::Always)
+                            .styles(|styles| {
+                                styles
+                                    .track(|style| style.bg(tokens.border_soft))
+                                    .thumb(|style| style.bg(tokens.text_tertiary))
+                                    .thumb_hover(|style| style.bg(tokens.text_secondary))
+                                    .thumb_active(|style| style.bg(tokens.accent))
+                            }),
+                    ),
+            ),
         )
         .into_any_element()
 }
