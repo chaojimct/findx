@@ -98,6 +98,9 @@ pub enum IpcRequest {
     ContentBuild {
         #[serde(default)]
         rebuild: bool,
+        /// 纯文本单文件上限（MB），0/缺省 = 用服务内置默认值。
+        #[serde(default)]
+        max_file_mb: u64,
     },
     /// 取消正在进行的 `ContentBuild`（无构建在跑 → Pong 空操作）。
     ContentCancel,
@@ -510,15 +513,31 @@ mod tests {
     fn content_protocol_roundtrip_and_old_peer_compat() {
         // 新请求往返。
         for req in [
-            IpcRequest::ContentBuild { rebuild: false },
-            IpcRequest::ContentBuild { rebuild: true },
+            IpcRequest::ContentBuild {
+                rebuild: false,
+                max_file_mb: 64,
+            },
+            IpcRequest::ContentBuild {
+                rebuild: true,
+                max_file_mb: 64,
+            },
             IpcRequest::ContentCancel,
         ] {
             let j = serde_json::to_string(&req).unwrap();
             let back: IpcRequest = serde_json::from_str(&j).unwrap();
             match (&req, &back) {
-                (IpcRequest::ContentBuild { rebuild: a }, IpcRequest::ContentBuild { rebuild: b }) => {
+                (
+            IpcRequest::ContentBuild {
+                rebuild: a,
+                max_file_mb: c,
+            },
+            IpcRequest::ContentBuild {
+                rebuild: b,
+                max_file_mb: d,
+            },
+        ) => {
                     assert_eq!(a, b);
+                    assert_eq!(c, d);
                 }
                 (IpcRequest::ContentCancel, IpcRequest::ContentCancel) => {}
                 _ => panic!("content request roundtrip mismatch: {j}"),

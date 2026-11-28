@@ -28,8 +28,9 @@ pub use build::{
 };
 pub use error::Error;
 pub use extract::{
-    extract_text, file_name_supported, lower_name_supported, should_extract, ExtractedText,
-    MAX_EXTRACT_BYTES, SUPPORTED_EXTENSIONS,
+    extract_text, file_name_supported, is_rich_ext, lower_name_supported, max_bytes_for_ext,
+    max_text_bytes, set_max_text_mb, should_extract, ExtractedText, MAX_EXTRACT_BYTES,
+    MAX_RICH_BYTES, SUPPORTED_EXTENSIONS,
 };
 pub use index::{
     content_dir_for, doc_key, open_if_exists, open_or_create, schema_mismatch, ContentFields,

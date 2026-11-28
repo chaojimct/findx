@@ -4,12 +4,50 @@
 //! - 超限/毒文件：返回 `Error::Extract`，由调用方计数跳过，绝不 panic。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Error, Result};
 
-/// 单文件抽取上限：M0 取 20MB（`content:` 现有慢路径是 100MB 全读；
-/// 倒排不需要存全文，此处只为分词，20MB 足够，超限由 M1 分块解决）。
-pub const MAX_EXTRACT_BYTES: u64 = 20 * 1024 * 1024;
+/// 纯文本/代码单文件上限：整文件读入内存再分词，64MB 已能覆盖日志/代码。
+pub const MAX_EXTRACT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 富格式（docx/xlsx/pptx/doc/ppt/rtf/msg/pdf）单文件上限。
+/// 这类文件体积大头是图片/嵌入对象，真正要索引的文本很少（zip 流式解包、
+/// PDF 按页抽）。给到 512MB，避免“几十 MB 的 Word 直接不索引”。
+pub const MAX_RICH_BYTES: u64 = 512 * 1024 * 1024;
+
+/// 富格式走专用抽取器（不是整文件读入后分词）。
+pub fn is_rich_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "docx" | "xlsx" | "xls" | "pptx" | "doc" | "ppt" | "rtf" | "msg" | "pdf"
+    )
+}
+
+/// 运行时覆盖：纯文本单文件上限（MB），0 = 用内置默认值。
+/// GUI 设置里的「单文件上限（MB）」随构建请求传进来（service 进程内生效）。
+static MAX_TEXT_MB_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_max_text_mb(mb: u64) {
+    MAX_TEXT_MB_OVERRIDE.store(mb, Ordering::Relaxed);
+}
+
+/// 当前生效的纯文本上限（字节）。
+pub fn max_text_bytes() -> u64 {
+    match MAX_TEXT_MB_OVERRIDE.load(Ordering::Relaxed) {
+        0 => MAX_EXTRACT_BYTES,
+        mb => mb.saturating_mul(1024 * 1024),
+    }
+}
+
+/// 某扩展名的抽取体积上限（纯文本与富格式分开）。
+pub fn max_bytes_for_ext(ext: &str) -> u64 {
+    if is_rich_ext(ext) {
+        MAX_RICH_BYTES
+    } else {
+        max_text_bytes()
+    }
+}
 
 /// M0 支持的扩展名（小写，无点）：纯文本 + 常见代码/配置文件。
 /// 二进制（exe/dll/zip/7z）、富格式（pdf/docx/xlsx/pptx）走 M1 专用抽取器。
@@ -82,7 +120,11 @@ pub fn should_extract(path: &Path) -> Option<u64> {
         return None;
     }
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_EXTRACT_BYTES || meta.len() == 0 {
+    let limit = match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => max_bytes_for_ext(&ext.to_ascii_lowercase()),
+        None => max_text_bytes(),
+    };
+    if !meta.is_file() || meta.len() > limit || meta.len() == 0 {
         return None;
     }
     // 云占位文件（OneDrive/WPS 云随用随下）：读一次触发整文件下载，
@@ -176,10 +218,10 @@ fn is_probably_text(path: &Path) -> bool {
 /// 纯文本/代码路径：整读 → UTF-8 / GB18030 / lossy 三级解码。
 fn extract_plain(path: &Path) -> Result<ExtractedText> {
     let raw = std::fs::read(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
-    if raw.len() as u64 > MAX_EXTRACT_BYTES {
+    if raw.len() as u64 > max_text_bytes() {
         return Err(Error::Extract(
             path.display().to_string(),
-            format!("超限 {}B > {}B", raw.len(), MAX_EXTRACT_BYTES),
+            format!("超限 {}B > {}B", raw.len(), max_text_bytes()),
         ));
     }
     let (text, _) = decode_best_effort(&raw);
@@ -277,5 +319,33 @@ mod tests {
         let (_d, q) = tmp_file("Makefile", b"all:\n\techo hi\n");
         // "Makefile" 无扩展名但在白名单
         assert!(should_extract(&q).is_some());
+    }
+
+    /// 富格式（docx/pdf…）与纯文本用不同的体积上限：前者体积大头是图片，
+    /// 几十 MB 的 Word 不该被 20MB 门槛直接跳过。
+    #[test]
+    fn rich_formats_get_larger_size_budget() {
+        assert_eq!(max_bytes_for_ext("docx"), MAX_RICH_BYTES);
+        assert_eq!(max_bytes_for_ext("PDF"), MAX_EXTRACT_BYTES);
+        assert_eq!(max_bytes_for_ext("pdf"), MAX_RICH_BYTES);
+        assert_eq!(max_bytes_for_ext("doc"), MAX_RICH_BYTES);
+        assert_eq!(max_bytes_for_ext("txt"), MAX_EXTRACT_BYTES);
+        assert_eq!(max_bytes_for_ext("rs"), MAX_EXTRACT_BYTES);
+        assert!(MAX_RICH_BYTES > MAX_EXTRACT_BYTES);
+    }
+
+    /// 稀疏文件验证门槛：65MB 的 .txt 跳过，65MB 的 .docx 仍会抽取。
+    #[test]
+    fn size_threshold_is_per_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let txt = dir.path().join("big.txt");
+        let docx = dir.path().join("big.docx");
+        let n = 65 * 1024 * 1024u64;
+        for p in [&txt, &docx] {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_len(n).unwrap();
+        }
+        assert!(should_extract(&txt).is_none(), "65MB txt should be skipped");
+        assert!(should_extract(&docx).is_some(), "65MB docx should be indexed");
     }
 }

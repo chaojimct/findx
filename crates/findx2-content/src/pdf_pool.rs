@@ -202,7 +202,7 @@ fn read_frame(out: &mut BufReader<ChildStdout>) -> Result<Option<String>> {
     if len == FAIL_MARK {
         return Ok(None);
     }
-    if len > 256 * 1024 * 1024 {
+    if len > 512 * 1024 * 1024 {
         return Err(Error::Extract(
             "pdf-worker".into(),
             format!("回包超限 {len}B，疑似 worker 异常"),

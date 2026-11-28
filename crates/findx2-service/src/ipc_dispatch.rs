@@ -380,8 +380,8 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 }
             }
         }
-        (IpcRequest::ContentBuild { rebuild }, _) => {
-            match crate::content_index::start_build(rebuild) {
+        (IpcRequest::ContentBuild { rebuild, max_file_mb }, _) => {
+            match crate::content_index::start_build(rebuild, max_file_mb) {
                 Ok(_) => IpcResponse::Pong,
                 Err(message) => IpcResponse::Error { message },
             }

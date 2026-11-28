@@ -280,7 +280,7 @@ fn default_content_mix_limit() -> u32 {
 }
 
 fn default_content_max_file_mb() -> u64 {
-    20
+    64
 }
 
 fn default_content_commit_docs() -> u64 {
@@ -520,7 +520,7 @@ mod tests {
 
     #[test]
     fn content_numeric_bounds() {
-        assert_eq!(commit_content_max_file_mb("20"), DraftCommit::Ok(20));
+        assert_eq!(commit_content_max_file_mb("64"), DraftCommit::Ok(64));
         assert!(matches!(commit_content_max_file_mb(""), DraftCommit::Err(_)));
         assert!(matches!(commit_content_max_file_mb("0"), DraftCommit::Err(_)));
         assert!(matches!(commit_content_max_file_mb("513"), DraftCommit::Err(_)));
@@ -542,7 +542,7 @@ mod tests {
         assert!(s.content_pinyin_initials);
         assert!(s.content_pinyin_full);
         assert_eq!(s.content_mix_limit, 200);
-        assert_eq!(s.content_max_file_mb, 20);
+        assert_eq!(s.content_max_file_mb, 64);
         assert!(s.content_index_office && s.content_index_pdf && s.content_index_code);
         assert!(s.content_follow_incremental);
         assert_eq!(s.content_commit_docs, 500);
@@ -561,7 +561,7 @@ mod tests {
         assert!(s.content_pinyin_initials);
         assert!(s.content_pinyin_full);
         assert_eq!(s.content_default_mode, ContentDefaultMode::Name);
-        assert_eq!(s.content_max_file_mb, 20);
+        assert_eq!(s.content_max_file_mb, 64);
         // 模式解析。
         assert_eq!(ContentDefaultMode::parse("mix"), Some(ContentDefaultMode::Mix));
         // 模式标签与占位提示：两字中文 + 全文带拼音入口提示。

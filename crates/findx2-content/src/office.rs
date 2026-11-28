@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::{Error, Result};
 
 /// 富格式单文件解压/解析上限（ooxml 解压后可能膨胀 10 倍以上）。
-pub const RICH_MAX_XML_BYTES: usize = 64 * 1024 * 1024;
+pub const RICH_MAX_XML_BYTES: usize = 256 * 1024 * 1024;
 
 /// `word/document.xml` 的 `<w:t>`、sheet/slide 的 `<t>`/`<a:t>`：后缀匹配即可，
 /// 忽略命名空间前缀差异（`w:t` vs 裸 `t`），大小写不敏感。

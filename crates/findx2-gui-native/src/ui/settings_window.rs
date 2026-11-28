@@ -1692,9 +1692,16 @@ impl SettingsWindow {
             .session
             .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
         let label = if rebuild { "重建" } else { "构建" };
+        let max_file_mb = self.settings.content_max_file_mb;
         cx.spawn(async move |this, cx| {
             let result = ipc
-                .request(endpoint, findx2_ipc::IpcRequest::ContentBuild { rebuild })
+                .request(
+                    endpoint,
+                    findx2_ipc::IpcRequest::ContentBuild {
+                        rebuild,
+                        max_file_mb,
+                    },
+                )
                 .await
                 .map_err(|_| "IPC 通道已关闭".to_string())
                 .and_then(|r| r);
@@ -1992,7 +1999,7 @@ impl SettingsWindow {
                             .w(px(160.))
                             .flex_shrink_0()
                             .text_sm()
-                            .child("单文件上限（MB）"),
+                            .child("纯文本单文件上限（MB）"),
                     )
                     .child(
                         div()
@@ -2002,7 +2009,7 @@ impl SettingsWindow {
                     ),
             )
             .child(settings_note(
-                "1 到 512 的整数 MB，默认 20；超限与空文件跳过。",
+                "1 到 512 的整数 MB，默认 64；只作用于纯文本/代码。Office/PDF 等富格式另有 512MB 上限（体积大头是图片）。下次构建/重建生效，已索引文件要重建才会重新抽取。",
                 tokens,
             ))
             .child(self.service_switch_row(
