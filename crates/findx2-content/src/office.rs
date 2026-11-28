@@ -227,6 +227,57 @@ pub(crate) fn extract_sheet_book(path: &Path) -> Result<String> {
     Ok(out)
 }
 
+
+/// Excel 序列号（1900 日期系统）→ "YYYY-MM-DD"/"HH:MM"。
+///
+/// calamine 的 `Data::DateTime` Display 只打印序列号（44866），直接入库会让
+/// "2022" 搜不到日期格；这里按日历换算成 ISO 文本（预览侧同一套算法）。
+fn excel_serial_to_text(serial: f64) -> String {
+    if !serial.is_finite() || serial < 0.0 {
+        return serial.to_string();
+    }
+    let days = serial.floor() as i64;
+    let frac = serial - days as f64;
+    let secs = (frac * 86400.0).round() as i64;
+    let whole = secs % 86400;
+    let mut day_index = days;
+    if day_index > 59 {
+        day_index -= 1; // Excel 把 1900-02-29 当闰日
+    }
+    let (y, m, d) = civil_from_days(day_index + days_from_civil(1899, 12, 31));
+    if days == 0 {
+        return format!("{:02}:{:02}", whole / 3600, (whole % 3600) / 60);
+    }
+    let mut out = format!("{y:04}-{m:02}-{d:02}");
+    if secs > 0 {
+        out.push_str(&format!(" {:02}:{:02}", whole / 3600, (whole % 3600) / 60));
+    }
+    out
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 /// 工作簿 → `{列字母}{行号}: 值` 文本（与旧手写解析同格式）+ 末尾工作表名。
 /// 泛型 over calamine `Reader`：auto 探测的 `Sheets` 枚举与显式 `Xlsx` 共用同一逻辑。
 fn dump_sheet_book<RS: std::io::Read + std::io::Seek>(
@@ -247,7 +298,11 @@ fn dump_sheet_book<RS: std::io::Read + std::io::Seek>(
                 out.push_str(&col_letters(ci));
                 out.push_str(&(ri + 1).to_string());
                 out.push_str(": ");
-                out.push_str(&cell.to_string());
+                match cell {
+                    // 日期格按 ISO 文本入库（否则存的是 44866，搜 "2022" 搜不到）。
+                    Data::DateTime(dt) => out.push_str(&excel_serial_to_text(dt.as_f64())),
+                    other => out.push_str(&other.to_string()),
+                }
                 out.push('\t');
             }
             out.push('\n');
@@ -643,5 +698,32 @@ mod tests {
         let mut out = String::new();
         collect_xml_text("<w:t>&#x4E2D;文</w:t>", &mut out).unwrap();
         assert_eq!(out.trim(), "中文");
+    }
+
+    /// 日期格入库为 ISO 文本（calamine 的 DateTime 显示的是序列号）。
+    #[test]
+    fn xlsx_date_cells_indexed_as_iso_text() {
+        use std::io::Write as _;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("dates.xlsx");
+        let f = std::fs::File::create(&p).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opt = zip::write::SimpleFileOptions::default();
+        let parts = [
+            ("[Content_Types].xml", r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#),
+            ("_rels/.rels", r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+            ("xl/workbook.xml", r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="表" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels", r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
+            ("xl/styles.xml", r#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>"#),
+            ("xl/worksheets/sheet1.xml", r#"<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" s="0"><v>44866</v></c></row></sheetData></worksheet>"#),
+        ];
+        for (n, body) in parts {
+            zip.start_file(n, opt).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let t = extract_xlsx(&p).unwrap();
+        assert!(t.contains("A1: 2022-11-01"), "{t}");
     }
 }

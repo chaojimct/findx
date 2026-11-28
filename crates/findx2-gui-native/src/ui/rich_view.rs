@@ -46,6 +46,16 @@ pub fn render_docx_block(
     match block {
         DocxBlock::Paragraph(p) => render_paragraph(p, start, hit_ranges, tokens),
         DocxBlock::Table(t) => render_table(t, start, hit_ranges, tokens),
+        DocxBlock::Section(label) => div()
+            .w_full()
+            .pt(px(14.))
+            .pb(px(4.))
+            .border_t_1()
+            .border_color(tokens.border_soft)
+            .text_xs()
+            .text_color(tokens.text_tertiary)
+            .child(label.clone())
+            .into_any_element(),
     }
 }
 
@@ -90,7 +100,10 @@ pub fn render_pptx(
                 .border_color(tokens.border_soft)
                 .text_xs()
                 .text_color(tokens.text_tertiary)
-                .child(format!("第 {} 页", slide.number))
+                .child(match slide.notes_of {
+                    Some(n) => format!("备注（第 {n} 页）"),
+                    None => format!("第 {} 页", slide.number),
+                })
                 .into_any_element(),
         );
         for para in &slide.paragraphs {
@@ -201,12 +214,33 @@ pub fn render_sheet(
     // Sheet 内部 rows/hits 都是 Arc，clone 只加引用计数（每帧不复制大表）。
     let sheet_arc = std::sync::Arc::new(sheet.clone());
     let words: std::sync::Arc<Vec<String>> = std::sync::Arc::new(hit_words.to_vec());
+    // 合并单元格：锚点 (r,c) → 横向跨列数；被覆盖格 → 空白占位。
+    let mut merge_anchor: std::collections::HashMap<(usize, usize), usize> =
+        std::collections::HashMap::new();
+    let mut merge_covered: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::new();
+    for &(r1, c1, r2, c2) in sheet.merges.iter() {
+        if c2 > c1 {
+            merge_anchor.insert((r1, c1), c2 - c1 + 1);
+        }
+        for rr in r1..=r2 {
+            for cc in c1..=c2 {
+                if (rr, cc) != (r1, c1) {
+                    merge_covered.insert((rr, cc));
+                }
+            }
+        }
+    }
+    let merge_anchor = std::sync::Arc::new(merge_anchor);
+    let merge_covered = std::sync::Arc::new(merge_covered);
     let tokens_copy = *tokens;
     let processor =
         move |range: std::ops::Range<usize>,
               _window: &mut gpui_kit::Window,
               _cx: &mut gpui_kit::App|
               -> Vec<AnyElement> {
+            let merge_anchor = merge_anchor.clone();
+            let merge_covered = merge_covered.clone();
             let mut out: Vec<AnyElement> = Vec::with_capacity(range.len());
             for r in range {
                 let row = sheet_arc.rows.get(r);
@@ -218,6 +252,20 @@ pub fn render_sheet(
                     .flex_shrink_0();
                 row_el = row_el.child(div().w(px(GUTTER_W)).h(px(row_h)).flex_shrink_0());
                 for c in 0..cols {
+                    // 合并区域的非锚点格：画空白，保持总宽度不变。
+                    if merge_covered.contains(&(r, c)) {
+                        row_el = row_el.child(
+                            div()
+                                .w(px(CELL_W))
+                                .h(px(row_h))
+                                .flex_shrink_0()
+                                .border_r_1()
+                                .border_b_1()
+                                .border_color(tokens_copy.border_soft),
+                        );
+                        continue;
+                    }
+                    let span = merge_anchor.get(&(r, c)).copied().unwrap_or(1).max(1);
                     let text = if row_empty && c == 0 {
                         "…（未加载行）"
                     } else {
@@ -228,7 +276,7 @@ pub fn render_sheet(
                     let is_sel = selected == Some((r, c));
                     let mut cell = div()
                         .id(SharedString::from(format!("sheet-cell-{r}-{c}")))
-                        .w(px(CELL_W))
+                        .w(px(CELL_W * span as f32))
                         .h(px(row_h))
                         .flex_shrink_0()
                         .px_1()
@@ -667,14 +715,29 @@ fn simple_spans(
     spans
 }
 
+/// 段落列表标记前缀（"1. " / "• "），无标记返回 None。
+fn list_prefix(p: &StyledParagraph) -> Option<String> {
+    p.list_level?;
+    let label = p.list_label.as_deref().unwrap_or("").trim();
+    if label.is_empty() {
+        if p.list_ordered {
+            None
+        } else {
+            Some("• ".to_string())
+        }
+    } else {
+        Some(format!("{label} "))
+    }
+}
+
 fn render_paragraph(
     p: &StyledParagraph,
     plain_start: usize,
     hits: &[Range<usize>],
     tokens: &FindxTokens,
 ) -> AnyElement {
-    let text = p.text();
-    if text.trim().is_empty() {
+    let body = p.text();
+    if body.trim().is_empty() {
         // 空段保留一点垂直间距（Word 里的空行）。
         let h = (BASE_PX * 0.6).max(4.0);
         return div().h(px(h)).w_full().into_any_element();
@@ -698,6 +761,14 @@ fn render_paragraph(
         }
     };
 
+    // 列表标记（Word 自动编号 / 项目符号）：渲染时作为前缀，命中区间整体右移。
+    let prefix = list_prefix(p);
+    let shift = prefix.as_deref().map(|s| s.len()).unwrap_or(0);
+    let text = match &prefix {
+        Some(pf) => format!("{pf}{body}"),
+        None => body.clone(),
+    };
+
     // 命中区间转到段内坐标（只保留落在本段、边界合法的）。
     let hit_ranges: Vec<Range<usize>> = hits
         .iter()
@@ -705,11 +776,11 @@ fn render_paragraph(
             let a = h.start.saturating_sub(plain_start);
             let b = h.end.saturating_sub(plain_start);
             if b > a
-                && b <= text.len()
-                && text.is_char_boundary(a)
-                && text.is_char_boundary(b)
+                && b <= body.len()
+                && body.is_char_boundary(a)
+                && body.is_char_boundary(b)
             {
-                Some(a..b)
+                Some((a + shift)..(b + shift))
             } else {
                 None
             }
@@ -721,7 +792,16 @@ fn render_paragraph(
     // ix 回退、总长度算错（文字重复、高亮丢失）。这里按 run 边界切分，
     // 命中样式覆盖 run 样式，保证输出有序不重叠。
     let mut spans: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let mut cursor = 0usize;
+    if shift > 0 {
+        spans.push((
+            0..shift,
+            HighlightStyle {
+                color: Some(tokens.text_secondary),
+                ..Default::default()
+            },
+        ));
+    }
+    let mut cursor = shift;
     for run in &p.runs {
         let len = run.text.len();
         if len == 0 {
