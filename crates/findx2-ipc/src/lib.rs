@@ -146,6 +146,12 @@ pub enum IpcRequest {
         entry_index: u32,
         page: u32,
     },
+    /// 取图片命中框（OCR 预览定位用；与 `ContentPdfBoxes` 同源解析 query）。
+    /// 返回归一化坐标（0..1，左上原点），按命中出现顺序，GUI 直接按显示尺寸缩放。
+    ContentImageBoxes {
+        query: String,
+        entry_index: u32,
+    },
     /// 取 PDF 每个命中点所在页号（与 `ContentSnippets` 的 window 同序），
     /// 用于「上一个/下一个/点列表」直接跳到命中页。
     ContentPdfHitPages {
@@ -407,6 +413,12 @@ pub enum IpcResponse {
         page_w: f32,
         #[serde(default)]
         page_h: f32,
+    },
+    /// `ContentImageBoxes` 应答：归一化命中框（0..1，左上原点），按命中顺序。
+    /// 空 rects = 无命中/OCR 未启用/失败，调用方降级为无高亮。
+    ContentImageBoxes {
+        #[serde(default)]
+        rects: Vec<[f32; 4]>,
     },
     /// `ContentPdfHitPages` 应答：pages[i] 为第 i 个命中点所在页（0 基）。
     ContentPdfHitPages {

@@ -62,6 +62,8 @@ pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "tif", "tif
 pub const IMAGE_MIN_BYTES: u64 = 8 * 1024;
 /// Upper bound for a single image, independent of the text/rich limits.
 pub const IMAGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Decode guard: 50 MP RGBA is ~200 MB, already generous for a scan/photo.
+pub const OCR_MAX_PIXELS: u64 = 50_000_000;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static MODEL_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -196,9 +198,51 @@ fn with_engine<T>(
     f(guard.as_mut().expect("engine just initialized"))
 }
 
-fn join_lines(out: rapidocr_core::types::OcrOutput) -> String {
-    let mut text = String::new();
+/// One recognized line with its axis-aligned box in image pixels.
+#[derive(Clone, Debug)]
+pub struct OcrLineBox {
+    pub text: String,
+    /// `[x0, y0, x1, y1]`, top-left origin, image pixel coordinates.
+    pub bbox: [f32; 4],
+}
+
+/// OCR result with per-line boxes (used for image preview highlights).
+#[derive(Clone, Debug)]
+pub struct ImageOcr {
+    pub width: u32,
+    pub height: u32,
+    pub lines: Vec<OcrLineBox>,
+}
+
+fn line_boxes(out: rapidocr_core::types::OcrOutput) -> Vec<OcrLineBox> {
+    let mut lines = Vec::with_capacity(out.lines.len());
     for line in out.lines {
+        let text = line.text.trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
+        let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for p in line.bbox.points {
+            x0 = x0.min(p[0]);
+            y0 = y0.min(p[1]);
+            x1 = x1.max(p[0]);
+            y1 = y1.max(p[1]);
+        }
+        if x1 > x0 && y1 > y0 {
+            lines.push(OcrLineBox {
+                text,
+                bbox: [x0, y0, x1, y1],
+            });
+        }
+    }
+    lines
+}
+
+/// Canonical indexed text for OCR lines (must match what `extract_image` stores).
+pub fn join_ocr_lines(lines: &[OcrLineBox]) -> String {
+    let mut text = String::new();
+    for line in lines {
         let t = line.text.trim();
         if t.is_empty() {
             continue;
@@ -209,6 +253,10 @@ fn join_lines(out: rapidocr_core::types::OcrOutput) -> String {
         text.push_str(t);
     }
     text
+}
+
+fn join_lines(out: rapidocr_core::types::OcrOutput) -> String {
+    join_ocr_lines(&line_boxes(out))
 }
 
 /// OCR an already decoded RGB image (used for rendered PDF pages).
@@ -242,8 +290,61 @@ pub fn ocr_rgba(width: u32, height: u32, rgba: &[u8]) -> std::result::Result<Str
     ocr_rgb(&img)
 }
 
+/// OCR an image and keep per-line pixel boxes (preview highlight positioning).
+pub fn ocr_image_boxes(path: &Path) -> Result<ImageOcr> {
+    let (mut width, mut height) = image::image_dimensions(path).unwrap_or((0, 0));
+    if width as u64 * height as u64 > OCR_MAX_PIXELS {
+        return Err(Error::Extract(
+            path.display().to_string(),
+            format!("图片分辨率过大（{width}x{height}），跳过 OCR"),
+        ));
+    }
+    let out = with_engine(|e| {
+        let out = e
+            .ocr
+            .run_path(path)
+            .map_err(|err| format!("OCR 识别失败：{err}"))?;
+        Ok(out)
+    })
+    .map_err(|e| Error::Extract(path.display().to_string(), e))?;
+    let lines = line_boxes(out);
+    if lines.is_empty() {
+        return Err(Error::Extract(
+            path.display().to_string(),
+            "OCR 未识别到文字".into(),
+        ));
+    }
+    if width == 0 || height == 0 {
+        width = lines
+            .iter()
+            .map(|l| l.bbox[2].ceil() as u32)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        height = lines
+            .iter()
+            .map(|l| l.bbox[3].ceil() as u32)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+    }
+    Ok(ImageOcr {
+        width,
+        height,
+        lines,
+    })
+}
+
 /// OCR an image file (png/jpeg/bmp/tiff/webp/gif).
 pub fn ocr_image(path: &Path) -> Result<String> {
+    if let Ok((w, h)) = image::image_dimensions(path) {
+        if w as u64 * h as u64 > OCR_MAX_PIXELS {
+            return Err(Error::Extract(
+                path.display().to_string(),
+                format!("图片分辨率过大（{w}x{h}），跳过 OCR"),
+            ));
+        }
+    }
     let text = with_engine(|e| {
         let out = e
             .ocr

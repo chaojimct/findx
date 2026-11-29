@@ -833,6 +833,112 @@ pub(crate) fn pdf_boxes_for(
     Some((pb.rects, pb.page_w, pb.page_h))
 }
 
+/// 最近一次图片 OCR 的文本与行框缓存（预览定位用；只缓存一张图）。
+struct CachedImageOcr {
+    path: PathBuf,
+    mtime: u64,
+    width: f32,
+    height: f32,
+    text: String,
+    /// (start, end, bbox) in `text`, byte offsets including the trailing `\n` gap.
+    lines: Vec<(usize, usize, [f32; 4])>,
+}
+
+static IMAGE_OCR_CACHE: Mutex<Option<Arc<CachedImageOcr>>> = Mutex::new(None);
+
+fn cached_image_ocr(path: &Path, mtime: u64) -> Option<Arc<CachedImageOcr>> {
+    if let Ok(g) = IMAGE_OCR_CACHE.lock() {
+        if let Some(c) = g.as_ref() {
+            if c.path == path && c.mtime == mtime {
+                return Some(c.clone());
+            }
+        }
+    }
+    let img = findx2_content::ocr::ocr_image_boxes(path).ok()?;
+    let mut text = String::new();
+    let mut lines = Vec::with_capacity(img.lines.len());
+    for line in &img.lines {
+        let start = text.len();
+        text.push_str(&line.text);
+        lines.push((start, text.len(), line.bbox));
+        text.push('\n');
+    }
+    let cached = Arc::new(CachedImageOcr {
+        path: path.to_path_buf(),
+        mtime,
+        width: img.width.max(1) as f32,
+        height: img.height.max(1) as f32,
+        text,
+        lines,
+    });
+    if let Ok(mut g) = IMAGE_OCR_CACHE.lock() {
+        *g = Some(cached.clone());
+    }
+    Some(cached)
+}
+
+/// 图片的命中框（归一化 0..1，左上原点）；按命中出现顺序返回，供预览高亮。
+/// OCR 结果按 (path, mtime) 缓存，翻摘要窗口不重复识别。
+pub(crate) fn image_boxes_for(
+    engine: &SearchEngine,
+    needles: &[String],
+    entry_idx: u32,
+) -> Option<Vec<[f32; 4]>> {
+    if needles.is_empty() {
+        return None;
+    }
+    let path = {
+        let g = engine.index_store();
+        g.entry_display_path(entry_idx as usize).ok()?
+    };
+    let p = Path::new(&path);
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())?;
+    if !findx2_content::ocr::is_image_ext(&ext) {
+        return None;
+    }
+    let mtime = std::fs::metadata(p)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let img = cached_image_ocr(p, mtime)?;
+    let spans = findx2_content::snippet::match_spans(&img.text, needles);
+    if spans.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (a, b) in spans.into_iter().take(500) {
+        let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
+        let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (start, end, bbox) in &img.lines {
+            if a < *end && b > *start {
+                x0 = x0.min(bbox[0]);
+                y0 = y0.min(bbox[1]);
+                x1 = x1.max(bbox[2]);
+                y1 = y1.max(bbox[3]);
+            }
+        }
+        if x1 > x0 && y1 > y0 {
+            out.push([
+                (x0 / img.width).clamp(0.0, 1.0),
+                (y0 / img.height).clamp(0.0, 1.0),
+                (x1 / img.width).clamp(0.0, 1.0),
+                (y1 / img.height).clamp(0.0, 1.0),
+            ]);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// PDF 每个命中点所在页号（与 `ContentSnippets` 的 window 同序）。
 /// 索引里的 PDF 全文就是 `pdf-worker --extract` 的「每页 text().all() + '\n'」，
 /// 所以用 `pdf_boxes::page_ends` 的累计偏移可以直接二分映射到页号。

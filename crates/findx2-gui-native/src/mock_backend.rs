@@ -148,6 +148,9 @@ fn handle_request(req: IpcRequest) -> IpcResponse {
             IpcResponse::ContentSnippets { snippets: vec![] }
         }
         IpcRequest::RecordOpen { .. } => IpcResponse::Pong,
+        IpcRequest::ContentImageBoxes { .. } => {
+            IpcResponse::ContentImageBoxes { rects: Vec::new() }
+        }
         IpcRequest::ContentPdfBoxes { .. } => IpcResponse::ContentPdfBoxes {
             rects: Vec::new(),
             page_w: 0.0,

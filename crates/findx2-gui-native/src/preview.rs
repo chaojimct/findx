@@ -81,6 +81,10 @@ pub struct PreviewState {
     pub image_width: u32,
     pub image_height: u32,
     pub image_note: Option<String>,
+    /// 图片 OCR 命中框（归一化 0..1，左上原点；按命中顺序）。
+    pub image_highlights: Vec<[f32; 4]>,
+    pub image_hl_path: Option<String>,
+    pub image_hl_gen: Option<u64>,
     pub text: Option<String>,
     pub text_encoding: Option<String>,
     pub truncated: bool,
@@ -111,6 +115,9 @@ impl PreviewState {
             image_width: 0,
             image_height: 0,
             image_note: None,
+            image_highlights: Vec::new(),
+            image_hl_path: None,
+            image_hl_gen: None,
             text: None,
             text_encoding: None,
             truncated: false,
@@ -136,6 +143,9 @@ impl PreviewState {
             image_width: 0,
             image_height: 0,
             image_note: None,
+            image_highlights: Vec::new(),
+            image_hl_path: None,
+            image_hl_gen: None,
             text: None,
             text_encoding: None,
             truncated: false,
@@ -636,6 +646,9 @@ fn apply_image(state: &mut PreviewState, loaded: LoadedImage) {
     state.image_width = loaded.width;
     state.image_height = loaded.height;
     state.image_note = loaded.note;
+    state.image_highlights.clear();
+    state.image_hl_path = None;
+    state.image_hl_gen = None;
     state.message = None;
 }
 

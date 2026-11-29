@@ -96,6 +96,7 @@ pub(crate) fn req_kind_label(r: &IpcRequest) -> &'static str {
         IpcRequest::ContentSnippets { .. } => "ContentSnippets",
         IpcRequest::ContentSnippetsAll { .. } => "ContentSnippetsAll",
         IpcRequest::ContentPdfBoxes { .. } => "ContentPdfBoxes",
+        IpcRequest::ContentImageBoxes { .. } => "ContentImageBoxes",
         IpcRequest::ContentPdfHitPages { .. } => "ContentPdfHitPages",
         IpcRequest::ContentFullText { .. } => "ContentFullText",
     }
@@ -573,6 +574,26 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             page_w: 0.0,
             page_h: 0.0,
         },
+        (
+            IpcRequest::ContentImageBoxes {
+                query,
+                entry_index,
+            },
+            Some(eng),
+        ) => match QueryParser::parse(&query) {
+            Ok(pq) => {
+                let needles: Vec<String> =
+                    content_needles(&pq).into_iter().map(str::to_string).collect();
+                IpcResponse::ContentImageBoxes {
+                    rects: crate::content_index::image_boxes_for(&eng, &needles, entry_index)
+                        .unwrap_or_default(),
+                }
+            }
+            Err(_) => IpcResponse::ContentImageBoxes { rects: Vec::new() },
+        },
+        (IpcRequest::ContentImageBoxes { .. }, None) => {
+            IpcResponse::ContentImageBoxes { rects: Vec::new() }
+        }
         (
             IpcRequest::ContentFullText {
                 query,

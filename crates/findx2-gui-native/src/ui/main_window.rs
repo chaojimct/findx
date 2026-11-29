@@ -4128,6 +4128,49 @@ impl MainWindow {
         .detach();
     }
 
+    /// 图片 OCR 命中框（归一化坐标；失败/未启用/无命中静默无高亮）。
+    fn fetch_image_boxes(&mut self, entry_idx: u32, path: String, cx: &mut Context<Self>) {
+        if self.workspace.mode != ViewMode::Search || self.preview_file.is_some() {
+            return;
+        }
+        let sent = self.effective_query(cx);
+        if !sent.to_ascii_lowercase().contains("content:") {
+            return;
+        }
+        let (endpoint, ipc) = self
+            .session
+            .read_with(cx, |s, _| (s.endpoint.clone(), s.ipc.clone()));
+        let search_gen_at_req = self.search_gen;
+        cx.spawn(async move |this, cx| {
+            let result = ipc
+                .request(
+                    endpoint,
+                    findx2_ipc::IpcRequest::ContentImageBoxes {
+                        query: sent,
+                        entry_index: entry_idx,
+                    },
+                )
+                .await
+                .unwrap_or_else(|_| Err("IPC 通道已关闭".into()));
+            let Ok(findx2_ipc::IpcResponse::ContentImageBoxes { rects }) = result else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.search_gen != search_gen_at_req {
+                    return;
+                }
+                let cur_path = this.preview.meta.as_ref().map(|m| m.path.clone());
+                if cur_path.as_deref() == Some(path.as_str()) {
+                    this.preview.image_highlights = rects;
+                    this.preview.image_hl_path = Some(path);
+                    this.preview.image_hl_gen = Some(search_gen_at_req);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn request_preview(&mut self, cx: &mut Context<Self>, reset_view: bool) {
         {
             use std::io::Write as _;
@@ -4357,6 +4400,18 @@ impl MainWindow {
                         if let Some(h) = this.active_workspace_hit() {
                             let (idx, path) = (h.entry_idx, meta.path.clone());
                             this.fetch_pdf_boxes(idx, pdf.page, path, cx);
+                        }
+                    }
+                } else if this.preview.kind == PreviewKind::Image {
+                    // 图片：取 OCR 行框用于预览定位（首次/换图/换查询才请求）。
+                    if let (Some(meta), Some(h)) =
+                        (this.preview.meta.clone(), this.active_workspace_hit())
+                    {
+                        let fresh = this.preview.image_hl_path.as_deref()
+                            == Some(meta.path.as_str())
+                            && this.preview.image_hl_gen == Some(this.search_gen);
+                        if !fresh {
+                            this.fetch_image_boxes(h.entry_idx, meta.path.clone(), cx);
                         }
                     }
                 }
@@ -5282,14 +5337,98 @@ impl MainWindow {
                             .child(note.clone()),
                     );
                 }
-                if let Some(image) = self.preview.image.clone() {
+                let show_hl = self.preview.image_hl_gen == Some(self.search_gen)
+                    && self.preview.image_hl_path.as_deref()
+                        == self.preview.meta.as_ref().map(|m| m.path.as_str());
+                let rects = if show_hl {
+                    self.preview.image_highlights.clone()
+                } else {
+                    Vec::new()
+                };
+                if !rects.is_empty() {
+                    let active = self.snippet_window.min(rects.len() - 1);
                     col = col.child(
-                        img(image)
-                            .id("preview-image")
-                            .object_fit(ObjectFit::Contain)
+                        div()
+                            .text_xs()
+                            .text_color(tokens.text_tertiary)
+                            .child(format!(
+                                "OCR 命中 {} 处 · 当前第 {} 处（蓝框为命中，橙框为当前）",
+                                rects.len(),
+                                active + 1
+                            )),
+                    );
+                }
+                if let Some(image) = self.preview.image.clone() {
+                    let iw = self.preview.image_width as f32;
+                    let ih = self.preview.image_height as f32;
+                    let active = self.snippet_window;
+                    let overlay = canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            if iw <= 0. || ih <= 0. || rects.is_empty() {
+                                return;
+                            }
+                            let bw = f32::from(bounds.size.width);
+                            let bh = f32::from(bounds.size.height);
+                            if bw <= 0. || bh <= 0. {
+                                return;
+                            }
+                            // object_fit(Contain)：等比缩放 + 居中留黑边。
+                            let scale = (bw / iw).min(bh / ih);
+                            let dw = iw * scale;
+                            let dh = ih * scale;
+                            let ox = f32::from(bounds.origin.x) + (bw - dw) * 0.5;
+                            let oy = f32::from(bounds.origin.y) + (bh - dh) * 0.5;
+                            window.with_content_mask(
+                                Some(ContentMask { bounds }),
+                                |window| {
+                                    for (i, r) in rects.iter().enumerate() {
+                                        let w = (r[2] - r[0]) * dw;
+                                        let h = (r[3] - r[1]) * dh;
+                                        if w <= 0.5 || h <= 0.5 {
+                                            continue;
+                                        }
+                                        let b = Bounds {
+                                            origin: point(
+                                                px(ox + r[0] * dw),
+                                                px(oy + r[1] * dh),
+                                            ),
+                                            size: size(px(w), px(h)),
+                                        };
+                                        let (fill_c, border_c, lw) = if i == active {
+                                            (rgba(0xffa00044), rgba(0xff7a00ff), 2.0)
+                                        } else {
+                                            (rgba(0x4a90e233), rgba(0x2f6fe0ff), 1.0)
+                                        };
+                                        window.paint_quad(quad(
+                                            b,
+                                            2.0,
+                                            fill_c,
+                                            lw,
+                                            border_c,
+                                            BorderStyle::Solid,
+                                        ));
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0();
+                    col = col.child(
+                        div()
+                            .relative()
                             .w_full()
                             .flex_1()
-                            .min_h(px(80.)),
+                            .min_h(px(80.))
+                            .child(
+                                img(image)
+                                    .id("preview-image")
+                                    .object_fit(ObjectFit::Contain)
+                                    .w_full()
+                                    .h_full(),
+                            )
+                            .child(overlay),
                     );
                 }
                 col.into_any_element()
