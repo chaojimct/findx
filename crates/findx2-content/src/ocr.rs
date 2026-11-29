@@ -239,6 +239,45 @@ fn line_boxes(out: rapidocr_core::types::OcrOutput) -> Vec<OcrLineBox> {
     lines
 }
 
+/// Approximate horizontal fraction (0..1) of a line for a byte span.
+///
+/// RapidOCR returns one box per text line, not per character. For a tight
+/// "matched word" highlight inside a line we split the line box by character
+/// widths: CJK/full-width chars are uniform, ASCII letters/digits are narrower.
+/// This is exact for pure-Chinese lines and close for mixed digits/text.
+pub fn char_span_fraction(text: &str, from: usize, to: usize) -> (f32, f32) {
+    let from = from.min(text.len());
+    let to = to.min(text.len());
+    let mut total = 0.0f32;
+    let mut a = 0.0f32;
+    let mut b = 0.0f32;
+    for (idx, c) in text.char_indices() {
+        let w = char_weight(c);
+        if idx < from {
+            a += w;
+        }
+        if idx < to {
+            b += w;
+        }
+        total += w;
+    }
+    if total <= 0.0 {
+        (0.0, 1.0)
+    } else {
+        ((a / total).clamp(0.0, 1.0), (b / total).clamp(0.0, 1.0))
+    }
+}
+
+fn char_weight(c: char) -> f32 {
+    if c.is_whitespace() {
+        0.5
+    } else if c.is_ascii() {
+        0.55
+    } else {
+        1.0
+    }
+}
+
 /// Canonical indexed text for OCR lines (must match what `extract_image` stores).
 pub fn join_ocr_lines(lines: &[OcrLineBox]) -> String {
     let mut text = String::new();
@@ -395,6 +434,23 @@ mod tests {
             assert_eq!(f.sha256.len(), 64, "{}", f.name);
             assert!(f.bytes > 0, "{}", f.name);
         }
+    }
+
+    #[test]
+    fn char_span_fraction_locates_a_word_inside_a_line() {
+        let t = "增值税电子发票";
+        let a = t.find("电子").unwrap();
+        let b = a + "电子发票".len();
+        let (x0, x1) = char_span_fraction(t, a, b);
+        assert!((x0 - 3.0 / 7.0).abs() < 0.001, "{x0}");
+        assert!((x1 - 1.0).abs() < 0.001, "{x1}");
+
+        let t = "发票号码 778899";
+        let a = t.find("778899").unwrap();
+        let b = a + 6;
+        let (x0, x1) = char_span_fraction(t, a, b);
+        assert!(x0 > 0.5 && x0 < 0.7, "{x0}");
+        assert!((x1 - 1.0).abs() < 0.001, "{x1}");
     }
 
     #[test]

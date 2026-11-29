@@ -913,15 +913,34 @@ pub(crate) fn image_boxes_for(
     }
     let mut out = Vec::new();
     for (a, b) in spans.into_iter().take(500) {
-        let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
-        let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        // Within each line, narrow the box to the matched characters instead
+        // of highlighting the whole OCR line.
+        let mut pieces: Vec<[f32; 4]> = Vec::new();
         for (start, end, bbox) in &img.lines {
             if a < *end && b > *start {
-                x0 = x0.min(bbox[0]);
-                y0 = y0.min(bbox[1]);
-                x1 = x1.max(bbox[2]);
-                y1 = y1.max(bbox[3]);
+                let line_text = img.text.get(*start..*end).unwrap_or("");
+                let from = a.saturating_sub(*start).min(line_text.len());
+                let to = b.saturating_sub(*start).min(line_text.len());
+                let (f0, f1) = findx2_content::ocr::char_span_fraction(line_text, from, to);
+                let w = bbox[2] - bbox[0];
+                let pad = (w * 0.015).max(0.0);
+                let x0 = (bbox[0] + f0 * w - pad).max(bbox[0]);
+                let x1 = (bbox[0] + f1 * w + pad).min(bbox[2]);
+                if x1 > x0 {
+                    pieces.push([x0, bbox[1], x1, bbox[3]]);
+                }
             }
+        }
+        if pieces.is_empty() {
+            continue;
+        }
+        let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
+        let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for r in pieces {
+            x0 = x0.min(r[0]);
+            y0 = y0.min(r[1]);
+            x1 = x1.max(r[2]);
+            y1 = y1.max(r[3]);
         }
         if x1 > x0 && y1 > y0 {
             out.push([
