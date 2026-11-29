@@ -85,6 +85,9 @@ struct Manager {
     index_bin: PathBuf,
     engine: Option<Arc<SearchEngine>>,
     index: Option<Arc<findx2_content::ContentIndex>>,
+    /// 最近一次构建请求的开关：OCR 回填沿用，避免用户关掉 PDF 后被回填打开。
+    last_max_mb: u64,
+    last_index_kinds: u8,
     /// 拼音辅库（首字母 / 全拼；缺失即 None，查询自动降级为主库）。
     aux_ini: Option<Arc<findx2_content::ContentIndex>>,
     aux_full: Option<Arc<findx2_content::ContentIndex>>,
@@ -113,6 +116,8 @@ impl Manager {
             index_bin: PathBuf::new(),
             engine: None,
             index: None,
+            last_max_mb: 0,
+            last_index_kinds: 0,
             aux_ini: None,
             aux_full: None,
             state: StateKind::Missing,
@@ -593,11 +598,60 @@ pub(crate) fn notify_applied(volume: u8, events: &[ChangeEvent]) {
 
 /// 开始后台构建。`rebuild=true` 删旧全量重建；否则复用追加（旧索引在构建期间照常服务）。
 /// 已在构建 → Err。调用方（IPC）立即返回，进度走 `status_snapshot` 轮询。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildScope {
+    /// 全部支持格式。
+    All,
+    /// 只重抽 PDF 与图片（OCR 首次启用后的回填）。
+    Ocr,
+}
+
 pub(crate) fn start_build(
     rebuild: bool,
     max_file_mb: u64,
     index_kinds: u8,
 ) -> Result<String, String> {
+    start_build_scope(rebuild, max_file_mb, index_kinds, BuildScope::All)
+}
+
+/// OCR 首次启用后：只重抽 PDF/图片，让已建库里的扫描件立即可搜。
+/// 正在构建时静默跳过（GUI 仍可手动“识别扫描件”）。
+pub(crate) fn start_ocr_backfill() -> Result<String, String> {
+    if !findx2_content::ocr::enabled() {
+        return Err("OCR 未启用".into());
+    }
+    let (max_mb, kinds) = hub()
+        .lock()
+        .map(|g| (g.last_max_mb, g.last_index_kinds))
+        .unwrap_or((0, 0));
+    match start_build_scope(false, max_mb, kinds, BuildScope::Ocr) {
+        Ok(m) => {
+            tracing::info!("OCR 回填已开始（仅 PDF/图片）");
+            Ok(m)
+        }
+        Err(e) => {
+            tracing::info!("OCR 回填暂不可用：{e}");
+            Err(e)
+        }
+    }
+}
+
+pub(crate) fn is_building() -> bool {
+    hub()
+        .lock()
+        .map(|g| g.state == StateKind::Building)
+        .unwrap_or(false)
+}
+
+fn start_build_scope(
+    rebuild: bool,
+    max_file_mb: u64,
+    index_kinds: u8,
+    scope: BuildScope,
+) -> Result<String, String> {
+    if scope == BuildScope::Ocr && !findx2_content::ocr::enabled() {
+        return Err("OCR 未启用".into());
+    }
     // 单文件上限与索引类型由 GUI 设置驱动（0 = 服务内置默认值）。
     findx2_content::set_max_text_mb(max_file_mb);
     findx2_content::set_index_kinds(index_kinds);
@@ -610,10 +664,34 @@ pub(crate) fn start_build(
         // 构建期间停增量 worker（同一目录不允许两个 writer），job 进 stash。
         stop_incremental_locked(&mut g);
         let prev = g.index.clone();
+        // 追加构建直接写 final 目录：常驻 ContentIndex 自己持有 IndexWriter，
+        // 不先释放就会 LockBusy。读快照仍可用；失败/取消时再 reopen。
+        let cdir = findx2_content::content_dir_for(&g.index_bin);
+        let use_tmp = rebuild || !cdir.join("meta.json").is_file();
+        if !use_tmp {
+            if let Some(p) = prev.as_ref() {
+                p.release_writer();
+            }
+        }
+        // 拼音辅库目录也要重建：先释放已挂载辅库的 writer，否则 build_aux 打开
+        // 同一目录会 LockBusy（全量 tmp 构建时辅库通常还没挂载，所以以前没暴露）。
+        if let Some(a) = g.aux_ini.as_ref() {
+            a.release_writer();
+        }
+        if let Some(a) = g.aux_full.as_ref() {
+            a.release_writer();
+        }
         let prev_state = g.state;
         let cancel = Arc::new(AtomicBool::new(false));
         g.state = StateKind::Building;
-        g.detail = if rebuild { "全量重建中" } else { "增量复用构建中" }.into();
+        g.detail = match (scope, rebuild) {
+            (BuildScope::Ocr, _) => "正在识别扫描件/图片（OCR）",
+            (_, true) => "全量重建中",
+            _ => "增量复用构建中",
+        }
+        .into();
+        g.last_max_mb = max_file_mb;
+        g.last_index_kinds = index_kinds;
         g.build = Some(BuildProgress {
             cancel: cancel.clone(),
             entry_total: 0,
@@ -632,7 +710,7 @@ pub(crate) fn start_build(
             // 构建线程 panic（毒文件/解析器 bug 漏网）不能无声冻屏：
             // 兜底落 FAILED 状态，GUI 看得到、下次可重建。
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_build(engine, index_bin, rebuild, prev, cancel)
+                run_build(engine, index_bin, rebuild, prev, cancel, scope)
             })) {
                 let msg = payload
                     .downcast_ref::<String>()
@@ -936,6 +1014,7 @@ fn run_build(
     rebuild: bool,
     prev: Option<Arc<findx2_content::ContentIndex>>,
     cancel_flag: Arc<AtomicBool>,
+    scope: BuildScope,
 ) {
     let final_cdir = findx2_content::content_dir_for(&index_bin);
     // 复用追加可直接写 final（增量 worker 已停，无 writer 冲突）；
@@ -982,7 +1061,24 @@ fn run_build(
             let items = findx2_content::plan_range_from_store(&g, &vols, start, end, &mut tmp_st);
             st.scanned += tmp_st.scanned;
             st.failed += tmp_st.failed;
-            items
+            if scope == BuildScope::Ocr {
+                // 诊断/测试用：只回填指定目录（正常发布不设置该变量）。
+                let only = std::env::var("FINDX_OCR_SCOPE_DIR")
+                    .ok()
+                    .map(|d| d.to_lowercase());
+                items
+                    .into_iter()
+                    .filter(|i| {
+                        let eligible = findx2_content::ocr::ocr_eligible_path(Path::new(&i.path));
+                        eligible
+                            && only
+                                .as_ref()
+                                .is_none_or(|d| i.path.to_lowercase().starts_with(d))
+                    })
+                    .collect()
+            } else {
+                items
+            }
         };
         let rebuild_flag = first && (rebuild || use_tmp);
         first = false;
@@ -1029,6 +1125,13 @@ fn run_build(
                 );
                 drop(g);
                 if let (Some(eng), Some(idx)) = (eng, idx) {
+                    let _ = idx.reopen_writer();
+                    if let Some(a) = ai.as_ref() {
+                        let _ = a.reopen_writer();
+                    }
+                    if let Some(a) = af.as_ref() {
+                        let _ = a.reopen_writer();
+                    }
                     let mut m = hub().lock().expect("content hub 锁中毒");
                     start_incremental_locked(&mut m, eng, idx, ai, af);
                 }
@@ -1060,6 +1163,13 @@ fn run_build(
                 );
                 drop(g);
                 if let (Some(eng), Some(idx)) = (eng, idx) {
+                    let _ = idx.reopen_writer();
+                    if let Some(a) = ai.as_ref() {
+                        let _ = a.reopen_writer();
+                    }
+                    if let Some(a) = af.as_ref() {
+                        let _ = a.reopen_writer();
+                    }
                     let mut m = hub().lock().expect("content hub 锁中毒");
                     start_incremental_locked(&mut m, eng, idx, ai, af);
                 }
@@ -1091,6 +1201,13 @@ fn run_build(
                 );
                 drop(g);
                 if let (Some(eng), Some(idx)) = (eng, idx) {
+                    let _ = idx.reopen_writer();
+                    if let Some(a) = ai.as_ref() {
+                        let _ = a.reopen_writer();
+                    }
+                    if let Some(a) = af.as_ref() {
+                        let _ = a.reopen_writer();
+                    }
                     let mut m = hub().lock().expect("content hub 锁中毒");
                     start_incremental_locked(&mut m, eng, idx, ai, af);
                 }
@@ -1115,8 +1232,13 @@ fn run_build(
             return;
         }
     };
+    // 最近一次 commit 的 reader 计数可能晚于 merge 完成；新开的 cidx 是权威值。
+    let docs = cidx.num_docs();
     // 主库建成后重建拼音辅库（幂等 upsert；全量 tmp 发布后 rebuild=true 清旧）。
     // 辅库失败不影响主库可用：记 detail 提示，查询自动降级。
+    // 追加构建时 cidx 自己持有 main 目录的 writer；拼音辅库重建要再开一次
+    // 主库（同一进程会 LockBusy）。先释放，重建完再拿回来。
+    cidx.release_writer();
     let aux_note = match findx2_content::build_aux_from_index(&index_bin, use_tmp, |_, _| {
         !cancel_flag.load(std::sync::atomic::Ordering::Acquire)
     }) {
@@ -1134,6 +1256,9 @@ fn run_build(
             format!("（拼音辅库失败：{e}）")
         }
     };
+    if let Err(e) = cidx.reopen_writer() {
+        tracing::warn!("内容索引 writer 恢复失败（增量将不可用）：{e}");
+    }
     let (aux_ini_new, aux_full_new) = findx2_content::open_aux(&index_bin);
     write_sidecar(&final_cdir, &fingerprint_of(&engine));
     let bytes = dir_size(&final_cdir);

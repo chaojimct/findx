@@ -443,6 +443,8 @@ pub(crate) fn run_foreground(
     }
     // 内容索引：存在则挂载 + 增量跟随；不存在则 `content:` 自动走慢路径。
     crate::content_index::init(&index, engine.clone());
+    // 可选 OCR：恢复用户选择；已启用但组件缺失时后台自动补装。
+    crate::ocr_component::init(&index);
 
     // legacy 多卷索引拓扑自动升级：2.4.x 旧库没有每卷自父根（顶层目录 parent_idx==0
     // 哨兵），usage（目录占用树）等新特性在旧拓扑上无法构建——启动期的 enable_usage

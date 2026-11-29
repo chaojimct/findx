@@ -90,6 +90,8 @@ pub(crate) fn req_kind_label(r: &IpcRequest) -> &'static str {
         IpcRequest::SearchCancel { .. } => "SearchCancel",
         IpcRequest::ContentBuild { .. } => "ContentBuild",
         IpcRequest::ContentCancel => "ContentCancel",
+        IpcRequest::OcrSet { .. } => "OcrSet",
+        IpcRequest::OcrRemove => "OcrRemove",
         IpcRequest::RecordOpen { .. } => "RecordOpen",
         IpcRequest::ContentSnippets { .. } => "ContentSnippets",
         IpcRequest::ContentSnippetsAll { .. } => "ContentSnippetsAll",
@@ -169,6 +171,7 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             // 只取一次快照：分三次取可能在两帧之间跨越阶段切换，导致同一响应里的
             // 阶段名与阶段序号对不上。
             let l = crate::load_state::snapshot();
+            let oc = crate::ocr_component::status();
             IpcResponse::StatusResult {
                 entry_count: 0,
                 dir_count: 0,
@@ -207,6 +210,13 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 content_aux_ini_bytes: 0,
                 content_aux_full_docs: 0,
                 content_aux_full_bytes: 0,
+                ocr_enabled: oc.enabled,
+                ocr_state: oc.state.to_string(),
+                ocr_detail: oc.detail,
+                ocr_progress: oc.progress,
+                ocr_bytes: oc.downloaded,
+                ocr_total: oc.total,
+                ocr_version: oc.version,
             }
         }
         (IpcRequest::Search { .. }, None) => IpcResponse::Error {
@@ -260,6 +270,7 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             match eng.try_index_store() {
                 Some(g) => {
                     let cs = crate::content_index::status_snapshot();
+                    let oc = crate::ocr_component::status();
                     let vol = g.volumes.first();
                     let (backfill_done, backfill_total) = if g.metadata_ready {
                         (0u64, 0u64)
@@ -325,6 +336,13 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                         content_aux_ini_bytes: cs.aux_ini_bytes,
                         content_aux_full_docs: cs.aux_full_docs,
                         content_aux_full_bytes: cs.aux_full_bytes,
+                        ocr_enabled: oc.enabled,
+                        ocr_state: oc.state.to_string(),
+                        ocr_detail: oc.detail,
+                        ocr_progress: oc.progress,
+                        ocr_bytes: oc.downloaded,
+                        ocr_total: oc.total,
+                        ocr_version: oc.version,
                     }
                 }
                 None => {
@@ -339,6 +357,7 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                     // WAL depth doesn't need the store lock; report it even on the fallback path.
                     let (wal_bytes, last_fold_secs_ago) = crate::run::persistence_health_snapshot();
                     let cs = crate::content_index::status_snapshot();
+                    let oc = crate::ocr_component::status();
                     IpcResponse::StatusResult {
                         entry_count: locked.entry_count,
                         dir_count: locked.dir_count,
@@ -376,6 +395,13 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                         content_aux_ini_bytes: cs.aux_ini_bytes,
                         content_aux_full_docs: cs.aux_full_docs,
                         content_aux_full_bytes: cs.aux_full_bytes,
+                        ocr_enabled: oc.enabled,
+                        ocr_state: oc.state.to_string(),
+                        ocr_detail: oc.detail,
+                        ocr_progress: oc.progress,
+                        ocr_bytes: oc.downloaded,
+                        ocr_total: oc.total,
+                        ocr_version: oc.version,
                     }
                 }
             }
@@ -385,14 +411,30 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 rebuild,
                 max_file_mb,
                 index_kinds,
+                ocr_only,
             },
             _,
         ) => {
-            match crate::content_index::start_build(rebuild, max_file_mb, index_kinds) {
+            let result = if ocr_only {
+                crate::content_index::start_ocr_backfill()
+            } else {
+                crate::content_index::start_build(rebuild, max_file_mb, index_kinds)
+            };
+            match result {
                 Ok(_) => IpcResponse::Pong,
                 Err(message) => IpcResponse::Error { message },
             }
         }
+        (IpcRequest::OcrSet { enabled }, _) => {
+            match crate::ocr_component::set_enabled(enabled) {
+                Ok(_) => IpcResponse::Pong,
+                Err(message) => IpcResponse::Error { message },
+            }
+        }
+        (IpcRequest::OcrRemove, _) => match crate::ocr_component::remove() {
+            Ok(_) => IpcResponse::Pong,
+            Err(message) => IpcResponse::Error { message },
+        },
         (IpcRequest::ContentCancel, _) => {
             // 幂等：无构建在跑也是 Pong，GUI 只管轮询 Status 看状态。
             crate::content_index::cancel_build();

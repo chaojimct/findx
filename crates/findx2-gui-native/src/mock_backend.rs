@@ -141,6 +141,9 @@ fn handle_request(req: IpcRequest) -> IpcResponse {
         IpcRequest::ContentBuild { .. } | IpcRequest::ContentCancel => IpcResponse::Error {
             message: "mock backend does not support content indexing".into(),
         },
+        IpcRequest::OcrSet { .. } | IpcRequest::OcrRemove => IpcResponse::Error {
+            message: "mock backend does not support OCR".into(),
+        },
         IpcRequest::ContentSnippets { .. } | IpcRequest::ContentSnippetsAll { .. } => {
             IpcResponse::ContentSnippets { snippets: vec![] }
         }
@@ -196,6 +199,13 @@ fn handle_request(req: IpcRequest) -> IpcResponse {
         content_aux_ini_bytes: 0,
         content_aux_full_docs: 0,
         content_aux_full_bytes: 0,
+        ocr_enabled: false,
+        ocr_state: String::new(),
+        ocr_detail: String::new(),
+        ocr_progress: 0,
+        ocr_bytes: 0,
+        ocr_total: 0,
+        ocr_version: String::new(),
         },
         IpcRequest::Search {
             query,

@@ -26,6 +26,8 @@ pub struct WelcomeWindow {
     drives: Vec<String>,
     /// 全文检索开关（默认关）。
     content_enabled: bool,
+    /// 可选 OCR：开启后下载组件，扫描件/图片可搜。
+    ocr_enabled: bool,
     /// 拼音辅助：首字母 / 全拼。
     pinyin_initials: bool,
     pinyin_full: bool,
@@ -54,6 +56,7 @@ impl WelcomeWindow {
             settings: settings.clone(),
             drives,
             content_enabled,
+            ocr_enabled: settings.content_ocr_enabled,
             pinyin_initials: settings.content_pinyin_initials,
             pinyin_full: settings.content_pinyin_full,
             index_office: settings.content_index_office,
@@ -85,6 +88,7 @@ impl WelcomeWindow {
             settings.content_index_pdf = self.index_pdf;
             settings.content_index_code = self.index_code;
             settings.content_default_mode = self.default_mode;
+            settings.content_ocr_enabled = self.ocr_enabled;
         }
         let enable_content = !skipped && self.content_enabled;
         let session = self.session.clone();
@@ -99,7 +103,15 @@ impl WelcomeWindow {
             let (ipc, endpoint) = session.read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
             let max_file_mb = settings.content_max_file_mb;
             let index_kinds = crate::settings_logic::content_kind_mask(&settings);
+            let enable_ocr = self.ocr_enabled;
             cx.spawn(async move |_this, _cx| {
+                // 先启用 OCR（下载在 service 后台进行），再建全文；
+                // 若下载晚于构建，service 会在构建结束后自动回填 PDF/图片。
+                if enable_ocr {
+                    let _ = ipc
+                        .request(endpoint.clone(), findx2_ipc::IpcRequest::OcrSet { enabled: true })
+                        .await;
+                }
                 let _ = ipc
                     .request(
                         endpoint,
@@ -107,6 +119,7 @@ impl WelcomeWindow {
                             rebuild: false,
                             max_file_mb,
                             index_kinds,
+                            ocr_only: false,
                         },
                     )
                     .await;
@@ -177,6 +190,28 @@ impl WelcomeWindow {
                                 this.index_code = *on;
                                 cx.notify();
                             })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().w(px(72.)).text_xs().text_color(tokens.text_tertiary).child("文字识别"))
+                    .child(
+                        Checkbox::new("onboarding-ocr")
+                            .label("OCR（扫描件/图片，约 33MB）")
+                            .checked(self.ocr_enabled)
+                            .on_click(cx.listener(|this, on, _, cx| {
+                                this.ocr_enabled = *on;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.text_tertiary)
+                            .child("开启后才下载，仅本机识别"),
                     ),
             )
             .child(
@@ -399,6 +434,13 @@ impl WelcomeWindow {
                 } else {
                     self.default_mode.label().to_string()
                 };
+                let ocr = if !self.content_enabled {
+                    "—".to_string()
+                } else if self.ocr_enabled {
+                    "开启（首次使用前自动下载组件）".to_string()
+                } else {
+                    "关闭".to_string()
+                };
                 v_flex()
                     .gap_3()
                     .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("准备就绪"))
@@ -410,6 +452,7 @@ impl WelcomeWindow {
                             .child(format!("全文检索：{content}"))
                             .child(format!("索引内容：{kinds}"))
                             .child(format!("拼音辅助：{pinyin}"))
+                            .child(format!("文字识别：{ocr}"))
                             .child(format!("默认模式：{mode}")),
                     )
                     .child(

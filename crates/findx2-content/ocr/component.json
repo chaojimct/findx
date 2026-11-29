@@ -1,0 +1,90 @@
+{
+  "version": "v1",
+  "model_set": "ppocrv6-small",
+  "display_name": "PP-OCRv6 中英文（RapidOCR / ONNX Runtime）",
+  "zip_url": "https://github.com/chaojimct/findx/releases/download/ocr-v1/findx-ocr-v1.zip",
+  "zip_sha256": "1f76f10310a980201768bd95b3db67702c48d2198366ab8797029fb2c96051fa",
+  "zip_bytes": 33502446,
+  "onnxruntime": {
+    "version": "1.31.0",
+    "nupkg_url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.0/microsoft.ml.onnxruntime.1.31.0.nupkg",
+    "nupkg_sha256": "7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b",
+    "entries": [
+      {
+        "entry": "runtimes/win-x64/native/onnxruntime.dll",
+        "name": "onnxruntime.dll",
+        "sha256": "0c42dc4e278f0968fdf9ebf1b1e54a74c657a9942e70803e453c91993451cf4c",
+        "bytes": 17253176
+      },
+      {
+        "entry": "runtimes/win-x64/native/onnxruntime_providers_shared.dll",
+        "name": "onnxruntime_providers_shared.dll",
+        "sha256": "e45d471ea2a842b268c51291b96d53568b0dae10807f43d1fb7dc0eb84e83723",
+        "bytes": 21816
+      }
+    ]
+  },
+  "models": [
+    {
+      "name": "PP-OCRv6_det_small.onnx",
+      "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.0/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx",
+      "sha256": "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
+      "bytes": 9929594
+    },
+    {
+      "name": "PP-OCRv6_rec_small.onnx",
+      "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx",
+      "sha256": "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
+      "bytes": 21234383
+    },
+    {
+      "name": "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+      "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.0/onnx/PP-OCRv4/cls/ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+      "sha256": "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c",
+      "bytes": 585532
+    },
+    {
+      "name": "ppocrv6_dict.txt",
+      "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/paddle/PP-OCRv6/rec/PP-OCRv6_rec_small/ppocrv6_dict.txt",
+      "sha256": "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d",
+      "bytes": 74947
+    }
+  ],
+  "files": [
+    {
+      "name": "onnxruntime.dll",
+      "sha256": "0c42dc4e278f0968fdf9ebf1b1e54a74c657a9942e70803e453c91993451cf4c",
+      "bytes": 17253176
+    },
+    {
+      "name": "onnxruntime_providers_shared.dll",
+      "sha256": "e45d471ea2a842b268c51291b96d53568b0dae10807f43d1fb7dc0eb84e83723",
+      "bytes": 21816
+    },
+    {
+      "name": "PP-OCRv6_det_small.onnx",
+      "sha256": "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
+      "bytes": 9929594
+    },
+    {
+      "name": "PP-OCRv6_rec_small.onnx",
+      "sha256": "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
+      "bytes": 21234383
+    },
+    {
+      "name": "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+      "sha256": "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c",
+      "bytes": 585532
+    },
+    {
+      "name": "ppocrv6_dict.txt",
+      "sha256": "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d",
+      "bytes": 74947
+    },
+    {
+      "name": "THIRD-PARTY-NOTICES.txt",
+      "sha256": "0a7103573c27708a35f04d31d880a08bc40282565515b310ebe21fd2273a436c",
+      "bytes": 1203
+    }
+  ]
+}

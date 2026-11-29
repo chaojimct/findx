@@ -126,6 +126,13 @@ pub fn lower_name_supported(lower: &[u8]) -> bool {
         None | Some(0) => TEXT_BASENAMES.iter().any(|b| lower == b.as_bytes()),
         Some(i) => {
             let ext = &lower[i + 1..];
+            // 图片只在 OCR 启用时可索引：规划热循环直接读原子，零分配。
+            if crate::ocr::IMAGE_EXTENSIONS
+                .iter()
+                .any(|s| ext == s.as_bytes())
+            {
+                return crate::ocr::enabled();
+            }
             SUPPORTED_EXTENSIONS.iter().any(|s| ext == s.as_bytes())
         }
     }
@@ -138,22 +145,30 @@ pub fn should_extract(path: &Path) -> Option<u64> {
         .and_then(|n| n.to_str())
         .map(|n| n.to_ascii_lowercase())
         .unwrap_or_default();
-    let supported = match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) => SUPPORTED_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()),
-        None => TEXT_BASENAMES.iter().any(|b| *b == name),
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_image = crate::ocr::is_image_ext(&ext);
+    let supported = if is_image {
+        crate::ocr::enabled()
+    } else {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some(ext) => SUPPORTED_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()),
+            None => TEXT_BASENAMES.iter().any(|b| *b == name),
+        }
     };
     if !supported {
         return None;
     }
     let meta = std::fs::metadata(path).ok()?;
-    let (ext, limit) = match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) => {
-            let ext = ext.to_ascii_lowercase();
-            (ext.clone(), max_bytes_for_ext(&ext))
-        }
-        None => (String::new(), max_text_bytes()),
+    let limit = if is_image {
+        crate::ocr::IMAGE_MAX_BYTES
+    } else {
+        max_bytes_for_ext(&ext)
     };
-    // 索引类型开关（Office / PDF / 代码文本）
+    // 索引类型开关（Office / PDF / 代码文本）。图片归入文本类，关掉就不 OCR。
     let kind = if ext.is_empty() {
         INDEX_TEXT
     } else {
@@ -162,7 +177,8 @@ pub fn should_extract(path: &Path) -> Option<u64> {
     if index_kinds() & kind == 0 {
         return None;
     }
-    if !meta.is_file() || meta.len() > limit || meta.len() == 0 {
+    let too_small = is_image && meta.len() < crate::ocr::IMAGE_MIN_BYTES;
+    if !meta.is_file() || meta.len() > limit || meta.len() == 0 || too_small {
         return None;
     }
     // 云占位文件（OneDrive/WPS 云随用随下）：读一次触发整文件下载，
@@ -188,6 +204,18 @@ pub fn extract_text(path: &Path) -> Result<ExtractedText> {
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
+    // 图片：可选 OCR（组件未启用时规划阶段已过滤，这里再兜底）。
+    if crate::ocr::is_image_ext(&ext) {
+        if !crate::ocr::enabled() {
+            return Err(Error::Extract(
+                path.display().to_string(),
+                "OCR 未启用，跳过图片".into(),
+            ));
+        }
+        let text = crate::ocr::ocr_image(path)?;
+        let raw_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        return Ok(ExtractedText { text, raw_bytes });
+    }
     // M1 富格式走专用抽取器。
     match ext.as_str() {
         "docx" => {

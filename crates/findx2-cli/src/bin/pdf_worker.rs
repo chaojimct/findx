@@ -41,6 +41,8 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let pdfium = bind().ok_or_else(|| "pdfium 不可用".to_string())?;
+    // 可选 OCR：父进程（pdf_pool）通过环境变量选择组件目录与开关。
+    findx2_content::ocr::init_from_env();
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
@@ -312,12 +314,40 @@ fn extract_one(pdfium: &pdfium_render::prelude::Pdfium, raw_path: &[u8]) -> Opti
     let path = std::str::from_utf8(raw_path).ok()?;
     let document = pdfium.load_pdf_from_file(path, None).ok()?;
     let mut out = String::new();
+    let ocr = findx2_content::ocr::enabled();
     for page in document.pages().iter() {
-        out.push_str(&page.text().ok()?.all());
+        let mut text = page.text().map(|t| t.all()).unwrap_or_default();
+        // 只对「几乎没有文本层」的页做 OCR：数字版 PDF 不该白烧 CPU。
+        if ocr && text.trim().chars().count() < 32 {
+            if let Some(recognized) = ocr_page(&page) {
+                if !recognized.trim().is_empty() {
+                    if !text.trim().is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&recognized);
+                }
+            }
+        }
+        out.push_str(&text);
         out.push('\n');
     }
     if out.trim().is_empty() {
         return None;
     }
     Some(out)
+}
+
+/// 把一页渲染成约 2000px 宽的位图再做 OCR（扫描件/图片型 PDF）。
+fn ocr_page(page: &pdfium_render::prelude::PdfPage) -> Option<String> {
+    use pdfium_render::prelude::*;
+    let config = PdfRenderConfig::new()
+        .set_target_width(2000)
+        .set_maximum_height(3000);
+    let bitmap = page.render_with_config(&config).ok()?;
+    let (w, h) = (bitmap.width(), bitmap.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let rgba = bitmap.as_rgba_bytes();
+    findx2_content::ocr::ocr_rgba(w as u32, h as u32, &rgba).ok()
 }

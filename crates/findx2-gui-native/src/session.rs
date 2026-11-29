@@ -31,6 +31,14 @@ pub struct ContentIndexStatus {
     /// 拼音辅库（全拼）文档数；0 = 未建/未挂载/老服务。
     pub aux_full_docs: u64,
     pub aux_full_bytes: u64,
+    /// 可选 OCR 状态（service 上报）。
+    pub ocr_enabled: bool,
+    pub ocr_state: String,
+    pub ocr_detail: String,
+    pub ocr_progress: u32,
+    pub ocr_bytes: u64,
+    pub ocr_total: u64,
+    pub ocr_version: String,
 }
 
 pub struct AppSession {

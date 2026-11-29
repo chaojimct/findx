@@ -1654,6 +1654,13 @@ impl MainWindow {
                                 content_aux_ini_bytes,
                                 content_aux_full_docs,
                                 content_aux_full_bytes,
+                                ocr_enabled,
+                                ocr_state,
+                                ocr_detail,
+                                ocr_progress,
+                                ocr_bytes,
+                                ocr_total,
+                                ocr_version,
                                 ..
                             } = &resp
                             {
@@ -1673,7 +1680,19 @@ impl MainWindow {
                                     aux_ini_bytes: *content_aux_ini_bytes,
                                     aux_full_docs: *content_aux_full_docs,
                                     aux_full_bytes: *content_aux_full_bytes,
+                                    ocr_enabled: *ocr_enabled,
+                                    ocr_state: ocr_state.clone(),
+                                    ocr_detail: ocr_detail.clone(),
+                                    ocr_progress: *ocr_progress,
+                                    ocr_bytes: *ocr_bytes,
+                                    ocr_total: *ocr_total,
+                                    ocr_version: ocr_version.clone(),
                                 };
+                                // 服务状态是 OCR 的唯一真相：off/ready/error 时同步开关；
+                                // installing 期间保留用户的“开”，避免进度条中途回弹。
+                                if matches!(ocr_state.as_str(), "off" | "ready" | "error") {
+                                    session.settings.content_ocr_enabled = *ocr_enabled;
+                                }
                             }
                         }
                         Err(err) => {

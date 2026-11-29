@@ -1633,9 +1633,113 @@ impl SettingsWindow {
     fn render_content_tab(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> impl IntoElement {
         settings_page()
             .child(self.render_content_status(tokens, cx))
+            .child(self.render_ocr_card(tokens, cx))
             .child(self.render_content_query(tokens, cx))
             .child(self.render_content_scope(tokens, cx))
             .child(self.render_content_advanced(tokens, cx))
+    }
+
+    /// 可选 OCR：默认关闭；开启后才下载组件（图片 / 扫描版 PDF 可搜）。
+    fn render_ocr_card(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let st = self.session.read(cx).content_index.clone();
+        let installing = st.ocr_state == "installing";
+        let ready = st.ocr_state == "ready";
+        let failed = st.ocr_state == "error";
+        let content_enabled = self.settings.content_enabled;
+        let checked = self.settings.content_ocr_enabled;
+        let state_line = if installing {
+            format!(
+                "下载中 {}%（{} / {}）",
+                st.ocr_progress,
+                crate::search_logic::format_size(st.ocr_bytes, false),
+                crate::search_logic::format_size(st.ocr_total.max(1), false)
+            )
+        } else if ready {
+            if st.ocr_detail.is_empty() {
+                "已启用".to_string()
+            } else {
+                format!("已启用 · {}", st.ocr_detail)
+            }
+        } else if failed {
+            format!("失败：{}", st.ocr_detail)
+        } else if st.ocr_state == "missing" {
+            "组件缺失，等待下载".to_string()
+        } else {
+            "未启用（组件尚未下载）".to_string()
+        };
+
+        settings_card(tokens)
+            .child(section_title("文字识别（OCR）", tokens))
+            .child(settings_note(
+                "可选功能：图片和扫描版 PDF 里没有文字层，需要本机 OCR。开启后才下载组件（约 33MB：ONNX Runtime + PP-OCRv6 中英文模型），文件内容不上传。",
+                tokens,
+            ))
+            .child(self.service_switch_row(
+                "ocr-enabled",
+                "启用文字识别",
+                "关闭后不下载、不识别；已建索引里的旧 OCR 文本仍可搜",
+                checked,
+                !content_enabled || installing,
+                tokens,
+                cx,
+                |this, on, cx| {
+                    this.settings.content_ocr_enabled = *on;
+                    this.apply_settings(cx);
+                    this.request_ocr_set(*on, cx);
+                },
+            ))
+            .child(settings_kv("状态", &state_line, tokens))
+            .when(installing, |v| {
+                v.child(
+                    div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded_sm()
+                        .bg(tokens.border_soft)
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded_sm()
+                                .bg(tokens.accent)
+                                .w(gpui_kit::relative(st.ocr_progress as f32 / 100.0)),
+                        ),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("ocr-retry")
+                            .label(if failed { "重试下载" } else { "下载/启用" })
+                            .disabled(!content_enabled || installing || ready)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.content_ocr_enabled = true;
+                                this.apply_settings(cx);
+                                this.request_ocr_set(true, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("ocr-backfill")
+                            .label("识别扫描件/图片")
+                            .disabled(!ready)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_ocr_backfill(cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("ocr-remove")
+                            .label("删除组件")
+                            .disabled(installing || (!ready && st.ocr_state != "error"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_ocr_remove(cx)
+                            })),
+                    ),
+            )
+            .child(settings_note(
+                "首次启用会自动回填已建立的索引（只重抽 PDF/图片，不重建整个库）。删除组件会先关闭 OCR；正在构建时请先取消。",
+                tokens,
+            ))
     }
 
     fn content_dir_label(&self) -> String {
@@ -1702,6 +1806,7 @@ impl SettingsWindow {
                         rebuild,
                         max_file_mb,
                         index_kinds,
+                        ocr_only: false,
                     },
                 )
                 .await
@@ -1738,6 +1843,108 @@ impl SettingsWindow {
                 this.hint = match result {
                     Ok(_) => "已发送取消请求".into(),
                     Err(e) => format!("取消请求失败：{e}").into(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_ocr_set(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let (ipc, endpoint) = self
+            .session
+            .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
+        cx.spawn(async move |this, cx| {
+            let result = ipc
+                .request(endpoint, findx2_ipc::IpcRequest::OcrSet { enabled })
+                .await
+                .map_err(|_| "IPC 通道已关闭".to_string())
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                this.hint = match result {
+                    Ok(findx2_ipc::IpcResponse::Pong) => {
+                        if enabled {
+                            "已请求启用 OCR；组件下载与首次识别进度见状态行".into()
+                        } else {
+                            "OCR 已关闭".into()
+                        }
+                    }
+                    Ok(findx2_ipc::IpcResponse::Error { message }) => {
+                        format!("OCR 请求被拒绝：{message}").into()
+                    }
+                    Ok(_) => "OCR 返回了非预期的响应类型".into(),
+                    Err(e) => format!("OCR 请求失败：{e}").into(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_ocr_remove(&mut self, cx: &mut Context<Self>) {
+        let (ipc, endpoint) = self
+            .session
+            .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
+        cx.spawn(async move |this, cx| {
+            let result = ipc
+                .request(endpoint, findx2_ipc::IpcRequest::OcrRemove)
+                .await
+                .map_err(|_| "IPC 通道已关闭".to_string())
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                match &result {
+                    Ok(findx2_ipc::IpcResponse::Pong) => {
+                        this.settings.content_ocr_enabled = false;
+                        this.apply_settings(cx);
+                        this.hint = "OCR 组件已删除".into();
+                    }
+                    Ok(findx2_ipc::IpcResponse::Error { message }) => {
+                        this.hint = format!("删除 OCR 组件失败：{message}").into();
+                    }
+                    Ok(_) => {
+                        this.hint = "删除 OCR 组件返回了非预期的响应类型".into();
+                    }
+                    Err(e) => {
+                        this.hint = format!("删除 OCR 组件失败：{e}").into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 只重抽 PDF/图片（OCR 回填）；正常构建不受影响。
+    fn request_ocr_backfill(&mut self, cx: &mut Context<Self>) {
+        let (ipc, endpoint) = self
+            .session
+            .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
+        let max_file_mb = self.settings.content_max_file_mb;
+        let index_kinds = crate::settings_logic::content_kind_mask(&self.settings);
+        cx.spawn(async move |this, cx| {
+            let result = ipc
+                .request(
+                    endpoint,
+                    findx2_ipc::IpcRequest::ContentBuild {
+                        rebuild: false,
+                        max_file_mb,
+                        index_kinds,
+                        ocr_only: true,
+                    },
+                )
+                .await
+                .map_err(|_| "IPC 通道已关闭".to_string())
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                this.hint = match result {
+                    Ok(findx2_ipc::IpcResponse::Pong) => {
+                        "已开始重新识别扫描件/图片，进度见状态行".into()
+                    }
+                    Ok(findx2_ipc::IpcResponse::Error { message }) => {
+                        format!("OCR 回填被拒绝：{message}").into()
+                    }
+                    Ok(_) => "OCR 回填返回了非预期的响应类型".into(),
+                    Err(e) => format!("OCR 回填请求失败：{e}").into(),
                 };
                 cx.notify();
             });

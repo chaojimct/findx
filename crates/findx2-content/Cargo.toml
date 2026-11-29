@@ -12,6 +12,7 @@ tantivy-jieba = "0.21"
 encoding_rs = "0.8"
 findx2-core = { path = "../findx2-core" }
 parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 pdf-extract = "0.12"
 pdfium-render = "0.9"
@@ -21,6 +22,9 @@ thiserror = "1"
 memmap2 = "0.9"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 pinyin = "0.11.0"
+# OCR 是可选组件（按需下载）：引擎动态加载组件目录里的 onnxruntime.dll。
+rapidocr-core = { version = "0.3.1", default-features = false, features = ["load-dynamic"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }
 
 [dev-dependencies]
 tempfile = "3"

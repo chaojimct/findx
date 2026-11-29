@@ -104,9 +104,16 @@ pub enum IpcRequest {
         /// 索引类型掩码：1=Office，2=PDF，4=代码与文本；0/缺省 = 全部。
         #[serde(default)]
         index_kinds: u8,
+        /// 只重抽 PDF/图片（OCR 启用后的扫描件回填）；缺省 false = 正常构建。
+        #[serde(default)]
+        ocr_only: bool,
     },
     /// 取消正在进行的 `ContentBuild`（无构建在跑 → Pong 空操作）。
     ContentCancel,
+    /// 可选 OCR 开关：开启时按需下载组件（约 33MB），只在本机识别。
+    OcrSet { enabled: bool },
+    /// 删除已下载的 OCR 组件（会先关闭 OCR；构建中拒绝）。
+    OcrRemove,
     /// 上报一次文件打开成功（P1-D launch 历史；fire-and-forget，恒回 Pong）。
     /// service 侧累计 `{path → 打开次数, last_open}` 并落盘边车，不参与本次查询。
     RecordOpen {
@@ -340,6 +347,26 @@ pub enum IpcResponse {
         /// 拼音辅库（全拼）目录体积（字节）。
         #[serde(default)]
         content_aux_full_bytes: u64,
+        /// 可选 OCR：用户已启用（组件就绪后为 true）。
+        #[serde(default)]
+        ocr_enabled: bool,
+        /// `off` / `missing` / `installing` / `ready` / `error`。
+        #[serde(default)]
+        ocr_state: String,
+        /// 状态说明（下载失败原因、组件版本等）。
+        #[serde(default)]
+        ocr_detail: String,
+        /// 下载进度 0..100（`ocr_state == installing` 时有效）。
+        #[serde(default)]
+        ocr_progress: u32,
+        /// 已下载字节 / 组件总字节。
+        #[serde(default)]
+        ocr_bytes: u64,
+        #[serde(default)]
+        ocr_total: u64,
+        /// 组件版本（如 `v1`）。
+        #[serde(default)]
+        ocr_version: String,
         /// 自愈计数器（P1-3）：跨进程持久的连续重建失败数（`rebuild_health.json`）。
         /// ≥3 时 service 下次启动强制全卷重建。缺省 0 = 老版 service 未上报。
         /// GUI 状态栏可在 >0 时提示"索引曾多次重建失败"。
@@ -520,11 +547,13 @@ mod tests {
                 rebuild: false,
                 max_file_mb: 64,
                 index_kinds: 7,
+                ocr_only: false,
             },
             IpcRequest::ContentBuild {
                 rebuild: true,
                 max_file_mb: 64,
                 index_kinds: 7,
+                ocr_only: true,
             },
             IpcRequest::ContentCancel,
         ] {
@@ -536,16 +565,19 @@ mod tests {
                 rebuild: a,
                 max_file_mb: c,
                 index_kinds: e,
+                ocr_only: g,
             },
             IpcRequest::ContentBuild {
                 rebuild: b,
                 max_file_mb: d,
                 index_kinds: f,
+                ocr_only: h,
             },
         ) => {
                     assert_eq!(a, b);
                     assert_eq!(c, d);
                     assert_eq!(e, f);
+                    assert_eq!(g, h);
                 }
                 (IpcRequest::ContentCancel, IpcRequest::ContentCancel) => {}
                 _ => panic!("content request roundtrip mismatch: {j}"),

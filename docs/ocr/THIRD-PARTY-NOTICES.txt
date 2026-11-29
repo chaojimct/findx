@@ -1,0 +1,29 @@
+FindX OCR component (ocr-v1) - third-party notices
+===================================================
+
+This optional component is downloaded only after the user enables OCR in
+FindX settings. It is not part of the base installer.
+
+1. ONNX Runtime 1.31.0
+   Copyright (c) Microsoft Corporation.
+   License: MIT
+   https://github.com/microsoft/onnxruntime
+   Files: onnxruntime.dll, onnxruntime_providers_shared.dll
+   Obtained from the official NuGet package Microsoft.ML.OnnxRuntime 1.31.0.
+
+2. PP-OCRv6 / PP-OCRv4 models and dictionary
+   Copyright (c) PaddlePaddle Authors.
+   License: Apache License 2.0
+   https://github.com/PaddlePaddle/PaddleOCR
+   Distributed for ONNX Runtime by RapidAI/RapidOCR:
+   https://github.com/RapidAI/RapidOCR (Apache-2.0)
+   Files: PP-OCRv6_det_small.onnx, PP-OCRv6_rec_small.onnx,
+          ch_ppocr_mobile_v2.0_cls_mobile.onnx, ppocrv6_dict.txt
+   ModelScope: https://www.modelscope.cn/models/RapidAI/RapidOCR
+
+3. RapidOCR-rs (inference pipeline, compiled into FindX)
+   Copyright (c) White-NX and contributors.
+   License: Apache License 2.0
+   https://github.com/White-NX/rapidocr-rs
+
+No file content is uploaded anywhere. OCR runs entirely on the local machine.

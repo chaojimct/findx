@@ -370,7 +370,7 @@ pub struct ContentIndex {
     reader: IndexReader,
     /// 读写锁：抽取/写入并发走读锁（writer 内部线程安全），`commit` 走写锁。
     /// commit 由调用方串行触发，写锁永不争用。
-    writer: RwLock<IndexWriter>,
+    writer: RwLock<Option<IndexWriter>>,
     /// 按需 snippet 池（回读原文 + 缓存）。
     snippets: crate::snippet::SnippetPool,
 }
@@ -429,7 +429,7 @@ pub fn open_or_create(dir: &Path) -> Result<ContentIndex> {
     // 多线程 writer：抽取（rayon）与分词/写入（tantivy 内部线程池）双并行。
     // 线程/堆按机器自适应（低配机保守，见 BuildConfig）。
     let cfg = crate::build::BuildConfig::auto();
-    let writer = RwLock::new(index.writer_with_num_threads(cfg.index_threads, cfg.heap_bytes)?);
+    let writer = RwLock::new(Some(index.writer_with_num_threads(cfg.index_threads, cfg.heap_bytes)?));
     Ok(ContentIndex {
         index: index.clone(),
         fields,
@@ -445,6 +445,9 @@ impl ContentIndex {
     /// 由调用方保证不重叠（规划按批次串行，批内 key 唯一）。
     pub fn index_doc(&self, meta: &DocMeta, body: &str) -> Result<()> {
         let w = self.writer.read();
+        let Some(w) = w.as_ref() else {
+            return Err(Error::Index("content writer released (build in progress)".into()));
+        };
         w.delete_term(Term::from_field_u64(
             self.fields.key,
             doc_key(&meta.volume_id, meta.frn),
@@ -462,7 +465,11 @@ impl ContentIndex {
     }
 
     pub fn delete_by_frn(&self, volume_id: &str, frn: u64) -> Result<()> {
-        self.writer.read().delete_term(Term::from_field_u64(
+        let w = self.writer.read();
+        let Some(w) = w.as_ref() else {
+            return Err(Error::Index("content writer released (build in progress)".into()));
+        };
+        w.delete_term(Term::from_field_u64(
             self.fields.key,
             doc_key(volume_id, frn),
         ));
@@ -470,8 +477,31 @@ impl ContentIndex {
     }
 
     pub fn commit(&self) -> Result<()> {
-        self.writer.write().commit()?;
+        {
+            let mut w = self.writer.write();
+            let Some(w) = w.as_mut() else {
+                return Err(Error::Index("content writer released (build in progress)".into()));
+            };
+            w.commit()?;
+        }
         self.reader.reload()?;
+        Ok(())
+    }
+
+    /// Building needs an exclusive IndexWriter on the same directory: release
+    /// the resident writer (reads still work). The caller must have stopped the
+    /// incremental worker and later call [`Self::reopen_writer`].
+    pub fn release_writer(&self) {
+        *self.writer.write() = None;
+    }
+
+    /// Restore the resident writer after a failed/cancelled build.
+    pub fn reopen_writer(&self) -> Result<()> {
+        let mut w = self.writer.write();
+        if w.is_none() {
+            let cfg = crate::build::BuildConfig::auto();
+            *w = Some(self.index.writer_with_num_threads(cfg.index_threads, cfg.heap_bytes)?);
+        }
         Ok(())
     }
 
@@ -481,7 +511,13 @@ impl ContentIndex {
     pub fn optimize(&self) -> Result<()> {
         let ids = self.index.searchable_segment_ids().map_err(Error::from)?;
         if ids.len() > 1 {
-            let fut = { self.writer.write().merge(&ids) };
+            let fut = {
+            let mut w = self.writer.write();
+            let Some(w) = w.as_mut() else {
+                return Err(Error::Index("content writer released (build in progress)".into()));
+            };
+            w.merge(&ids)
+        };
             let _ = fut.wait().map_err(Error::from)?;
         }
         self.reader.reload()?;

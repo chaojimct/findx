@@ -21,6 +21,16 @@ use crate::{Error, Result};
 const POOL_SIZE: usize = 4;
 /// 单文件超时：扫描版/巨型 PDF 也应在 1 分钟内有结果；超时 kill + 重启 worker。
 const JOB_TIMEOUT: Duration = Duration::from_secs(60);
+/// OCR 模式：逐页识别，整本扫描件可能要十几分钟。
+const OCR_JOB_TIMEOUT: Duration = Duration::from_secs(900);
+
+fn job_timeout() -> Duration {
+    if crate::ocr::enabled() {
+        OCR_JOB_TIMEOUT
+    } else {
+        JOB_TIMEOUT
+    }
+}
 /// worker 连续异常退出超过此数则认为环境不可用，池子整体降级。
 const MAX_CONSECUTIVE_CRASHES: u32 = 3;
 
@@ -30,6 +40,9 @@ struct Worker {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// Pool generation at spawn time; reset() invalidates stale workers so a
+    /// worker started before OCR was enabled cannot be reused afterwards.
+    generation: u64,
 }
 
 pub struct PdfPool {
@@ -42,6 +55,7 @@ struct PoolState {
     spawned: usize,
     consecutive_crashes: u32,
     disabled: bool,
+    generation: u64,
 }
 
 static GLOBAL: std::sync::OnceLock<Option<PdfPool>> = std::sync::OnceLock::new();
@@ -77,12 +91,22 @@ impl PdfPool {
                 spawned: 0,
                 consecutive_crashes: 0,
                 disabled: false,
+                generation: 0,
             }),
         })
     }
 
     fn spawn_locked(&self, st: &mut PoolState) -> Result<()> {
-        let mut child = Command::new(&self.exe)
+        let mut cmd = Command::new(&self.exe);
+        // OCR 选择在 worker 启动时捕获；设置变更后由 reset() 重启池。
+        cmd.env(
+            "FINDX_OCR_ENABLED",
+            if crate::ocr::enabled() { "1" } else { "0" },
+        );
+        if let Some(dir) = crate::ocr::model_dir() {
+            cmd.env("FINDX_OCR_DIR", dir);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -98,6 +122,7 @@ impl PdfPool {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            generation: st.generation,
         });
         st.spawned += 1;
         Ok(())
@@ -153,6 +178,12 @@ impl PdfPool {
 
     fn checkin(&self, worker: Worker, ok: bool) {
         let mut st = self.inner.lock().expect("pdf pool 锁中毒");
+        if ok && worker.generation != st.generation {
+            // Worker predates a reset (OCR settings changed): drop it, the next
+            // checkout spawns one with the current environment.
+            drop(worker);
+            return;
+        }
         if ok {
             st.consecutive_crashes = 0;
             st.workers.push(worker);
@@ -163,6 +194,23 @@ impl PdfPool {
             }
             // 坏 worker 不归还（子进程已死或管道已断，由 Drop 回收）。
         }
+    }
+
+    /// 杀掉所有常驻 worker（OCR 开关/组件变更后让新进程继承新环境）。
+    pub fn reset(&self) {
+        let mut st = self.inner.lock().expect("pdf pool 锁中毒");
+        st.generation = st.generation.wrapping_add(1);
+        st.workers.clear(); // Drop 里 kill + wait
+        st.spawned = 0;
+        st.consecutive_crashes = 0;
+        st.disabled = false;
+    }
+}
+
+/// 进程级重置（组件安装/卸载后调用）；池未初始化则无操作。
+pub fn reset_global() {
+    if let Some(pool) = global() {
+        pool.reset();
     }
 }
 
@@ -181,13 +229,13 @@ fn run_job(worker: &mut Worker, job: &[u8]) -> Result<Option<String>> {
             let r = read_frame(&mut worker.stdout);
             let _ = tx.send(r);
         });
-        match rx.recv_timeout(JOB_TIMEOUT) {
+        match rx.recv_timeout(job_timeout()) {
             Ok(r) => r,
             Err(_) => {
                 let _ = worker.child.kill();
                 Err(Error::Extract(
                     "pdf-worker".into(),
-                    "单文件超时 60s，已重启 worker".into(),
+                    format!("单文件超时 {}s，已重启 worker", job_timeout().as_secs()),
                 ))
             }
         }

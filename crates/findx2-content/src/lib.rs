@@ -10,6 +10,7 @@ pub mod extract;
 pub mod ifilter;
 pub mod ifilter_pool;
 pub mod index;
+pub mod ocr;
 pub mod office;
 pub mod pdf_boxes;
 pub mod pdf_pool;
