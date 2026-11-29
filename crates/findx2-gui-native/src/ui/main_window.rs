@@ -5347,15 +5347,20 @@ impl MainWindow {
                 };
                 if !rects.is_empty() {
                     let active = self.snippet_window.min(rects.len() - 1);
+                    let note = if rects.len() == 1 {
+                        "OCR 命中 1 处 · 橙框为当前命中（叠加在原图上）".to_string()
+                    } else {
+                        format!(
+                            "OCR 命中 {} 处 · 第 {} 处为橙框，其余为蓝框",
+                            rects.len(),
+                            active + 1
+                        )
+                    };
                     col = col.child(
                         div()
                             .text_xs()
                             .text_color(tokens.text_tertiary)
-                            .child(format!(
-                                "OCR 命中 {} 处 · 当前第 {} 处（蓝框为命中，橙框为当前）",
-                                rects.len(),
-                                active + 1
-                            )),
+                            .child(note),
                     );
                 }
                 if let Some(image) = self.preview.image.clone() {
