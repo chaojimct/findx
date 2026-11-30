@@ -90,6 +90,12 @@
       "passed": true
     },
     {
+      "id": "content-appdata-excludes",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
       "id": "onboarding-modal-overlay",
       "priority": "P1",
       "required": true,

@@ -229,6 +229,15 @@ const EXCLUDED_PATH_PARTS: &[&str] = &[
     "\\__pycache__\\",
     "\\appdata\\local\\temp\\",
     "\\appdata\\local\\microsoft\\",
+    // 应用缓存/配置不是用户文档；OCR 开启时这些目录里的图标/截图会逐张
+    // 识别 10-20 秒，是内容构建最主要的慢源。
+    "\\appdata\\roaming\\",
+    "\\appdata\\local\\",
+    "\\appdata\\locallow\\",
+    "\\.cargo\\",
+    "\\.rustup\\",
+    "\\target\\debug\\",
+    "\\target\\release\\",
 ];
 
 fn is_excluded_path(lower_full_path: &str) -> bool {
