@@ -1172,3 +1172,11 @@ pub fn scan_volume(_root: &str) -> Result<(Vec<RawEntry>, Vec<RawEntry>)> {
 pub fn scan_volume_fast(_root: &str) -> Result<(Vec<RawEntry>, Vec<RawEntry>)> {
     Err(Error::Platform("findx2-windows 仅在 Windows 上可用".into()))
 }
+
+#[cfg(not(windows))]
+pub fn scan_volume_from_frn(
+    _root: &str,
+    _start_frn: u64,
+) -> Result<(Vec<RawEntry>, Vec<RawEntry>)> {
+    Err(Error::Platform("findx2-windows 仅在 Windows 上可用".into()))
+}

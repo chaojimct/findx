@@ -1291,4 +1291,19 @@ mod imp {
     }
 }
 
+#[cfg(windows)]
 pub use imp::*;
+
+#[cfg(not(windows))]
+pub fn scan_volume_extents(
+    _root: &str,
+) -> findx2_core::Result<(
+    Vec<findx2_core::RawEntry>,
+    Vec<findx2_core::RawEntry>,
+    Vec<usize>,
+    Vec<usize>,
+)> {
+    Err(findx2_core::Error::Platform(
+        "findx2-windows 仅在 Windows 上可用".into(),
+    ))
+}
