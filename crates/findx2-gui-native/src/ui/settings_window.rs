@@ -1441,7 +1441,7 @@ impl SettingsWindow {
                     .child(div()
                         .text_sm()
                         .text_color(tokens.text_secondary)
-                        .child("勾选要扫描的盘。一个都不勾 = 全盘，与命令行默认一致。这些范围草稿只写入 native-dev；要改变正式索引范围，请先保存后到「服务模式」确认重建（重建使用正式排除规则，不使用这里的草稿）。"))
+                        .child("勾选要扫描的盘。一个都不勾 = 全盘，与命令行默认一致。范围保存后，到「服务」页执行重建才会应用到正式索引。"))
                     .child(v_flex().id("settings-drives-viewport").h(px(128.)).flex_shrink_0().gap_2().overflow_y_scrollbar()
                     .when(roots.is_empty(), |this| {
                         this.child(div().text_sm().text_color(tokens.text_tertiary).child("（加载磁盘列表中…）"))
@@ -1623,7 +1623,7 @@ impl SettingsWindow {
                 div()
                     .text_sm()
                     .text_color(tokens.text_secondary)
-                    .child("服务选项需保存后在「服务模式」确认应用。Unix 写入当前用户服务配置并恢复原运行状态；维护会保留完整备份。Windows 使用 SCM。扫描范围/索引路径草稿不会改写正式服务。"),
+                    .child("服务选项保存后自动应用；维护操作在「服务」页执行并保留完整备份。Unix 写入当前用户服务配置并恢复原运行状态；Windows 使用 SCM。"),
             )
             .child(settings_note(
                 "修改即时保存，可在高级维护中应用到已安装的服务。",
@@ -1712,7 +1712,7 @@ impl SettingsWindow {
         let st = self.session.read(cx).content_index.clone();
         let building = st.archive_state == "building";
         let ready = st.archive_state == "ready";
-        let failed = st.archive_state == "failed";
+        let failed = st.archive_state == "failed" || st.archive_state == "stale";
         let state_line = if building {
             format!(
                 "扫描中 · 压缩包 {} 个 · 条目 {} 条 · 失败 {}",
@@ -2335,7 +2335,11 @@ impl SettingsWindow {
                     .child(
                         Button::new("content-build")
                             .label("构建索引")
-                            .disabled(building || !self.settings.content_enabled)
+                            .disabled(
+                                building
+                                    || !self.settings.content_enabled
+                                    || st.state == findx2_ipc::content_state::STALE,
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.request_content_build(false, cx)
                             })),
@@ -2507,7 +2511,7 @@ impl SettingsWindow {
         settings_card(tokens)
             .child(section_title("索引范围与限额", tokens))
             .child(settings_note(
-                "范围跟随「索引与服务」页的磁盘勾选与排除目录；内容库从同一文件名索引全量构建。",
+                "范围跟随「索引」页的磁盘勾选与排除策略；内容库从同一文件名索引全量构建。",
                 tokens,
             ))
             .child(
