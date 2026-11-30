@@ -10,6 +10,7 @@ default = []
 pinyin = ["dep:ib-matcher"]
 
 [dependencies]
+findx2-policy = { path = "../findx2-policy" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dashmap = "5"
 fxhash = "0.2"

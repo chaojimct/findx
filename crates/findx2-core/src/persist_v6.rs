@@ -410,6 +410,8 @@ fn assemble_v6_store(
         tri_pending: RoaringBitmap::new(),
         cjk_names: RoaringBitmap::new(),
         excluded_dirs,
+        policy: findx2_policy::IndexPolicy::default(),
+        matcher: None,
         mutation_log: None,
         legacy_global_scope: false,
     };

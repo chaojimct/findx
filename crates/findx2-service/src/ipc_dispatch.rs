@@ -101,6 +101,9 @@ pub(crate) fn req_kind_label(r: &IpcRequest) -> &'static str {
         IpcRequest::ContentImageBoxes { .. } => "ContentImageBoxes",
         IpcRequest::ContentPdfHitPages { .. } => "ContentPdfHitPages",
         IpcRequest::ContentFullText { .. } => "ContentFullText",
+        IpcRequest::PolicyGet => "PolicyGet",
+        IpcRequest::PolicySet { .. } => "PolicySet",
+        IpcRequest::PolicyTest { .. } => "PolicyTest",
     }
 }
 
@@ -282,6 +285,49 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             cancel_inflight_search(request_id);
             IpcResponse::Cancelled { request_id }
         }
+        (IpcRequest::PolicyGet, Some(eng)) => IpcResponse::Policy {
+            policy: eng.index_store().policy.clone(),
+        },
+        (IpcRequest::PolicyGet, None) => IpcResponse::Error {
+            message: "索引尚未加载".into(),
+        },
+        (IpcRequest::PolicySet { policy }, Some(eng)) => {
+            let mut policy = policy;
+            policy.revision = policy.revision.saturating_add(1);
+            match eng.update_policy(policy.clone()) {
+                Ok(delta) => {
+                    if let Some(index) = crate::rebuild_health::current_index_path() {
+                        if let Err(e) = findx2_core::policy_io::save(&index, &policy) {
+                            tracing::warn!("排除策略边车写入失败：{e}");
+                        }
+                    }
+                    crate::content_index::spawn_policy_delta(eng.clone(), delta.clone());
+                    if !delta.archive_excluded.is_empty() || !delta.archive_included.is_empty() {
+                        crate::archive_index::on_policy_changed();
+                    }
+                    IpcResponse::Policy { policy }
+                }
+                Err(message) => IpcResponse::Error { message },
+            }
+        }
+        (IpcRequest::PolicySet { .. }, None) => IpcResponse::Error {
+            message: "索引尚未加载".into(),
+        },
+        (IpcRequest::PolicyTest { path }, Some(eng)) => {
+            let g = eng.index_store();
+            match g.compile_policy() {
+                Ok(compiled) => IpcResponse::PolicyTest {
+                    matches: compiled.match_details(&path, false),
+                    file_index: compiled.is_excluded(&path, findx2_policy::Scope::FileIndex),
+                    content: compiled.is_excluded(&path, findx2_policy::Scope::Content),
+                    archive: compiled.is_excluded(&path, findx2_policy::Scope::Archive),
+                },
+                Err(message) => IpcResponse::Error { message },
+            }
+        }
+        (IpcRequest::PolicyTest { .. }, None) => IpcResponse::Error {
+            message: "索引尚未加载".into(),
+        },
         (IpcRequest::Status, Some(eng)) => {
             let backfill = eng.backfill_progress_snapshot();
             let backfill_error = eng.backfill_error_snapshot();

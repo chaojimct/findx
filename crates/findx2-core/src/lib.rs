@@ -21,6 +21,7 @@ pub fn log_now_local_short() -> impl std::fmt::Display {
     chrono::Local::now().format("%H:%M:%S%.3f")
 }
 
+pub mod build_id;
 pub mod checkpoint_fence;
 pub mod error;
 pub mod index;
@@ -28,7 +29,10 @@ pub mod meta_overlay;
 pub mod persist;
 pub mod persist_v6;
 pub mod persist_tx;
+pub mod policy_io;
 pub mod wal;
+
+pub use findx2_policy as policy;
 
 pub use persist::{
     exclude_sidecar_path, load_exclude_sidecar, load_index_bin, load_index_bin_with_progress,
@@ -58,7 +62,7 @@ pub mod usage;
 pub use error::Error;
 pub use index::{
     merge_index_stores, normalize_excluded_dir, FileEntry, IndexBuilder, IndexStore, Mutation,
-    VolumeState,
+    PolicyDelta, VolumeState,
 };
 pub use platform::{
     ChangeEvent, ChangeWatcher, CreateIfMissing, RawEntry, VolumeScanner, WatchCursor,

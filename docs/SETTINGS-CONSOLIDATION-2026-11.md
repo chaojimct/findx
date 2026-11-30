@@ -1030,3 +1030,23 @@ struct GitRepo {
 4. **压缩包策略变更首版允许“标记 stale + 后台重建”兜底**，不强行做增量 writer，可以吗？
 
 确认后按 **P0 → P1 → P1.5 → P2 → P3** 推进。
+
+---
+
+## 13. 实施进度（2026-11-30）
+
+### 已完成
+
+- 新增 `crates/findx2-policy`：`DirPrefix / Glob / Regex` + 三作用域；绝对/所有卷/指定卷；`.gitignore` 发现、嵌套匹配、per-repo 覆盖；默认规则（系统目录三作用域，AppData/.cargo/.rustup 只排全文/压缩包，node_modules/.git 等三作用域）。
+- `findx2-core`：`IndexStore.policy / matcher`；`apply_policy` 增量墓碑/复活并返回 `PolicyDelta`；`ATTR_POLICY_EXCLUDED` 区分规则墓碑与真实删除；`excluded_for_raw` 按目录所属卷匹配；`policy_io` 迁移/读写；`build_id` 边车。
+- `findx2-windows / macos / linux`：全盘建库接收 `IndexPolicy`，写策略边车、旧兼容边车和 build id。
+- `findx2-service`：启动加载/迁移策略并应用；全文/压缩包使用统一作用域；派生索引指纹记录 `file_build_id`；重建后 stale 并通知；`PolicyGet / PolicySet / PolicyTest` IPC；`.gitignore` USN 变化去抖后增量应用。
+- `findx2-gui-native`：搜索 / 索引 / 服务三页；查询行为移到搜索页；全文/OCR/压缩包并入索引页；服务页删重复按钮；索引页策略 JSON 编辑器、加载、应用、测试路径；维护备份包含策略、build id、内容/压缩包索引。
+
+### 仍待完成
+
+- 规则表格 UI（当前 JSON 编辑器已具备完整能力）。
+- 全文进度“当前文件 / OCR 子阶段”尚未接入 `ContentStatus`。
+- 压缩包策略变更目前“标记 stale + 后台重扫”，未做按外层 FRN 的增量 writer。
+- 服务页 2 秒自动轮询尚未加定时器（打开页面/操作后刷新）。
+- P3：导入导出、按类型/大小规则、全局 gitignore、每卷 build id。

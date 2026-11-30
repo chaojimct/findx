@@ -22,6 +22,7 @@ mod metadata_pipeline;
 mod everything_ipc;
 #[cfg(windows)]
 mod pipe_server;
+mod policy_watch;
 #[cfg(windows)]
 mod run;
 #[cfg(windows)]

@@ -6,10 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use findx2_core::{
-    merge_index_stores, normalize_excluded_dir, save_exclude_sidecar, save_index_bin, IndexBuilder,
-    IndexStore,
-};
+use findx2_core::{merge_index_stores, save_exclude_sidecar, save_index_bin, IndexBuilder, IndexStore};
 use rayon::prelude::*;
 
 /// 与 CLI `index` 子命令一致的卷列表解析。
@@ -112,14 +109,11 @@ pub fn build_full_disk_index(
     progress_file: Option<&Path>,
     volume: Option<String>,
     volumes: Option<Vec<String>>,
-    excluded_dirs: Vec<String>,
+    policy: findx2_policy::IndexPolicy,
 ) -> findx2_core::Result<()> {
     let vol_list = resolve_volume_list(volume, volumes);
     let metadata_ready = full_stat;
-    let normalized_excludes: Vec<String> = excluded_dirs
-        .iter()
-        .filter_map(|s| normalize_excluded_dir(s))
-        .collect();
+    let legacy_excludes = policy.legacy_excluded_dirs();
     // P1-5：HDD 卷串行（多磁头并行只会互相抢寻道）；SSD 卷仍可并行。
     let (ssd_vols, hdd_vols): (Vec<String>, Vec<String>) = vol_list
         .iter()
@@ -263,17 +257,18 @@ pub fn build_full_disk_index(
     } else {
         merge_index_stores(stores)?
     };
-    // 把规范化后的排除目录注入 store（持续给后续 USN 增量过滤用），并对已扫到的 entries 打墓碑。
-    if !normalized_excludes.is_empty() {
-        store.excluded_dirs = normalized_excludes.clone();
-        let marked = store.mark_excluded_entries(&normalized_excludes);
-        if marked > 0 {
-            findx2_core::progress!(
-                "排除目录命中：{} 条已标记为已删除（共 {} 条排除规则）",
-                marked,
-                normalized_excludes.len()
-            );
-        }
+    // 统一策略：编译并注入 store（后续 USN 增量也用它），再对已扫到的条目打策略墓碑。
+    store.excluded_dirs = legacy_excludes.clone();
+    store
+        .set_policy(policy.clone())
+        .map_err(findx2_core::Error::Platform)?;
+    let marked = store.mark_excluded_entries_for_scope(findx2_policy::Scope::FileIndex);
+    if marked > 0 {
+        findx2_core::progress!(
+            "排除策略命中：{} 条已标记为已删除（共 {} 条规则）",
+            marked,
+            policy.rules.len()
+        );
     }
     let entry_count = store.entry_count();
     let _ = write_index_progress(
@@ -289,8 +284,15 @@ pub fn build_full_disk_index(
     findx2_core::progress!("正在写入 {} …", output.display());
     tracing::info!("正在写入 {} …", output.display());
     save_index_bin(output, &store)?;
-    // 把规范化的排除目录写边车（即便为空也写一份；下次 GUI 改设置可以读到旧值做 diff）。
-    save_exclude_sidecar(output, &normalized_excludes)?;
+    // 新策略边车是权威；旧 `.exclude.json` 继续写一份，兼容旧版 GUI/回滚。
+    findx2_core::policy_io::save(output, &policy)?;
+    save_exclude_sidecar(output, &legacy_excludes)?;
+    let volumes: Vec<String> = store
+        .volumes
+        .iter()
+        .map(|v| ((v.volume_letter as char).to_ascii_uppercase()).to_string())
+        .collect();
+    findx2_core::build_id::write_new(output, "full", volumes)?;
     // trigram 倒排边车：建库后一次性构建（service 启动时若缺失也会后台补建）。
     if let Err(e) = findx2_core::build_trigram_sidecar(&store, output) {
         // 剪枝层缺失只影响性能（回退全表扫描），不阻断建库主流程。

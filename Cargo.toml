@@ -11,6 +11,7 @@ members = [
     "crates/findx2-content",
     "crates/findx2-gui-native",
     "crates/findx2-archive",
+    "crates/findx2-policy",
 ]
 
 [workspace.package]

@@ -191,6 +191,14 @@ pub enum IpcRequest {
         after: Option<u32>,
         max_bytes: usize,
     },
+    /// 读取服务端统一排除策略。
+    PolicyGet,
+    /// 写入并立即应用统一排除策略。
+    PolicySet {
+        policy: findx2_policy::IndexPolicy,
+    },
+    /// 用当前策略测试一个路径，返回命中规则和各作用域结果。
+    PolicyTest { path: String },
     Status,
     Ping,
 }
@@ -459,6 +467,17 @@ pub enum IpcResponse {
         total: u32,
         #[serde(default)]
         truncated: bool,
+    },
+    /// 当前统一排除策略。
+    Policy {
+        policy: findx2_policy::IndexPolicy,
+    },
+    /// 路径测试结果。
+    PolicyTest {
+        matches: Vec<findx2_policy::MatchDetail>,
+        file_index: bool,
+        content: bool,
+        archive: bool,
     },
     Pong,
     Error {

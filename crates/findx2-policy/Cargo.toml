@@ -1,0 +1,15 @@
+[package]
+name = "findx2-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FindX 统一索引排除策略：目录前缀 / Glob / 正则 / .gitignore"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+globset = "0.4"
+regex = "1"
+ignore = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

@@ -72,6 +72,7 @@ struct Job {
 }
 
 struct BuildProgress {
+    epoch: u64,
     cancel: Arc<AtomicBool>,
     entry_total: u64,
     scanned: u64,
@@ -100,6 +101,7 @@ struct Manager {
     bytes: u64,
     entry_total: u64,
     build: Option<BuildProgress>,
+    build_epoch: u64,
     stash: Vec<Job>,
     tx: Option<std::sync::mpsc::SyncSender<Vec<Job>>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -128,6 +130,7 @@ impl Manager {
             bytes: 0,
             entry_total: 0,
             build: None,
+            build_epoch: 0,
             stash: Vec::new(),
             tx: None,
             worker: None,
@@ -141,6 +144,8 @@ impl Manager {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Fingerprint {
     schema_version: u32,
+    #[serde(default)]
+    file_build_id: String,
     entry_count: usize,
     volumes: Vec<String>,
     built_unix: u64,
@@ -152,10 +157,11 @@ fn sidecar_path(cdir: &Path) -> PathBuf {
     cdir.join(SIDECAR)
 }
 
-fn fingerprint_of(engine: &Arc<SearchEngine>) -> Fingerprint {
+fn fingerprint_of(engine: &Arc<SearchEngine>, index_bin: &Path) -> Fingerprint {
     let g = engine.index_store();
     Fingerprint {
         schema_version: SCHEMA_VERSION,
+        file_build_id: findx2_core::build_id::id_of(index_bin),
         entry_count: g.entry_count(),
         volumes: g.volumes.iter().map(|v| v.volume_id.clone()).collect(),
         built_unix: SystemTime::now()
@@ -210,12 +216,27 @@ fn classify(fp: Option<&Fingerprint>, now: &Fingerprint) -> (StateKind, String) 
                 f.schema_version
             ),
         ),
-        Some(f) if f.entry_count != now.entry_count || f.volumes != now.volumes => (
+        Some(f)
+            if !f.file_build_id.is_empty()
+                && !now.file_build_id.is_empty()
+                && f.file_build_id != now.file_build_id =>
+        (
             StateKind::Stale,
-            "文件名索引已变化（重建/压缩/换库），建议重建内容索引".into(),
+            "文件索引已重建（build id 变化），需重建内容索引".into(),
+        ),
+        Some(f)
+            if (f.file_build_id.is_empty() || now.file_build_id.is_empty())
+                && (f.entry_count != now.entry_count || f.volumes != now.volumes) =>
+        (
+            StateKind::Stale,
+            "文件名索引已变化（旧版无 build id），建议重建内容索引".into(),
         ),
         Some(_) => (StateKind::Ready, String::new()),
     }
+}
+
+fn build_current(g: &Manager, epoch: u64) -> bool {
+    g.build.as_ref().map(|b| b.epoch) == Some(epoch)
 }
 
 fn hub() -> &'static Mutex<Manager> {
@@ -302,13 +323,16 @@ pub(crate) fn init(index_bin: &std::path::Path, engine: Arc<SearchEngine>) -> bo
         return false;
     };
     let cidx = Arc::new(cidx);
-    let fp_now = fingerprint_of(&engine);
+    let fp_now = fingerprint_of(&engine, index_bin);
     let fp_old = read_sidecar(&cdir);
     let (state, detail) = classify(fp_old.as_ref(), &fp_now);
     m.state = state;
     m.detail = detail;
-    if matches!(state, StateKind::Ready) && fp_old.is_none() {
-        // 旧版 CLI 建的库：无指纹，补写当前指纹（下次即可比对）。
+    if matches!(state, StateKind::Ready)
+        && (fp_old.is_none() || fp_old.as_ref().is_some_and(|f| f.file_build_id.is_empty()))
+        && !fp_now.file_build_id.is_empty()
+    {
+        // 旧版 CLI / 旧服务建的库：补写当前 build id（下次即可精确比对）。
         write_sidecar(&cdir, &fp_now);
     }
     m.docs = cidx.num_docs();
@@ -320,7 +344,10 @@ pub(crate) fn init(index_bin: &std::path::Path, engine: Arc<SearchEngine>) -> bo
     m.aux_ini = aux_ini.map(Arc::new);
     m.aux_full = aux_full.map(Arc::new);
     let (ai, af) = (m.aux_ini.clone(), m.aux_full.clone());
-    start_incremental_locked(&mut m, engine, cidx, ai, af);
+    // 过期/失败库不启动增量：旧 FRN 文档不能继续混入新事件，等重建。
+    if matches!(state, StateKind::Ready) {
+        start_incremental_locked(&mut m, engine, cidx, ai, af);
+    }
     let docs = m.docs;
     let state = m.state;
     drop(m);
@@ -515,6 +542,84 @@ fn note_aux_marks(
     g.aux_mark_cache.insert(k, (limit, keys.collect()));
 }
 
+/// 排除策略变更后，把内容作用域变化应用到现有内容库。后台执行。
+pub(crate) fn spawn_policy_delta(engine: Arc<SearchEngine>, delta: findx2_core::PolicyDelta) {
+    if delta.content_excluded.is_empty() && delta.content_included.is_empty() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("findx2-content-policy".into())
+        .spawn(move || {
+            let jobs: Vec<Job> = {
+                let g = engine.index_store();
+                let mut jobs = Vec::new();
+                for idx in &delta.content_excluded {
+                    let Some(vol) = g.volume_for_entry(*idx as usize) else {
+                        continue;
+                    };
+                    let Some(frn) = g.frns.get(*idx as usize).copied() else {
+                        continue;
+                    };
+                    jobs.push(Job {
+                        volume: vol.volume_letter,
+                        frn,
+                        kind: JobKind::Delete,
+                    });
+                }
+                for idx in &delta.content_included {
+                    let Some(vol) = g.volume_for_entry(*idx as usize) else {
+                        continue;
+                    };
+                    let Some(frn) = g.frns.get(*idx as usize).copied() else {
+                        continue;
+                    };
+                    jobs.push(Job {
+                        volume: vol.volume_letter,
+                        frn,
+                        kind: JobKind::Upsert,
+                    });
+                }
+                jobs
+            };
+            let (index, aux_ini, aux_full) = {
+                let mut g = match hub().lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if g.state == StateKind::Building {
+                    if g.stash.len() + jobs.len() <= STASH_CAP {
+                        g.stash.extend(jobs);
+                    }
+                    return;
+                }
+                if g.state != StateKind::Ready {
+                    return;
+                }
+                let Some(index) = g.index.clone() else {
+                    return;
+                };
+                (index, g.aux_ini.clone(), g.aux_full.clone())
+            };
+            let mut changed = 0usize;
+            for job in &jobs {
+                if apply_job(&engine, &index, aux_ini.as_ref(), aux_full.as_ref(), job).is_ok() {
+                    changed += 1;
+                }
+            }
+            if changed > 0 {
+                let _ = index.commit();
+                if let Some(a) = aux_ini.as_ref() {
+                    let _ = a.commit();
+                }
+                if let Some(a) = aux_full.as_ref() {
+                    let _ = a.commit();
+                }
+                tracing::info!("内容索引策略增量应用：{changed}/{} 条", jobs.len());
+            }
+        })
+        .ok();
+}
+
 /// 缓存命中要求同 needle 同开关且缓存 limit 覆盖本次请求（合并查询的 cap
 /// 随候选集大小浮动；覆盖不足时回退重查，不毒化徽标）。
 fn read_aux_marks(
@@ -636,6 +741,25 @@ pub(crate) fn start_ocr_backfill() -> Result<String, String> {
     }
 }
 
+/// 文件索引重建/换入后调用：旧内容库的 FRN/path 已不可信，暂停增量并标记过期。
+pub(crate) fn on_index_rebuilt(reason: &str) {
+    let Ok(mut g) = hub().lock() else {
+        return;
+    };
+    if g.engine.is_none() {
+        return;
+    }
+    stop_incremental_locked(&mut g);
+    g.build_epoch = g.build_epoch.wrapping_add(1);
+    if let Some(b) = g.build.take() {
+        b.cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
+    g.stash.clear();
+    g.state = StateKind::Stale;
+    g.detail = format!("{reason}，需重建内容索引");
+    tracing::warn!("内容索引已标记过期：{reason}");
+}
+
 pub(crate) fn is_building() -> bool {
     hub()
         .lock()
@@ -659,6 +783,9 @@ fn start_build_scope(
         let mut g = hub().lock().map_err(|_| "内容管理器锁中毒".to_string())?;
         if g.state == StateKind::Building {
             return Err("内容索引正在构建中".into());
+        }
+        if g.state == StateKind::Stale && !rebuild {
+            return Err("内容索引已过期（文件索引已重建），请点“重建”而不是“构建”".into());
         }
         let engine = g.engine.clone().ok_or("文件名索引尚未加载")?;
         // 构建期间停增量 worker（同一目录不允许两个 writer），job 进 stash。
@@ -692,7 +819,10 @@ fn start_build_scope(
         .into();
         g.last_max_mb = max_file_mb;
         g.last_index_kinds = index_kinds;
+        g.build_epoch = g.build_epoch.wrapping_add(1);
+        let epoch = g.build_epoch;
         g.build = Some(BuildProgress {
+            epoch,
             cancel: cancel.clone(),
             entry_total: 0,
             scanned: 0,
@@ -1155,19 +1285,30 @@ fn run_build(
             let _ = std::fs::remove_dir_all(&cdir);
         }
     }
+    let build_epoch = hub()
+        .lock()
+        .ok()
+        .and_then(|g| g.build.as_ref().map(|b| b.epoch))
+        .unwrap_or(0);
     let entry_len = engine.index_store().entries.len();
     {
         let mut g = match hub().lock() {
             Ok(g) => g,
             Err(_) => return,
         };
+        if !build_current(&g, build_epoch) {
+            return;
+        }
         if let Some(b) = g.build.as_mut() {
             b.entry_total = entry_len as u64;
         }
     }
-    let vols = {
+    let (vols, policy) = {
         let g = engine.index_store();
-        findx2_content::build_vols(&g)
+        (
+            findx2_content::build_vols(&g),
+            findx2_content::compiled_policy_for_store(&g),
+        )
     };
     let mut st = findx2_content::BuildStats::default();
     let mut first = true;
@@ -1183,7 +1324,14 @@ fn run_build(
         let items = {
             let g = engine.index_store();
             let mut tmp_st = findx2_content::BuildStats::default();
-            let items = findx2_content::plan_range_from_store(&g, &vols, start, end, &mut tmp_st);
+            let items = findx2_content::plan_range_from_store(
+                &g,
+                &vols,
+                start,
+                end,
+                &mut tmp_st,
+                &policy,
+            );
             st.scanned += tmp_st.scanned;
             st.failed += tmp_st.failed;
             if scope == BuildScope::Ocr {
@@ -1243,6 +1391,9 @@ fn run_build(
                 Ok(g) => g,
                 Err(_) => return,
             };
+            if !build_current(&g, build_epoch) {
+                return;
+            }
             let prev_state = g.build.as_ref().map(|b| b.prev_state).unwrap_or(StateKind::Missing);
             // 复用追加被取消：final 里可能有未 commit 的隐形段（下次打开不可见，无害）。
             g.build = None;
@@ -1282,6 +1433,9 @@ fn run_build(
                 Ok(g) => g,
                 Err(_) => return,
             };
+            if !build_current(&g, build_epoch) {
+                return;
+            }
             g.build = None;
             if prev.is_some() {
                 // 重建失败：旧索引继续服务 + 恢复增量。
@@ -1315,12 +1469,25 @@ fn run_build(
         Ok(d) => d,
     };
     // 成功：promote（tmp 路径）→ 重开 → 指纹 → stash 应用 → 恢复增量。
+    if !hub()
+        .lock()
+        .map(|g| build_current(&g, build_epoch))
+        .unwrap_or(false)
+    {
+        if use_tmp {
+            let _ = std::fs::remove_dir_all(&cdir);
+        }
+        return;
+    }
     if use_tmp {
         if let Err(e) = promote_dir(&cdir, &final_cdir) {
             let mut g = match hub().lock() {
                 Ok(g) => g,
                 Err(_) => return,
             };
+            if !build_current(&g, build_epoch) {
+                return;
+            }
             g.build = None;
             if prev.is_some() {
                 g.state = StateKind::Ready;
@@ -1358,6 +1525,9 @@ fn run_build(
                 Ok(g) => g,
                 Err(_) => return,
             };
+            if !build_current(&g, build_epoch) {
+                return;
+            }
             g.build = None;
             g.state = StateKind::Failed;
             g.detail = "构建完成但索引打不开（磁盘异常？）".into();
@@ -1392,13 +1562,16 @@ fn run_build(
         tracing::warn!("内容索引 writer 恢复失败（增量将不可用）：{e}");
     }
     let (aux_ini_new, aux_full_new) = findx2_content::open_aux(&index_bin);
-    write_sidecar(&final_cdir, &fingerprint_of(&engine));
+    write_sidecar(&final_cdir, &fingerprint_of(&engine, &index_bin));
     let bytes = dir_size(&final_cdir);
     let stash: Vec<Job> = {
         let mut g = match hub().lock() {
             Ok(g) => g,
             Err(_) => return,
         };
+        if !build_current(&g, build_epoch) {
+            return;
+        }
         g.build = None;
         g.index = Some(cidx.clone());
         g.aux_ini = aux_ini_new.map(Arc::new);
@@ -1639,10 +1812,22 @@ mod fingerprint_tests {
     fn fp(schema: u32, entries: usize, vols: &[&str]) -> Fingerprint {
         Fingerprint {
             schema_version: schema,
+            file_build_id: String::new(),
             entry_count: entries,
             volumes: vols.iter().map(|s| s.to_string()).collect(),
             built_unix: 0,
         }
+    }
+
+    #[test]
+    fn build_id_mismatch_is_stale_but_entry_growth_is_ready() {
+        let mut now = fp(SCHEMA_VERSION, 120, &["v1"]);
+        now.file_build_id = "new".into();
+        let mut old = fp(SCHEMA_VERSION, 100, &["v1"]);
+        old.file_build_id = "new".into();
+        assert_eq!(classify(Some(&old), &now).0, StateKind::Ready);
+        old.file_build_id = "old".into();
+        assert_eq!(classify(Some(&old), &now).0, StateKind::Stale);
     }
 
     #[test]

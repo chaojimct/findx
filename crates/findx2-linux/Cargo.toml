@@ -7,6 +7,7 @@ description = "findx2 Linux 后端：statx 遍历建库 + fanotify/inotify 增�
 
 [dependencies]
 findx2-core = { path = "../findx2-core" }
+findx2-policy = { path = "../findx2-policy" }
 thiserror = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]

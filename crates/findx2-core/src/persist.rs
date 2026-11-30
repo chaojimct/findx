@@ -746,6 +746,8 @@ pub fn load_index_bin_with_progress(
         tri_pending,
         cjk_names: RoaringBitmap::new(),
         excluded_dirs: Vec::new(),
+        policy: findx2_policy::IndexPolicy::default(),
+        matcher: None,
         mutation_log: None,
         legacy_global_scope: false,
     };

@@ -75,7 +75,7 @@ pub enum SettingsTab {
     About,
     Index,
     Search,
-    Content,
+    Service,
     Diagnostics,
 }
 
@@ -89,7 +89,9 @@ impl SettingsTab {
             "about" => Self::About,
             "index" => Self::Index,
             "search" => Self::Search,
-            "content" => Self::Content,
+            // 旧深链接：全文页已并入索引页。
+            "content" => Self::Index,
+            "service" | "maintenance" => Self::Service,
             "diagnostics" => Self::Diagnostics,
             _ => Self::Appearance,
         }
@@ -103,7 +105,7 @@ impl SettingsTab {
             Self::About => "about",
             Self::Index => "index",
             Self::Search => "search",
-            Self::Content => "content",
+            Self::Service => "service",
             Self::Diagnostics => "diagnostics",
         }
     }
@@ -156,6 +158,9 @@ pub struct SettingsWindow {
     pipe_name: Entity<InputState>,
     service_exe: Entity<InputState>,
     excluded: Entity<TextareaState>,
+    policy_text: Entity<TextareaState>,
+    policy_test_path: Entity<InputState>,
+    policy_result: String,
     hint: SharedString,
     update: UpdateCardState,
     show_syntax: bool,
@@ -230,6 +235,17 @@ impl SettingsWindow {
                 .rows(4)
                 .default_value(settings.excluded_dirs.join("\n"))
         });
+        let initial_policy =
+            serde_json::to_string_pretty(&findx2_policy::IndexPolicy::with_defaults())
+                .unwrap_or_else(|_| "{}".into());
+        let policy_text = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(10)
+                .default_value(&initial_policy)
+        });
+        let policy_test_path = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(r"C:\Users\me\AppData\Local")
+        });
 
         let nav_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索设置项…")
@@ -277,6 +293,9 @@ impl SettingsWindow {
             pipe_name: pipe_name.clone(),
             service_exe: service_exe.clone(),
             excluded: excluded.clone(),
+            policy_text,
+            policy_test_path,
+            policy_result: String::new(),
             hint: SharedString::from(""),
             update: UpdateCardState::new(theme_auto_check_placeholder()),
             show_syntax: false,
@@ -775,8 +794,8 @@ impl Render for SettingsWindow {
                 (SettingsTab::Search, "搜索"),
                 (SettingsTab::Files, "文件浏览"),
                 (SettingsTab::Preview, "预览"),
-                (SettingsTab::Index, "索引与服务"),
-                (SettingsTab::Content, "全文"),
+                (SettingsTab::Index, "索引"),
+                (SettingsTab::Service, "服务"),
                 (SettingsTab::Shortcuts, "快捷键"),
                 (SettingsTab::Diagnostics, "诊断"),
                 (SettingsTab::About, "关于"),
@@ -793,11 +812,13 @@ impl Render for SettingsWindow {
             SettingsTab::Appearance => self.render_appearance(tokens, cx).into_any_element(),
             SettingsTab::Search => self.render_search_tab(tokens, cx).into_any_element(),
             SettingsTab::Index => settings_page()
-                .child(self.render_service_tab(tokens, cx))
                 .child(self.render_index_tab(&roots, tokens, cx))
+                .child(self.render_content_tab(tokens, cx))
+                .into_any_element(),
+            SettingsTab::Service => settings_page()
+                .child(self.render_service_tab(tokens, cx))
                 .child(self.render_maintenance(tokens, cx))
                 .into_any_element(),
-            SettingsTab::Content => self.render_content_tab(tokens, cx).into_any_element(),
             SettingsTab::About => self.render_about(tokens, cx).into_any_element(),
             SettingsTab::Diagnostics => self.render_diagnostics(tokens, cx).into_any_element(),
             SettingsTab::Files => self
@@ -919,7 +940,7 @@ impl Render for SettingsWindow {
                                 SettingsTab::Files => "icons/folder.svg",
                                 SettingsTab::Preview => "icons/panel-right.svg",
                                 SettingsTab::Index => "icons/database.svg",
-                                SettingsTab::Content => "icons/file-text.svg",
+                                SettingsTab::Service => "icons/activity.svg",
                                 SettingsTab::Shortcuts => "icons/keyboard.svg",
                                 SettingsTab::Diagnostics => "icons/activity.svg",
                                 SettingsTab::About => "icons/info.svg",
@@ -1451,13 +1472,6 @@ impl SettingsWindow {
                 })
             })))
             )
-            .child(section_title("排除目录", tokens))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(tokens.text_secondary)
-                    .child("每行一个完整路径。规则只写入隔离设置；正式重建以服务目录中的 index.bin.exclude.json 为准。"),
-            )
             .child(
                 settings_card(tokens)
                     .child(section_title("已索引位置", tokens))
@@ -1485,9 +1499,59 @@ impl SettingsWindow {
             )
             .child(
                 settings_card(tokens)
-                    .child(section_title("排除目录", tokens))
-                    .child(settings_note("每行一个完整路径。", tokens))
-                    .child(Textarea::new(&self.excluded).h(px(96.))),
+                    .child(section_title("排除策略", tokens))
+                    .child(settings_note(
+                        "文件 / 全文 / 压缩包共用同一份服务端策略；每条规则带 file_index、content、archive 三个作用域。这里编辑的是正式索引旁边的 <index>.policy.json。",
+                        tokens,
+                    ))
+                    .child(Textarea::new(&self.policy_text).h(px(220.)))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child({
+                                let entity = cx.entity();
+                                Button::new("policy-reload")
+                                    .label("从服务加载")
+                                    .on_click(move |_, window, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            this.request_policy_get(window, cx)
+                                        })
+                                    })
+                            })
+                            .child({
+                                let entity = cx.entity();
+                                Button::new("policy-apply")
+                                    .primary()
+                                    .label("应用策略")
+                                    .on_click(move |_, _, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            this.request_policy_set(cx)
+                                        })
+                                    })
+                            }),
+                    )
+                    .child(settings_note(
+                        "应用后立即对现有条目做增量增删：文件索引打墓碑/复活；全文按 FRN 删除/补抽；压缩包在启用时后台重扫。",
+                        tokens,
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().child(Input::new(&self.policy_test_path)))
+                            .child({
+                                let entity = cx.entity();
+                                Button::new("policy-test")
+                                    .label("测试路径")
+                                    .on_click(move |_, _, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            this.request_policy_test(cx)
+                                        })
+                                    })
+                            }),
+                    )
+                    .child(settings_note(&self.policy_result, tokens)),
             )
             .child(
                 settings_card(tokens).child(section_title("元数据", tokens))
@@ -1569,7 +1633,8 @@ impl SettingsWindow {
     }
 
     fn render_search_tab(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> impl IntoElement {
-        settings_page().child(
+        settings_page()
+            .child(
             settings_card(tokens)
                 .child(section_title("搜索", tokens))
                 .child(
@@ -1626,16 +1691,15 @@ impl SettingsWindow {
                     "须为 1 到 4294967295 的整数，默认 5000。输入即时生效，无效输入会被忽略并提示。",
                     tokens,
                 ))
-        )
+            )
+            .child(self.render_content_query(tokens, cx))
     }
 
-    /// 全文内容索引页签：状态与维护 / 查询行为 / 范围与限额 / 高级。
-    ///
-    /// 状态读取与构建执行接线后续（service StatusResult/content IPC），本期只落配置项：
-    /// 数字框输入即时校验保存，开关即时生效，维护按钮置灰并明示后续。
+    /// 索引页的派生索引小节（全文 / OCR / 压缩包 / 范围 / 高级）。
     fn render_content_tab(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> impl IntoElement {
-        settings_page()
-            .child(self.render_content_query(tokens, cx))
+        v_flex()
+            .w_full()
+            .gap_4()
             .child(self.render_content_status(tokens, cx))
             .child(self.render_ocr_card(tokens, cx))
             .child(self.render_archive_card(tokens, cx))
@@ -1894,6 +1958,114 @@ impl SettingsWindow {
                     }
                     Ok(_) => format!("{label}返回了非预期的响应类型").into(),
                     Err(e) => format!("{label}请求失败：{e}").into(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_policy_get(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (ipc, endpoint) = self
+            .session
+            .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
+        let rx = ipc.request(endpoint, findx2_ipc::IpcRequest::PolicyGet);
+        match rx.blocking_recv() {
+            Ok(Ok(findx2_ipc::IpcResponse::Policy { policy })) => {
+                let text = serde_json::to_string_pretty(&policy).unwrap_or_default();
+                self.policy_text
+                    .update(cx, |s, cx| s.set_value(&text, window, cx));
+                self.policy_result = format!("已读取服务端策略：{} 条规则", policy.rules.len());
+            }
+            Ok(Ok(findx2_ipc::IpcResponse::Error { message })) => {
+                self.policy_result = format!("读取策略失败：{message}");
+            }
+            Ok(Ok(_)) => self.policy_result = "读取策略返回了非预期响应".into(),
+            Ok(Err(e)) => self.policy_result = format!("读取策略失败：{e}"),
+            Err(_) => self.policy_result = "读取策略超时".into(),
+        }
+        cx.notify();
+    }
+
+    fn request_policy_set(&mut self, cx: &mut Context<Self>) {
+        let text = self.policy_text.read(cx).value().to_string();
+        let policy: findx2_policy::IndexPolicy = match serde_json::from_str(&text) {
+            Ok(p) => p,
+            Err(e) => {
+                self.policy_result = format!("策略 JSON 解析失败：{e}");
+                cx.notify();
+                return;
+            }
+        };
+        let (ipc, endpoint) = self
+            .session
+            .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
+        cx.spawn(async move |this, cx| {
+            let result = ipc
+                .request(endpoint, findx2_ipc::IpcRequest::PolicySet { policy })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.policy_result = match result {
+                    Ok(Ok(findx2_ipc::IpcResponse::Policy { policy })) => {
+                        if policy.rules.is_empty() {
+                            "策略已应用（没有规则）".to_string()
+                        } else {
+                            format!("策略已应用：{} 条规则", policy.rules.len())
+                        }
+                    }
+                    Ok(Ok(findx2_ipc::IpcResponse::Error { message })) => {
+                        format!("策略被拒绝：{message}")
+                    }
+                    Ok(Ok(_)) => "策略返回了非预期响应".to_string(),
+                    Ok(Err(e)) => format!("策略请求失败：{e}"),
+                    Err(e) => format!("策略请求失败：{e}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_policy_test(&mut self, cx: &mut Context<Self>) {
+        let path = self.policy_test_path.read(cx).value().to_string();
+        if path.trim().is_empty() {
+            self.policy_result = "请输入要测试的完整路径".into();
+            cx.notify();
+            return;
+        }
+        let (ipc, endpoint) = self
+            .session
+            .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
+        cx.spawn(async move |this, cx| {
+            let result = ipc
+                .request(endpoint, findx2_ipc::IpcRequest::PolicyTest { path })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.policy_result = match result {
+                    Ok(Ok(findx2_ipc::IpcResponse::PolicyTest {
+                        matches,
+                        file_index,
+                        content,
+                        archive,
+                    })) => {
+                        let ids: Vec<String> = matches
+                            .iter()
+                            .map(|m| format!("{}（{}）", m.id, m.source))
+                            .collect();
+                        format!(
+                            "文件 {} · 全文 {} · 压缩包 {}｜命中：{}",
+                            if file_index { "排除" } else { "保留" },
+                            if content { "排除" } else { "保留" },
+                            if archive { "排除" } else { "保留" },
+                            if ids.is_empty() { "无".to_string() } else { ids.join(", ") }
+                        )
+                    }
+                    Ok(Ok(findx2_ipc::IpcResponse::Error { message })) => {
+                        format!("测试失败：{message}")
+                    }
+                    Ok(Ok(_)) => "测试返回了非预期响应".to_string(),
+                    Ok(Err(e)) => format!("测试请求失败：{e}"),
+                    Err(e) => format!("测试请求失败：{e}"),
                 };
                 cx.notify();
             });
@@ -2654,16 +2826,6 @@ impl SettingsWindow {
                                     );
                                 });
                             })
-                    })
-                    .child({
-                        let entity = cx.entity();
-                        Button::new("service-refresh")
-                            .w(px(72.))
-                            .label("刷新")
-                            .disabled(self.service_busy)
-                            .on_click(move |_, _, cx| {
-                                entity.update(cx, |this, cx| this.refresh_service(cx));
-                            })
                     }),
             )
             .child(self.service_switch_row(
@@ -2698,23 +2860,10 @@ impl SettingsWindow {
                 },
             ))
             .child(settings_async_line("service-hint".into(), self.service_hint.clone())))
-            .child(section_title("管理已安装的正式 FindX 服务",tokens))
-            .child(div().text_sm().child("只管理身份核对通过的正式平台服务；不会按进程名称批量终止，也不会注册另一套开发服务。操作前确认，执行后回读。"))
-            .child({
-                let path=self.service_snapshot.as_ref().map(|s|s.path_name.clone()).unwrap_or_default();
-                settings_async_line("service-path".into(), path)
-            })
-            .child({
-                let options=self.service_snapshot.as_ref()
-                    .and_then(|s|crate::service_control::official_runtime_options(s).ok())
-                    .map(|(interval,backfill,everything)|format!("正式服务当前选项（注册命令行）：落盘 {interval} 秒，元数据回填 {}，Everything {}",if backfill{"开启"}else{"关闭"},if everything{"开启"}else{"关闭"}))
-                    .unwrap_or_default();
-                settings_async_line("service-options".into(), options)
-            })
-            .child({let entity=cx.entity();Button::new("refresh-service").label("刷新服务状态").disabled(self.service_busy).on_click(move|_,_,cx|entity.update(cx,|this,cx|this.refresh_service(cx)))})
-            .child(h_flex().gap_2().flex_wrap().children([Action::Start,Action::Stop,Action::Auto,Action::Manual,Action::GuiAutoOn,Action::GuiAutoOff,Action::Compact,Action::Rebuild,Action::ApplyPreferences].into_iter().map(|action|{let entity=cx.entity();Button::new(SharedString::from(action.label())).label(action.label()).disabled(self.service_busy||self.service_snapshot.is_none()||(cfg!(unix)&&!self.session.read(cx).official_product)).on_click(move|_,_,cx|entity.update(cx,|this,cx|{this.service_pending=Some(action);cx.notify();}))})))
-            .child(div().text_sm().text_color(tokens.warning).child("维护先停止已核对的服务并完整备份，在副本上运行安装版 CLI，校验成功后替换，保留旧库并恢复原运行状态。缺少明确扫描范围或排除规则未知时拒绝重建。Unix 使用当前用户服务权限；Windows 需要 SCM/管理员权限。"))
-            .child(div().text_sm().child("此页只操作身份核对通过的平台服务/登录启动。Unix 隔离入口禁用正式服务操作。范围/路径草稿不会覆盖正式服务；注册命令行是服务参数真源。"))
+            .child(settings_note(
+                "状态每 2 秒自动刷新；开关切换后立即应用，失败会回滚。原始命令行、身份校验详情和维护操作在下方「高级」。",
+                tokens,
+            ))
     }
 
     fn render_maintenance(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2779,7 +2928,6 @@ impl SettingsWindow {
                             .gap_3()
                             .child(self.maintenance_button(Action::Compact, locked, cx))
                             .child(self.maintenance_button(Action::Rebuild, locked, cx))
-                            .child(self.maintenance_button(Action::ApplyPreferences, locked, cx))
                             .child(settings_async_line(
                                 "service-name".into(),
                                 format!("服务名称  {name}"),

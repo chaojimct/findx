@@ -2232,6 +2232,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "dashmap",
+ "findx2-policy",
  "fxhash",
  "getrandom 0.4.3",
  "glob",
@@ -2258,6 +2259,7 @@ dependencies = [
  "encoding_rs",
  "findx2-archive",
  "findx2-ipc",
+ "findx2-policy",
  "flate2",
  "gpui-kit",
  "ib-matcher",
@@ -2290,6 +2292,7 @@ dependencies = [
 name = "findx2-ipc"
 version = "2.5.19"
 dependencies = [
+ "findx2-policy",
  "serde",
  "serde_json",
 ]
@@ -2299,6 +2302,7 @@ name = "findx2-linux"
 version = "2.5.19"
 dependencies = [
  "findx2-core",
+ "findx2-policy",
  "libc",
  "notify 6.1.1",
  "thiserror 1.0.69",
@@ -2309,8 +2313,20 @@ name = "findx2-macos"
 version = "2.5.19"
 dependencies = [
  "findx2-core",
+ "findx2-policy",
  "libc",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "findx2-policy"
+version = "2.5.19"
+dependencies = [
+ "globset",
+ "ignore",
+ "regex",
+ "serde",
+ "tempfile",
 ]
 
 [[package]]
@@ -2326,6 +2342,7 @@ dependencies = [
  "findx2-ipc",
  "findx2-linux",
  "findx2-macos",
+ "findx2-policy",
  "findx2-windows",
  "libc",
  "rayon",
@@ -2349,6 +2366,7 @@ name = "findx2-windows"
 version = "2.5.19"
 dependencies = [
  "findx2-core",
+ "findx2-policy",
  "rayon",
  "serde_json",
  "thiserror 1.0.69",

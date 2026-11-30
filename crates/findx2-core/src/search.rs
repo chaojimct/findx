@@ -600,6 +600,19 @@ impl SearchEngine {
         self.bump_revision();
     }
 
+    /// 应用统一排除策略：更新文件索引墓碑，并返回派生索引需要增删的条目。
+    pub fn update_policy(
+        &self,
+        policy: findx2_policy::IndexPolicy,
+    ) -> std::result::Result<crate::PolicyDelta, String> {
+        let delta = {
+            let mut g = self.index_store_mut();
+            g.apply_policy(policy)?
+        };
+        self.note_external_mutation();
+        Ok(delta)
+    }
+
     pub(crate) fn begin_metadata_drain(&self) -> MetadataDrainGuard<'_> {
         self.metadata_drains.fetch_add(1, Ordering::AcqRel);
         MetadataDrainGuard(&self.metadata_drains)

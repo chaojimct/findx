@@ -407,6 +407,8 @@ impl FileEntry {
     pub const ATTR_READONLY: u32 = 1 << 3;
     pub const ATTR_ARCHIVE: u32 = 1 << 4;
     pub const ATTR_DELETED: u32 = 1 << 5;
+    /// 墓碑由“排除规则”造成，而不是文件真的被删除。规则放行时可安全复活。
+    pub const ATTR_POLICY_EXCLUDED: u32 = 1 << 31;
     pub const META_UNVERIFIED: u16 = 1;
     /// bits[8..15] ext_hash_u8
     pub fn ext_hash_u8(self) -> u8 {
@@ -508,6 +510,11 @@ pub struct IndexStore {
     /// 防止设置中"排除 C:\Windows"后 Windows Update 仍持续灌入新文件。
     /// 历史已入库的条目不会被回溯清理（用户应在改了排除目录后手动重建索引）。
     pub excluded_dirs: Vec<String>,
+    /// 统一索引策略（文件 / 全文 / 压缩包共用）。运行时字段，不进 `index.bin`，
+    /// 由 `<index>.policy.json` 边车加载/迁移。
+    pub policy: findx2_policy::IndexPolicy,
+    /// 编译后的策略；`None` 则回退到旧的 `excluded_dirs` 前缀行为。
+    pub matcher: Option<Arc<findx2_policy::CompiledPolicy>>,
     /// v6 增量持久化的变更日志。`None` = 不记录（建库期 / v5 只读场景零开销）；
     /// `Some(vec)` = service 常驻期间记录每次变更，commit 时回放进分段文件后由调用方 drain。
     /// `ext_filter` / `deleted` 位图不进日志——v6 从 `entries.attrs` + 名字重建，二者是纯派生数据。
@@ -520,6 +527,28 @@ pub struct IndexStore {
     /// `entry_on_volume` / `dir_on_volume` 走 slot-0 直通并跳过依赖脏扫描段的所属卷校验，
     /// USN 增量解析复刻 2.4.x 全局表语义。运行时临时字段，**不持久化**，每次加载重判。
     pub legacy_global_scope: bool,
+}
+
+/// 一次策略应用对各索引产生变化的条目下标。
+#[derive(Debug, Default, Clone)]
+pub struct PolicyDelta {
+    pub file_excluded: Vec<u32>,
+    pub file_included: Vec<u32>,
+    pub content_excluded: Vec<u32>,
+    pub content_included: Vec<u32>,
+    pub archive_excluded: Vec<u32>,
+    pub archive_included: Vec<u32>,
+}
+
+impl PolicyDelta {
+    pub fn is_empty(&self) -> bool {
+        self.file_excluded.is_empty()
+            && self.file_included.is_empty()
+            && self.content_excluded.is_empty()
+            && self.content_included.is_empty()
+            && self.archive_excluded.is_empty()
+            && self.archive_included.is_empty()
+    }
 }
 
 /// v6 增量持久化的单条变更记录。
@@ -1089,6 +1118,8 @@ impl IndexStore {
         self.deleted.insert(idx);
         if let Some(e) = self.entries.get_mut(idx as usize) {
             e.attrs |= FileEntry::ATTR_DELETED;
+            // 真实删除后不再归“策略排除”管，避免规则放行时复活已删除文件。
+            e.attrs &= !FileEntry::ATTR_POLICY_EXCLUDED;
             let entry = *e;
             self.log_mut(Mutation::PatchEntry { idx, entry });
         }
@@ -1125,7 +1156,8 @@ impl IndexStore {
             for ex in &normalized {
                 if paths_excluded(&full, ex, sep) {
                     self.deleted.insert(idx as u32);
-                    self.entries[idx].attrs |= FileEntry::ATTR_DELETED;
+                    self.entries[idx].attrs |=
+                        FileEntry::ATTR_DELETED | FileEntry::ATTR_POLICY_EXCLUDED;
                     marked += 1;
                     break;
                 }
@@ -1136,6 +1168,160 @@ impl IndexStore {
             self.mark_full_resync();
         }
         marked as usize
+    }
+
+    /// 按统一策略的某个作用域，把命中条目打成“策略墓碑”。
+    pub fn mark_excluded_entries_for_scope(&mut self, scope: findx2_policy::Scope) -> usize {
+        let Some(matcher) = self.matcher.clone() else {
+            return 0;
+        };
+        let mut marked = 0usize;
+        for idx in 0..self.entries.len() {
+            if self.entries[idx].is_deleted() {
+                continue;
+            }
+            let is_dir = self.entries[idx].is_dir_entry();
+            let Ok(path) = self.entry_display_path(idx) else {
+                continue;
+            };
+            if matcher.is_excluded_with_kind(&path, is_dir, scope) {
+                self.deleted.insert(idx as u32);
+                self.entries[idx].attrs |=
+                    FileEntry::ATTR_DELETED | FileEntry::ATTR_POLICY_EXCLUDED;
+                marked += 1;
+            }
+        }
+        if marked > 0 {
+            self.mark_full_resync();
+        }
+        marked
+    }
+
+    /// 只复活由排除规则造成的墓碑；真实删除的条目保持墓碑。
+    pub fn revive_policy_entry(&mut self, idx: u32) -> bool {
+        let Some(e) = self.entries.get_mut(idx as usize) else {
+            return false;
+        };
+        if e.attrs & FileEntry::ATTR_POLICY_EXCLUDED == 0 {
+            return false;
+        }
+        e.attrs &= !(FileEntry::ATTR_DELETED | FileEntry::ATTR_POLICY_EXCLUDED);
+        self.deleted.remove(idx);
+        true
+    }
+
+    /// 编译当前策略。`.gitignore` 候选从现有 `.gitignore` 条目发现。
+    pub fn compile_policy(&self) -> std::result::Result<findx2_policy::CompiledPolicy, String> {
+        let roots: Vec<String> = self
+            .volumes
+            .iter()
+            .map(|v| v.root_prefix.clone())
+            .collect();
+        let mut candidates = Vec::new();
+        for idx in 0..self.entries.len() {
+            if self.entries[idx].is_deleted() || self.entries[idx].is_dir_entry() {
+                continue;
+            }
+            let Ok(name) = self.name_str(&self.entries[idx]) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(".gitignore") {
+                if let Ok(path) = self.entry_display_path(idx) {
+                    candidates.push(path);
+                }
+            }
+        }
+        let gitignore = findx2_policy::GitIgnoreSet::discover(&self.policy.gitignore, candidates);
+        findx2_policy::CompiledPolicy::compile(&self.policy, &roots, gitignore)
+    }
+
+    /// 替换策略并编译；编译失败保持旧策略。
+    pub fn set_policy(
+        &mut self,
+        policy: findx2_policy::IndexPolicy,
+    ) -> std::result::Result<(), String> {
+        let old_policy = self.policy.clone();
+        let old_matcher = self.matcher.clone();
+        self.policy = policy;
+        match self.compile_policy() {
+            Ok(m) => {
+                self.matcher = Some(Arc::new(m));
+                Ok(())
+            }
+            Err(e) => {
+                self.policy = old_policy;
+                self.matcher = old_matcher;
+                Err(e)
+            }
+        }
+    }
+
+    /// 应用新策略并对现有条目做增量增删，返回各派生索引需要处理的条目下标。
+    pub fn apply_policy(
+        &mut self,
+        policy: findx2_policy::IndexPolicy,
+    ) -> std::result::Result<PolicyDelta, String> {
+        let old_policy = self.policy.clone();
+        let old_matcher = self.matcher.clone();
+        self.policy = policy;
+        let new_matcher = match self.compile_policy() {
+            Ok(m) => Arc::new(m),
+            Err(e) => {
+                self.policy = old_policy;
+                return Err(e);
+            }
+        };
+        let mut delta = PolicyDelta::default();
+        for idx in 0..self.entries.len() {
+            let is_dir = self.entries[idx].is_dir_entry();
+            let was_deleted = self.entries[idx].is_deleted();
+            let was_policy = self.entries[idx].attrs & FileEntry::ATTR_POLICY_EXCLUDED != 0;
+            let Ok(path) = self.entry_display_path(idx) else {
+                continue;
+            };
+            let (old_f, old_c, old_a) = old_matcher
+                .as_ref()
+                .map(|m| m.excluded_scopes(&path, is_dir))
+                .unwrap_or((false, false, false));
+            let (new_f, new_c, new_a) = new_matcher.excluded_scopes(&path, is_dir);
+            // 文件索引排除意味着全文/压缩包也不应保留。
+            if !is_dir {
+                let old_content = old_f || old_c;
+                let new_content = new_f || new_c;
+                let old_archive = old_f || old_a;
+                let new_archive = new_f || new_a;
+                if old_content != new_content {
+                    if new_content {
+                        delta.content_excluded.push(idx as u32);
+                    } else {
+                        delta.content_included.push(idx as u32);
+                    }
+                }
+                if old_archive != new_archive {
+                    if new_archive {
+                        delta.archive_excluded.push(idx as u32);
+                    } else {
+                        delta.archive_included.push(idx as u32);
+                    }
+                }
+            }
+
+            if !was_deleted && new_f {
+                self.deleted.insert(idx as u32);
+                self.entries[idx].attrs |=
+                    FileEntry::ATTR_DELETED | FileEntry::ATTR_POLICY_EXCLUDED;
+                delta.file_excluded.push(idx as u32);
+            } else if was_deleted && was_policy && !new_f {
+                if self.revive_policy_entry(idx as u32) {
+                    delta.file_included.push(idx as u32);
+                }
+            }
+        }
+        self.matcher = Some(new_matcher);
+        if !delta.file_excluded.is_empty() || !delta.file_included.is_empty() {
+            self.mark_full_resync();
+        }
+        Ok(delta)
     }
 
     /// 增量追加文件条目（假定父目录已在 `dirs` / `dir_index` 中）
@@ -1804,17 +1990,18 @@ impl IndexStore {
     /// 匹配任一前缀即视为排除。父目录路径来自 dir_index → DirEntry → resolve_dir_path_lower。
     /// 父目录尚未在 dirs 中（USN 出现新顶层目录的极少数瞬时态）则不做过滤——下次扫到子项再判。
     fn excluded_for_raw(&self, raw_parent_id: u64, raw_name: &str) -> bool {
-        if self.excluded_dirs.is_empty() {
+        if self.matcher.is_none() && self.excluded_dirs.is_empty() {
             return false;
         }
         let Some(&parent_dir_idx) = self.dir_index.get(&raw_parent_id) else {
             return false;
         };
         let parent_path = self.resolve_dir_path_lower(parent_dir_idx);
+        // 多卷时按目录所属卷取根前缀/分隔符；找不到时回退第一卷。
         let vol = self
-            .volumes
-            .first()
+            .volume_for_dir_idx(parent_dir_idx)
             .cloned()
+            .or_else(|| self.volumes.first().cloned())
             .unwrap_or_else(|| VolumeState::windows(b'C', 0, 0, 0, 0));
         let mut full = compose_volume_dir_path(&vol, parent_path.as_ref());
         let sep = vol.path_sep_byte() as char;
@@ -1823,6 +2010,11 @@ impl IndexStore {
         }
         for c in raw_name.chars() {
             full.push(c.to_ascii_lowercase());
+        }
+        if let Some(matcher) = &self.matcher {
+            if matcher.is_excluded(&full, findx2_policy::Scope::FileIndex) {
+                return true;
+            }
         }
         for ex in &self.excluded_dirs {
             if paths_excluded(&full, ex, vol.path_sep_byte()) {
@@ -2896,6 +3088,8 @@ impl IndexBuilder {
             tri_pending: RoaringBitmap::new(),
             cjk_names: RoaringBitmap::new(),
             excluded_dirs: Vec::new(),
+            policy: findx2_policy::IndexPolicy::default(),
+            matcher: None,
             mutation_log: None,
             legacy_global_scope: false,
         };
@@ -3040,9 +3234,104 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
         tri_pending: RoaringBitmap::new(),
         cjk_names: RoaringBitmap::new(),
         excluded_dirs: Vec::new(),
+        policy: findx2_policy::IndexPolicy::default(),
+        matcher: None,
         mutation_log: None,
         legacy_global_scope: false,
     };
     store.rebuild_cjk_bitmap();
     Ok(store)
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    fn raw(id: u64, parent: u64, name: &str, dir: bool) -> RawEntry {
+        RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name: name.into(),
+            size: if dir { 0 } else { 10 },
+            mtime: 0,
+            ctime: 0,
+            attrs: if dir { 0x10 } else { 0 },
+            is_dir: dir,
+        }
+    }
+
+    fn fixture() -> IndexStore {
+        IndexBuilder::new(b'C', 1, 7, 10)
+            .build_from_raw(
+                vec![raw(20, 4, "a.txt", false)],
+                vec![
+                    raw(1, 0, "root", true),
+                    raw(2, 1, "projects", true),
+                    raw(3, 2, "target", true),
+                    raw(4, 3, "debug", true),
+                ],
+                true,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn apply_policy_marks_and_revives_only_policy_tombstones() {
+        let mut store = fixture();
+        let idx = *store.frn_to_entry.get(&20).unwrap();
+        let policy = findx2_policy::IndexPolicy {
+            rules: vec![findx2_policy::ExcludeRule {
+                id: "test".into(),
+                pattern: findx2_policy::RulePattern::Glob {
+                    base: findx2_policy::Base::AllVolumes,
+                    pattern: r"**\target\debug\**".into(),
+                },
+                scopes: findx2_policy::Scopes::ALL,
+                source: findx2_policy::RuleSource::User,
+                enabled: true,
+                note: String::new(),
+            }],
+            ..findx2_policy::IndexPolicy::default()
+        };
+        store.set_policy(policy).unwrap();
+        assert_eq!(
+            store.mark_excluded_entries_for_scope(findx2_policy::Scope::FileIndex),
+            1
+        );
+        assert!(store.entries[idx as usize].is_deleted());
+        assert_eq!(
+            store.entries[idx as usize].attrs & FileEntry::ATTR_POLICY_EXCLUDED,
+            FileEntry::ATTR_POLICY_EXCLUDED
+        );
+
+        store
+            .apply_policy(findx2_policy::IndexPolicy::default())
+            .unwrap();
+        assert!(!store.entries[idx as usize].is_deleted());
+    }
+
+    #[test]
+    fn content_only_rule_keeps_file_index_but_reports_content_delta() {
+        let mut store = fixture();
+        let idx = *store.frn_to_entry.get(&20).unwrap();
+        let policy = findx2_policy::IndexPolicy {
+            rules: vec![findx2_policy::ExcludeRule {
+                id: "content-only".into(),
+                pattern: findx2_policy::RulePattern::Glob {
+                    base: findx2_policy::Base::AllVolumes,
+                    pattern: r"**\projects\**".into(),
+                },
+                scopes: findx2_policy::Scopes::CONTENT_ARCHIVE,
+                source: findx2_policy::RuleSource::User,
+                enabled: true,
+                note: String::new(),
+            }],
+            ..findx2_policy::IndexPolicy::default()
+        };
+        let delta = store.apply_policy(policy).unwrap();
+        assert!(delta.file_excluded.is_empty());
+        assert!(delta.content_excluded.contains(&idx));
+        assert!(!store.entries[idx as usize].is_deleted());
+    }
 }

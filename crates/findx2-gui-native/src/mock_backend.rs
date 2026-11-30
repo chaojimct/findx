@@ -137,6 +137,16 @@ fn handle_request(req: IpcRequest) -> IpcResponse {
             message: "mock backend does not support indexed usage".into(),
         },
         IpcRequest::Ping => IpcResponse::Pong,
+        IpcRequest::PolicyGet => IpcResponse::Policy {
+            policy: findx2_policy::IndexPolicy::with_defaults(),
+        },
+        IpcRequest::PolicySet { policy } => IpcResponse::Policy { policy },
+        IpcRequest::PolicyTest { .. } => IpcResponse::PolicyTest {
+            matches: Vec::new(),
+            file_index: false,
+            content: false,
+            archive: false,
+        },
         // mock 后端无在飞查询：取消恒幂等成功（P0-1 语义与 service 一致）。
         IpcRequest::SearchCancel { request_id } => IpcResponse::Cancelled { request_id },
         IpcRequest::ContentBuild { .. } | IpcRequest::ContentCancel => IpcResponse::Error {

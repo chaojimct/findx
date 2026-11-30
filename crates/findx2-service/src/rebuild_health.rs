@@ -105,6 +105,14 @@ pub fn note_index_path(index_path: &Path) {
     }
 }
 
+/// 当前服务索引路径（PolicySet 写边车用）。
+pub fn current_index_path() -> Option<PathBuf> {
+    index_path_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// Status 展示用：该卷累计失败数（未登记/文件缺失按 0）。
 pub fn failures_for_letter(letter: Option<char>) -> u32 {
     let g = index_path_slot().lock().unwrap_or_else(|e| e.into_inner());

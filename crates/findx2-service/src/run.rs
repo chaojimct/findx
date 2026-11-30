@@ -321,16 +321,11 @@ pub(crate) fn run_foreground(
         })
         .map_err(|e| anyhow::anyhow!("spawn named pipe 线程失败: {e}"))?;
 
+    let policy = findx2_core::policy_io::load_or_migrate(&index, &flags.extra_excluded_dirs);
     if needs_initial_build {
         // 首个实例持锁建库；第二个实例直接失败，不并发扫描/写同一 index。
         let _build_lock = acquire_initial_build_lock(&index)?;
-        build_initial_index(
-            &index,
-            &volume,
-            full_stat,
-            max_scan_threads,
-            &flags.extra_excluded_dirs,
-        )?;
+        build_initial_index(&index, &volume, full_stat, max_scan_threads, &policy)?;
         index_owner = Some(acquire_index_owner(&index)?);
         if stop.load(Ordering::SeqCst) {
             info!("首次建库完成后收到停机指令，跳过启动直接退出");
@@ -394,22 +389,30 @@ pub(crate) fn run_foreground(
     stamp_fold_clock();
     store.set_track_mutations(true);
 
-    // 合并 CLI 追加的排除目录到 store；并把命中条目一次性打墓碑，避免「sidecar 没改，CLI 临时加目录」时旧数据漏网。
+    // 老库补 build id（compact / v5→v6 不改命名空间，保留已有值）。
+    {
+        let volumes: Vec<String> = store
+            .volumes
+            .iter()
+            .map(|v| ((v.volume_letter as char).to_ascii_uppercase()).to_string())
+            .collect();
+        let _ = findx2_core::build_id::ensure(&index, "load", volumes);
+    }
+    // 统一排除策略：加载/迁移后应用到 store，并对命中条目打墓碑。
     // 注意顺序：先打排除墓碑，下面的启动自动压缩才能把新旧墓碑同轮回收。
-    if !flags.extra_excluded_dirs.is_empty() {
-        let mut union = store.excluded_dirs.clone();
-        for d in &flags.extra_excluded_dirs {
-            if let Some(n) = findx2_core::normalize_excluded_dir(d) {
-                if !union.contains(&n) {
-                    union.push(n);
-                }
-            }
-        }
-        let marked = store.mark_excluded_entries(&union);
-        if marked > 0 {
-            info!("CLI 排除目录命中：{} 条历史条目已标记为已删除", marked);
-        }
-        store.excluded_dirs = union;
+    store.excluded_dirs = policy.legacy_excluded_dirs();
+    let delta = store
+        .apply_policy(policy.clone())
+        .map_err(|e| anyhow::anyhow!("排除策略编译失败: {e}"))?;
+    if !delta.file_excluded.is_empty() || !delta.file_included.is_empty() {
+        info!(
+            "排除策略应用到现有索引：+{} / -{} 条",
+            delta.file_excluded.len(),
+            delta.file_included.len()
+        );
+    }
+    if let Err(e) = findx2_core::policy_io::save(&index, &policy) {
+        tracing::warn!("排除策略边车写入失败（下次启动将重试）：{e}");
     }
 
     // 墓碑自动压缩：体检命中（≥10 万条目且墓碑比 >25%）就在启动窗口内无感回收，
@@ -880,6 +883,8 @@ fn usn_watch_loop(
             })?;
         // 内容增量跟随：apply 成功后把事件转 job（热路径只做轻量提取）。
         crate::content_index::notify_applied(volume_letter, pending);
+        // `.gitignore` 变化：去抖后重新编译策略，只做现有条目的增删。
+        crate::policy_watch::notify_applied(engine.clone(), pending);
         pending.clear();
         Ok(total)
     };
@@ -1262,7 +1267,7 @@ fn build_initial_index(
     volume: &str,
     full_stat: bool,
     max_scan_threads: usize,
-    extra_excluded: &[String],
+    policy: &findx2_policy::IndexPolicy,
 ) -> anyhow::Result<()> {
     let volumes = initial_build_volumes(volume);
     if volumes.is_empty() {
@@ -1281,7 +1286,7 @@ fn build_initial_index(
         None,
         None,
         Some(volumes),
-        extra_excluded.to_vec(),
+        policy.clone(),
     )
     .map_err(|e| anyhow::anyhow!("首次建库失败: {e}"));
     stop_scan_entries_monitor(&monitor_stop, monitor);
@@ -1445,8 +1450,20 @@ fn rebuild_volume(
         tracing::error!("logical usage tree unavailable after rebuild: {e}; search continues");
     }
 
-    // 4) 落盘 + trigram 重建（合并后 trigram=None，先回全表扫描，重建完自动切回剪枝）。
+    // 4) 落盘 + 新 build id + 通知派生索引；trigram 重建。
     persist_index(engine, index_path)?;
+    let volumes: Vec<String> = {
+        let g = engine.index_store();
+        g.volumes
+            .iter()
+            .map(|v| ((v.volume_letter as char).to_ascii_uppercase()).to_string())
+            .collect()
+    };
+    if let Err(e) = findx2_core::build_id::write_new(index_path, "volume-rebuild", volumes) {
+        tracing::warn!("build id 写入失败（派生索引可能无法判定过期）：{e}");
+    }
+    crate::content_index::on_index_rebuilt("文件索引已重建");
+    crate::archive_index::on_index_rebuilt("文件索引已重建");
     spawn_trigram_rebuild(
         engine.clone(),
         index_path.to_path_buf(),
@@ -1496,10 +1513,18 @@ fn merge_rebuilt_volume(
             fresh.entry_count()
         );
         fresh.excluded_dirs = old.excluded_dirs.clone();
-        let excluded = fresh.excluded_dirs.clone();
-        let marked = fresh.mark_excluded_entries(&excluded);
+        let legacy = old.excluded_dirs.clone();
+        let policy_empty = old.policy.rules.is_empty();
+        fresh
+            .set_policy(old.policy.clone())
+            .map_err(|e| anyhow::anyhow!("卷 {letter} 重建后排除策略编译失败: {e}"))?;
+        let marked = if policy_empty {
+            fresh.mark_excluded_entries(&legacy)
+        } else {
+            fresh.mark_excluded_entries_for_scope(findx2_policy::Scope::FileIndex)
+        };
         if marked > 0 {
-            info!("卷 {letter} 重建后重新套用排除目录，标记 {marked} 条");
+            info!("卷 {letter} 重建后重新套用排除策略，标记 {marked} 条");
         }
         return Ok(fresh);
     }
@@ -1515,13 +1540,22 @@ fn merge_rebuilt_volume(
             old.entry_count()
         );
     }
-    let excluded = old.excluded_dirs.clone();
+    let policy = old.policy.clone();
+    let policy_empty = policy.rules.is_empty();
+    let legacy = old.excluded_dirs.clone();
     let mut merged = findx2_core::merge_index_stores(vec![old, fresh])
         .map_err(|e| anyhow::anyhow!("卷 {letter} 索引合并失败: {e}"))?;
-    merged.excluded_dirs = excluded.clone();
-    let marked = merged.mark_excluded_entries(&excluded);
+    merged.excluded_dirs = legacy.clone();
+    merged
+        .set_policy(policy)
+        .map_err(|e| anyhow::anyhow!("卷 {letter} 重建后排除策略编译失败: {e}"))?;
+    let marked = if policy_empty {
+        merged.mark_excluded_entries(&legacy)
+    } else {
+        merged.mark_excluded_entries_for_scope(findx2_policy::Scope::FileIndex)
+    };
     if marked > 0 {
-        info!("卷 {letter} 重建后重新套用排除目录，标记 {marked} 条");
+        info!("卷 {letter} 重建后重新套用排除策略，标记 {marked} 条");
     }
     Ok(merged)
 }

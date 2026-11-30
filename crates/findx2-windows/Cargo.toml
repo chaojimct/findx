@@ -11,6 +11,7 @@ path = "src/bench_mft.rs"
 
 [dependencies]
 findx2-core = { path = "../findx2-core" }
+findx2-policy = { path = "../findx2-policy" }
 serde_json = "1"
 thiserror = "1"
 tracing = "0.1"

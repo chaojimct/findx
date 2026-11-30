@@ -66,23 +66,20 @@ pub fn take_scan_note() -> Option<String> {
 pub fn build_full_disk_index(
     output: &std::path::Path,
     roots: Vec<String>,
-    exclude_dir: Vec<String>,
+    policy: findx2_policy::IndexPolicy,
     full_stat: bool,
     max_scan_threads: usize,
 ) -> Result<findx2_core::IndexStore> {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (output, roots, exclude_dir, full_stat, max_scan_threads);
+        let _ = (output, roots, policy, full_stat, max_scan_threads);
         return Err(findx2_core::Error::Platform(
             "findx2-macos 仅在 macOS 上可用".into(),
         ));
     }
     #[cfg(target_os = "macos")]
     {
-        use findx2_core::{
-            merge_index_stores, normalize_excluded_dir, save_exclude_sidecar, save_index_bin,
-            IndexBuilder,
-        };
+        use findx2_core::{merge_index_stores, save_exclude_sidecar, save_index_bin, IndexBuilder};
 
         let roots = if roots.is_empty() {
             vec![default_scan_root()]
@@ -121,15 +118,16 @@ pub fn build_full_disk_index(
         if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let excluded: Vec<String> = exclude_dir
-            .iter()
-            .filter_map(|s| normalize_excluded_dir(s))
-            .collect();
-        if !excluded.is_empty() {
-            store.excluded_dirs = excluded.clone();
-            store.mark_excluded_entries(&excluded);
-            save_exclude_sidecar(output, &excluded)?;
-        }
+        let excluded = policy.legacy_excluded_dirs();
+        store.excluded_dirs = excluded.clone();
+        store
+            .set_policy(policy.clone())
+            .map_err(findx2_core::Error::Platform)?;
+        store.mark_excluded_entries_for_scope(findx2_policy::Scope::FileIndex);
+        save_exclude_sidecar(output, &excluded)?;
+        findx2_core::policy_io::save(output, &policy)?;
+        let volumes: Vec<String> = store.volumes.iter().map(|v| v.volume_id.clone()).collect();
+        findx2_core::build_id::write_new(output, "full", volumes)?;
         save_index_bin(output, &store)?;
         if let Err(e) = findx2_core::build_trigram_sidecar(&store, output) {
             findx2_core::progress!("trigram 边车构建失败（搜索将回退全表扫描）: {e}");

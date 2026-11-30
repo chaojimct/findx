@@ -20,6 +20,25 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
 
+fn build_index_policy(
+    path: Option<&std::path::Path>,
+    extra_dirs: &[String],
+) -> Result<findx2_core::policy::IndexPolicy> {
+    let mut policy = match path {
+        Some(path) => {
+            let bytes = std::fs::read(path)?;
+            serde_json::from_slice(&bytes).map_err(|e| {
+                findx2_core::Error::Platform(format!("排除策略 {} 解析失败：{e}", path.display()))
+            })?
+        }
+        None => findx2_core::policy::IndexPolicy::with_defaults(),
+    };
+    for dir in extra_dirs {
+        policy.add_user_dir(dir.clone(), findx2_core::policy::Scopes::ALL);
+    }
+    Ok(policy)
+}
+
 #[derive(Parser)]
 #[command(name = "findx2", version, about = "findx2 — 高速文件索引搜索")]
 struct Cli {
@@ -53,6 +72,10 @@ enum Commands {
         /// 对已扫到的条目打"已删除"墓碑，并写入 `<output>.exclude.json` 边车供 service 增量复用。
         #[arg(long = "exclude-dir", value_name = "PATH")]
         exclude_dir: Vec<String>,
+        /// 读取统一排除策略 JSON（通常是正式索引旁边的 `<index>.policy.json`）。
+        /// 未指定时用内置默认规则 + `--exclude-dir`。
+        #[arg(long, value_name = "JSON")]
+        policy: Option<std::path::PathBuf>,
     },
     /// 在已加载索引上搜索
     Search {
@@ -190,7 +213,9 @@ fn run() -> Result<()> {
             max_scan_threads,
             progress_file,
             exclude_dir,
+            policy,
         } => {
+            let policy = build_index_policy(policy.as_deref(), &exclude_dir)?;
             #[cfg(windows)]
             {
                 findx2_windows::build_full_disk_index(
@@ -200,7 +225,7 @@ fn run() -> Result<()> {
                     progress_file.as_deref(),
                     volume,
                     volumes,
-                    exclude_dir,
+                    policy,
                 )?;
             }
 
@@ -225,7 +250,7 @@ fn run() -> Result<()> {
                 findx2_macos::build_full_disk_index(
                     &output,
                     roots,
-                    exclude_dir,
+                    policy,
                     full_stat,
                     max_scan_threads,
                 )?;
@@ -242,7 +267,7 @@ fn run() -> Result<()> {
                 findx2_linux::build_full_disk_index(
                     &output,
                     roots,
-                    exclude_dir,
+                    policy,
                     full_stat,
                     max_scan_threads,
                 )?;
@@ -768,7 +793,12 @@ fn open_content_opt(index: &std::path::Path) -> Option<Arc<dyn ContentSearch>> {
 fn build_content_index(index: &std::path::Path, rebuild: bool) -> Result<()> {
     use findx2_content::{build_from_store, content_dir_for};
     let t0 = std::time::Instant::now();
-    let store = load_store_auto(index)?;
+    let mut store = load_store_auto(index)?;
+    let policy = findx2_core::policy_io::load_or_migrate(index, &[]);
+    store.excluded_dirs = policy.legacy_excluded_dirs();
+    store
+        .set_policy(policy)
+        .map_err(findx2_core::Error::Platform)?;
     let cdir = content_dir_for(index);
     if rebuild && cdir.exists() {
         eprintln!("[content] --rebuild：删除旧索引 {}", cdir.display());

@@ -214,36 +214,20 @@ pub fn build_vols(store: &IndexStore) -> Vec<(String, String)> {
         .collect()
 }
 
-/// 默认排除的路径片段（小写，`contains` 匹配）：系统/程序/缓存目录。
-/// 与 AnyTXT 默认排除 `C:\Windows` 同理：这些目录下几乎没有可索引文本，
-/// 逐文件 stat 它们是全盘构建最主要的时间黑洞。用户文档不受影响。
-const EXCLUDED_PATH_PARTS: &[&str] = &[
-    ":\\windows\\",
-    ":\\program files\\",
-    ":\\program files (x86)\\",
-    ":\\programdata\\",
-    ":\\$recycle.bin\\",
-    ":\\system volume information\\",
-    "\\node_modules\\",
-    "\\.git\\",
-    "\\__pycache__\\",
-    "\\appdata\\local\\temp\\",
-    "\\appdata\\local\\microsoft\\",
-    // 应用缓存/配置不是用户文档；OCR 开启时这些目录里的图标/截图会逐张
-    // 识别 10-20 秒，是内容构建最主要的慢源。
-    "\\appdata\\roaming\\",
-    "\\appdata\\local\\",
-    "\\appdata\\locallow\\",
-    "\\.cargo\\",
-    "\\.rustup\\",
-    "\\target\\debug\\",
-    "\\target\\release\\",
-];
-
-fn is_excluded_path(lower_full_path: &str) -> bool {
-    EXCLUDED_PATH_PARTS
-        .iter()
-        .any(|p| lower_full_path.contains(p))
+/// 为 store 取编译后的策略；旧库 / CLI 未注入时按默认策略编译。
+pub fn compiled_policy_for_store(store: &IndexStore) -> findx2_core::policy::CompiledPolicy {
+    if let Some(m) = &store.matcher {
+        return (**m).clone();
+    }
+    let roots: Vec<String> = store.volumes.iter().map(|v| v.root_prefix.clone()).collect();
+    findx2_core::policy::CompiledPolicy::compile(&store.policy, &roots, None).unwrap_or_else(|_| {
+        findx2_core::policy::CompiledPolicy::compile(
+            &findx2_core::policy::IndexPolicy::default(),
+            &roots,
+            None,
+        )
+        .expect("empty policy always compiles")
+    })
 }
 
 /// 纯内存规划 `[start, end)`：解析路径/卷归属/frn，不读文件。
@@ -253,7 +237,7 @@ fn is_excluded_path(lower_full_path: &str) -> bool {
 /// 三层预过滤（全部无 syscall，命中只计 `skipped`）：
 /// 1. 扩展名白名单（`file_name_supported`，只看文件名）——全盘 ~99% 的
 ///    exe/dll/sys 在这里被过滤，连完整路径都不拼；
-/// 2. 目录排除（`EXCLUDED_PATH_PARTS`）。
+/// 2. 统一排除策略的 `content` 作用域。
 /// 只有候选文件才走 `entry_display_path` 做卷归属。
 /// 注意：体积不在规划阶段过滤——store 的 size 可能是陈旧值（0 不代表真空），
 /// 超限/空文件由执行阶段 `should_extract` 实测 stat 后判定。
@@ -263,6 +247,7 @@ pub fn plan_range_from_store(
     start: usize,
     end: usize,
     st: &mut BuildStats,
+    policy: &findx2_core::policy::CompiledPolicy,
 ) -> Vec<PlanItem> {
     let mut out = Vec::new();
     // 栈中小写缓冲：449 万条目 × 零堆分配（超长名才走堆，万分之一都不到）。
@@ -287,8 +272,8 @@ pub fn plan_range_from_store(
             }
         };
         let pl = p.to_lowercase();
-        // 2) 目录排除。
-        if is_excluded_path(&pl) {
+        // 2) 统一策略的全文作用域（AppData 等可只排全文、保留文件名）。
+        if policy.is_excluded(&p, findx2_core::policy::Scope::Content) {
             st.skipped += 1;
             continue;
         }
@@ -545,8 +530,16 @@ pub fn build_from_store(
 ) -> Result<BuildStats> {
     eprintln!("[content] plan start entries={}", store.entries.len());
     let vols = build_vols(store);
+    let policy = compiled_policy_for_store(store);
     let mut st = BuildStats::default();
-    let items = plan_range_from_store(store, &vols, 0, store.entries.len(), &mut st);
+    let items = plan_range_from_store(
+        store,
+        &vols,
+        0,
+        store.entries.len(),
+        &mut st,
+        &policy,
+    );
     eprintln!(
         "[content] plan done candidates={} skipped={}",
         items.len(),
@@ -563,14 +556,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn excluded_system_dirs() {
-        assert!(is_excluded_path("c:\\windows\\system32\\a.txt"));
-        assert!(is_excluded_path("c:\\program files\\app\\a.txt"));
-        assert!(is_excluded_path("c:\\program files (x86)\\app\\a.txt"));
-        assert!(is_excluded_path("c:\\programdata\\x\\a.txt"));
-        assert!(is_excluded_path("d:\\proj\\node_modules\\x\\a.txt"));
-        assert!(is_excluded_path("d:\\proj\\.git\\objects\\a.txt"));
-        assert!(!is_excluded_path("c:\\users\\chaoj\\docs\\report.docx"));
-        assert!(!is_excluded_path("d:\\proj\\src\\main.rs"));
+    fn excluded_system_dirs_by_default_policy() {
+        let policy = findx2_core::policy::IndexPolicy::with_defaults();
+        let roots = vec![r"C:\".to_string(), r"D:\".to_string()];
+        let compiled = findx2_core::policy::CompiledPolicy::compile(&policy, &roots, None).unwrap();
+        assert!(compiled.is_excluded(
+            "c:\\windows\\system32\\a.txt",
+            findx2_core::policy::Scope::Content
+        ));
+        assert!(compiled.is_excluded(
+            "d:\\proj\\node_modules\\x\\a.txt",
+            findx2_core::policy::Scope::Content
+        ));
+        assert!(!compiled.is_excluded(
+            "c:\\users\\chaoj\\docs\\report.docx",
+            findx2_core::policy::Scope::Content
+        ));
     }
 }

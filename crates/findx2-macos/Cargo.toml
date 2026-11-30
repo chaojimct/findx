@@ -7,6 +7,7 @@ description = "findx2 macOS 后端：getattrlistbulk 扫描 + FSEvents 增量"
 
 [dependencies]
 findx2-core = { path = "../findx2-core" }
+findx2-policy = { path = "../findx2-policy" }
 thiserror = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -238,6 +238,9 @@ struct Persisted {
     archives: u64,
     #[serde(default)]
     failed: u64,
+    /// 构建时文件索引的 build id；不匹配说明文件索引已重建。
+    #[serde(default)]
+    file_build_id: String,
     built_unix: u64,
 }
 
@@ -247,6 +250,7 @@ enum State {
     Missing,
     Building,
     Ready,
+    Stale,
     Failed,
 }
 
@@ -257,12 +261,14 @@ impl State {
             State::Missing => "missing",
             State::Building => "building",
             State::Ready => "ready",
+            State::Stale => "stale",
             State::Failed => "failed",
         }
     }
 }
 
 struct BuildState {
+    epoch: u64,
     cancel: Arc<AtomicBool>,
     archives: AtomicU64,
     entries: AtomicU64,
@@ -281,6 +287,7 @@ struct Manager {
     detail: String,
     error: Option<String>,
     build: Option<Arc<BuildState>>,
+    build_epoch: u64,
 }
 
 impl Manager {
@@ -297,6 +304,7 @@ impl Manager {
             detail: String::new(),
             error: None,
             build: None,
+            build_epoch: 0,
         }
     }
 }
@@ -379,10 +387,25 @@ pub fn init(index_bin: &Path, engine: Arc<SearchEngine>) {
         m.error = None;
         return;
     }
-    if m.index.is_some() && cfg.version == SCHEMA_VERSION {
+    let current_build_id = findx2_core::build_id::id_of(index_bin);
+    let build_matches = cfg.file_build_id.is_empty()
+        || current_build_id.is_empty()
+        || cfg.file_build_id == current_build_id;
+    if m.index.is_some() && cfg.version == SCHEMA_VERSION && build_matches {
         m.state = State::Ready;
         m.detail = format!("{} 个条目", cfg.docs);
         m.error = None;
+        if cfg.file_build_id.is_empty() && !current_build_id.is_empty() {
+            let mut cfg = cfg;
+            cfg.file_build_id = current_build_id;
+            write_config(index_bin, &cfg);
+        }
+    } else if m.index.is_some() && cfg.version == SCHEMA_VERSION {
+        m.state = State::Stale;
+        m.detail = "文件索引已重建，需重扫压缩包".into();
+        m.error = None;
+        drop(m);
+        let _ = start_build(true);
     } else {
         m.state = State::Missing;
         m.detail = "压缩包条目索引未建".into();
@@ -390,6 +413,38 @@ pub fn init(index_bin: &Path, engine: Arc<SearchEngine>) {
         drop(m);
         let _ = start_build(false);
     }
+}
+
+/// 文件索引重建/换入后调用：旧压缩包条目的外层 FRN 已不可信。
+pub fn on_index_rebuilt(reason: &str) {
+    let Ok(mut m) = hub().lock() else {
+        return;
+    };
+    if m.index_bin.as_os_str().is_empty() || !m.enabled {
+        return;
+    }
+    m.build_epoch = m.build_epoch.wrapping_add(1);
+    if let Some(b) = m.build.take() {
+        b.cancel.store(true, Ordering::Release);
+    }
+    m.state = State::Stale;
+    m.detail = format!("{reason}，需重扫压缩包");
+    m.error = None;
+    let enabled = m.enabled;
+    tracing::warn!("压缩包条目索引已标记过期：{reason}");
+    drop(m);
+    if enabled {
+        let _ = start_build(true);
+    }
+}
+
+/// 排除策略变更：标记过期，启用时后台重扫。
+pub fn on_policy_changed() {
+    let enabled = hub().lock().map(|m| m.enabled).unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    on_index_rebuilt("排除规则已变更");
 }
 
 pub fn set_enabled(enabled: bool) -> Result<String, String> {
@@ -430,7 +485,10 @@ pub fn start_build(_rebuild: bool) -> Result<String, String> {
             return Err("压缩包条目索引正在构建".into());
         }
         let engine = m.engine.clone().ok_or("文件名索引尚未加载")?;
+        m.build_epoch = m.build_epoch.wrapping_add(1);
+        let epoch = m.build_epoch;
         let build = Arc::new(BuildState {
+            epoch,
             cancel: Arc::new(AtomicBool::new(false)),
             archives: AtomicU64::new(0),
             entries: AtomicU64::new(0),
@@ -461,6 +519,10 @@ pub fn start_build(_rebuild: bool) -> Result<String, String> {
             }))
             .unwrap_or_else(|_| Err("归档构建线程崩溃".to_string()));
             let mut m = hub().lock().unwrap_or_else(|e| e.into_inner());
+            if m.build_epoch != build.epoch {
+                // 已被新的构建/索引重建取代：丢弃旧结果，避免覆盖新状态。
+                return;
+            }
             m.build = None;
             match result {
                 Ok((dir, docs, archives, failed)) => match ArchiveIndex::open(&dir) {
@@ -482,6 +544,7 @@ pub fn start_build(_rebuild: bool) -> Result<String, String> {
                         cfg.docs = docs;
                         cfg.archives = archives;
                         cfg.failed = failed;
+                        cfg.file_build_id = findx2_core::build_id::id_of(&m.index_bin);
                         cfg.built_unix = now_unix();
                         write_config(&m.index_bin, &cfg);
                         tracing::info!("压缩包条目索引完成：{docs} 条，{}", dir.display());
@@ -521,9 +584,13 @@ fn run_build(
         .writer_with_num_threads(1, 64 << 20)
         .map_err(|e| format!("归档 writer 失败: {e}"))?;
 
-    let (entry_len, volumes) = {
+    let (entry_len, volumes, policy) = {
         let g = engine.index_store();
-        (g.entries.len(), findx2_content::build_vols(&g))
+        (
+            g.entries.len(),
+            findx2_content::build_vols(&g),
+            findx2_content::compiled_policy_for_store(&g),
+        )
     };
     let mut docs = 0u64;
     let mut since_commit = 0u64;
@@ -552,10 +619,10 @@ fn run_build(
                 let Ok(path) = g.entry_display_path(idx) else {
                     continue;
                 };
-                let pl = path.to_lowercase();
-                if is_excluded(&pl) {
+                if policy.is_excluded(&path, findx2_policy::Scope::Archive) {
                     continue;
                 }
+                let pl = path.to_lowercase();
                 let mut best = 0usize;
                 let mut slot = 0usize;
                 for (i, (prefix, _)) in volumes.iter().enumerate() {
@@ -631,23 +698,6 @@ fn run_build(
         build.archives.load(Ordering::Relaxed),
         build.failed.load(Ordering::Relaxed),
     ))
-}
-
-fn is_excluded(lower_path: &str) -> bool {
-    const PARTS: &[&str] = &[
-        ":\\windows\\",
-        ":\\program files\\",
-        ":\\program files (x86)\\",
-        ":\\programdata\\",
-        ":\\$recycle.bin\\",
-        ":\\system volume information\\",
-        "\\node_modules\\",
-        "\\.git\\",
-        "\\__pycache__\\",
-        "\\appdata\\local\\temp\\",
-        "\\appdata\\local\\microsoft\\",
-    ];
-    PARTS.iter().any(|p| lower_path.contains(p))
 }
 
 #[derive(Clone)]

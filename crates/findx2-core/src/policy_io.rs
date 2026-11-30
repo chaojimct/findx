@@ -1,0 +1,115 @@
+//! `<index>.policy.json` 读写与旧 `.exclude.json` 迁移。
+
+use findx2_policy::{Base, ExcludeRule, IndexPolicy, RulePattern, RuleSource, Scopes};
+use std::path::{Path, PathBuf};
+
+const POLICY_SUFFIX: &str = ".policy.json";
+const LEGACY_SUFFIX: &str = ".exclude.json";
+
+pub fn policy_sidecar_path(index: &Path) -> PathBuf {
+    let mut p = index.as_os_str().to_owned();
+    p.push(POLICY_SUFFIX);
+    PathBuf::from(p)
+}
+
+pub fn legacy_sidecar_path(index: &Path) -> PathBuf {
+    let mut p = index.as_os_str().to_owned();
+    p.push(LEGACY_SUFFIX);
+    PathBuf::from(p)
+}
+
+pub fn load(index: &Path) -> Option<IndexPolicy> {
+    let bytes = std::fs::read(policy_sidecar_path(index)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn save(index: &Path, policy: &IndexPolicy) -> std::io::Result<()> {
+    let path = policy_sidecar_path(index);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("policy.json.tmp");
+    let bytes = serde_json::to_vec_pretty(policy).unwrap_or_default();
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, path)
+}
+
+/// 旧 `.exclude.json` 的 `excluded_dirs` → User 绝对路径规则（三作用域全开）。
+/// 返回 `None` 表示没有旧边车或格式不可识别。
+pub fn migrate_legacy(index: &Path) -> Option<IndexPolicy> {
+    let bytes = std::fs::read(legacy_sidecar_path(index)).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let dirs = value.get("excluded_dirs")?.as_array()?;
+    let mut policy = IndexPolicy::with_defaults();
+    for (i, dir) in dirs.iter().enumerate() {
+        let Some(dir) = dir.as_str() else {
+            continue;
+        };
+        policy.rules.push(ExcludeRule {
+            id: format!("legacy:{i}"),
+            pattern: RulePattern::DirPrefix {
+                base: Base::Absolute,
+                path: dir.to_string(),
+            },
+            scopes: Scopes::ALL,
+            source: RuleSource::User,
+            enabled: true,
+            note: "从旧 .exclude.json 迁移".into(),
+        });
+    }
+    Some(policy)
+}
+
+/// 加载策略：policy 边车优先；没有则迁移旧边车；再没有则默认规则。
+/// `extra_dirs` 来自 CLI `--exclude-dir`，作为额外的 User 绝对路径规则合并。
+pub fn load_or_migrate(index: &Path, extra_dirs: &[String]) -> IndexPolicy {
+    let mut policy = load(index)
+        .or_else(|| migrate_legacy(index))
+        .unwrap_or_else(IndexPolicy::with_defaults);
+    for dir in extra_dirs {
+        if dir.trim().is_empty() {
+            continue;
+        }
+        if policy.rules.iter().any(|r| {
+            r.enabled
+                && matches!(
+                    &r.pattern,
+                    RulePattern::DirPrefix { base: Base::Absolute, path } if path.eq_ignore_ascii_case(dir)
+                )
+        }) {
+            continue;
+        }
+        policy.add_user_dir(dir.clone(), Scopes::ALL);
+    }
+    policy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_dirs_to_absolute_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "findx-policy-io-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("index.bin");
+        std::fs::write(
+            legacy_sidecar_path(&index),
+            r#"{"excluded_dirs":["C:\\Windows\\WinSxS"]}"#,
+        )
+        .unwrap();
+        let p = load_or_migrate(&index, &[]);
+        assert!(p
+            .rules
+            .iter()
+            .any(|r| matches!(&r.pattern, RulePattern::DirPrefix { base: Base::Absolute, path } if path.contains("WinSxS"))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

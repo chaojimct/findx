@@ -24,7 +24,8 @@ pub use pinyin_aux::{
 };
 
 pub use build::{
-    build_from_plan, build_from_store, build_vols, plan_range_from_store, BuildConfig, BuildStats,
+    build_from_plan, build_from_store, build_vols, compiled_policy_for_store,
+    plan_range_from_store, BuildConfig, BuildStats,
     PlanItem,
 };
 pub use error::Error;

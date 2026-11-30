@@ -1271,7 +1271,18 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-const SUFFIXES: [&str; 5] = ["", ".v6", ".exclude.json", ".tri", ".tri.pending"];
+const SUFFIXES: [&str; 10] = [
+    "",
+    ".v6",
+    ".policy.json",
+    ".exclude.json",
+    ".build-id",
+    ".content",
+    ".archive",
+    ".archive.json",
+    ".tri",
+    ".tri.pending",
+];
 fn part(index: &Path, suffix: &str) -> PathBuf {
     let mut p = index.as_os_str().to_owned();
     p.push(suffix);
@@ -1420,22 +1431,31 @@ fn maintenance_offline(
                 .arg(&staged)
                 .arg("--volume")
                 .arg(arg(s, "--volume")?);
-            // Exclusion sidecar is preserved as authoritative; unknown layouts stop rather than rebuild the wrong scope.
-            let side = part(&index, ".exclude.json");
-            if side.exists() {
-                let bytes = std::fs::read(&side).map_err(|e| e.to_string())?;
-                let value: serde_json::Value =
-                    serde_json::from_slice(&bytes).map_err(|e| format!("正式排除规则损坏：{e}"))?;
-                let dirs = value
-                    .get("excluded_dirs")
-                    .and_then(|v| v.as_array())
-                    .ok_or("未知正式排除规则格式，拒绝重建")?;
-                for dir in dirs {
-                    let dir = dir.as_str().ok_or("正式排除规则包含非字符串")?;
-                    if !std::path::Path::new(dir).is_absolute() {
-                        return Err("正式排除目录不是完整路径，拒绝重建".into());
+            // 新策略边车优先；旧版才回退 `.exclude.json` 的目录列表。
+            let policy_side = part(&index, ".policy.json");
+            if policy_side.exists() {
+                let staged_policy = part(&staged, ".policy.json");
+                if !staged_policy.exists() {
+                    copy_tree(&policy_side, &staged_policy)?;
+                }
+                c.arg("--policy").arg(&staged_policy);
+            } else {
+                let side = part(&index, ".exclude.json");
+                if side.exists() {
+                    let bytes = std::fs::read(&side).map_err(|e| e.to_string())?;
+                    let value: serde_json::Value = serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("正式排除规则损坏：{e}"))?;
+                    let dirs = value
+                        .get("excluded_dirs")
+                        .and_then(|v| v.as_array())
+                        .ok_or("未知正式排除规则格式，拒绝重建")?;
+                    for dir in dirs {
+                        let dir = dir.as_str().ok_or("正式排除规则包含非字符串")?;
+                        if !std::path::Path::new(dir).is_absolute() {
+                            return Err("正式排除目录不是完整路径，拒绝重建".into());
+                        }
+                        c.arg("--exclude-dir").arg(dir);
                     }
-                    c.arg("--exclude-dir").arg(dir);
                 }
             }
         }
