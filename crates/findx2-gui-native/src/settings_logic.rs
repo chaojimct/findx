@@ -259,6 +259,9 @@ pub struct FindxGuiSettings {
     /// Optional OCR (image / scanned-PDF recognition); downloads on enable.
     #[serde(default)]
     pub content_ocr_enabled: bool,
+    /// Optional archive-entry catalog (file names inside zip/apk/…).
+    #[serde(default)]
+    pub archive_enabled: bool,
     /// 增量线程攒批 commit 的文档数阈值。
     #[serde(default = "default_content_commit_docs")]
     pub content_commit_docs: u64,
@@ -343,6 +346,7 @@ impl FindxGuiSettings {
             content_index_code: true,
             content_follow_incremental: true,
             content_ocr_enabled: false,
+            archive_enabled: false,
             content_commit_docs: default_content_commit_docs(),
             content_commit_secs: default_content_commit_secs(),
             office_engine: OfficeEngine::Auto,

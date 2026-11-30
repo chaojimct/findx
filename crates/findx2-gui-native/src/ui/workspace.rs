@@ -130,6 +130,7 @@ fn root_hit(path: &Path) -> SearchHitDto {
         is_directory: true,
         name_highlight: vec![],
         snippet: String::new(), pinyin_hit: false, snippet_window: 0, snippet_total: 0,
+        ..Default::default()
     }
 }
 
@@ -1030,6 +1031,7 @@ impl MainWindow {
                     is_directory: node.directory,
                     name_highlight: vec![],
                     snippet: String::new(), pinyin_hit: false, snippet_window: 0, snippet_total: 0,
+                    ..Default::default()
                 })
             } else {
                 Some(root_hit(&self.workspace.location))
@@ -1515,6 +1517,7 @@ impl MainWindow {
                     is_directory: n.directory,
                     name_highlight: vec![],
                     snippet: String::new(), pinyin_hit: false, snippet_window: 0, snippet_total: 0,
+                    ..Default::default()
                 }
             })
             .collect();

@@ -206,6 +206,22 @@ impl TableDelegate for ResultsTable {
                             .child("拼"),
                     )
                 })
+                // 压缩包内条目命中徽标（外层文件是压缩包时）。
+                .when(hit.archive_matches > 0, |view| {
+                    view.child(
+                        div()
+                            .ml_1()
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(tokens.border)
+                            .bg(tokens.border_soft)
+                            .text_xs()
+                            .text_color(tokens.text_secondary)
+                            .child(format!("包内 {} 项", hit.archive_matches)),
+                    )
+                })
                 .into_any_element();
         }
         let text = match col {

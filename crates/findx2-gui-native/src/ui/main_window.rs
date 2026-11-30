@@ -1661,6 +1661,13 @@ impl MainWindow {
                                 ocr_bytes,
                                 ocr_total,
                                 ocr_version,
+                                archive_enabled,
+                                archive_state,
+                                archive_docs,
+                                archive_archives,
+                                archive_failed,
+                                archive_detail,
+                                archive_error,
                                 ..
                             } = &resp
                             {
@@ -1687,11 +1694,21 @@ impl MainWindow {
                                     ocr_bytes: *ocr_bytes,
                                     ocr_total: *ocr_total,
                                     ocr_version: ocr_version.clone(),
+                                    archive_enabled: *archive_enabled,
+                                    archive_state: archive_state.clone(),
+                                    archive_docs: *archive_docs,
+                                    archive_archives: *archive_archives,
+                                    archive_failed: *archive_failed,
+                                    archive_detail: archive_detail.clone(),
+                                    archive_error: archive_error.clone(),
                                 };
                                 // 服务状态是 OCR 的唯一真相：off/ready/error 时同步开关；
                                 // installing 期间保留用户的“开”，避免进度条中途回弹。
                                 if matches!(ocr_state.as_str(), "off" | "ready" | "error") {
                                     session.settings.content_ocr_enabled = *ocr_enabled;
+                                }
+                                if matches!(archive_state.as_str(), "off" | "ready" | "failed") {
+                                    session.settings.archive_enabled = *archive_enabled;
                                 }
                             }
                         }
@@ -4171,6 +4188,264 @@ impl MainWindow {
         .detach();
     }
 
+    /// 压缩包预览：元数据 + 条目列表 + 选中条目的文本/图片预览。
+    fn archive_view(&mut self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
+        let Some(listing) = self.preview.archive.clone() else {
+            return div().p_3().child("压缩包内容不可用").into_any_element();
+        };
+        let mut col = v_flex()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .overflow_y_scrollbar();
+        col = col.child(
+            div()
+                .text_xs()
+                .text_color(tokens.text_secondary)
+                .child(format!(
+                    "{} · {} 个条目{}",
+                    listing.format,
+                    listing.total_entries,
+                    if listing.truncated {
+                        " · 列表已截断"
+                    } else {
+                        ""
+                    }
+                )),
+        );
+        if let Some(pkg) = &listing.metadata.package {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_primary)
+                    .child(format!("ID / 包名：{pkg}")),
+            );
+        }
+        if let Some(ver) = &listing.metadata.version {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_primary)
+                    .child(format!("版本：{ver}")),
+            );
+        }
+        if let Some(name) = &listing.metadata.app_name {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_primary)
+                    .child(format!("名称：{name}")),
+            );
+        }
+        for (k, v) in listing.metadata.fields.iter().take(6) {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .child(format!("{k}：{v}")),
+            );
+        }
+        let shown = listing.entries.len().min(500);
+        let mut rows = v_flex()
+            .w_full()
+            .gap_0p5()
+            .max_h(px(300.))
+            .overflow_y_scrollbar();
+        for (i, e) in listing.entries.iter().take(shown).enumerate() {
+            let selected = self.preview.archive_selected == Some(i);
+            let size = if e.is_dir {
+                String::new()
+            } else {
+                crate::search_logic::format_size(e.size, false)
+            };
+            let name = if e.encrypted {
+                format!("{}（加密）", e.path)
+            } else {
+                e.path.clone()
+            };
+            let row = h_flex()
+                .id(("archive-entry", i))
+                .h(px(22.))
+                .px_1()
+                .items_center()
+                .gap_2()
+                .rounded_sm()
+                .when(selected, |v| v.bg(tokens.border_soft))
+                .child(
+                    Icon::new(if e.is_dir {
+                        IconName::Folder
+                    } else {
+                        IconName::File
+                    })
+                    .w(px(13.))
+                    .h(px(13.))
+                    .text_color(tokens.text_secondary),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_ellipsis()
+                        .text_xs()
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(tokens.text_tertiary)
+                        .child(size),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_archive_entry(i, cx);
+                }));
+            rows = rows.child(row);
+        }
+        col = col.child(rows);
+        if listing.entries.len() > shown {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_tertiary)
+                    .child(format!(
+                        "仅显示前 {shown} 条（共 {} 条）；可用包外文件名搜索定位。",
+                        listing.total_entries
+                    )),
+            );
+        }
+        if let Some(note) = &self.preview.archive_entry_note {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .child(note.clone()),
+            );
+        }
+        if let Some(text) = &self.preview.archive_entry_text {
+            col = col.child(
+                div()
+                    .w_full()
+                    .max_h(px(260.))
+                    .overflow_y_scrollbar()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(tokens.border_soft)
+                    .bg(tokens.surface)
+                    .p_2()
+                    .text_xs()
+                    .child(text.clone()),
+            );
+        }
+        if let Some(image) = &self.preview.archive_entry_image {
+            col = col.child(
+                img(image.clone())
+                    .max_h(px(260.))
+                    .object_fit(ObjectFit::Contain),
+            );
+        }
+        if self.preview.archive_selected.is_none() && listing.entries.iter().any(|e| !e.is_dir) {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_tertiary)
+                    .child("点击条目预览文本/图片；Office/PDF 条目会提取到临时文件。"),
+            );
+        }
+        col.into_any_element()
+    }
+
+    /// 读取/预览压缩包内选中的条目（文本与图片内嵌；其他类型提取到临时文件）。
+    fn select_archive_entry(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.preview.archive_path.clone() else {
+            return;
+        };
+        let Some(entry) = self
+            .preview
+            .archive
+            .as_ref()
+            .and_then(|l| l.entries.get(idx).cloned())
+        else {
+            return;
+        };
+        self.preview.archive_selected = Some(idx);
+        self.preview.archive_entry_text = None;
+        self.preview.archive_entry_image = None;
+        self.preview.archive_entry_note = Some("正在读取条目…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let archive = path.clone();
+            let entry2 = entry.clone();
+            let loaded = cx
+                .background_spawn(async move {
+                    if entry2.is_dir {
+                        return Err("目录".to_string());
+                    }
+                    if entry2.encrypted {
+                        return Err("加密条目，无法读取".to_string());
+                    }
+                    if findx2_archive::is_text_entry(&entry2.name) {
+                        let data = findx2_archive::read_entry(
+                            std::path::Path::new(&archive),
+                            &entry2,
+                            16 << 20,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if data.iter().take(2048).any(|&b| b == 0) {
+                            return Err("二进制条目，暂不内嵌预览".into());
+                        }
+                        return Ok((None, Some(findx2_archive::decode_text(&data)), None));
+                    }
+                    if findx2_archive::is_image_entry(&entry2.name) {
+                        let data = findx2_archive::read_entry(
+                            std::path::Path::new(&archive),
+                            &entry2,
+                            24 << 20,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let img = crate::preview::decode_archive_image(&data)?;
+                        return Ok((Some(img), None, None));
+                    }
+                    let dest = std::env::temp_dir()
+                        .join("FindX")
+                        .join("archive-preview")
+                        .join(findx2_archive::temp_file_name(&entry2));
+                    findx2_archive::extract_entry(
+                        std::path::Path::new(&archive),
+                        &entry2,
+                        &dest,
+                        64 << 20,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok((
+                        None,
+                        None,
+                        Some(format!("已提取到临时文件：{}", dest.display())),
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.preview.archive_path.as_deref() != Some(path.as_str()) {
+                    return;
+                }
+                match loaded {
+                    Ok((image, text, note)) => {
+                        this.preview.archive_entry_image = image;
+                        this.preview.archive_entry_text = text;
+                        this.preview.archive_entry_note = note;
+                    }
+                    Err(e) => {
+                        this.preview.archive_entry_note = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn request_preview(&mut self, cx: &mut Context<Self>, reset_view: bool) {
         {
             use std::io::Write as _;
@@ -4220,6 +4495,7 @@ impl MainWindow {
                 is_directory: false,
                 name_highlight: Vec::new(),
                 snippet: String::new(), pinyin_hit: false, snippet_window: 0, snippet_total: 0,
+                ..Default::default()
             })
         });
         let Some(hit) = target else {
@@ -4235,6 +4511,7 @@ impl MainWindow {
             self._preview_task = None;
             return;
         };
+        let archive_entries = hit.archive_entries.clone();
         // 新目标：模型代自增（旧目标的异步解析结果一律作废）。
         self.model_gen = self.model_gen.wrapping_add(1);
         // 换文件时 PDF 页码归零，避免新文件继承上一个文件的当前页。
@@ -4386,6 +4663,17 @@ impl MainWindow {
                     );
                 }
                 this.preview = loaded;
+                if this.preview.kind == PreviewKind::Archive && !archive_entries.is_empty() {
+                    if let Some(idx) = this.preview.archive.as_ref().and_then(|l| {
+                        l.entries.iter().position(|e| {
+                            archive_entries
+                                .iter()
+                                .any(|p| p.eq_ignore_ascii_case(&e.path))
+                        })
+                    }) {
+                        this.select_archive_entry(idx, cx);
+                    }
+                }
                 // 自渲染 PDF 页：顺手取本页命中框（翻页重载也会经过这里）。
                 // 预取（request 时并行发出）通常已命中：仅当框缺失/过期
                 //（页被钳制、查询已换代）才按实际页补一次，避免重复请求。
@@ -5457,6 +5745,7 @@ impl MainWindow {
                 )
                 .into_any_element()
             }
+            PreviewKind::Archive => self.archive_view(tokens, cx),
             PreviewKind::Directory => {
                 let mut col = v_flex().w_full().px_2().py_2().gap_1();
                 let cap = if self.preview.truncated {

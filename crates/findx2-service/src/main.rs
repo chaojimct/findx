@@ -1,5 +1,6 @@
 //! findx2 常驻服务：Windows 命名管道 / Unix socket；默认前台运行。
 
+mod archive_index;
 mod cli;
 mod content_index;
 mod everything_status;

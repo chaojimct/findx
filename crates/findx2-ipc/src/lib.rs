@@ -114,6 +114,14 @@ pub enum IpcRequest {
     OcrSet { enabled: bool },
     /// 删除已下载的 OCR 组件（会先关闭 OCR；构建中拒绝）。
     OcrRemove,
+    /// 可选压缩包条目索引开关（只索引包内文件名，不解压内容）。
+    ArchiveSet {
+        enabled: bool,
+    },
+    /// 重建压缩包条目索引（后台执行）。
+    ArchiveBuild {
+        rebuild: bool,
+    },
     /// 上报一次文件打开成功（P1-D launch 历史；fire-and-forget，恒回 Pong）。
     /// service 侧累计 `{path → 打开次数, last_open}` 并落盘边车，不参与本次查询。
     RecordOpen {
@@ -373,6 +381,21 @@ pub enum IpcResponse {
         /// 组件版本（如 `v1`）。
         #[serde(default)]
         ocr_version: String,
+        /// 可选压缩包条目索引：开关 / 状态 / 条目数 / 已扫描压缩包数 / 失败数。
+        #[serde(default)]
+        archive_enabled: bool,
+        #[serde(default)]
+        archive_state: String,
+        #[serde(default)]
+        archive_docs: u64,
+        #[serde(default)]
+        archive_archives: u64,
+        #[serde(default)]
+        archive_failed: u64,
+        #[serde(default)]
+        archive_detail: String,
+        #[serde(default)]
+        archive_error: Option<String>,
         /// 自愈计数器（P1-3）：跨进程持久的连续重建失败数（`rebuild_health.json`）。
         /// ≥3 时 service 下次启动强制全卷重建。缺省 0 = 老版 service 未上报。
         /// GUI 状态栏可在 >0 时提示"索引曾多次重建失败"。
@@ -444,7 +467,7 @@ pub enum IpcResponse {
 }
 
 /// 搜索结果 DTO（与前端 / CLI 对齐）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchHitDto {
     #[serde(default)]
     pub entry_idx: u32,
@@ -471,6 +494,12 @@ pub struct SearchHitDto {
     /// 全文共多少个匹配点（上一个/下一个翻页与 `x/y` 展示用；0 = 未知）。
     #[serde(default)]
     pub snippet_total: u32,
+    /// 该命中的外层文件是压缩包且命中了其中的 N 个条目（0 = 无）。
+    #[serde(default)]
+    pub archive_matches: u32,
+    /// 压缩包内命中的前几条路径（最多 3 条，供结果行/预览定位）。
+    #[serde(default)]
+    pub archive_entries: Vec<String>,
 }
 
 /// 单条命中摘要（`ContentSnippets` 应答用；`window`/`total` 含义同上）。

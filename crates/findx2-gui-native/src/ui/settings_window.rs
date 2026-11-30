@@ -1634,9 +1634,78 @@ impl SettingsWindow {
         settings_page()
             .child(self.render_content_status(tokens, cx))
             .child(self.render_ocr_card(tokens, cx))
+            .child(self.render_archive_card(tokens, cx))
             .child(self.render_content_query(tokens, cx))
             .child(self.render_content_scope(tokens, cx))
             .child(self.render_content_advanced(tokens, cx))
+    }
+
+    /// 压缩包内文件名索引（P1：zip/apk/jar/epub/msix/…；只读目录，不解压）。
+    fn render_archive_card(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let st = self.session.read(cx).content_index.clone();
+        let building = st.archive_state == "building";
+        let ready = st.archive_state == "ready";
+        let failed = st.archive_state == "failed";
+        let state_line = if building {
+            format!(
+                "扫描中 · 压缩包 {} 个 · 条目 {} 条 · 失败 {}",
+                st.archive_archives, st.archive_docs, st.archive_failed
+            )
+        } else if ready {
+            format!(
+                "已启用 · {} 个条目（来自 {} 个压缩包）",
+                st.archive_docs, st.archive_archives
+            )
+        } else if failed {
+            format!(
+                "失败：{}",
+                st.archive_error
+                    .clone()
+                    .unwrap_or_else(|| st.archive_detail.clone())
+            )
+        } else if st.archive_state == "missing" {
+            "未建立（开启后扫描）".to_string()
+        } else {
+            "未启用".to_string()
+        };
+        settings_card(tokens)
+            .child(section_title("压缩包内文件名", tokens))
+            .child(settings_note(
+                "可选：索引 zip / apk / jar / epub / msix 等常见压缩包内的文件路径。只读取目录，不解压内容、不进全文索引；结果里以“压缩包 + 内含匹配”的形式出现。",
+                tokens,
+            ))
+            .child(self.service_switch_row(
+                "archive-enabled",
+                "索引压缩包内文件名",
+                "开启后后台扫描；关闭只是不查询/不更新，已建目录保留",
+                self.settings.archive_enabled,
+                building,
+                tokens,
+                cx,
+                |this, on, cx| {
+                    this.settings.archive_enabled = *on;
+                    this.apply_settings(cx);
+                    this.request_archive_set(*on, cx);
+                },
+            ))
+            .child(settings_kv("状态", &state_line, tokens))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("archive-build")
+                            .label(if ready { "重新扫描" } else { "开始扫描" })
+                            .disabled(building || !self.settings.archive_enabled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_archive_build(true, cx)
+                            })),
+                    ),
+            )
+            .child(settings_note(
+                "P1 支持 ZIP 家族、TAR/TAR.GZ；7z/RAR/ISO 与包内全文搜索在后续版本。",
+                tokens,
+            ))
     }
 
     /// 可选 OCR：默认关闭；开启后才下载组件（图片 / 扫描版 PDF 可搜）。
@@ -1945,6 +2014,62 @@ impl SettingsWindow {
                     }
                     Ok(_) => "OCR 回填返回了非预期的响应类型".into(),
                     Err(e) => format!("OCR 回填请求失败：{e}").into(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_archive_set(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let (ipc, endpoint) = self
+            .session
+            .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
+        cx.spawn(async move |this, cx| {
+            let result = ipc
+                .request(endpoint, findx2_ipc::IpcRequest::ArchiveSet { enabled })
+                .await
+                .map_err(|_| "IPC 通道已关闭".to_string())
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                this.hint = match result {
+                    Ok(findx2_ipc::IpcResponse::Pong) => {
+                        if enabled {
+                            "已开启压缩包内文件名索引；扫描进度见状态行".into()
+                        } else {
+                            "已关闭压缩包内文件名索引".into()
+                        }
+                    }
+                    Ok(findx2_ipc::IpcResponse::Error { message }) => {
+                        format!("压缩包索引请求被拒绝：{message}").into()
+                    }
+                    Ok(_) => "压缩包索引返回了非预期的响应类型".into(),
+                    Err(e) => format!("压缩包索引请求失败：{e}").into(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_archive_build(&mut self, rebuild: bool, cx: &mut Context<Self>) {
+        let (ipc, endpoint) = self
+            .session
+            .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
+        cx.spawn(async move |this, cx| {
+            let result = ipc
+                .request(endpoint, findx2_ipc::IpcRequest::ArchiveBuild { rebuild })
+                .await
+                .map_err(|_| "IPC 通道已关闭".to_string())
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                this.hint = match result {
+                    Ok(findx2_ipc::IpcResponse::Pong) => "已开始扫描压缩包，进度见状态行".into(),
+                    Ok(findx2_ipc::IpcResponse::Error { message }) => {
+                        format!("压缩包扫描被拒绝：{message}").into()
+                    }
+                    Ok(_) => "压缩包扫描返回了非预期的响应类型".into(),
+                    Err(e) => format!("压缩包扫描请求失败：{e}").into(),
                 };
                 cx.notify();
             });

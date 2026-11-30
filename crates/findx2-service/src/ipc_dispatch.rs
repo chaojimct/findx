@@ -92,6 +92,8 @@ pub(crate) fn req_kind_label(r: &IpcRequest) -> &'static str {
         IpcRequest::ContentCancel => "ContentCancel",
         IpcRequest::OcrSet { .. } => "OcrSet",
         IpcRequest::OcrRemove => "OcrRemove",
+        IpcRequest::ArchiveSet { .. } => "ArchiveSet",
+        IpcRequest::ArchiveBuild { .. } => "ArchiveBuild",
         IpcRequest::RecordOpen { .. } => "RecordOpen",
         IpcRequest::ContentSnippets { .. } => "ContentSnippets",
         IpcRequest::ContentSnippetsAll { .. } => "ContentSnippetsAll",
@@ -173,6 +175,7 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             // 阶段名与阶段序号对不上。
             let l = crate::load_state::snapshot();
             let oc = crate::ocr_component::status();
+            let ar = crate::archive_index::status();
             IpcResponse::StatusResult {
                 entry_count: 0,
                 dir_count: 0,
@@ -218,6 +221,13 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 ocr_bytes: oc.downloaded,
                 ocr_total: oc.total,
                 ocr_version: oc.version,
+                archive_enabled: ar.enabled,
+                archive_state: ar.state.to_string(),
+                archive_docs: ar.docs,
+                archive_archives: ar.archives,
+                archive_failed: ar.failed,
+                archive_detail: ar.detail,
+                archive_error: ar.error,
             }
         }
         (IpcRequest::Search { .. }, None) => IpcResponse::Error {
@@ -251,12 +261,19 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             );
             unregister_search(request_id);
             match outcome {
-                Ok((hits, total, elapsed_ms)) => IpcResponse::SearchResult {
-                    hits,
-                    total,
-                    elapsed_ms,
-                    request_id,
-                },
+                Ok((hits, total, elapsed_ms)) => {
+                    let (hits, total) = if offset == 0 {
+                        append_archive_hits(&eng, &query, hits, total)
+                    } else {
+                        (hits, total)
+                    };
+                    IpcResponse::SearchResult {
+                        hits,
+                        total,
+                        elapsed_ms,
+                        request_id,
+                    }
+                }
                 Err(SearchFail::Cancelled) => IpcResponse::Cancelled { request_id },
                 Err(SearchFail::Message(message)) => IpcResponse::Error { message },
             }
@@ -272,6 +289,7 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 Some(g) => {
                     let cs = crate::content_index::status_snapshot();
                     let oc = crate::ocr_component::status();
+                    let ar = crate::archive_index::status();
                     let vol = g.volumes.first();
                     let (backfill_done, backfill_total) = if g.metadata_ready {
                         (0u64, 0u64)
@@ -344,6 +362,13 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                         ocr_bytes: oc.downloaded,
                         ocr_total: oc.total,
                         ocr_version: oc.version,
+                        archive_enabled: ar.enabled,
+                        archive_state: ar.state.to_string(),
+                        archive_docs: ar.docs,
+                        archive_archives: ar.archives,
+                        archive_failed: ar.failed,
+                        archive_detail: ar.detail,
+                        archive_error: ar.error,
                     }
                 }
                 None => {
@@ -359,6 +384,7 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                     let (wal_bytes, last_fold_secs_ago) = crate::run::persistence_health_snapshot();
                     let cs = crate::content_index::status_snapshot();
                     let oc = crate::ocr_component::status();
+                    let ar = crate::archive_index::status();
                     IpcResponse::StatusResult {
                         entry_count: locked.entry_count,
                         dir_count: locked.dir_count,
@@ -403,6 +429,13 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                         ocr_bytes: oc.downloaded,
                         ocr_total: oc.total,
                         ocr_version: oc.version,
+                        archive_enabled: ar.enabled,
+                        archive_state: ar.state.to_string(),
+                        archive_docs: ar.docs,
+                        archive_archives: ar.archives,
+                        archive_failed: ar.failed,
+                        archive_detail: ar.detail,
+                        archive_error: ar.error,
                     }
                 }
             }
@@ -436,6 +469,18 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             Ok(_) => IpcResponse::Pong,
             Err(message) => IpcResponse::Error { message },
         },
+        (IpcRequest::ArchiveSet { enabled }, _) => {
+            match crate::archive_index::set_enabled(enabled) {
+                Ok(_) => IpcResponse::Pong,
+                Err(message) => IpcResponse::Error { message },
+            }
+        }
+        (IpcRequest::ArchiveBuild { rebuild }, _) => {
+            match crate::archive_index::start_build(rebuild) {
+                Ok(_) => IpcResponse::Pong,
+                Err(message) => IpcResponse::Error { message },
+            }
+        }
         (IpcRequest::ContentCancel, _) => {
             // 幂等：无构建在跑也是 Pong，GUI 只管轮询 Status 看状态。
             crate::content_index::cancel_build();
@@ -717,6 +762,7 @@ pub(crate) fn search_ipc(
                 pinyin_hit: false,
                 snippet_window: 0,
                 snippet_total: 0,
+                ..Default::default()
             }
         })
         .collect();
@@ -1033,4 +1079,73 @@ mod upgrade_negotiation_tests {
         assert!(matches!(process_request(&slot, IpcRequest::UpgradeCapabilities { protocol_version: 2 }), IpcResponse::Error { .. }));
         assert!(matches!(process_request(&slot, IpcRequest::UpgradeCapabilities { protocol_version: 252 }), IpcResponse::Error { .. }));
     }
+}
+
+/// Append outer-archive hits whose entries match a plain name query. The outer
+/// file stays the result; inner paths are attached for the preview/badge.
+fn append_archive_hits(
+    engine: &findx2_core::SearchEngine,
+    query: &str,
+    mut hits: Vec<findx2_ipc::SearchHitDto>,
+    mut total: u32,
+) -> (Vec<findx2_ipc::SearchHitDto>, u32) {
+    let groups = crate::archive_index::search(query, 20);
+    if groups.is_empty() {
+        return (hits, total);
+    }
+    let g = engine.index_store();
+    let volumes = findx2_content::build_vols(&g);
+    for group in groups {
+        let Some(slot) = volumes.iter().position(|(_, key)| key == &group.volume) else {
+            continue;
+        };
+        let Some(idx) = g.frn_to_entry.get_scoped(group.frn, slot as u32) else {
+            continue;
+        };
+        let Some(entry) = g.entries.get(idx as usize) else {
+            continue;
+        };
+        if entry.is_dir_entry() || entry.is_deleted() {
+            continue;
+        }
+        let Ok(path) = g.entry_display_path(idx as usize) else {
+            continue;
+        };
+        let name = path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(path.as_str())
+            .to_string();
+        let entries: Vec<String> = group
+            .matches
+            .iter()
+            .take(3)
+            .map(|m| m.path.clone())
+            .collect();
+        let count = group.total;
+        if let Some(h) = hits.iter_mut().find(|h| h.entry_idx == idx) {
+            h.archive_matches = count;
+            h.archive_entries = entries;
+            continue;
+        }
+        let snippet = format!("压缩包内 {} 项：{}", count, entries.join("、"));
+        hits.push(findx2_ipc::SearchHitDto {
+            entry_idx: idx,
+            name,
+            path,
+            size: entry.size,
+            mtime: entry.mtime as u64,
+            is_directory: false,
+            name_highlight: Vec::new(),
+            snippet,
+            pinyin_hit: false,
+            snippet_window: 0,
+            snippet_total: 0,
+            archive_matches: count,
+            archive_entries: entries,
+            ..Default::default()
+        });
+        total = total.saturating_add(1);
+    }
+    (hits, total)
 }

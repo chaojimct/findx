@@ -23,6 +23,8 @@ pub enum PreviewClass {
     Directory,
     Image,
     Text,
+    /// Zip/apk/jar/epub/… listing (P1).
+    Archive,
     Binary,
 }
 
@@ -34,6 +36,7 @@ pub enum PreviewKind {
     NativeOffice,
     Text,
     Directory,
+    Archive,
     Unsupported,
     Error,
 }
@@ -90,6 +93,13 @@ pub struct PreviewState {
     pub truncated: bool,
     pub dir_entries: Vec<DirEntryPreview>,
     pub dir_total: usize,
+    /// Archive listing (P1) and selected-entry preview.
+    pub archive: Option<findx2_archive::ArchiveListing>,
+    pub archive_path: Option<String>,
+    pub archive_selected: Option<usize>,
+    pub archive_entry_text: Option<String>,
+    pub archive_entry_image: Option<Arc<RenderImage>>,
+    pub archive_entry_note: Option<String>,
     pub message: Option<String>,
 }
 
@@ -123,6 +133,12 @@ impl PreviewState {
             truncated: false,
             dir_entries: Vec::new(),
             dir_total: 0,
+            archive: None,
+            archive_path: None,
+            archive_selected: None,
+            archive_entry_text: None,
+            archive_entry_image: None,
+            archive_entry_note: None,
             message: None,
         }
     }
@@ -151,6 +167,12 @@ impl PreviewState {
             truncated: false,
             dir_entries: Vec::new(),
             dir_total: 0,
+            archive: None,
+            archive_path: None,
+            archive_selected: None,
+            archive_entry_text: None,
+            archive_entry_image: None,
+            archive_entry_note: None,
             message: Some("正在加载预览…".into()),
         }
     }
@@ -184,6 +206,7 @@ pub fn class_label(class: PreviewClass) -> String {
         PreviewClass::Directory => "文件夹".into(),
         PreviewClass::Image => "图片".into(),
         PreviewClass::Text => "文本".into(),
+        PreviewClass::Archive => "压缩包".into(),
         PreviewClass::Binary => "文件".into(),
     }
 }
@@ -194,6 +217,9 @@ pub fn classify_path(path: &str, is_directory: bool) -> PreviewClass {
     }
     if is_directory {
         return PreviewClass::Directory;
+    }
+    if findx2_archive::is_archive_name(path) {
+        return PreviewClass::Archive;
     }
     let ext = Path::new(path)
         .extension()
@@ -576,6 +602,13 @@ pub async fn load_preview_with_options(
         }
         return state;
     }
+    if !is_directory && findx2_archive::is_archive_name(path) {
+        match findx2_archive::list(&path_buf, 2000) {
+            Ok(listing) => apply_archive(&mut state, listing, path),
+            Err(err) => apply_error(&mut state, err),
+        }
+        return state;
+    }
     match class {
         PreviewClass::Empty => {
             state.kind = PreviewKind::Empty;
@@ -591,6 +624,9 @@ pub async fn load_preview_with_options(
             }
             Err(err) => apply_error(&mut state, err),
         },
+        PreviewClass::Archive => {
+            state.kind = PreviewKind::Archive;
+        }
         PreviewClass::Image => match load_image(&path_buf) {
             Ok(image) => apply_image(&mut state, image),
             Err(err) => apply_error(&mut state, err),
@@ -635,6 +671,24 @@ fn apply_error(state: &mut PreviewState, message: String) {
     state.image = None;
     state.text = None;
     state.dir_entries.clear();
+}
+
+fn apply_archive(state: &mut PreviewState, listing: findx2_archive::ArchiveListing, path: &str) {
+    if let Some(meta) = state.meta.as_mut() {
+        meta.kind_label = format!("压缩包 · {}", listing.format);
+    }
+    state.kind = PreviewKind::Archive;
+    state.archive_path = Some(path.to_string());
+    state.archive = Some(listing);
+    state.archive_selected = None;
+    state.archive_entry_text = None;
+    state.archive_entry_image = None;
+    state.archive_entry_note = None;
+    state.message = None;
+}
+
+pub(crate) fn decode_archive_image(bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
+    Ok(decode_image_bytes(bytes, bytes.len() as u64)?.image)
 }
 
 fn apply_image(state: &mut PreviewState, loaded: LoadedImage) {

@@ -353,6 +353,13 @@ mod tests {
             ocr_bytes: 0,
             ocr_total: 0,
             ocr_version: String::new(),
+            archive_enabled: false,
+            archive_state: String::new(),
+            archive_docs: 0,
+            archive_archives: 0,
+            archive_failed: 0,
+            archive_detail: String::new(),
+            archive_error: None,
         };
         let v = summarize_status(&resp, true);
         assert_eq!(v.summary, "索引 1,234,567 项");
@@ -405,6 +412,13 @@ mod tests {
             ocr_bytes: 0,
             ocr_total: 0,
             ocr_version: String::new(),
+            archive_enabled: false,
+            archive_state: String::new(),
+            archive_docs: 0,
+            archive_archives: 0,
+            archive_failed: 0,
+            archive_detail: String::new(),
+            archive_error: None,
         };
         let v = summarize_status(&resp, true);
         assert!(v.summary.contains("重建失败"), "{v:?}");
@@ -466,6 +480,13 @@ mod tests {
             ocr_bytes: 0,
             ocr_total: 0,
             ocr_version: String::new(),
+            archive_enabled: false,
+            archive_state: String::new(),
+            archive_docs: 0,
+            archive_archives: 0,
+            archive_failed: 0,
+            archive_detail: String::new(),
+            archive_error: None,
         };
         let v = summarize_status(&resp, true);
         assert_eq!(v.summary, "索引加载中");
@@ -527,6 +548,13 @@ mod tests {
             ocr_bytes: 0,
             ocr_total: 0,
             ocr_version: String::new(),
+            archive_enabled: false,
+            archive_state: String::new(),
+            archive_docs: 0,
+            archive_archives: 0,
+            archive_failed: 0,
+            archive_detail: String::new(),
+            archive_error: None,
         };
         let prev = summarize_status(&ready, true);
         let contention = IpcResponse::StatusResult {
@@ -573,6 +601,13 @@ mod tests {
             ocr_bytes: 0,
             ocr_total: 0,
             ocr_version: String::new(),
+            archive_enabled: false,
+            archive_state: String::new(),
+            archive_docs: 0,
+            archive_archives: 0,
+            archive_failed: 0,
+            archive_detail: String::new(),
+            archive_error: None,
         };
         let kept = apply_status(Some(&prev), &contention, true);
         assert_eq!(kept, prev);

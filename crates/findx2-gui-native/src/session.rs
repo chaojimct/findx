@@ -39,6 +39,14 @@ pub struct ContentIndexStatus {
     pub ocr_bytes: u64,
     pub ocr_total: u64,
     pub ocr_version: String,
+    /// 可选压缩包条目索引（service 上报）。
+    pub archive_enabled: bool,
+    pub archive_state: String,
+    pub archive_docs: u64,
+    pub archive_archives: u64,
+    pub archive_failed: u64,
+    pub archive_detail: String,
+    pub archive_error: Option<String>,
 }
 
 pub struct AppSession {

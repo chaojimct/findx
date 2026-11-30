@@ -1,0 +1,19 @@
+[package]
+name = "findx2-archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Archive listing/extraction shared by the file index service and the native preview (ZIP family, TAR, APK metadata)."
+
+[dependencies]
+zip = { version = "9", default-features = false, features = ["deflate"] }
+tar = "0.4"
+flate2 = "1"
+quick-xml = "0.42"
+abxml = { version = "0.8.2", default-features = false }
+plist = "1"
+encoding_rs = "0.8"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"

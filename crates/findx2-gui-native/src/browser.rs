@@ -91,6 +91,7 @@ pub fn list_with_hidden(
             is_directory: meta.is_dir(),
             name_highlight: vec![],
             snippet: String::new(), pinyin_hit: false, snippet_window: 0, snippet_total: 0,
+            ..Default::default()
         });
     }
     rows.sort_by(|a, b| {
@@ -171,6 +172,7 @@ pub fn list_recursive(
                 is_directory: is_dir,
                 name_highlight: vec![],
                 snippet: String::new(), pinyin_hit: false, snippet_window: 0, snippet_total: 0,
+                ..Default::default()
             });
             if is_dir && !ft.is_symlink() && depth < MAX_DEPTH && !truncated {
                 stack.push((entry_path, depth + 1));

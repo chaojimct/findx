@@ -95,6 +95,7 @@ fn hit(
         is_directory,
         name_highlight: highlight.to_vec(),
         snippet: String::new(), pinyin_hit: false, snippet_window: 0, snippet_total: 0,
+        ..Default::default()
     }
 }
 
@@ -140,6 +141,9 @@ fn handle_request(req: IpcRequest) -> IpcResponse {
         IpcRequest::SearchCancel { request_id } => IpcResponse::Cancelled { request_id },
         IpcRequest::ContentBuild { .. } | IpcRequest::ContentCancel => IpcResponse::Error {
             message: "mock backend does not support content indexing".into(),
+        },
+        IpcRequest::ArchiveSet { .. } | IpcRequest::ArchiveBuild { .. } => IpcResponse::Error {
+            message: "mock backend does not support archive indexing".into(),
         },
         IpcRequest::OcrSet { .. } | IpcRequest::OcrRemove => IpcResponse::Error {
             message: "mock backend does not support OCR".into(),
@@ -209,6 +213,13 @@ fn handle_request(req: IpcRequest) -> IpcResponse {
         ocr_bytes: 0,
         ocr_total: 0,
         ocr_version: String::new(),
+        archive_enabled: false,
+        archive_state: String::new(),
+        archive_docs: 0,
+        archive_archives: 0,
+        archive_failed: 0,
+        archive_detail: String::new(),
+        archive_error: None,
         },
         IpcRequest::Search {
             query,
