@@ -282,6 +282,8 @@ pub struct MainWindow {
     content_mode_glide_px: f32,
     /// 滑块动画代次：快速连点时旧任务自动认输，保证只剩最后一个在跑。
     content_mode_glide_gen: u64,
+    /// 当前占位符对应的实际模式（全文本可用性变化时在 render 里校正）。
+    shown_placeholder_mode: ContentDefaultMode,
     hits: Vec<SearchHitDto>,
     selected: Option<usize>,
     match_total: u32,
@@ -591,8 +593,16 @@ impl MainWindow {
                 s.settings.content_default_mode,
             )
         };
+        let initial_placeholder_mode = {
+            let s = session.read(cx);
+            crate::settings_logic::effective_content_mode(
+                s.settings.content_enabled
+                    && crate::settings_logic::content_index_searchable(&s.content_index.state),
+                s.settings.content_default_mode,
+            )
+        };
         let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(initial_content_mode.hint())
+            InputState::new(window, cx).placeholder(initial_placeholder_mode.hint())
         });
 
         let widths = session
@@ -688,6 +698,7 @@ impl MainWindow {
             content_mode: initial_content_mode,
             content_mode_glide_px: crate::settings_logic::content_mode_left(initial_content_mode),
             content_mode_glide_gen: 0,
+            shown_placeholder_mode: initial_placeholder_mode,
             hits: Vec::new(),
             selected: None,
             match_total: 0,
@@ -1129,7 +1140,11 @@ impl MainWindow {
     /// 设置总开关关时恒为文件名（搜索框模式按钮同步隐藏）。
     fn effective_content_mode(&self, cx: &App) -> ContentDefaultMode {
         let s = self.session.read(cx);
-        crate::settings_logic::effective_content_mode(s.settings.content_enabled, self.content_mode)
+        crate::settings_logic::effective_content_mode(
+            s.settings.content_enabled
+                && crate::settings_logic::content_index_searchable(&s.content_index.state),
+            self.content_mode,
+        )
     }
 
     /// 含 `content:` 且索引未就绪时的状态栏后缀（慢速逐文件提示）。
@@ -1162,6 +1177,7 @@ impl MainWindow {
         self.schedule_search(window, cx);
         // 占位提示跟随检索模式（全文顺带提示拼音）。
         let hint: SharedString = m.hint().into();
+        self.shown_placeholder_mode = m;
         self.search.update(cx, |input, cx| {
             input.set_placeholder(hint, window, cx);
         });
@@ -1625,6 +1641,7 @@ impl MainWindow {
                 }
                 let resume = this.resume_search_when_connected;
                 let mut connected_now = false;
+                let effective_before = this.effective_content_mode(cx);
                 this.session.update(cx, |session, cx| {
                     session.engine_footer.observe(&result);
                     session.connected = session.engine_footer.connected;
@@ -1728,6 +1745,11 @@ impl MainWindow {
                     }
                     cx.notify();
                 });
+                if effective_before != this.effective_content_mode(cx)
+                    && !this.current_query(cx).trim().is_empty()
+                {
+                    this.run_search(cx);
+                }
                 if connected_now && resume {
                     this.resume_search_when_connected = false;
                     if !this.current_query(cx).trim().is_empty() {
@@ -6312,6 +6334,15 @@ selectedIndex={}  results={}\n\
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 全文索引缺失/构建中/过期时，模式实际退回标题；占位符跟随实际模式。
+        let effective_mode = self.effective_content_mode(cx);
+        if effective_mode != self.shown_placeholder_mode {
+            self.shown_placeholder_mode = effective_mode;
+            let hint: SharedString = effective_mode.hint().into();
+            self.search.update(cx, |input, cx| {
+                input.set_placeholder(hint, window, cx);
+            });
+        }
         // xlsx 命中定位的横向偏移必须在 render 里应用（此时拿到的是上一帧
         // 真实视口宽）；放在创建表格之前，本帧布局即按新偏移绘制。
         self.apply_sheet_scroll_to();
@@ -7151,6 +7182,112 @@ impl MainWindow {
     /// folder sizes actually on screen", not whether the index cache was
     /// warmed. Green = all shown, pulsing = fill running, amber = blank
     /// cells remain (index unreachable; retry on next navigation).
+    /// 全文索引状态胶囊：缺失/构建中/过期/失败时显示在底部状态栏，
+    /// 点击直接打开设置页「全文」建立或重建；构建中实时显示进度。
+    fn content_status_chip(
+        &self,
+        tokens: FindxTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.workspace.mode != ViewMode::Search {
+            return None;
+        }
+        let (enabled, state, detail, error, scanned, total) = {
+            let s = self.session.read(cx);
+            (
+                s.settings.content_enabled,
+                s.content_index.state.clone(),
+                s.content_index.detail.clone(),
+                s.content_index.error.clone(),
+                s.content_index.scanned,
+                s.content_index.entry_total,
+            )
+        };
+        if !enabled {
+            return None;
+        }
+        let building = state == findx2_ipc::content_state::BUILDING;
+        let pct = if building && total > 0 {
+            ((scanned.min(total) as f64 / total as f64) * 100.0) as u32
+        } else {
+            0
+        };
+        let (label, color, icon, tip) = match state.as_str() {
+            findx2_ipc::content_state::MISSING => (
+                "全文索引未建 · 点击建立".to_string(),
+                tokens.warning,
+                "icons/info.svg",
+                "点击打开设置并建立全文索引".to_string(),
+            ),
+            findx2_ipc::content_state::BUILDING => (
+                if total > 0 {
+                    format!("全文索引构建中 {}/{} · {}%", scanned.min(total), total, pct)
+                } else {
+                    format!("全文索引构建中 · 已扫描 {scanned}")
+                },
+                tokens.accent,
+                "icons/info.svg",
+                if detail.is_empty() {
+                    "全文索引构建中，完成后自动可搜".to_string()
+                } else {
+                    detail
+                },
+            ),
+            findx2_ipc::content_state::STALE => (
+                "全文索引过期 · 点击重建".to_string(),
+                tokens.warning,
+                "icons/circle-alert.svg",
+                "点击打开设置并重建全文索引".to_string(),
+            ),
+            findx2_ipc::content_state::FAILED => (
+                "全文索引失败 · 点击查看".to_string(),
+                tokens.error,
+                "icons/circle-alert.svg",
+                error.unwrap_or_else(|| "全文索引构建失败，点击查看详情".to_string()),
+            ),
+            _ => return None,
+        };
+        let mut chip = div()
+            .id("content-index-status-chip")
+            .h(px(24.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .rounded_md()
+            .text_xs()
+            .whitespace_nowrap()
+            .text_color(color)
+            .cursor_pointer()
+            .hover(|style| style.bg(tokens.surface))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+            .child(Icon::default().path(icon).w(px(14.)).h(px(14.)))
+            .child(label)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_settings_page_at(Some("content"), window, cx)
+            }));
+        if building && total > 0 {
+            chip = chip.child(
+                div()
+                    .w(px(44.))
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(tokens.border_soft)
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(tokens.accent)
+                            .w(gpui_kit::relative(pct as f32 / 100.0)),
+                    ),
+            );
+        }
+        Some(chip.into_any_element())
+    }
+
     fn render_status_bar(&self, index: &IndexStatusView, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Self::tokens(cx);
         if self.workspace.mode == ViewMode::Directory {
@@ -7267,6 +7404,9 @@ impl MainWindow {
                     })
                     .child(left),
             )
+            .when_some(self.content_status_chip(tokens, cx), |view, chip| {
+                view.child(chip)
+            })
             .child(
                 div()
                     .id("workspace-index-status")

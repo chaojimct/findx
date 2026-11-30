@@ -300,7 +300,19 @@ impl MainWindow {
 
     fn render_search_toolbar(&self, preview: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Self::tokens(cx);
-        let content_enabled = self.session.read(cx).settings.content_enabled;
+        // 全文入口只在索引就绪时出现；缺失/构建中/过期/失败时只保留一个
+        // 指向设置页「全文」的入口，进度由底部状态栏实时展示。
+        let (content_setting_enabled, content_ready, content_state, content_scanned, content_total) = {
+            let session = self.session.read(cx);
+            (
+                session.settings.content_enabled,
+                crate::settings_logic::content_index_searchable(&session.content_index.state),
+                session.content_index.state.clone(),
+                session.content_index.scanned,
+                session.content_index.entry_total,
+            )
+        };
+        let content_enabled = content_setting_enabled && content_ready;
         h_flex()
             .w_full()
             .px_3()
@@ -351,13 +363,51 @@ impl MainWindow {
                 }),
             )
             .when(!content_enabled, |view| {
+                let (label, tip) = if !content_setting_enabled {
+                    (
+                        "开启全文检索".to_string(),
+                        "全文检索默认关闭；点击到设置里开启后即可使用全文 / 混合搜索".to_string(),
+                    )
+                } else {
+                    match content_state.as_str() {
+                        findx2_ipc::content_state::BUILDING => {
+                            let pct = if content_total > 0 {
+                                ((content_scanned.min(content_total) as f64
+                                    / content_total as f64)
+                                    * 100.0) as u32
+                            } else {
+                                0
+                            };
+                            (
+                                if content_total > 0 {
+                                    format!("全文索引构建中 {pct}%")
+                                } else {
+                                    "全文索引构建中…".to_string()
+                                },
+                                "点击打开设置查看全文索引进度".to_string(),
+                            )
+                        }
+                        findx2_ipc::content_state::STALE => (
+                            "重建全文索引".to_string(),
+                            "全文索引已过期；点击到设置里重建".to_string(),
+                        ),
+                        findx2_ipc::content_state::FAILED => (
+                            "全文索引失败".to_string(),
+                            "全文索引构建失败；点击到设置里查看".to_string(),
+                        ),
+                        _ => (
+                            "建立全文索引".to_string(),
+                            "全文索引未建；点击到设置里建立".to_string(),
+                        ),
+                    }
+                };
                 view.child(
                     Button::new("enable-content-search")
                         .ghost()
-                        .label("开启全文检索")
-                        .tooltip("全文检索默认关闭；点击到设置里开启后即可使用全文 / 混合搜索")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            crate::ui::open_settings_window(this.session.clone(), cx);
+                        .label(label)
+                        .tooltip(tip)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_settings_page_at(Some("content"), window, cx)
                         })),
                 )
             })
@@ -1611,21 +1661,6 @@ impl MainWindow {
                         if !this.workspace.scanning && !this.usage_scene_interactive(){return;}
                         this.workspace.usage_camera.reset();
                         this.workspace.usage_transition = None;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("usage-advanced-toggle")
-                    .flex_shrink_0()
-                    .ghost()
-                    .icon(IconName::Settings)
-                    .w(px(24.))
-                    .h(px(24.))
-                    .px_0()
-                    .selected(self.workspace.usage_advanced)
-                    .tooltip("扫描预算与减少动态")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.workspace.usage_advanced = !this.workspace.usage_advanced;
                         cx.notify();
                     })),
             )

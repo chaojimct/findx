@@ -1,0 +1,148 @@
+{
+  "version": "2.5.18",
+  "baseline": "2.5.17",
+  "channel": "stable",
+  "publish_ready": true,
+  "windows_gui": "native",
+  "gates": [
+    {
+      "id": "engine-io-storm-fixed",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "wal-crash-recovery",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "persist-test-suites",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "fold-quiescence-in-prod",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "legacy-2-4-multivolume-index-loads",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-check-all-targets",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-tests",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "mft-usa-fixup",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "extent-auto-fallback",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "corrupt-index-auto-repair",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "content-ui-gated-on-ready",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "content-index-status-bar",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "content-mode-fallback",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "usage-dead-gear-removed",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "settings-query-config-first",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "new-install-auto-index",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "installer-safety-legacy-253",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "optional-ocr-component",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "archive-entry-catalog",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "installer-live-handoff",
+      "priority": "P1",
+      "required": false,
+      "passed": false
+    },
+    {
+      "id": "strict-protocol2-stop-receipt",
+      "priority": "P1",
+      "required": false,
+      "passed": false
+    },
+    {
+      "id": "macos-linux-native-packaging",
+      "priority": "P2",
+      "required": false,
+      "passed": false
+    }
+  ],
+  "engine_binary_baseline": "UI-only release on top of 2.5.17. index.bin v6 unchanged; MFT USA/fixup, extent auto-fallback and corrupt-index auto-repair are unchanged. Full-text mode UI is now gated on the content index being ready; the footer shows a live, clickable content-index status chip; the dead usage-page gear was removed.",
+  "gate_evidence": "release/2.5.18.md",
+  "limitations": [
+    "Content index state is polled every 2 seconds; the footer progress is therefore at most 2 seconds behind the service.",
+    "The content index is still built on demand; this release does not auto-build full-text just because the setting is enabled.",
+    "Official CI packages are a rebuild and not byte-identical to local output."
+  ]
+}

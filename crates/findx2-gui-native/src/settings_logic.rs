@@ -92,6 +92,12 @@ pub enum ContentDefaultMode {
     Mix,
 }
 
+/// 只有全文索引就绪（ready）时才把全文/混合入口暴露给搜索页。
+/// missing/building/stale/failed/未知状态一律按标题处理，状态由底部栏提示。
+pub fn content_index_searchable(state: &str) -> bool {
+    state == findx2_ipc::content_state::READY
+}
+
 /// 全文总开关关闭时，实际检索范围恒为“标题”。
 pub fn effective_content_mode(
     enabled: bool,
@@ -543,6 +549,20 @@ mod tests {
             effective_content_mode(true, ContentDefaultMode::Mix),
             ContentDefaultMode::Mix
         );
+    }
+
+    #[test]
+    fn only_ready_content_index_is_searchable() {
+        assert!(content_index_searchable(findx2_ipc::content_state::READY));
+        for state in [
+            "",
+            findx2_ipc::content_state::MISSING,
+            findx2_ipc::content_state::BUILDING,
+            findx2_ipc::content_state::STALE,
+            findx2_ipc::content_state::FAILED,
+        ] {
+            assert!(!content_index_searchable(state), "{state}");
+        }
     }
 
     #[test]
