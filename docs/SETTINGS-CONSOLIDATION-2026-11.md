@@ -1079,3 +1079,46 @@ struct GitRepo {
 - 正式安装包覆盖 `C:\Program Files\FindX` 的升级事务（会停生产服务、改正式索引，未在本次自动验证中执行）；
 - 真实磁盘上的全文抽取/OCR（fixture 路径不对应真实文件，CLI 能建库但抽取 0 文档）；
 - GUI 视觉检查（本轮只验证进程可启动/响应，未做截图级验收）。
+
+---
+
+## 15. 正式安装包升级验证（2026-11-30，2.5.20）
+
+在开发机上实际执行了 `dist\FindX-2.5.20-setup.exe` 覆盖安装；用户已明确本机可随意折腾。
+
+### 通过
+
+- 安装退出码 0，`C:\Program Files\FindX` 全部更新到 2.5.20（含 `pdf-worker.exe` / `pdfium.dll`）；
+- 服务 `FindX2Search` 自动恢复 Running，版本 2.5.20；
+- 首次启动生成：
+  - `C:\ProgramData\FindX\index.bin.policy.json`
+  - `index.bin.build-id`
+  - `index.bin.policy-applied.json`
+- 策略生效：
+  - `node_modules` 目录条目不再出现在搜索结果；
+  - `target\debug` 目录条目不再出现；
+  - `C:\Windows` / `Program Files` 不再出现；
+  - AppData 下文件名仍可搜（仅排全文/OCR）。
+- 第二次覆盖安装（同版本）成功，策略 marker 保留，服务重启后约 3 秒可查询，不再重复全表策略复核。
+- 安装版 GUI 可启动并保持响应。
+
+### 发现的问题
+
+1. **升级事务失败后的恢复不足**
+   - 一次失败（磁盘空间不足）后，`C:\ProgramData\FindX` 被移到事务目录，`active.json`/`active.lock` 留在 `FindX-upgrades`；
+   - 后续安装报 `Graceful stop timeout` / `Concurrent destination while building`，不会自动恢复或提示清理；
+   - 本次手动恢复数据并清理旧事务后才成功。建议：安装器增加“上次事务未完成”检测、自动恢复/明确清理入口、预检磁盘空间。
+
+2. **磁盘空间预检不足**
+   - 升级需要备份 app + data + 复制新 data；本次 content 8GB，系统盘一度只剩 59MB，导致备份/回滚失败；
+   - 旧 `FindX-upgrades` 目录累计 55GB 未被清理。
+   - 建议：安装前检查 data 大小 × 2 + 余量；清理已完成的旧事务；失败信息明确提示释放空间。
+
+3. **内容索引 schema 升级后不自动重建**
+   - 升级后 `findx2 status` 显示内容索引 schema 不匹配，需要手动重建；
+   - 这是设计选择（避免升级时长时间占用磁盘/CPU），但 GUI 应在状态栏明确提示。
+
+4. **默认排除规则的目录自身匹配**
+   - `**\node_modules\**` 只排除了子项，目录本身仍可搜；
+   - 已改为 `dir/**` 同时匹配目录自身，并补单测。
+

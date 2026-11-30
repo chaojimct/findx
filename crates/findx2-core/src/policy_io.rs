@@ -4,6 +4,7 @@ use findx2_policy::{Base, ExcludeRule, IndexPolicy, RulePattern, RuleSource, Sco
 use std::path::{Path, PathBuf};
 
 const POLICY_SUFFIX: &str = ".policy.json";
+const APPLIED_SUFFIX: &str = ".policy-applied.json";
 const LEGACY_SUFFIX: &str = ".exclude.json";
 
 pub fn policy_sidecar_path(index: &Path) -> PathBuf {
@@ -16,6 +17,47 @@ pub fn legacy_sidecar_path(index: &Path) -> PathBuf {
     let mut p = index.as_os_str().to_owned();
     p.push(LEGACY_SUFFIX);
     PathBuf::from(p)
+}
+
+pub fn applied_sidecar_path(index: &Path) -> PathBuf {
+    let mut p = index.as_os_str().to_owned();
+    p.push(APPLIED_SUFFIX);
+    PathBuf::from(p)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AppliedPolicy {
+    revision: u64,
+    crc32: u32,
+}
+
+fn policy_crc(policy: &IndexPolicy) -> u32 {
+    crc32fast::hash(&serde_json::to_vec(policy).unwrap_or_default())
+}
+
+/// 上次启动/应用时已复核过该策略版本；内容一致时可跳过全表墓碑/复活扫描。
+pub fn applied_matches(index: &Path, policy: &IndexPolicy) -> bool {
+    let Ok(bytes) = std::fs::read(applied_sidecar_path(index)) else {
+        return false;
+    };
+    let Ok(applied) = serde_json::from_slice::<AppliedPolicy>(&bytes) else {
+        return false;
+    };
+    applied.revision == policy.revision && applied.crc32 == policy_crc(policy)
+}
+
+pub fn mark_applied(index: &Path, policy: &IndexPolicy) {
+    let marker = AppliedPolicy {
+        revision: policy.revision,
+        crc32: policy_crc(policy),
+    };
+    let path = applied_sidecar_path(index);
+    let tmp = path.with_extension("policy-applied.json.tmp");
+    if let Ok(bytes) = serde_json::to_vec_pretty(&marker) {
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(tmp, path);
+        }
+    }
 }
 
 pub fn load(index: &Path) -> Option<IndexPolicy> {

@@ -300,6 +300,7 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                         if let Err(e) = findx2_core::policy_io::save(&index, &policy) {
                             tracing::warn!("排除策略边车写入失败：{e}");
                         }
+                        findx2_core::policy_io::mark_applied(&index, &policy);
                     }
                     crate::content_index::spawn_policy_delta(eng.clone(), delta.clone());
                     if !delta.archive_excluded.is_empty() || !delta.archive_included.is_empty() {

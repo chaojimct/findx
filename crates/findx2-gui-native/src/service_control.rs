@@ -1271,10 +1271,11 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-const SUFFIXES: [&str; 10] = [
+const SUFFIXES: [&str; 11] = [
     "",
     ".v6",
     ".policy.json",
+    ".policy-applied.json",
     ".exclude.json",
     ".build-id",
     ".content",

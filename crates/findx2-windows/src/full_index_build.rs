@@ -286,6 +286,7 @@ pub fn build_full_disk_index(
     save_index_bin(output, &store)?;
     // 新策略边车是权威；旧 `.exclude.json` 继续写一份，兼容旧版 GUI/回滚。
     findx2_core::policy_io::save(output, &policy)?;
+    findx2_core::policy_io::mark_applied(output, &policy);
     save_exclude_sidecar(output, &legacy_excludes)?;
     let volumes: Vec<String> = store
         .volumes

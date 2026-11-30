@@ -398,21 +398,29 @@ pub(crate) fn run_foreground(
             .collect();
         let _ = findx2_core::build_id::ensure(&index, "load", volumes);
     }
-    // 统一排除策略：加载/迁移后应用到 store，并对命中条目打墓碑。
-    // 注意顺序：先打排除墓碑，下面的启动自动压缩才能把新旧墓碑同轮回收。
+    // 统一排除策略：只有策略内容变化时才全表复核墓碑/复活；否则仅编译 matcher。
+    // 大库全表路径解析要几十秒到几分钟，不能每次启动都做。
     store.excluded_dirs = policy.legacy_excluded_dirs();
-    let delta = store
-        .apply_policy(policy.clone())
-        .map_err(|e| anyhow::anyhow!("排除策略编译失败: {e}"))?;
-    if !delta.file_excluded.is_empty() || !delta.file_included.is_empty() {
-        info!(
-            "排除策略应用到现有索引：+{} / -{} 条",
-            delta.file_excluded.len(),
-            delta.file_included.len()
-        );
-    }
-    if let Err(e) = findx2_core::policy_io::save(&index, &policy) {
-        tracing::warn!("排除策略边车写入失败（下次启动将重试）：{e}");
+    if findx2_core::policy_io::applied_matches(&index, &policy) {
+        store
+            .set_policy(policy.clone())
+            .map_err(|e| anyhow::anyhow!("排除策略编译失败: {e}"))?;
+        info!("排除策略未变化，跳过全表复核");
+    } else {
+        let delta = store
+            .apply_policy(policy.clone())
+            .map_err(|e| anyhow::anyhow!("排除策略编译失败: {e}"))?;
+        if !delta.file_excluded.is_empty() || !delta.file_included.is_empty() {
+            info!(
+                "排除策略应用到现有索引：+{} / -{} 条",
+                delta.file_excluded.len(),
+                delta.file_included.len()
+            );
+        }
+        if let Err(e) = findx2_core::policy_io::save(&index, &policy) {
+            tracing::warn!("排除策略边车写入失败（下次启动将重试）：{e}");
+        }
+        findx2_core::policy_io::mark_applied(&index, &policy);
     }
 
     // 墓碑自动压缩：体检命中（≥10 万条目且墓碑比 >25%）就在启动窗口内无感回收，

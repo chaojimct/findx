@@ -506,14 +506,14 @@ impl CompiledPolicy {
                     }
                 }
                 RulePattern::Glob { base, pattern } => {
-                    let glob = GlobBuilder::new(&pattern.replace('\\', "/"))
-                        .literal_separator(true)
-                        .backslash_escape(false)
-                        .case_insensitive(true)
-                        .build()
-                        .map_err(|e| format!("规则 {} Glob 无效：{e}", rule.id))?;
+                    let normalized = pattern.replace('\\', "/");
                     let mut set = GlobSetBuilder::new();
-                    set.add(glob);
+                    add_glob(&mut set, &normalized, &rule.id)?;
+                    // `dir/**` 在排除语义下也匹配目录自身，避免 node_modules / .git
+                    // 这类目录条目本身仍出现在结果里。
+                    if let Some(stem) = normalized.strip_suffix("/**") {
+                        add_glob(&mut set, stem, &rule.id)?;
+                    }
                     let set = set
                         .build()
                         .map_err(|e| format!("规则 {} Glob 编译失败：{e}", rule.id))?;
@@ -671,6 +671,17 @@ impl CompiledPolicy {
         }
         out
     }
+}
+
+fn add_glob(set: &mut GlobSetBuilder, pattern: &str, rule_id: &str) -> Result<(), String> {
+    let glob = GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .backslash_escape(false)
+        .case_insensitive(true)
+        .build()
+        .map_err(|e| format!("规则 {rule_id} Glob 无效：{e}"))?;
+    set.add(glob);
+    Ok(())
 }
 
 fn detail(rule: &CompiledRule) -> MatchDetail {
@@ -1014,6 +1025,14 @@ mod tests {
             assert!(!c.is_excluded(path, Scope::FileIndex));
             assert!(c.is_excluded(path, Scope::Content));
             assert!(c.is_excluded(path, Scope::Archive));
+            assert!(c.is_excluded(
+                r"C:\dev\proj\node_modules",
+                Scope::FileIndex
+            ));
+            assert!(c.is_excluded(
+                r"C:\dev\proj\node_modules\pkg\index.js",
+                Scope::FileIndex
+            ));
         }
     }
 }

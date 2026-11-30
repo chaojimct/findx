@@ -134,6 +134,7 @@ pub fn build_full_disk_index(
         store.mark_excluded_entries_for_scope(findx2_policy::Scope::FileIndex);
         save_exclude_sidecar(output, &excluded)?;
         findx2_core::policy_io::save(output, &policy)?;
+        findx2_core::policy_io::mark_applied(output, &policy);
         let volumes: Vec<String> = store.volumes.iter().map(|v| v.volume_id.clone()).collect();
         findx2_core::build_id::write_new(output, "full", volumes)?;
         save_index_bin(output, &store)?;
