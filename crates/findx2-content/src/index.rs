@@ -391,6 +391,17 @@ pub fn schema_mismatch(index_bin: &Path) -> bool {
 
 /// 索引目录已建好才打开（`meta.json` 为 tantivy 建成标志 + 我方 schema 版本一致），
 /// 否则 None（调用方走旧慢路径；版本不一致也视为未建，触发重建）。
+/// 只读文档数：不创建 writer，可与运行中的 service 并存（`status` 用）。
+pub fn doc_count_readonly(index_bin: &Path) -> Option<u64> {
+    let dir = content_dir_for(index_bin);
+    if !dir.join("meta.json").is_file() || read_schema_version(&dir) != Some(SCHEMA_VERSION) {
+        return None;
+    }
+    let index = tantivy::Index::open_in_dir(&dir).ok()?;
+    let reader = index.reader().ok()?;
+    Some(reader.searcher().num_docs() as u64)
+}
+
 pub fn open_if_exists(index_bin: &Path) -> Option<ContentIndex> {
     let dir = content_dir_for(index_bin);
     if !dir.join("meta.json").is_file() {

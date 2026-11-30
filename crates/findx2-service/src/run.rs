@@ -502,6 +502,12 @@ pub(crate) fn run_foreground(
     }
     // 内容索引：存在则挂载 + 增量跟随；不存在则 `content:` 自动走慢路径。
     crate::content_index::init(&index, engine.clone());
+    if crate::content_index::should_auto_rebuild() {
+        tracing::info!("内容索引过期（schema/文件索引变化），后台自动重建");
+        if let Err(e) = crate::content_index::start_build(true, 0, 0) {
+            tracing::warn!("内容索引自动重建未能启动：{e}");
+        }
+    }
     // 可选 OCR：恢复用户选择；已启用但组件缺失时后台自动补装。
     crate::ocr_component::init(&index);
     // 可选压缩包条目目录：恢复选择；已启用但未建时后台补建。

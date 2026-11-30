@@ -464,14 +464,17 @@ fn run() -> Result<()> {
             }
             let cdir = findx2_content::content_dir_for(&index);
             if cdir.join("meta.json").is_file() {
-                match findx2_content::open_or_create(&cdir) {
-                    Ok(c) => println!(
+                match findx2_content::doc_count_readonly(&index) {
+                    Some(docs) => println!(
                         "内容索引: {}（{} docs，schema v{}）",
                         cdir.display(),
-                        c.num_docs(),
+                        docs,
                         findx2_content::SCHEMA_VERSION
                     ),
-                    Err(e) => println!("内容索引: {}（打开失败: {e}）", cdir.display()),
+                    None => println!(
+                        "内容索引: {}（schema 过旧/需重建，或只读打开失败）",
+                        cdir.display()
+                    ),
                 }
             } else {
                 println!("内容索引: 未建（`findx2 content-index` 构建后 `content:` 走倒排加速）");

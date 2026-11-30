@@ -760,6 +760,15 @@ pub(crate) fn on_index_rebuilt(reason: &str) {
     tracing::warn!("内容索引已标记过期：{reason}");
 }
 
+/// 文件索引重建 / schema 升级后，已有内容库应自动后台重建，避免用户
+/// 必须手动点“重建”才能恢复全文。
+pub(crate) fn should_auto_rebuild() -> bool {
+    hub()
+        .lock()
+        .map(|g| g.state == StateKind::Stale && g.build.is_none())
+        .unwrap_or(false)
+}
+
 pub(crate) fn is_building() -> bool {
     hub()
         .lock()

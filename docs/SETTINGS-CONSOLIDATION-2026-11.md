@@ -1142,3 +1142,24 @@ struct GitRepo {
   - `content:` 搜索不命中。
 - 内容索引 schema 升级不会自动重建，需要手动重建；状态栏/GUI 应明确提示。
 
+---
+
+## 17. 安装速度与收尾修复（2026-12-01）
+
+- 安装器不再把派生索引纳入备份：
+  - 跳过 `index.bin.content`、两个拼音辅库、`index.bin.archive`、`index.bin.archive.json`；
+  - 回滚后这些派生库缺失/过期，由 service 自动重建；
+  - 覆盖安装实测约 **49.5 秒**（此前 7GB content 备份 + 校验明显更慢）。
+- 安装器自动清理已完成事务：
+  - `Remove-CompletedTransactions` 只删除 state 为 `committed` / `rolled_back` 的旧目录；
+  - 保留最新 2 个作为现场；
+  - 避免 `FindX-upgrades` 累积几十 GB。
+- 磁盘预检改为 `备份 + 新 data`，不再只按 app payload 估算。
+- 内容索引过期自动后台重建：
+  - service 启动时若 `content_state == stale`，自动 `start_build(true, 0, 0)`；
+  - 不再要求用户手动点“重建”。
+- `findx2 status` 改为只读读取内容索引文档数：
+  - 不再创建 tantivy writer；
+  - 服务运行时不再报 `LockBusy`。
+- 安装脚本保持 UTF-8 BOM：Windows PowerShell 5 解析中文提示所必需。
+

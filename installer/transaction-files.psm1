@@ -126,6 +126,12 @@ function Get-FxTxInventory([System.Collections.IDictionary]$Roots) {
         $exists = [IO.Directory]::Exists($root)
         $components += [ordered]@{ name = $name; path = $root; exists = $exists; metadata = $(if($exists){Get-FxTxMetadata $root}else{$null}) }
         if (-not $exists) { continue }
+        # Derived indexes are rebuildable and can be many GB. Backing them up makes
+        # every upgrade copy/hash the full-text index; on rollback they are simply
+        # reported missing/stale and rebuilt in the background.
+        $skipDerived = if($name -eq 'data') {
+            @('index.bin.content','index.bin.content.pinyin-initials','index.bin.content.pinyin-full','index.bin.archive','index.bin.archive.json')
+        } else { @() }
         # Walk explicitly. Get-ChildItem -Recurse may follow provider-specific links.
         $queue = [Collections.Generic.Queue[string]]::new(); $queue.Enqueue($root)
         while ($queue.Count) {
@@ -133,6 +139,7 @@ function Get-FxTxInventory([System.Collections.IDictionary]$Roots) {
             foreach ($item in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop | Sort-Object FullName)) {
                 if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Reparse point refused' }
                 $relative = $item.FullName.Substring($root.Length + 1); Assert-FxTxRelative $relative
+                if ($skipDerived -contains $relative.Split('\')[0]) { continue }
                 if($files.Count+$directories.Count -ge 100000){throw 'Inventory object bound exceeded'}
                 if ($item.PSIsContainer) { $directories += [ordered]@{ component = $name; relative = $relative; metadata=(Get-FxTxMetadata $item.FullName) }; $queue.Enqueue($item.FullName); continue }
                 if ($files.Count -ge 100000) { throw 'Inventory bound exceeded; no partial acceptance' }

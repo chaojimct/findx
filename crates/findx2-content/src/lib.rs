@@ -36,7 +36,8 @@ pub use extract::{
     MAX_RICH_BYTES, SUPPORTED_EXTENSIONS,
 };
 pub use index::{
-    content_dir_for, doc_key, open_if_exists, open_or_create, schema_mismatch, ContentFields,
+    content_dir_for, doc_count_readonly, doc_key, open_if_exists, open_or_create, schema_mismatch,
+    ContentFields,
     ContentHit, ContentIndex, DocMeta, MatchMode, SCHEMA_VERSION,
 };
 

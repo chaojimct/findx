@@ -103,6 +103,21 @@ function Set-LeaseReason([string]$Action){
   'gui-settings' {$script:reasonCode='gui-settings-open'}
  }
 }
+function Remove-CompletedTransactions([string]$Store,[int]$Keep=2) {
+ # Old committed/rolled_back transactions keep full backups and can consume
+ # tens of GB. Keep the newest few as evidence, delete only finished states.
+ $dirs=@(Get-ChildItem -LiteralPath $Store -Directory -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -match '^\d{14}$' } | Sort-Object LastWriteTime -Descending)
+ $kept=0
+ foreach($d in $dirs){
+  $journal=Join-Path $d.FullName 'journal.json'
+  if(-not [IO.File]::Exists($journal)){continue}
+  try{$state=[string](Get-Content -LiteralPath $journal -Raw -Encoding UTF8 | ConvertFrom-Json).state}catch{continue}
+  if($state -notin @('committed','rolled_back')){continue}
+  if($kept -lt $Keep){$kept++;continue}
+  try{Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop}catch{}
+ }
+}
 function Get-ShippedQuitContract {
  [pscustomobject]@{
   trayCaption='退出 FindX（不停止索引服务）'
@@ -638,6 +653,7 @@ try{
    foreach($path in @($roots.Values)+@($TransactionRoot)){if(-not $path.StartsWith($allowed+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Test path outside runner temp'}}
   }elseif($ServiceName -ne 'FindX2Search' -or $PipeName -ne 'findx2' -or $Fault -ne 'none'){throw 'Production endpoints/fault policy cannot be overridden'}
   Set-FxTxPrivateDirectory $script:leaseStore
+  Remove-CompletedTransactions $script:leaseStore 2
   if(Test-Path -LiteralPath (Join-Path $TransactionRoot 'journal.json')){throw 'Unfinished/existing transaction requires recovery, not overwrite'}
   if(Test-Path -LiteralPath $TransactionRoot){throw 'Transaction root must be new; prior evidence retained'}
   Set-FxTxPrivateDirectory $TransactionRoot
