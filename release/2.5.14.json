@@ -1,0 +1,96 @@
+{
+  "version": "2.5.14",
+  "baseline": "2.5.13",
+  "channel": "stable",
+  "publish_ready": true,
+  "windows_gui": "native",
+  "gates": [
+    {
+      "id": "engine-io-storm-fixed",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "wal-crash-recovery",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "persist-test-suites",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "fold-quiescence-in-prod",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "legacy-2-4-multivolume-index-loads",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-check-all-targets",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-tests",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "optional-ocr-component",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "archive-entry-catalog",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "mft-extent-full-scan",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "installer-live-handoff",
+      "priority": "P1",
+      "required": false,
+      "passed": false
+    },
+    {
+      "id": "strict-protocol2-stop-receipt",
+      "priority": "P1",
+      "required": false,
+      "passed": false
+    },
+    {
+      "id": "macos-linux-native-packaging",
+      "priority": "P2",
+      "required": false,
+      "passed": false
+    }
+  ],
+  "engine_binary_baseline": "index.bin v6 unchanged (no migration). New optional stores: <index>.archive/ (archive entry names, opt-in) and the existing <index>.content/. Full rebuilds now scan $MFT extents directly (FSCTL_GET_RETRIEVAL_POINTERS + parallel record parsing) with ENUM gap fill and automatic fallback; the USN incremental path is unchanged. Official GitHub Release artifacts are produced by release.yml on tag v2.5.14 (Windows native only) and are not byte-identical to any local build.",
+  "gate_evidence": "release/2.5.14.md",
+  "limitations": [
+    "7z/RAR/ISO entry catalogs and full-text search inside archives are not included; P1 covers ZIP family and TAR/TAR.GZ entry names only.",
+    "The archive catalog is opt-in and has no incremental watcher yet; enabling or rebuilding scans existing archives in the background.",
+    "MFT extent scanning was validated by unit tests and a 2026-11-25 real-machine A/B (99.93% coverage, ~15 s, 4.28M entries); it was not re-run elevated during this packaging run. Non-NTFS volumes or access-denied scans fall back to FSCTL_ENUM_USN_DATA.",
+    "OCR still runs only when the user opts in and downloads the separate ocr-v1 component.",
+    "Official CI packages are a rebuild and not byte-identical to local output."
+  ]
+}

@@ -10,13 +10,17 @@
 
 本文档记�?**FindX 2.x**（Rust / Tauri / Windows）面向用户的显著变更。版本号�?GUI 安装包、Git 标签 `v*` 对齐�?
 
-## [Unreleased]
+## [2.5.14] - 2026-11-30
 
 ### 新增
 
 - 可选 OCR（文字识别）：默认关闭，开启后才按需下载组件（约 33MB：ONNX Runtime + PP-OCRv6 中英文模型，RapidOCR，Apache-2.0/MIT），图片与扫描版 PDF 可被全文搜索；组件独立发布为 `ocr-v1`，zip/逐文件 SHA256 校验，仅本机识别。设置页与首次启动向导均可开启；启用后自动回填已建索引（只重抽 PDF/图片）。删除组件时若 ONNX Runtime 已加载，会在服务下次启动时完成清理。
 - 图片预览命中定位：OCR 行框按（path, mtime）缓存，`ContentImageBoxes` 返回归一化坐标；命中框按实际命中的词在行内收窄（不再整行框），预览图上叠加（当前橙色、其余蓝色），并显示命中序号。
 - 可选压缩包内文件名索引：默认关闭，开启后后台扫描 ZIP 家族（zip/jar/war/apk/aab/ipa/xpi/crx/whl/nupkg/vsix/msix/appx/epub/cbz）与 TAR/TAR.GZ，只读取目录、不解压内容；搜索时外层压缩包仍是结果项，标注「包内 N 项」并在预览中展示条目树，文本/图片条目可直接内嵌预览（Office/PDF 条目提取到临时文件），APK 额外显示包名/版本/应用名。设置页提供开关、扫描进度与重新扫描；7z/RAR/ISO 与包内全文搜索留待后续可选组件。
+
+### 改进
+
+- 全量重建索引改走 `$MFT` extent 直读（`FSCTL_GET_RETRIEVAL_POINTERS` + 并行解析 + 缺口 ENUM 补尾）：跳过逐目录 `NtQueryDirectoryFile` 回填，同机 428 万条端到端由约 282 秒降到约 15 秒；失败自动回退 ENUM，`FINDX2_MFT_SOURCE=enum|extents|auto` 可强制切换。索引格式（v6）与 USN 增量路径不变。
 
 ## [2.5.13] - 2026-11-29
 
