@@ -1,0 +1,108 @@
+{
+  "version": "2.5.15",
+  "baseline": "2.5.14",
+  "channel": "stable",
+  "publish_ready": true,
+  "windows_gui": "native",
+  "gates": [
+    {
+      "id": "engine-io-storm-fixed",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "wal-crash-recovery",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "persist-test-suites",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "fold-quiescence-in-prod",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "legacy-2-4-multivolume-index-loads",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-check-all-targets",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-tests",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "new-install-auto-index",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "installer-safety-legacy-253",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "optional-ocr-component",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "archive-entry-catalog",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "mft-extent-full-scan",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "installer-live-handoff",
+      "priority": "P1",
+      "required": false,
+      "passed": false
+    },
+    {
+      "id": "strict-protocol2-stop-receipt",
+      "priority": "P1",
+      "required": false,
+      "passed": false
+    },
+    {
+      "id": "macos-linux-native-packaging",
+      "priority": "P2",
+      "required": false,
+      "passed": false
+    }
+  ],
+  "engine_binary_baseline": "index.bin v6 unchanged (no migration). The Windows service now builds the first index automatically when index.bin is absent (all local fixed/removable volumes, MFT extent scan with ENUM fallback); Search/Status are served while it builds. The installer starts an uninitialized service instead of requiring a manual rebuild; engines older than 2.5.15 keep the legacy registered-but-stopped behavior. No change to USN increments, content or archive stores.",
+  "gate_evidence": "release/2.5.15.md",
+  "limitations": [
+    "First-build progress is exposed through the normal Status loading fields; there is no separate cancel button for the initial scan yet.",
+    "The initial build scans all local fixed/removable volumes when the service uses the default `--volume C:`; explicit other volume lists are respected.",
+    "MFT extent scanning was validated by unit tests and a 2026-11-25 real-machine A/B (99.93% coverage, ~15 s, 4.28M entries); this packaging run did not repeat an elevated full scan. Non-NTFS volumes or access-denied scans fall back to FSCTL_ENUM_USN_DATA.",
+    "Archive entry catalogs remain opt-in and ZIP-family/TAR only; 7z/RAR/ISO and in-archive full text are not included.",
+    "Official CI packages are a rebuild and not byte-identical to local output."
+  ]
+}

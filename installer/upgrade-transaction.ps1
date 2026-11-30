@@ -526,6 +526,23 @@ function Test-FxTxKnownTransientStatus($Status){
  if([string]::IsNullOrWhiteSpace($we)){return $false}
  return $we -match '全卷重建中|missing-parent namespace events pending'
 }
+function Wait-NewServiceStarted {
+ # 首次建库可能持续数十秒；安装事务只需证明服务已 Running 且 IPC 已挂起，
+ # 不等待 loading=false（否则冷缓存/HDD 首扫会把安装回滚）。
+ $until=[DateTime]::UtcNow.AddSeconds([Math]::Max($script:s.timeoutSeconds,30));$last='not started'
+ do {
+  $svc=Get-ExactService
+  if($svc -and $svc.State -eq 'Running' -and $svc.ProcessId){
+   try {
+    $status=Read-FxTxServiceStatus $script:s.pipeName ([int]$svc.ProcessId)
+    [IO.File]::WriteAllText((Join-Path $TransactionRoot 'service-status-last.json'),(@{scmPid=$svc.ProcessId;scmState=$svc.State;status=$status} | ConvertTo-Json -Depth 8))
+    return
+   }catch{$last=$_.Exception.Message}
+  }else{$last='Service is not running'}
+  Start-Sleep -Milliseconds 100
+ }while([DateTime]::UtcNow -lt $until)
+ throw ('Real service IPC did not start: '+$last)
+}
 function Wait-NewServiceReady {
  # 30s 下限：大库加载（v6 mmap 数秒）+ 一次 Checkpoint 周期（namespace 停车事件
  # 的丢弃放行发生在首个 Checkpoint）+ 余量。原 12s 在慢盘/大库上误杀。
@@ -701,16 +718,26 @@ try{
     # created service merely because our New-Service call failed.
     $index=Join-Path $script:s.roots.data 'index.bin'
     $hasIndex=[IO.File]::Exists($index) -or [IO.Directory]::Exists($index+'.v6')
-    $startMode=if($hasIndex){'Automatic'}else{'Manual'}
+    # 2.5.15+: the service builds the first index itself on start (it runs as
+    # SYSTEM and can read $MFT). A new install must never require the user to
+    # trigger "rebuild" manually before search works. Older engines (including
+    # the 2.5.3 sealed payload tested by installer-safety) keep the legacy
+    # registered-but-stopped behavior.
+    $supportsInitialBuild=([version]$script:s.expectedVersion -ge [version]'2.5.15')
+    $startMode=if($hasIndex -or $supportsInitialBuild){'Automatic'}else{'Manual'}
     $null=New-Service -Name $script:s.serviceName -BinaryPathName $cmd -StartupType $startMode
     $script:s.createdService=$true;Save-State
-    $index=Join-Path $script:s.roots.data 'index.bin'
     if($hasIndex){
+     $script:s.candidateServiceStarted=$true;Save-State
      Start-Service -Name $script:s.serviceName
      Wait-NewServiceReady
+    }elseif($supportsInitialBuild){
+     $script:s.candidateServiceStarted=$true;Save-State
+     Start-Service -Name $script:s.serviceName
+     # Only prove SCM Running + IPC up; the initial scan may take longer than
+     # the install transaction timeout and must not block/roll back the install.
+     Wait-NewServiceStarted
     }else{
-     # Unchanged252engine cannot start without an index. Do not fabricate data or
-     # initiate a full-volume scan. Explicitly registered but NOT initialized/running.
      [IO.File]::WriteAllText((Join-Path $TransactionRoot 'service-uninitialized.flag'),'RegisteredStopped: no index; initialize explicitly in FindX settings')
     }
    }
@@ -732,6 +759,17 @@ try{
      try{$controller.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds($script:s.timeoutSeconds))}finally{$controller.Dispose()}
      $started=Get-ExactService
      if(-not $started -or $started.State -ne 'Running'){throw 'Automatic service did not reach Running; previous stopped state will be restored'}
+    }elseif($decision -eq 'leave-stopped'){
+     $indexPath=Join-Path $script:s.roots.data 'index.bin'
+     $supportsInitialBuild=([version]$script:s.expectedVersion -ge [version]'2.5.15')
+     if($supportsInitialBuild -and -not [IO.File]::Exists($indexPath) -and -not [IO.Directory]::Exists($indexPath+'.v6')){
+      # Never-initialized service from an earlier installer (registered Manual
+      # because no index existed). 2.5.15 builds it on start; promote and start.
+      Set-Service -Name $script:s.serviceName -StartupType Automatic
+      $script:s.candidateServiceStarted=$true;Save-State
+      Start-Service -Name $script:s.serviceName
+      Wait-NewServiceStarted
+     }
     }
    }
    Verify-GuiHealth

@@ -56,9 +56,19 @@ pub fn summarize_status(resp: &IpcResponse, enable_metadata_backfill: bool) -> I
         } => {
             if *loading {
                 let stage = loading_stage.as_deref().unwrap_or("").trim();
-                let summary = "索引加载中".to_string();
+                // 新装首次建库与“加载已有索引”区分：前者是 service 自动扫描全盘。
+                let initial_build = stage.starts_with("建立首次索引");
+                let summary = if initial_build {
+                    "正在建立首次索引".to_string()
+                } else {
+                    "索引加载中".to_string()
+                };
                 let detail = if !stage.is_empty() {
-                    Some(format!("索引加载中：{stage}"))
+                    if initial_build {
+                        Some(stage.to_string())
+                    } else {
+                        Some(format!("索引加载中：{stage}"))
+                    }
                 } else if let Some(secs) = loading_elapsed_secs {
                     Some(format!("索引加载中（已 {secs}s），完成后自动可用"))
                 } else {
@@ -436,7 +446,7 @@ mod tests {
 
     #[test]
     fn loading_prefers_stage() {
-        let resp = IpcResponse::StatusResult {
+        let mut resp = IpcResponse::StatusResult {
             entry_count: 0,
             dir_count: 0,
             last_usn: 0,
@@ -500,6 +510,14 @@ mod tests {
             diagnostic_index_line("索引 4,270,379 项，有警告"),
             "索引 4,270,379 项，有警告"
         );
+
+        // 首次建库用单独的状态词，避免新装时被误认为“加载已有索引”。
+        if let IpcResponse::StatusResult { loading_stage, .. } = &mut resp {
+            *loading_stage = Some("建立首次索引（1/1 阶段，已 12s，共 100 条）".into());
+        }
+        let initial = summarize_status(&resp, true);
+        assert_eq!(initial.summary, "正在建立首次索引");
+        assert!(initial.detail.unwrap().contains("建立首次索引"));
     }
 
     #[test]

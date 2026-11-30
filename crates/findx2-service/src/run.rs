@@ -240,7 +240,7 @@ fn acquire_index_owner(index:&Path)->anyhow::Result<std::fs::File>{
 
 pub(crate) fn run_foreground(
     index: PathBuf,
-    _volume: String,
+    volume: String,
     pipe_name: String,
     save_interval_secs: u64,
     full_stat: bool,
@@ -248,24 +248,28 @@ pub(crate) fn run_foreground(
     flags: RunFlags,
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    let _ = (full_stat, max_scan_threads);
     if flags.no_watch && normalize_pipe_path(&pipe_name).eq_ignore_ascii_case(r"\\.\pipe\findx2") {
         anyhow::bail!("strict fixture must not use the formal findx2 pipe");
     }
     if flags.no_watch && (!flags.no_backfill || !flags.no_everything_ipc) {
         anyhow::bail!("--no-watch requires --no-backfill --no-everything-ipc (strict isolation)");
     }
-    if !index.exists() {
+    let needs_initial_build = !index.exists();
+    if needs_initial_build && flags.no_watch {
         return Err(anyhow::anyhow!(
-            "索引文件 {} 不存在。findx2-service 不再自动建库；请先用 `findx2 index --output {}` 建库（建库需管理员权限）后再启动服务。",
-            index.display(),
+            "索引文件 {} 不存在；strict fixture 模式不会自动建库，请先准备索引。",
             index.display(),
         ));
     }
 
     // Exclusive OS handle spans load, all publishers, prepared STOP and teardown.
     // Different pipe names cannot open the same index in another new-engine process.
-    let _index_owner=acquire_index_owner(&index)?;
+    // 首次建库要写同一个 index 文件，不能一边持有独占句柄一边写：建库完成后再加锁。
+    let mut index_owner = if needs_initial_build {
+        None
+    } else {
+        Some(acquire_index_owner(&index)?)
+    };
 
     // P1-3：登记 index 位置，供自愈计数器（Status 展示 + 下次启动强制重建判定）定位健康文件。
     crate::rebuild_health::note_index_path(&index);
@@ -316,6 +320,24 @@ pub(crate) fn run_foreground(
             }
         })
         .map_err(|e| anyhow::anyhow!("spawn named pipe 线程失败: {e}"))?;
+
+    if needs_initial_build {
+        // 首个实例持锁建库；第二个实例直接失败，不并发扫描/写同一 index。
+        let _build_lock = acquire_initial_build_lock(&index)?;
+        build_initial_index(
+            &index,
+            &volume,
+            full_stat,
+            max_scan_threads,
+            &flags.extra_excluded_dirs,
+        )?;
+        index_owner = Some(acquire_index_owner(&index)?);
+        if stop.load(Ordering::SeqCst) {
+            info!("首次建库完成后收到停机指令，跳过启动直接退出");
+            return Ok(());
+        }
+    }
+    let _index_owner = index_owner;
 
     info!("加载索引 {:?}", index);
     let load_t0 = Instant::now();
@@ -548,7 +570,7 @@ pub(crate) fn run_foreground(
         if flags.no_watch {
             Vec::new()
         } else if g.volumes.is_empty() {
-            let c = _volume
+            let c = volume
                 .chars()
                 .find(|ch| ch.is_ascii_alphabetic())
                 .unwrap_or('C')
@@ -1164,6 +1186,101 @@ fn usn_watch_loop(
         dirty_count += flush_pending(&mut pending)?; // No accepted legacy batch crosses the prepare barrier.
         lifecycle.success();
     }
+}
+
+/// 首次建库独占锁：避免两个实例同时扫描/写同一 index；句柄关闭即释放。
+fn acquire_initial_build_lock(index: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    if let Some(parent) = index.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| anyhow::anyhow!("创建索引目录失败: {e}"))?;
+    }
+    let mut s = index.as_os_str().to_owned();
+    s.push(".initial-build.lock");
+    let path = PathBuf::from(s);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .share_mode(0)
+        .open(&path)
+        .map_err(|e| anyhow::anyhow!("首次建库锁被占用（另一个实例正在建库？）: {e}"))
+}
+
+/// 首次建库的卷范围。
+///
+/// 安装器约定 `--volume C:`，但 CLI 默认会扫全部本地卷；新装用户通常期待
+/// “全盘可搜”，所以把默认 `C:` 展开为本机全部本地卷。显式传其它卷/逗号
+/// 列表时严格按用户范围。
+fn initial_build_volumes(configured: &str) -> Vec<String> {
+    let explicit: Vec<String> = configured
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let default_scope =
+        explicit.is_empty() || (explicit.len() == 1 && explicit[0].eq_ignore_ascii_case("C:"));
+    if default_scope {
+        let all = findx2_windows::enumerate_local_drive_letters();
+        if !all.is_empty() {
+            return all;
+        }
+    }
+    explicit
+}
+
+/// `index.bin` 不存在时由 service 自动建立首次索引（SYSTEM 权限可直接读 MFT）。
+/// 扫描进度经 `load_state` 透出到 Status，GUI 状态栏显示“建立首次索引”。
+fn build_initial_index(
+    index: &Path,
+    volume: &str,
+    full_stat: bool,
+    max_scan_threads: usize,
+    extra_excluded: &[String],
+) -> anyhow::Result<()> {
+    let volumes = initial_build_volumes(volume);
+    if volumes.is_empty() {
+        return Err(anyhow::anyhow!("无法确定首次建库的扫描卷"));
+    }
+    info!(
+        "索引不存在：自动建立首次索引（卷：{}）…",
+        volumes.join("、")
+    );
+    load_state::note_initial_build_started();
+    let monitor_stop = Arc::new(AtomicBool::new(false));
+    let monitor = {
+        let stop_monitor = monitor_stop.clone();
+        std::thread::Builder::new()
+            .name("findx2-initial-build-progress".into())
+            .spawn(move || {
+                while !stop_monitor.load(Ordering::Relaxed) {
+                    load_state::note_initial_build_entries(
+                        findx2_windows::SCAN_LIVE_ENTRIES.load(Ordering::Relaxed),
+                    );
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            })
+            .ok()
+    };
+    let result = findx2_windows::build_full_disk_index(
+        index,
+        full_stat,
+        max_scan_threads,
+        None,
+        None,
+        Some(volumes),
+        extra_excluded.to_vec(),
+    )
+    .map_err(|e| anyhow::anyhow!("首次建库失败: {e}"));
+    monitor_stop.store(true, Ordering::Relaxed);
+    if let Some(handle) = monitor {
+        let _ = handle.join();
+    }
+    load_state::note_initial_build_entries(
+        findx2_windows::SCAN_LIVE_ENTRIES.load(Ordering::Relaxed),
+    );
+    load_state::note_initial_build_finished();
+    result
 }
 
 /// 单卷全量重建（JournalGap 后的退路；调用方 usn_watch_loop 负责 freeze/解冻之外的全部）。
@@ -2350,4 +2467,30 @@ mod tests {
  #[test]fn actual_os_owner_handle_excludes_same_index_until_dropped(){
   let d=std::env::temp_dir().join(format!("findx-owner-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));std::fs::create_dir(&d).unwrap();let p=d.join("index.bin");let a=acquire_index_owner(&p).unwrap();assert!(acquire_index_owner(&p).is_err());drop(a);assert!(acquire_index_owner(&p).is_ok());std::fs::remove_dir_all(d).unwrap();
  }
+}
+
+#[cfg(test)]
+mod initial_build_tests {
+    use super::initial_build_volumes;
+
+    #[test]
+    fn explicit_scope_is_respected() {
+        assert_eq!(initial_build_volumes("D:"), vec!["D:".to_string()]);
+        assert_eq!(
+            initial_build_volumes("D:, E:"),
+            vec!["D:".to_string(), "E:".to_string()]
+        );
+    }
+
+    #[test]
+    fn default_c_scope_expands_to_local_drives() {
+        let vols = initial_build_volumes("C:");
+        assert!(!vols.is_empty());
+        assert!(vols.iter().any(|v| v.eq_ignore_ascii_case("C:")));
+    }
+
+    #[test]
+    fn empty_scope_expands_to_local_drives() {
+        assert!(!initial_build_volumes(" ").is_empty());
+    }
 }

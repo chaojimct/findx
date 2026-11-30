@@ -37,6 +37,8 @@ struct LoadState {
     started: Mutex<Option<Instant>>,
     finished: Mutex<Option<Instant>>,
     entry_count: AtomicU64,
+    /// 首次建库（`index.bin` 不存在时由 service 自动触发）：与“加载”共用 Status 进度。
+    initial_build: Mutex<Option<(Instant, u64)>>,
     /// 启动自动压缩窗口（见 [`crate::startup_compact`]）：`(开始时刻, 目标墓碑数)`。
     /// 加载收尾后引擎尚未挂上 EngineSlot，压缩就在这个空档跑 —— 对 Status 而言
     /// 它是「第 9/9 阶段」，GUI 状态栏因此显示推进而不是静默。
@@ -50,6 +52,7 @@ fn state() -> &'static LoadState {
         started: Mutex::new(None),
         finished: Mutex::new(None),
         entry_count: AtomicU64::new(0),
+        initial_build: Mutex::new(None),
         compaction: Mutex::new(None),
     })
 }
@@ -108,6 +111,29 @@ pub fn note_finished() {
     }
 }
 
+/// 首次建库开始（`index.bin` 不存在时 service 自动全量扫描）。
+pub fn note_initial_build_started() {
+    if let Ok(mut g) = state().initial_build.lock() {
+        *g = Some((Instant::now(), 0));
+    }
+}
+
+/// 首次建库的已扫描条目数（MFT 扫描阶段实时更新）。
+pub fn note_initial_build_entries(entries: u64) {
+    if let Ok(mut g) = state().initial_build.lock() {
+        if let Some((started, _)) = *g {
+            *g = Some((started, entries));
+        }
+    }
+}
+
+/// 首次建库结束（成功或失败都调；随后进入正常加载/退出）。
+pub fn note_initial_build_finished() {
+    if let Ok(mut g) = state().initial_build.lock() {
+        *g = None;
+    }
+}
+
 /// 进入启动自动压缩窗口（加载收尾后、引擎挂上 EngineSlot 前）。
 pub fn note_compaction_started(tombstones: u64) {
     if let Ok(mut g) = state().compaction.lock() {
@@ -129,6 +155,16 @@ pub fn note_compaction_finished() {
 /// 推进的加载当成进行中报给上层（那正是用户看到的"卡死"）。
 pub fn snapshot() -> Option<LoadSnapshot> {
     let s = state();
+    // 首次建库：索引尚未落盘，加载阶段还没开始。优先于其它状态上报。
+    if let Some((started, entries)) = s.initial_build.lock().ok().and_then(|g| *g) {
+        return Some(LoadSnapshot {
+            label: "建立首次索引",
+            started,
+            phases_done: 1,
+            phases_total: 1,
+            entry_count: entries,
+        });
+    }
     // 压缩窗口：加载已收尾（phase 已清空）、压缩进行中。压缩排在加载收尾之后，
     // 所以 finished 有值 + compaction 有值 = 用户此刻在等压缩而不是在等加载。
     if s.finished.lock().ok().and_then(|g| *g).is_some() {
@@ -185,6 +221,26 @@ pub fn progress_line_of(snap: &LoadSnapshot) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_build_snapshot_lifecycle() {
+        note_initial_build_finished();
+        note_compaction_finished();
+        note_finished();
+        assert!(snapshot().is_none(), "首次建库未开始时不得报快照");
+
+        note_initial_build_started();
+        note_initial_build_entries(123_456);
+        let snap = snapshot().expect("首次建库进行中必须有快照");
+        assert_eq!(snap.label, "建立首次索引");
+        assert_eq!(snap.phases_done, 1);
+        assert_eq!(snap.phases_total, 1);
+        assert_eq!(snap.entry_count, 123_456);
+        assert!(progress_line_of(&snap).contains("建立首次索引"));
+
+        note_initial_build_finished();
+        assert!(snapshot().is_none(), "首次建库结束后不得再报快照");
+    }
 
     #[test]
     fn compaction_snapshot_lifecycle() {
