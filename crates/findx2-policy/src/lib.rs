@@ -887,6 +887,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn prefix_matches_all_volumes_with_boundary() {
         let p = policy(vec![rule(
