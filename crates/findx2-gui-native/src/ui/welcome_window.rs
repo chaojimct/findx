@@ -521,6 +521,12 @@ impl WelcomeWindow {
         let step = self.step;
         let last = step + 1 == STEPS;
         let hint = self.hint.clone();
+        // 主窗口可能启用了半透明材质，tokens.surface 会带 alpha；引导卡片必须
+        // 不透明，否则后面的搜索框占位符/表格会透过来。
+        let card_bg = Hsla {
+            a: 1.0,
+            ..tokens.surface
+        };
 
         v_flex()
                     .w(px(560.))
@@ -530,7 +536,7 @@ impl WelcomeWindow {
                     .rounded_xl()
                     .border_1()
                     .border_color(tokens.border)
-                    .bg(tokens.surface)
+                    .bg(card_bg)
                     .child(
                         h_flex()
                             .w_full()
