@@ -1122,3 +1122,23 @@ struct GitRepo {
    - `**\node_modules\**` 只排除了子项，目录本身仍可搜；
    - 已改为 `dir/**` 同时匹配目录自身，并补单测。
 
+---
+
+## 16. 2.5.20 正式索引全文重建（2026-12-01）
+
+- `findx2 content-index --rebuild` 完成：
+  - 规划 171,636 个候选；
+  - 抽取 167,137 篇；
+  - 7.18GB，耗时约 291s；
+  - schema v4。
+- service 重启后挂载内容库，写入 `findx-content.json`，`file_build_id` 与 `index.bin.build-id` 一致；
+- `content:` 查询可用。
+
+发现并修复：
+
+- **USN 增量绕过 content 作用域**：全量构建在 `plan_range_from_store` 过滤，但增量 `apply_job` 没有检查策略，导致新建的 AppData 缓存仍会被抽取/OCR。已在 `apply_job` 的 Upsert 分支加入 content 策略检查，并验证：
+  - 新建 `AppData\Local\findx-content-policy-test2.txt`；
+  - 文件名搜索可命中；
+  - `content:` 搜索不命中。
+- 内容索引 schema 升级不会自动重建，需要手动重建；状态栏/GUI 应明确提示。
+

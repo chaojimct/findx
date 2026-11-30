@@ -1769,6 +1769,24 @@ fn apply_job(
             Ok(true)
         }
         JobKind::Upsert => {
+            // USN 增量也必须遵守 content 作用域；否则新建的 AppData 缓存
+            // 仍会被抽取/OCR（全量构建只在 plan 阶段过滤）。
+            let content_excluded = {
+                let g = engine.index_store();
+                g.matcher.as_ref().is_some_and(|m| {
+                    m.is_excluded(&path, findx2_policy::Scope::Content)
+                })
+            };
+            if content_excluded {
+                let _ = index.delete_by_frn(&vol_key, job.frn);
+                if let Some(a) = aux_ini {
+                    let _ = a.delete_by_frn(&vol_key, job.frn);
+                }
+                if let Some(a) = aux_full {
+                    let _ = a.delete_by_frn(&vol_key, job.frn);
+                }
+                return Ok(false);
+            }
             let p = std::path::Path::new(&path);
             if findx2_content::should_extract(p).is_none() {
                 return Ok(false);
