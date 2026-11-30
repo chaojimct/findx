@@ -1,4 +1,4 @@
-﻿# Called by the official Inno script. No force-stop or process-name termination.
+# Called by the official Inno script. No force-stop or process-name termination.
 [CmdletBinding()]
 param(
  [Parameter(Mandatory=$true)][ValidateSet('Prepare','Verify','Commit','Rollback','RequestQuit')][string]$Phase,
@@ -690,11 +690,9 @@ try{
   if($script:s.fault -eq 'backup'){throw 'Injected CI backup failure before any replacement'}
   $map=Get-FxTxUpgradeBackupRoots $script:s.roots
   # Reserve a second old-set copy for rollback, plus bounded candidate staging.
-  $estimate=Get-FxTxInventory $map
-  # 候选暂存区只承载新 app payload（约 60MB）+ 备份复制期间的数据增长余量；
- # 原公式按「整库再翻倍」预留，在 5GB 级多卷索引上直接把需求顶到 11GB+，
- # C 盘余量不足时安装永远走不进备份（本机实测）。备份本体仍按全库存校验。
- $null=New-FxTxVerifiedBackup $map (Join-Path $TransactionRoot 'backup') -CandidateBytes 536870912 -AdministratorsOnly
+  $dataEstimate=Get-FxTxInventory ([ordered]@{data=$map.data})
+  $candidateBytes=[decimal]$dataEstimate.bytes + 536870912
+  $null=New-FxTxVerifiedBackup $map (Join-Path $TransactionRoot 'backup') -CandidateBytes $candidateBytes -AdministratorsOnly
   $script:s.backupVerified=$true;Set-State 'backup_verified'
  }else{
   $script:lock=[IO.File]::Open((Join-Path $TransactionRoot 'phase.lock'),'Open','ReadWrite','None')
