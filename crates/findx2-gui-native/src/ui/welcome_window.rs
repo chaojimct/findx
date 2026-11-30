@@ -503,7 +503,7 @@ impl Render for WelcomeWindow {
                             )
                             .child(self.dots(tokens)),
                     )
-                    .child(div().flex_1().min_h(px(300.)).child(self.step_body(tokens, cx)))
+                    .child(div().flex_1().min_h(px(220.)).child(self.step_body(tokens, cx)))
                     .child(
                         h_flex()
                             .w_full()

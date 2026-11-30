@@ -25,7 +25,7 @@ use findx2_content::SCHEMA_VERSION;
 use findx2_core::{volume_key_for, ChangeEvent, SearchEngine};
 
 /// 构建分片大小：每片持读锁只做纯内存规划（毫秒级），解锁后再抽取入库。
-const PLAN_CHUNK: usize = 50_000;
+const PLAN_CHUNK: usize = 10_000;
 /// 构建期间暂存增量上限，超了计数丢弃（构建完是全量快照，丢的只是重复 upsert）。
 const STASH_CAP: usize = 100_000;
 /// snippet 每页填充上限（tantivy 按 doc 生成，有界成本）。
@@ -1205,6 +1205,13 @@ fn run_build(
                 items
             }
         };
+        // 规划完成即上报“已扫描”，避免首批抽取较慢时状态栏长时间停在 0。
+        if let Ok(mut g) = hub().lock() {
+            if let Some(b) = g.build.as_mut() {
+                b.scanned = st.scanned;
+                b.failed = st.failed;
+            }
+        }
         let rebuild_flag = first && (rebuild || use_tmp);
         first = false;
         let flag = cancel_flag.clone();
