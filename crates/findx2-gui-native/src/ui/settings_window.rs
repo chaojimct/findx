@@ -2258,6 +2258,11 @@ impl SettingsWindow {
             cx.notify();
             return;
         }
+        if !self.new_rule_scopes.any() {
+            self.policy_result = "请至少选择一个作用域（文件 / 全文 / 压缩包）".into();
+            cx.notify();
+            return;
+        }
         let base = if findx2_policy::is_absolute_rule_path(&path) {
             findx2_policy::Base::Absolute
         } else {
