@@ -3295,9 +3295,10 @@ mod policy_tests {
             ..findx2_policy::IndexPolicy::default()
         };
         store.set_policy(policy).unwrap();
+        // `dir/**` also matches the directory entry itself, so `debug` + `a.txt`.
         assert_eq!(
             store.mark_excluded_entries_for_scope(findx2_policy::Scope::FileIndex),
-            1
+            2
         );
         assert!(store.entries[idx as usize].is_deleted());
         assert_eq!(

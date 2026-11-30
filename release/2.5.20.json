@@ -1,0 +1,33 @@
+{
+  "version": "2.5.20",
+  "baseline": "2.5.19",
+  "channel": "stable",
+  "publish_ready": true,
+  "windows_gui": "native",
+  "gates": [
+    { "id": "settings-search-index-service-consolidation", "priority": "P0", "required": true, "passed": true },
+    { "id": "unified-index-policy-scopes", "priority": "P0", "required": true, "passed": true },
+    { "id": "policy-table-ui", "priority": "P0", "required": true, "passed": true },
+    { "id": "policy-applied-marker", "priority": "P0", "required": true, "passed": true },
+    { "id": "policy-glob-directory-self-match", "priority": "P0", "required": true, "passed": true },
+    { "id": "content-incremental-policy", "priority": "P0", "required": true, "passed": true },
+    { "id": "content-no-auto-rebuild-on-upgrade", "priority": "P0", "required": true, "passed": true },
+    { "id": "content-schema-v4-rebuild", "priority": "P0", "required": true, "passed": true },
+    { "id": "build-id-derived-index-stale", "priority": "P0", "required": true, "passed": true },
+    { "id": "installer-derived-backup-skip", "priority": "P0", "required": true, "passed": true },
+    { "id": "installer-completed-transaction-cleanup", "priority": "P0", "required": true, "passed": true },
+    { "id": "installer-utf8-bom-ps5", "priority": "P0", "required": true, "passed": true },
+    { "id": "installer-rollback-conflict-quarantine", "priority": "P1", "required": true, "passed": true },
+    { "id": "status-readonly-content", "priority": "P1", "required": true, "passed": true },
+    { "id": "official-upgrade-install", "priority": "P0", "required": true, "passed": true },
+    { "id": "workspace-check-all-targets", "priority": "P0", "required": true, "passed": true },
+    { "id": "workspace-tests", "priority": "P0", "required": true, "passed": true }
+  ],
+  "engine_binary_baseline": "Settings and index-policy release on top of 2.5.19. index.bin v6 and MFT scanning unchanged. Adds IndexPolicy (dir/glob/regex/gitignore), policy-applied marker, derived-index build ids, incremental content policy enforcement, read-only content status, installer backup speedups and transaction hygiene. Content index is not auto-rebuilt on upgrade; stale state is surfaced to the GUI.",
+  "gate_evidence": "release/2.5.20.md",
+  "limitations": [
+    "Full-text rebuild remains user-initiated and can take minutes on large indexes.",
+    "Archive entry catalog policy changes rebuild in the background rather than incrementally.",
+    "Official CI packages are rebuilt from source and are not byte-identical to local output."
+  ]
+}
