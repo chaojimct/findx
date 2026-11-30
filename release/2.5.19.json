@@ -90,7 +90,7 @@
       "passed": true
     },
     {
-      "id": "onboarding-compact-style",
+      "id": "onboarding-modal-overlay",
       "priority": "P1",
       "required": true,
       "passed": true
@@ -150,7 +150,7 @@
       "passed": false
     }
   ],
-  "engine_binary_baseline": "UI/progress-only release on top of 2.5.18. index.bin v6 and MFT scanning unchanged. Onboarding is a compact 620x540 dialog with a surface background; content build progress is reported every 10,000 planned entries instead of 50,000.",
+  "engine_binary_baseline": "UI/progress-only release on top of 2.5.18. index.bin v6 and MFT scanning unchanged. Onboarding is an embedded full-window modal overlay with a dimmed main window and a centered card; content build progress is reported every 10,000 planned entries instead of 50,000.",
   "gate_evidence": "release/2.5.19.md",
   "limitations": [
     "Content build still depends on file extraction; Office/PDF-heavy directories remain slower than code/text.",

@@ -106,16 +106,7 @@ pub fn start(opts: LaunchOptions) {
                 open_settings_window(session.clone(), cx);
             }
 
-            // 首次启动引导（跳过/完成后写 onboarding_version，不再打扰）。
-            let first_run = session.read(cx).prefs.onboarding_version
-                < welcome_window::ONBOARDING_VERSION;
-            if first_run
-                && !crate::installer_health::active()
-                && crate::isolation::development_var_os("FINDX_NATIVE_USAGE_OPEN").is_none()
-                && crate::isolation::development_var_os("FINDX_NATIVE_SKIP_ONBOARDING").is_none()
-            {
-                welcome_window::open(session.clone(), cx);
-            }
+            // 首次启动引导由 MainWindow 以模态遮罩嵌入（不再另开窗口）。
 
             if opts.official_product {
                 schedule_official_auto_check(session.clone(), cx);

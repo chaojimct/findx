@@ -17,6 +17,11 @@ pub const ONBOARDING_VERSION: u32 = 1;
 
 const STEPS: usize = 4;
 
+#[derive(Clone, Copy)]
+pub enum WelcomeEvent {
+    Finished,
+}
+
 pub struct WelcomeWindow {
     session: Entity<AppSession>,
     step: usize,
@@ -37,6 +42,8 @@ pub struct WelcomeWindow {
     index_code: bool,
     /// 开启全文后的默认搜索模式。
     default_mode: ContentDefaultMode,
+    /// 嵌入主窗口做模态遮罩（首次启动）；false = 独立向导窗口。
+    embedded: bool,
     hint: SharedString,
 }
 
@@ -45,6 +52,24 @@ impl WelcomeWindow {
         session: Entity<AppSession>,
         window: &mut Window,
         cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with(session, window, cx, false)
+    }
+
+    /// 嵌入主窗口的首次启动引导（全窗口遮罩 + 居中卡片）。
+    pub fn new_embedded(
+        session: Entity<AppSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with(session, window, cx, true)
+    }
+
+    fn new_with(
+        session: Entity<AppSession>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+        embedded: bool,
     ) -> Self {
         let (style, settings) = session.read_with(cx, |s, _| (s.prefs.theme_style, s.settings.clone()));
         let drives = settings.drives.clone();
@@ -63,6 +88,7 @@ impl WelcomeWindow {
             index_pdf: settings.content_index_pdf,
             index_code: settings.content_index_code,
             default_mode: settings.content_default_mode,
+            embedded,
             hint: SharedString::default(),
         }
     }
@@ -126,7 +152,11 @@ impl WelcomeWindow {
             })
             .detach();
         }
-        window.remove_window();
+        if self.embedded {
+            cx.emit(WelcomeEvent::Finished);
+        } else {
+            window.remove_window();
+        }
     }
 
     fn dots(&self, tokens: FindxTokens) -> impl IntoElement {
@@ -468,23 +498,34 @@ impl WelcomeWindow {
 }
 
 impl Render for WelcomeWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Self::tokens(cx);
+        let card = self.card(tokens, cx);
+        if self.embedded {
+            card.into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(tokens.surface)
+                .child(card)
+                .into_any_element()
+        }
+    }
+}
+
+impl WelcomeWindow {
+    fn card(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> impl IntoElement {
         let step = self.step;
         let last = step + 1 == STEPS;
         let hint = self.hint.clone();
 
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(tokens.bg)
-            .child(
-                v_flex()
+        v_flex()
                     .w(px(560.))
-                    .min_h(px(480.))
-                    .p_6()
+                    .min_h(px(420.))
+                    .p_5()
                     .gap_5()
                     .rounded_xl()
                     .border_1()
@@ -556,10 +597,11 @@ impl Render for WelcomeWindow {
                                         }
                                     })),
                             ),
-                    ),
-            )
+                    )
     }
 }
+
+impl gpui_kit::EventEmitter<WelcomeEvent> for WelcomeWindow {}
 
 /// 首次启动（onboarding_version 落后）时打开引导窗口。
 pub fn open(session: Entity<AppSession>, cx: &mut App) {

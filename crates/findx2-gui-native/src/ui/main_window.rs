@@ -246,6 +246,8 @@ pub struct MainWindow {
     run_pending: Option<(SearchHitDto, crate::file_identity::FileStamp)>,
     workspace: Workspace,
     settings_page: Option<Entity<super::settings_window::SettingsWindow>>,
+    /// 首次启动引导（嵌入主窗口的模态遮罩）。
+    onboarding: Option<Entity<super::welcome_window::WelcomeWindow>>,
     settings_pending_mode: Option<ViewMode>,
     settings_pending_tab: Option<String>,
     // Command palette overlay state.
@@ -648,6 +650,20 @@ impl MainWindow {
         } else {
             browser_widths
         };
+        let show_onboarding = {
+            let s = session.read(cx);
+            s.prefs.onboarding_version < super::welcome_window::ONBOARDING_VERSION
+                && !crate::installer_health::active()
+                && crate::isolation::development_var_os("FINDX_NATIVE_USAGE_OPEN").is_none()
+                && crate::isolation::development_var_os("FINDX_NATIVE_SKIP_ONBOARDING").is_none()
+        };
+        let onboarding = if show_onboarding {
+            Some(cx.new(|cx| {
+                super::welcome_window::WelcomeWindow::new_embedded(session.clone(), window, cx)
+            }))
+        } else {
+            None
+        };
         let mut workspace = Workspace::new(browser_widths, window, cx);
         workspace.usage_depth = session.read(cx).prefs.usage_preferred_depth.clamp(1,6);
         workspace.show_hidden = session.read(cx).prefs.browser_show_hidden;
@@ -671,6 +687,7 @@ impl MainWindow {
             run_pending: None,
             workspace,
             settings_page: None,
+            onboarding: onboarding.clone(),
             settings_pending_mode: None,
             settings_pending_tab: None,
             command_palette_open: false,
@@ -795,6 +812,16 @@ impl MainWindow {
             _preview_task: None,
         };
 
+        if let Some(page) = onboarding {
+            this._subscriptions.push(cx.subscribe_in(
+                &page,
+                window,
+                |this, _, _: &super::welcome_window::WelcomeEvent, _window, cx| {
+                    this.onboarding = None;
+                    cx.notify();
+                },
+            ));
+        }
         // Observe resolved keystrokes too: Tab can be consumed by SDK actions
         // before raw capture_key_down handlers are called. Never consume input.
         let owner_window = window.window_handle();
@@ -6470,6 +6497,7 @@ impl Render for MainWindow {
             == crate::window_material::WindowMaterial::Solid;
         v_flex()
             .id("findx-main")
+            .relative()
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 // GPUI marks any element under a MouseDown as "active" in the
                 // bubble phase, including right-clicks. That leaves a stale
@@ -6909,6 +6937,18 @@ impl Render for MainWindow {
                     &preview_reason,
                     cx,
                 ))
+            })
+            .when_some(self.onboarding.clone(), |view, page| {
+                view.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(Self::tokens(cx).text_primary.opacity(0.18))
+                        .child(page),
+                )
             })
     }
 }
