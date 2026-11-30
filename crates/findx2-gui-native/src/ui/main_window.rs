@@ -525,6 +525,11 @@ impl MainWindow {
                 match event {
                     SettingsEvent::Return => {
                         this.settings_page = None;
+                        // 全文搜索被关闭时，搜索框模式必须回到“标题”：
+                        // 否则模式仍停在全文/混合，而模式切换器又已隐藏，用户无法改回。
+                        if !this.session.read(cx).settings.content_enabled {
+                            this.set_content_mode(ContentDefaultMode::Name, window, cx);
+                        }
                         if let Some(mode) = this.settings_pending_mode.take() {
                             this.workspace_switch(mode, cx);
                         }
@@ -578,8 +583,16 @@ impl MainWindow {
         let saved_bindings = session.read(cx).prefs.key_bindings.clone();
         crate::keybindings::apply(&saved_bindings, cx);
 
+        // 全文总开关关闭时，启动即按“标题”渲染；否则占位符/模式会停留在全文。
+        let initial_content_mode = {
+            let s = session.read(cx);
+            crate::settings_logic::effective_content_mode(
+                s.settings.content_enabled,
+                s.settings.content_default_mode,
+            )
+        };
         let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(session.read(cx).settings.content_default_mode.hint())
+            InputState::new(window, cx).placeholder(initial_content_mode.hint())
         });
 
         let widths = session
@@ -672,10 +685,8 @@ impl MainWindow {
             path_prefix: String::new(),
             size_min: String::new(),
             size_max: String::new(),
-            content_mode: session.read(cx).settings.content_default_mode,
-            content_mode_glide_px: crate::settings_logic::content_mode_left(
-                session.read(cx).settings.content_default_mode,
-            ),
+            content_mode: initial_content_mode,
+            content_mode_glide_px: crate::settings_logic::content_mode_left(initial_content_mode),
             content_mode_glide_gen: 0,
             hits: Vec::new(),
             selected: None,
@@ -1117,11 +1128,8 @@ impl MainWindow {
 
     /// 设置总开关关时恒为文件名（搜索框模式按钮同步隐藏）。
     fn effective_content_mode(&self, cx: &App) -> ContentDefaultMode {
-        if self.session.read(cx).settings.content_enabled {
-            self.content_mode
-        } else {
-            ContentDefaultMode::Name
-        }
+        let s = self.session.read(cx);
+        crate::settings_logic::effective_content_mode(s.settings.content_enabled, self.content_mode)
     }
 
     /// 含 `content:` 且索引未就绪时的状态栏后缀（慢速逐文件提示）。
@@ -1455,7 +1463,7 @@ impl MainWindow {
             if !enabled {
                 "".into()
             } else {
-                match self.content_mode {
+                match self.effective_content_mode(cx) {
                     ContentDefaultMode::Content => "·全文".into(),
                     ContentDefaultMode::Mix => "·混合".into(),
                     ContentDefaultMode::Name => "".into(),

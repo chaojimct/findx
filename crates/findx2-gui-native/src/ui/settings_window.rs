@@ -1632,10 +1632,10 @@ impl SettingsWindow {
     /// 数字框输入即时校验保存，开关即时生效，维护按钮置灰并明示后续。
     fn render_content_tab(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> impl IntoElement {
         settings_page()
+            .child(self.render_content_query(tokens, cx))
             .child(self.render_content_status(tokens, cx))
             .child(self.render_ocr_card(tokens, cx))
             .child(self.render_archive_card(tokens, cx))
-            .child(self.render_content_query(tokens, cx))
             .child(self.render_content_scope(tokens, cx))
             .child(self.render_content_advanced(tokens, cx))
     }

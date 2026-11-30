@@ -92,6 +92,18 @@ pub enum ContentDefaultMode {
     Mix,
 }
 
+/// 全文总开关关闭时，实际检索范围恒为“标题”。
+pub fn effective_content_mode(
+    enabled: bool,
+    mode: ContentDefaultMode,
+) -> ContentDefaultMode {
+    if enabled {
+        mode
+    } else {
+        ContentDefaultMode::Name
+    }
+}
+
 impl ContentDefaultMode {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
@@ -515,6 +527,22 @@ mod tests {
 
     fn sample() -> FindxGuiSettings {
         FindxGuiSettings::isolated_default("findx2-native-dev", "index.bin".into())
+    }
+
+    #[test]
+    fn disabled_full_text_forces_title_mode() {
+        assert_eq!(
+            effective_content_mode(false, ContentDefaultMode::Content),
+            ContentDefaultMode::Name
+        );
+        assert_eq!(
+            effective_content_mode(false, ContentDefaultMode::Mix),
+            ContentDefaultMode::Name
+        );
+        assert_eq!(
+            effective_content_mode(true, ContentDefaultMode::Mix),
+            ContentDefaultMode::Mix
+        );
     }
 
     #[test]
