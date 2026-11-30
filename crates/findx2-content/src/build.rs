@@ -555,6 +555,7 @@ pub fn build_from_store(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn excluded_system_dirs_by_default_policy() {
         let policy = findx2_core::policy::IndexPolicy::with_defaults();
