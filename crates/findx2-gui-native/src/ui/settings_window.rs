@@ -968,7 +968,10 @@ impl Render for SettingsWindow {
                 )
             .child(
                 div()
-                    .id("settings-scroll")
+                    .id(SharedString::from(format!(
+                        "settings-scroll-{}",
+                        self.tab.canonical()
+                    )))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
