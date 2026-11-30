@@ -332,14 +332,27 @@ function Restore-FxTxVerifiedBackup([string]$BackupRoot,[string]$EvidenceRoot) {
   if([IO.File]::Exists($marker)){$progress=Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json;if($progress.backupHash -cne $digest){throw 'Component plan mismatch'}}
   else{$progress=[pscustomobject]@{backupHash=$digest;phase='quarantine_intent'};Write-FxTxNewJson $marker $progress}
   if($progress.phase -eq 'quarantine_intent'){
-   if([IO.Directory]::Exists($quarantine)){if(Test-Path -LiteralPath $target){throw 'Ambiguous concurrent destination; retained all data'}}
+   if([IO.Directory]::Exists($quarantine)){
+    if(Test-Path -LiteralPath $target){
+     # A previous attempt left both quarantine and a target behind. Preserve the
+     # target as conflict evidence, then continue restoring the verified backup.
+     $conflict=Join-Path $evidence ('.conflict-'+$c.name+'-'+[guid]::NewGuid().ToString('N'))
+     [IO.Directory]::Move($target,$conflict)
+    }
+   }
    elseif([IO.Directory]::Exists($target)){[IO.Directory]::Move($target,$quarantine)}
    elseif([IO.File]::Exists($target)){throw 'Component root changed type; unchanged'}
    $progress.phase='building';Write-FxTxUpdateJson $marker $progress
   }
   if(-not $c.exists){if(Test-Path -LiteralPath $target){throw 'Absent original root was fabricated'};$progress.phase='complete';Write-FxTxUpdateJson $marker $progress;continue}
   if($progress.phase -eq 'building'){
-   if(Test-Path -LiteralPath $target){throw 'Concurrent destination while building; unchanged'}
+   if(Test-Path -LiteralPath $target){
+    # Interrupted recovery or an external restart recreated the target. Keep it
+    # as conflict evidence and continue building from the verified backup.
+    $conflict=Join-Path $evidence ('.conflict-'+$c.name+'-'+[guid]::NewGuid().ToString('N'))
+    if([IO.Directory]::Exists($target)){[IO.Directory]::Move($target,$conflict)}
+    elseif([IO.File]::Exists($target)){[IO.File]::Move($target,$conflict)}
+   }
    $null=[IO.Directory]::CreateDirectory($stage)
    foreach($d in @($record.directories | Where-Object {$_.component -eq $c.name})){$null=[IO.Directory]::CreateDirectory((Join-Path $stage $d.relative))}
    foreach($f in @($record.files | Where-Object {$_.component -eq $c.name})){
