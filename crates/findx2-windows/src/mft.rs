@@ -190,40 +190,47 @@ mod imp {
         fast: bool,
     ) -> findx2_core::Result<(Vec<RawEntry>, Vec<RawEntry>)> {
         // P1-0 extent 直读优先：自带完整元数据，一次 IO 全拿；失败则走 ENUM 原路。
-        // FINDX2_MFT_SOURCE=enum 强制 ENUM，=extents 强制 extent（失败即报错），默认 enum。
-        // 2.5.16 起默认 enum：extent 直读在部分卷上产生 phantom 根目录与异常
-        // size（2.5.14/15 实测），修复前不再走 auto。
-        let mft_source = std::env::var("FINDX2_MFT_SOURCE").unwrap_or_else(|_| "enum".into());
+        // FINDX2_MFT_SOURCE=enum 强制 ENUM，=extents 强制 extent（失败即报错），默认 auto。
+        // 2.5.17 起 extent 解析前应用 NTFS USA/fixup，并对异常 size 自动回退 ENUM。
+        let mft_source = std::env::var("FINDX2_MFT_SOURCE").unwrap_or_else(|_| "auto".into());
         if mft_source != "enum" {
             match crate::mft_extents::scan_volume_extents(root) {
                 Ok((mut files, mut dirs, tail_file_idx, tail_dir_idx)) => {
-                    ensure_root_dir_entry(root, &mut dirs);
-                    if tail_file_idx.is_empty() && tail_dir_idx.is_empty() {
+                    const MAX_SANE_FILE_SIZE: u64 = 1 << 50;
+                    if files.iter().any(|f| f.size > MAX_SANE_FILE_SIZE) {
+                        // 兜底：即使解析仍有漏网，也绝不让异常 size 进入索引。
                         findx2_core::progress!(
-                            "MFT extent 直读完成：文件 {}，目录 {}（自带完整元数据，无需回填）。",
-                            files.len(),
-                            dirs.len()
+                            "MFT extent 结果含异常大小（>1 PiB），丢弃并回退 FSCTL_ENUM_USN_DATA …"
                         );
+                    } else {
+                        ensure_root_dir_entry(root, &mut dirs);
+                        if tail_file_idx.is_empty() && tail_dir_idx.is_empty() {
+                            findx2_core::progress!(
+                                "MFT extent 直读完成：文件 {}，目录 {}（自带完整元数据，无需回填）。",
+                                files.len(),
+                                dirs.len()
+                            );
+                            let _ = fast;
+                            return Ok((files, dirs));
+                        }
+                        // 混合路径：tail 条目缺元数据，只回填这些下标（bulk 不动）。
+                        findx2_core::progress!(
+                            "MFT extent 直读完成：文件 {}，目录 {}（尾部待回填文件 {}，目录 {}）…",
+                            files.len(),
+                            dirs.len(),
+                            tail_file_idx.len(),
+                            tail_dir_idx.len()
+                        );
+                        let path = volume_path(root);
+                        if !tail_file_idx.is_empty() {
+                            fill_files_metadata_open_by_indices(&path, &mut files, &tail_file_idx);
+                        }
+                        if !tail_dir_idx.is_empty() {
+                            fill_files_metadata_open_by_indices(&path, &mut dirs, &tail_dir_idx);
+                        }
                         let _ = fast;
                         return Ok((files, dirs));
                     }
-                    // 混合路径：tail 条目缺元数据，只回填这些下标（bulk 不动）。
-                    findx2_core::progress!(
-                        "MFT extent 直读完成：文件 {}，目录 {}（尾部待回填文件 {}，目录 {}）…",
-                        files.len(),
-                        dirs.len(),
-                        tail_file_idx.len(),
-                        tail_dir_idx.len()
-                    );
-                    let path = volume_path(root);
-                    if !tail_file_idx.is_empty() {
-                        fill_files_metadata_open_by_indices(&path, &mut files, &tail_file_idx);
-                    }
-                    if !tail_dir_idx.is_empty() {
-                        fill_files_metadata_open_by_indices(&path, &mut dirs, &tail_dir_idx);
-                    }
-                    let _ = fast;
-                    return Ok((files, dirs));
                 }
                 Err(e) => {
                     findx2_core::progress!(

@@ -251,6 +251,7 @@ mod imp {
         not_in_use: std::sync::atomic::AtomicU64,
         zero_seq: std::sync::atomic::AtomicU64,
         header_mismatch: std::sync::atomic::AtomicU64,
+        bad_fixup: std::sync::atomic::AtomicU64,
         no_si_with_fn: std::sync::atomic::AtomicU64,
         no_fn: std::sync::atomic::AtomicU64,
         empty_name: std::sync::atomic::AtomicU64,
@@ -261,6 +262,7 @@ mod imp {
         not_in_use: std::sync::atomic::AtomicU64::new(0),
         zero_seq: std::sync::atomic::AtomicU64::new(0),
         header_mismatch: std::sync::atomic::AtomicU64::new(0),
+        bad_fixup: std::sync::atomic::AtomicU64::new(0),
         no_si_with_fn: std::sync::atomic::AtomicU64::new(0),
         no_fn: std::sync::atomic::AtomicU64::new(0),
         empty_name: std::sync::atomic::AtomicU64::new(0),
@@ -270,6 +272,45 @@ mod imp {
         ($f:ident) => {
             DROP_STATS.$f.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         };
+    }
+
+    /// 应用 NTFS 更新序列数组（update sequence array / fixup）。
+    ///
+    /// 每条 MFT 记录末尾 2 字节被 USN 覆盖，原值保存在记录头 USA 里。不还原时，
+    /// 任何跨 512 字节扇区尾的属性字段都会读到 USN 而不是数据——`$DATA` 的
+    /// real size 一旦跨扇区尾，高 16 位会变成 USN（几十 PiB 的来源）。
+    pub fn apply_fixups(record: &mut [u8]) -> bool {
+        if record.len() < 0x30 {
+            return false;
+        }
+        let usa_off = u16::from_le_bytes([record[4], record[5]]) as usize;
+        let usa_count = u16::from_le_bytes([record[6], record[7]]) as usize;
+        if usa_count < 2 || usa_off < 0x30 || usa_off + usa_count * 2 > record.len() {
+            return false;
+        }
+        let sectors = usa_count - 1;
+        if sectors == 0 || record.len() % sectors != 0 {
+            return false;
+        }
+        let sector_size = record.len() / sectors;
+        if sector_size != 512 && sector_size != 4096 {
+            return false;
+        }
+        let usn = [record[usa_off], record[usa_off + 1]];
+        // 先全部校验，再统一还原，避免坏记录被部分修改。
+        for i in 1..usa_count {
+            let end = i * sector_size;
+            if end > record.len() || record[end - 2] != usn[0] || record[end - 1] != usn[1] {
+                return false;
+            }
+        }
+        for i in 1..usa_count {
+            let end = i * sector_size;
+            let src = usa_off + i * 2;
+            record[end - 2] = record[src];
+            record[end - 1] = record[src + 1];
+        }
+        true
     }
 
     /// 从一条 MFT 记录提取完整 RawEntry（语义与 ENUM 路径对齐）。
@@ -471,6 +512,11 @@ mod imp {
                 "record 0 大小非法".to_string(),
             ));
         }
+        if !apply_fixups(&mut rec[..rec_size]) {
+            return Err(findx2_core::Error::Platform(
+                "record 0 fixup 非法".to_string(),
+            ));
+        }
         let mut off = u16::from_le_bytes(rec[0x14..0x16].try_into().unwrap()) as usize;
         while off + 8 <= rec_size {
             let atype = u32::from_le_bytes(rec[off..off + 4].try_into().unwrap());
@@ -518,6 +564,9 @@ mod imp {
         let rec_size = u32::from_le_bytes(rec[0x1C..0x20].try_into().unwrap()) as usize;
         if !(MIN_RECORD_SIZE..=MAX_RECORD_SIZE).contains(&rec_size) || rec.len() < rec_size {
             return Err(findx2_core::Error::Platform("record0 大小非法".to_string()));
+        }
+        if !apply_fixups(&mut rec[..rec_size]) {
+            return Err(findx2_core::Error::Platform("record0 fixup 非法".to_string()));
         }
         let mut off = u16::from_le_bytes(rec[0x14..0x16].try_into().unwrap()) as usize;
         while off + 8 <= rec_size {
@@ -648,11 +697,12 @@ mod imp {
                                 .map(|_| got)
                         })
                 };
-                if r.map(|got| (got as usize) >= record_size).unwrap_or(false)
-                    && parse_mft_record_full(&probe[..record_size], rec_no).is_some()
-                {
-                    ok = true;
-                    break;
+                if r.map(|got| (got as usize) >= record_size).unwrap_or(false) {
+                    let rec = &mut probe[..record_size];
+                    if apply_fixups(rec) && parse_mft_record_full(rec, rec_no).is_some() {
+                        ok = true;
+                        break;
+                    }
                 }
             }
             if ok {
@@ -840,11 +890,16 @@ mod imp {
                 let base_rec_no = vcn * records_per_cluster as u64;
                 // 并行解析：纯函数，记录间无依赖。跳过 ordinal 0（$MFT 自身；ENUM 同样不含它）。
                 let mut parsed: Vec<RawEntry> = buf[..usable]
-                    .par_chunks_exact(record_size)
+                    .par_chunks_exact_mut(record_size)
                     .enumerate()
                     .filter_map(|(i, rec)| {
                         let ord = base_rec_no + i as u64;
                         if ord == 0 {
+                            return None;
+                        }
+                        // 必须先还原 USA，否则跨扇区尾的 size/属性会被 USN 污染。
+                        if !apply_fixups(rec) {
+                            drop_count!(bad_fixup);
                             return None;
                         }
                         parse_mft_record_full(rec, ord)
@@ -933,6 +988,46 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn fixup_restores_size_crossing_sector_tail() {
+            // 回归 2.5.14/15：$DATA 非驻留 real size（8B）跨 510..512 时，
+            // 高 16 位会被扇区尾的 USN 覆盖，值变成几十 PiB。
+            let mut rec = vec![0u8; 1024];
+            rec[0..4].copy_from_slice(b"FILE");
+            rec[4..6].copy_from_slice(&0x30u16.to_le_bytes()); // USA offset
+            rec[6..8].copy_from_slice(&3u16.to_le_bytes()); // USN + 2 sectors
+            rec[504..512].copy_from_slice(&3593u64.to_le_bytes());
+            rec[0x30..0x32].copy_from_slice(&0x1234u16.to_le_bytes()); // USN
+            rec[0x32..0x34].copy_from_slice(&0u16.to_le_bytes()); // saved 510..512
+            rec[0x34..0x36].copy_from_slice(&0u16.to_le_bytes()); // saved 1022..1024
+
+            // 模拟磁盘上的记录：两个扇区尾都写成 USN。
+            rec[510..512].copy_from_slice(&0x1234u16.to_le_bytes());
+            rec[1022..1024].copy_from_slice(&0x1234u16.to_le_bytes());
+            assert!(
+                u64::from_le_bytes(rec[504..512].try_into().unwrap()) > (1u64 << 50),
+                "未还原 USA 时 size 应被 USN 污染成异常大"
+            );
+
+            assert!(apply_fixups(&mut rec));
+            assert_eq!(
+                u64::from_le_bytes(rec[504..512].try_into().unwrap()),
+                3593
+            );
+        }
+
+        #[test]
+        fn fixup_rejects_wrong_sequence() {
+            let mut rec = vec![0u8; 1024];
+            rec[0..4].copy_from_slice(b"FILE");
+            rec[4..6].copy_from_slice(&0x30u16.to_le_bytes());
+            rec[6..8].copy_from_slice(&3u16.to_le_bytes());
+            rec[0x30..0x32].copy_from_slice(&7u16.to_le_bytes());
+            rec[510..512].copy_from_slice(&8u16.to_le_bytes()); // mismatch
+            rec[1022..1024].copy_from_slice(&7u16.to_le_bytes());
+            assert!(!apply_fixups(&mut rec));
+        }
 
         #[test]
         fn mft_path_keeps_drive_colon() {

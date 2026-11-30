@@ -48,7 +48,13 @@
       "passed": true
     },
     {
-      "id": "extent-scan-rollback",
+      "id": "mft-usa-fixup",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "extent-auto-fallback",
       "priority": "P0",
       "required": true,
       "passed": true
@@ -102,12 +108,12 @@
       "passed": false
     }
   ],
-  "engine_binary_baseline": "index.bin v6 unchanged (no migration). Default full-scan source reverts to FSCTL_ENUM_USN_DATA after the 2.5.14/15 $MFT extent path produced phantom root paths and implausible sizes on real machines; the extent path remains available only via FINDX2_MFT_SOURCE=extents for diagnostics. On startup the service detects entries >1 PiB and rebuilds affected volumes with ENUM (status: repairing). No change to USN increments, content or archive stores.",
+  "engine_binary_baseline": "index.bin v6 unchanged (no migration). The $MFT extent scanner now applies NTFS update-sequence (USA/fixup) restoration before parsing; without it, fields crossing the last 2 bytes of a 512-byte sector read the USN, which corrupted parent FRNs (phantom root paths) and non-resident $DATA sizes (10-55 PiB) in 2.5.14/15. Extent results containing any file above 1 PiB are discarded and the volume falls back to FSCTL_ENUM_USN_DATA. FINDX2_MFT_SOURCE defaults back to auto. Existing corrupt indexes are detected at startup and rebuilt per volume (status: repairing). No change to USN increments, content or archive stores.",
   "gate_evidence": "release/2.5.16.md",
   "limitations": [
-    "The extent direct-read path is disabled by default and remains experimental; fixing its parent/name/size parsing is follow-up work.",
-    "ENUM full builds on SSD still run the per-directory metadata pass, so first build/repair takes minutes on large volumes (progress is shown).",
+    "The fixup fix is validated by synthetic sector-tail records and the existing extent parser tests; this packaging run did not perform an elevated full-volume rescan.",
     "Automatic repair rebuilds every volume of a corrupt index, not just the affected volume range.",
+    "If extent parsing still yields implausible results (e.g. phantom paths with sane sizes), the size-based fallback will not catch them; the extent path remains under observation.",
     "Archive entry catalogs remain opt-in and ZIP-family/TAR only; 7z/RAR/ISO and in-archive full text are not included.",
     "Official CI packages are a rebuild and not byte-identical to local output."
   ]

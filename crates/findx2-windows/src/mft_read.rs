@@ -22,6 +22,8 @@ mod imp {
     use windows::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
     use windows::Win32::System::IO::DeviceIoControl;
 
+    use crate::mft_extents::apply_fixups;
+
     const MFT_MAGIC_FILE: &[u8; 4] = b"FILE";
     const MFT_MAGIC_BAAD: &[u8; 4] = b"BAAD";
     const READ_BUF_SIZE: usize = 64 * 1024 * 1024;
@@ -148,16 +150,19 @@ mod imp {
                 if bytes_read == 0 {
                     break;
                 }
-                let data = &mft_buf[..bytes_read as usize];
                 batch_idx += 1;
 
                 let mut off = 0usize;
                 let mut batch_parsed = 0u64;
-                while off + record_size <= data.len() {
-                    let rec = &data[off..off + record_size];
+                while off + record_size <= bytes_read as usize {
                     let rec_num = (total_read + off as u64) / record_size as u64;
+                    let rec = &mut mft_buf[off..off + record_size];
                     off += record_size;
 
+                    // 先还原 USA（扇区尾被 USN 覆盖），否则跨扇区字段会读错。
+                    if !apply_fixups(rec) {
+                        continue;
+                    }
                     let Some(full_frn) = corroborated_mft_identity(rec, rec_num) else { continue; };
                     if let Some(meta) = parse_mft_record_for_meta(rec) {
                         records_parsed += 1;
