@@ -4,7 +4,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Selectable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -278,7 +278,7 @@ impl WelcomeWindow {
                         let active = self.default_mode == m;
                         Button::new(SharedString::from(format!("onboarding-mode-{}", m.as_str())))
                             .outline()
-                            .toggled(active)
+                            .selected(active)
                             .label(m.label())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.default_mode = m;

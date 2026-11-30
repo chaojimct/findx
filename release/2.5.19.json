@@ -96,6 +96,12 @@
       "passed": true
     },
     {
+      "id": "onboarding-mode-select",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
       "id": "usage-dead-gear-removed",
       "priority": "P1",
       "required": true,
