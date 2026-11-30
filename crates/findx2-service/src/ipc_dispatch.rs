@@ -1,4 +1,4 @@
-﻿//! JSON IPC 请求处理（命名管道与 Unix socket 共用）。
+//! JSON IPC 请求处理（命名管道与 Unix socket 共用）。
 
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -76,6 +76,16 @@ pub(crate) fn checkpoint_error_snapshot() -> Option<String> {
     { crate::run::last_persistence_error() }
     #[cfg(not(windows))]
     { None } // No receipt capability on this platform either; None does not imply durable.
+}
+
+#[cfg(windows)]
+fn persistence_health_snapshot() -> (u64, Option<u64>) {
+    crate::run::persistence_health_snapshot()
+}
+
+#[cfg(unix)]
+fn persistence_health_snapshot() -> (u64, Option<u64>) {
+    (0, None)
 }
 
 pub(crate) fn req_kind_label(r: &IpcRequest) -> &'static str {
@@ -359,7 +369,7 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                         tombstone_count: g.deleted.len() as u64,
                         drive_mask,
                     });
-                    let (wal_bytes, last_fold_secs_ago) = crate::run::persistence_health_snapshot();
+                    let (wal_bytes, last_fold_secs_ago) = persistence_health_snapshot();
                     IpcResponse::StatusResult {
                         entry_count: g.entry_count() as u64,
                         dir_count: g.dirs.len() as u64,
@@ -428,7 +438,7 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                     );
                     let l = crate::load_state::snapshot();
                     // WAL depth doesn't need the store lock; report it even on the fallback path.
-                    let (wal_bytes, last_fold_secs_ago) = crate::run::persistence_health_snapshot();
+                    let (wal_bytes, last_fold_secs_ago) = persistence_health_snapshot();
                     let cs = crate::content_index::status_snapshot();
                     let oc = crate::ocr_component::status();
                     let ar = crate::archive_index::status();

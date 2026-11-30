@@ -309,13 +309,13 @@ fn build_unix_index(
             .filter(|s| !s.is_empty())
             .collect()
     };
-    let exclude = extra_excluded.to_vec();
+    let policy = findx2_core::policy_io::load_or_migrate(output, extra_excluded);
     #[cfg(target_os = "macos")]
     {
         return findx2_macos::build_full_disk_index(
             output,
             roots,
-            exclude,
+            policy,
             full_stat,
             max_scan_threads,
         )
@@ -326,7 +326,7 @@ fn build_unix_index(
         return findx2_linux::build_full_disk_index(
             output,
             roots,
-            exclude,
+            policy,
             full_stat,
             max_scan_threads,
         )
@@ -334,7 +334,7 @@ fn build_unix_index(
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (output, roots, exclude, full_stat, max_scan_threads);
+        let _ = (output, roots, policy, full_stat, max_scan_threads);
         anyhow::bail!("当前 Unix 平台未实现建库");
     }
 }

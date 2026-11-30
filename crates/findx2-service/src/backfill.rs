@@ -73,7 +73,10 @@ pub(crate) fn spawn_backfill(engine: Arc<SearchEngine>, index_path: std::path::P
         .spawn(move || {
             let mut lifecycle=lifecycle.map(|p|p.activate());
             let _guard = BackfillRunningGuard;
-            let result=backfill_loop(engine.clone(),index_path,stop);
+            #[cfg(windows)]
+            let result = backfill_loop(engine.clone(), index_path, stop);
+            #[cfg(unix)]
+            let result = backfill_loop(engine.clone(), index_path);
             match &result{Ok(())=>crate::runtime_lifecycle::success_optional(&mut lifecycle),Err(e)=>crate::runtime_lifecycle::error_optional(&mut lifecycle,e.to_string())}
             if let Err(e)=result {
                 error!("元数据回填线程退出: {e}");
@@ -165,6 +168,7 @@ fn spawn_final_persist_for_epoch(engine:Arc<SearchEngine>,path:std::path::PathBu
                 t0.elapsed()
             );
             info!("{msg}");
+            #[cfg(windows)]
             crate::win_service::append_service_log(&msg);
         })
         .ok();
