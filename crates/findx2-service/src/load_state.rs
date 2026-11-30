@@ -37,8 +37,8 @@ struct LoadState {
     started: Mutex<Option<Instant>>,
     finished: Mutex<Option<Instant>>,
     entry_count: AtomicU64,
-    /// 首次建库（`index.bin` 不存在时由 service 自动触发）：与“加载”共用 Status 进度。
-    initial_build: Mutex<Option<(Instant, u64)>>,
+    /// 首次建库 / 异常索引修复（service 自动触发）：与“加载”共用 Status 进度。
+    initial_build: Mutex<Option<(&'static str, Instant, u64)>>,
     /// 启动自动压缩窗口（见 [`crate::startup_compact`]）：`(开始时刻, 目标墓碑数)`。
     /// 加载收尾后引擎尚未挂上 EngineSlot，压缩就在这个空档跑 —— 对 Status 而言
     /// 它是「第 9/9 阶段」，GUI 状态栏因此显示推进而不是静默。
@@ -114,15 +114,22 @@ pub fn note_finished() {
 /// 首次建库开始（`index.bin` 不存在时 service 自动全量扫描）。
 pub fn note_initial_build_started() {
     if let Ok(mut g) = state().initial_build.lock() {
-        *g = Some((Instant::now(), 0));
+        *g = Some(("建立首次索引", Instant::now(), 0));
+    }
+}
+
+/// 检测到异常索引（2.5.15 extent 扫描留下的 phantom 路径/超大 size）后自动重建。
+pub fn note_index_repair_started() {
+    if let Ok(mut g) = state().initial_build.lock() {
+        *g = Some(("修复异常索引", Instant::now(), 0));
     }
 }
 
 /// 首次建库的已扫描条目数（MFT 扫描阶段实时更新）。
 pub fn note_initial_build_entries(entries: u64) {
     if let Ok(mut g) = state().initial_build.lock() {
-        if let Some((started, _)) = *g {
-            *g = Some((started, entries));
+        if let Some((label, started, _)) = *g {
+            *g = Some((label, started, entries));
         }
     }
 }
@@ -156,9 +163,9 @@ pub fn note_compaction_finished() {
 pub fn snapshot() -> Option<LoadSnapshot> {
     let s = state();
     // 首次建库：索引尚未落盘，加载阶段还没开始。优先于其它状态上报。
-    if let Some((started, entries)) = s.initial_build.lock().ok().and_then(|g| *g) {
+    if let Some((label, started, entries)) = s.initial_build.lock().ok().and_then(|g| *g) {
         return Some(LoadSnapshot {
-            label: "建立首次索引",
+            label,
             started,
             phases_done: 1,
             phases_total: 1,
@@ -240,6 +247,13 @@ mod tests {
 
         note_initial_build_finished();
         assert!(snapshot().is_none(), "首次建库结束后不得再报快照");
+
+        note_index_repair_started();
+        note_initial_build_entries(7);
+        let repair = snapshot().expect("修复进行中必须有快照");
+        assert_eq!(repair.label, "修复异常索引");
+        assert_eq!(repair.entry_count, 7);
+        note_initial_build_finished();
     }
 
     #[test]

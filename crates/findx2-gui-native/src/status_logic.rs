@@ -56,15 +56,18 @@ pub fn summarize_status(resp: &IpcResponse, enable_metadata_backfill: bool) -> I
         } => {
             if *loading {
                 let stage = loading_stage.as_deref().unwrap_or("").trim();
-                // 新装首次建库与“加载已有索引”区分：前者是 service 自动扫描全盘。
+                // 新装首次建库/异常索引修复与“加载已有索引”区分。
                 let initial_build = stage.starts_with("建立首次索引");
-                let summary = if initial_build {
+                let repairing = stage.starts_with("修复异常索引");
+                let summary = if repairing {
+                    "正在修复索引".to_string()
+                } else if initial_build {
                     "正在建立首次索引".to_string()
                 } else {
                     "索引加载中".to_string()
                 };
                 let detail = if !stage.is_empty() {
-                    if initial_build {
+                    if initial_build || repairing {
                         Some(stage.to_string())
                     } else {
                         Some(format!("索引加载中：{stage}"))
@@ -518,6 +521,13 @@ mod tests {
         let initial = summarize_status(&resp, true);
         assert_eq!(initial.summary, "正在建立首次索引");
         assert!(initial.detail.unwrap().contains("建立首次索引"));
+
+        if let IpcResponse::StatusResult { loading_stage, .. } = &mut resp {
+            *loading_stage = Some("修复异常索引（1/1 阶段，已 8s）".into());
+        }
+        let repair = summarize_status(&resp, true);
+        assert_eq!(repair.summary, "正在修复索引");
+        assert!(repair.detail.unwrap().contains("修复异常索引"));
     }
 
     #[test]

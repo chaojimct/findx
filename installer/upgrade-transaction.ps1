@@ -724,13 +724,16 @@ try{
     # the 2.5.3 sealed payload tested by installer-safety) keep the legacy
     # registered-but-stopped behavior.
     $supportsInitialBuild=([version]$script:s.expectedVersion -ge [version]'2.5.15')
+    # 2.5.16 repairs 2.5.15 extent-corrupted indexes during startup; that scan can
+    # exceed the readiness timeout, so only require SCM Running + IPC for it.
+    $supportsIndexRepair=([version]$script:s.expectedVersion -ge [version]'2.5.16')
     $startMode=if($hasIndex -or $supportsInitialBuild){'Automatic'}else{'Manual'}
     $null=New-Service -Name $script:s.serviceName -BinaryPathName $cmd -StartupType $startMode
     $script:s.createdService=$true;Save-State
     if($hasIndex){
      $script:s.candidateServiceStarted=$true;Save-State
      Start-Service -Name $script:s.serviceName
-     Wait-NewServiceReady
+     if($supportsIndexRepair){Wait-NewServiceStarted}else{Wait-NewServiceReady}
     }elseif($supportsInitialBuild){
      $script:s.candidateServiceStarted=$true;Save-State
      Start-Service -Name $script:s.serviceName
@@ -748,7 +751,8 @@ try{
     if($decision -eq 'start-prior-running'){
      $script:s.candidateServiceStarted=$true;Save-State
      Start-Service -Name $script:s.serviceName
-     Wait-NewServiceReady
+     $supportsIndexRepair=([version]$script:s.expectedVersion -ge [version]'2.5.16')
+     if($supportsIndexRepair){Wait-NewServiceStarted}else{Wait-NewServiceReady}
     }elseif($decision -eq 'start-automatic'){
      # Index bytes were already validated offline. Reach SCM Running, then commit.
      # A still-loading index is not a failed upgrade. Rollback stops this candidate

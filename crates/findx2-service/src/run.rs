@@ -440,6 +440,32 @@ pub(crate) fn run_foreground(
 
     let engine = Arc::new(SearchEngine::new(store));
     let lifecycle=crate::runtime_lifecycle::Owner::attach(engine.clone(),index.clone(),stop.clone()).map_err(anyhow::Error::msg)?;
+
+    // 2.5.14/15 的 MFT extent 扫描在部分卷上产生 phantom 根目录与异常 size
+    // （如 C:\amd64_~1.701\x.js = 55 PiB）。2.5.16 默认回到 ENUM，并对已落盘
+    // 的坏库做一次同步重建；重建期间 Status 显示“修复异常索引”。
+    if !flags.no_watch {
+        if let Some((size, path)) = index_absurd_size(&engine) {
+            tracing::warn!("索引含异常文件大小 {size}（{path}）；自动重建受影响卷…");
+            crate::load_state::note_index_repair_started();
+            let (monitor_stop, monitor) = spawn_scan_entries_monitor();
+            let letters: Vec<char> = {
+                let g = engine.index_store();
+                g.volumes
+                    .iter()
+                    .map(|v| (v.volume_letter as char).to_ascii_uppercase())
+                    .collect()
+            };
+            for letter in letters {
+                if let Err(e) = rebuild_volume(&engine, letter, &index) {
+                    tracing::error!("异常索引自动重建失败（卷 {letter}）：{e:#}");
+                }
+            }
+            stop_scan_entries_monitor(&monitor_stop, monitor);
+            crate::load_state::note_initial_build_finished();
+        }
+    }
+
     let budget = if let Some(mib) = flags.usage_memory_mib {
         mib.checked_mul(1024 * 1024)
             .ok_or_else(|| anyhow::anyhow!("usage byte budget overflow"))?
@@ -1247,21 +1273,7 @@ fn build_initial_index(
         volumes.join("、")
     );
     load_state::note_initial_build_started();
-    let monitor_stop = Arc::new(AtomicBool::new(false));
-    let monitor = {
-        let stop_monitor = monitor_stop.clone();
-        std::thread::Builder::new()
-            .name("findx2-initial-build-progress".into())
-            .spawn(move || {
-                while !stop_monitor.load(Ordering::Relaxed) {
-                    load_state::note_initial_build_entries(
-                        findx2_windows::SCAN_LIVE_ENTRIES.load(Ordering::Relaxed),
-                    );
-                    std::thread::sleep(Duration::from_millis(300));
-                }
-            })
-            .ok()
-    };
+    let (monitor_stop, monitor) = spawn_scan_entries_monitor();
     let result = findx2_windows::build_full_disk_index(
         index,
         full_stat,
@@ -1272,15 +1284,56 @@ fn build_initial_index(
         extra_excluded.to_vec(),
     )
     .map_err(|e| anyhow::anyhow!("首次建库失败: {e}"));
-    monitor_stop.store(true, Ordering::Relaxed);
-    if let Some(handle) = monitor {
-        let _ = handle.join();
-    }
+    stop_scan_entries_monitor(&monitor_stop, monitor);
     load_state::note_initial_build_entries(
         findx2_windows::SCAN_LIVE_ENTRIES.load(Ordering::Relaxed),
     );
     load_state::note_initial_build_finished();
     result
+}
+
+/// 扫描阶段实时把 `SCAN_LIVE_ENTRIES` 写进 Status 进度（首次建库 / 异常修复共用）。
+fn spawn_scan_entries_monitor() -> (Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>) {
+    let monitor_stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let stop_monitor = monitor_stop.clone();
+        std::thread::Builder::new()
+            .name("findx2-scan-progress".into())
+            .spawn(move || {
+                while !stop_monitor.load(Ordering::Relaxed) {
+                    load_state::note_initial_build_entries(
+                        findx2_windows::SCAN_LIVE_ENTRIES.load(Ordering::Relaxed),
+                    );
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            })
+            .ok()
+    };
+    (monitor_stop, handle)
+}
+
+fn stop_scan_entries_monitor(stop: &Arc<AtomicBool>, handle: Option<std::thread::JoinHandle<()>>) {
+    stop.store(true, Ordering::Relaxed);
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
+/// 索引里存在物理上不可能的文件大小（> 1 PiB）即视为 2.5.14/15 extent 扫描
+/// 留下的坏数据。真实卷容量远小于此，正常文件不可能触发。
+pub(crate) fn index_absurd_size(engine: &SearchEngine) -> Option<(u64, String)> {
+    const MAX_SANE_FILE_SIZE: u64 = 1 << 50;
+    let g = engine.index_store();
+    for (idx, e) in g.entries.iter().enumerate() {
+        if e.is_dir_entry() || e.is_deleted() || e.size <= MAX_SANE_FILE_SIZE {
+            continue;
+        }
+        let path = g
+            .entry_display_path(idx)
+            .unwrap_or_else(|_| "<path unavailable>".into());
+        return Some((e.size, path));
+    }
+    None
 }
 
 /// 单卷全量重建（JournalGap 后的退路；调用方 usn_watch_loop 负责 freeze/解冻之外的全部）。
@@ -2492,5 +2545,56 @@ mod initial_build_tests {
     #[test]
     fn empty_scope_expands_to_local_drives() {
         assert!(!initial_build_volumes(" ").is_empty());
+    }
+
+    fn raw(
+        id: u64,
+        parent: u64,
+        name: &str,
+        is_dir: bool,
+        size: u64,
+    ) -> findx2_core::RawEntry {
+        findx2_core::RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name: name.into(),
+            size,
+            mtime: 1,
+            ctime: 1,
+            attrs: if is_dir { 0x10 } else { 0 },
+            is_dir,
+        }
+    }
+
+    #[test]
+    fn absurd_size_detection_flags_corrupt_extent_entries() {
+        let store = findx2_core::IndexBuilder::new(b'F', 1, 7, 0)
+            .build_from_raw(
+                vec![
+                    raw(10, 2, "ok.js", false, 4096),
+                    raw(11, 2, "bad.js", false, (1u64 << 51) + 123),
+                ],
+                vec![raw(1, 0, "", true, 0), raw(2, 1, "dir", true, 0)],
+                true,
+            )
+            .unwrap();
+        let engine = findx2_core::SearchEngine::new(store);
+        let (size, path) = super::index_absurd_size(&engine).expect("must flag 2 PiB entry");
+        assert!(size > (1u64 << 50));
+        assert!(path.contains("bad.js"), "{path}");
+    }
+
+    #[test]
+    fn sane_sizes_are_not_flagged() {
+        let store = findx2_core::IndexBuilder::new(b'F', 1, 7, 0)
+            .build_from_raw(
+                vec![raw(10, 2, "ok.js", false, 4096)],
+                vec![raw(1, 0, "", true, 0), raw(2, 1, "dir", true, 0)],
+                true,
+            )
+            .unwrap();
+        let engine = findx2_core::SearchEngine::new(store);
+        assert!(super::index_absurd_size(&engine).is_none());
     }
 }

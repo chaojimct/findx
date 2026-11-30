@@ -1,0 +1,114 @@
+{
+  "version": "2.5.16",
+  "baseline": "2.5.15",
+  "channel": "stable",
+  "publish_ready": true,
+  "windows_gui": "native",
+  "gates": [
+    {
+      "id": "engine-io-storm-fixed",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "wal-crash-recovery",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "persist-test-suites",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "fold-quiescence-in-prod",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "legacy-2-4-multivolume-index-loads",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-check-all-targets",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-tests",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "extent-scan-rollback",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "corrupt-index-auto-repair",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "new-install-auto-index",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "installer-safety-legacy-253",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "optional-ocr-component",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "archive-entry-catalog",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "installer-live-handoff",
+      "priority": "P1",
+      "required": false,
+      "passed": false
+    },
+    {
+      "id": "strict-protocol2-stop-receipt",
+      "priority": "P1",
+      "required": false,
+      "passed": false
+    },
+    {
+      "id": "macos-linux-native-packaging",
+      "priority": "P2",
+      "required": false,
+      "passed": false
+    }
+  ],
+  "engine_binary_baseline": "index.bin v6 unchanged (no migration). Default full-scan source reverts to FSCTL_ENUM_USN_DATA after the 2.5.14/15 $MFT extent path produced phantom root paths and implausible sizes on real machines; the extent path remains available only via FINDX2_MFT_SOURCE=extents for diagnostics. On startup the service detects entries >1 PiB and rebuilds affected volumes with ENUM (status: repairing). No change to USN increments, content or archive stores.",
+  "gate_evidence": "release/2.5.16.md",
+  "limitations": [
+    "The extent direct-read path is disabled by default and remains experimental; fixing its parent/name/size parsing is follow-up work.",
+    "ENUM full builds on SSD still run the per-directory metadata pass, so first build/repair takes minutes on large volumes (progress is shown).",
+    "Automatic repair rebuilds every volume of a corrupt index, not just the affected volume range.",
+    "Archive entry catalogs remain opt-in and ZIP-family/TAR only; 7z/RAR/ISO and in-archive full text are not included.",
+    "Official CI packages are a rebuild and not byte-identical to local output."
+  ]
+}

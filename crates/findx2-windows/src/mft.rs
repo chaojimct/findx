@@ -190,8 +190,10 @@ mod imp {
         fast: bool,
     ) -> findx2_core::Result<(Vec<RawEntry>, Vec<RawEntry>)> {
         // P1-0 extent 直读优先：自带完整元数据，一次 IO 全拿；失败则走 ENUM 原路。
-        // FINDX2_MFT_SOURCE=enum 强制 ENUM，=extents 强制 extent（失败即报错），默认 auto。
-        let mft_source = std::env::var("FINDX2_MFT_SOURCE").unwrap_or_else(|_| "auto".into());
+        // FINDX2_MFT_SOURCE=enum 强制 ENUM，=extents 强制 extent（失败即报错），默认 enum。
+        // 2.5.16 起默认 enum：extent 直读在部分卷上产生 phantom 根目录与异常
+        // size（2.5.14/15 实测），修复前不再走 auto。
+        let mft_source = std::env::var("FINDX2_MFT_SOURCE").unwrap_or_else(|_| "enum".into());
         if mft_source != "enum" {
             match crate::mft_extents::scan_volume_extents(root) {
                 Ok((mut files, mut dirs, tail_file_idx, tail_dir_idx)) => {
