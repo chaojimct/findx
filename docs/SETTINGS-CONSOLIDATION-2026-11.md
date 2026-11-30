@@ -1041,11 +1041,11 @@ struct GitRepo {
 - `findx2-core`：`IndexStore.policy / matcher`；`apply_policy` 增量墓碑/复活并返回 `PolicyDelta`；`ATTR_POLICY_EXCLUDED` 区分规则墓碑与真实删除；`excluded_for_raw` 按目录所属卷匹配；`policy_io` 迁移/读写；`build_id` 边车。
 - `findx2-windows / macos / linux`：全盘建库接收 `IndexPolicy`，写策略边车、旧兼容边车和 build id。
 - `findx2-service`：启动加载/迁移策略并应用；全文/压缩包使用统一作用域；派生索引指纹记录 `file_build_id`；重建后 stale 并通知；`PolicyGet / PolicySet / PolicyTest` IPC；`.gitignore` USN 变化去抖后增量应用。
-- `findx2-gui-native`：搜索 / 索引 / 服务三页；查询行为移到搜索页；全文/OCR/压缩包并入索引页；服务页删重复按钮；索引页策略 JSON 编辑器、加载、应用、测试路径；维护备份包含策略、build id、内容/压缩包索引。
+- `findx2-gui-native`：搜索 / 索引 / 服务三页；查询行为移到搜索页；全文/OCR/压缩包并入索引页；服务页删重复按钮；索引页规则表格（启用、类型、路径、三作用域、来源、删除）、添加规则、恢复默认、加载/应用、测试路径；维护备份包含策略、build id、内容/压缩包索引。
 
 ### 仍待完成
 
-- 规则表格 UI（当前 JSON 编辑器已具备完整能力）。
+- 规则逐条编辑路径/模式（当前可删除后重新添加，作用域和启用可直接改）。
 - 全文进度“当前文件 / OCR 子阶段”尚未接入 `ContentStatus`。
 - 压缩包策略变更目前“标记 stale + 后台重扫”，未做按外层 FRN 的增量 writer。
 - 服务页 2 秒自动轮询尚未加定时器（打开页面/操作后刷新）。

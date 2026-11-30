@@ -111,6 +111,52 @@ impl SettingsTab {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PolicyRuleKind {
+    Dir,
+    Glob,
+    Regex,
+}
+
+impl PolicyRuleKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dir => "目录",
+            Self::Glob => "Glob",
+            Self::Regex => "正则",
+        }
+    }
+}
+
+fn policy_rule_kind(rule: &findx2_policy::ExcludeRule) -> &'static str {
+    match &rule.pattern {
+        findx2_policy::RulePattern::DirPrefix { .. } => "目录",
+        findx2_policy::RulePattern::Glob { .. } => "Glob",
+        findx2_policy::RulePattern::Regex { .. } => "正则",
+    }
+}
+
+fn policy_rule_text(rule: &findx2_policy::ExcludeRule) -> String {
+    let text = match &rule.pattern {
+        findx2_policy::RulePattern::DirPrefix { path, .. }
+        | findx2_policy::RulePattern::Glob { pattern: path, .. }
+        | findx2_policy::RulePattern::Regex { pattern: path, .. } => path.clone(),
+    };
+    if text.chars().count() > 64 {
+        format!("{}…", text.chars().take(64).collect::<String>())
+    } else {
+        text
+    }
+}
+
+fn policy_source_label(rule: &findx2_policy::ExcludeRule) -> &'static str {
+    match rule.source {
+        findx2_policy::RuleSource::Auto => "默认",
+        findx2_policy::RuleSource::User => "用户",
+        findx2_policy::RuleSource::GitIgnore => "Git",
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum SettingsEvent {
     Return,
@@ -158,7 +204,10 @@ pub struct SettingsWindow {
     pipe_name: Entity<InputState>,
     service_exe: Entity<InputState>,
     excluded: Entity<TextareaState>,
-    policy_text: Entity<TextareaState>,
+    policy: findx2_policy::IndexPolicy,
+    new_rule_path: Entity<InputState>,
+    new_rule_kind: PolicyRuleKind,
+    new_rule_scopes: findx2_policy::Scopes,
     policy_test_path: Entity<InputState>,
     policy_result: String,
     hint: SharedString,
@@ -235,13 +284,9 @@ impl SettingsWindow {
                 .rows(4)
                 .default_value(settings.excluded_dirs.join("\n"))
         });
-        let initial_policy =
-            serde_json::to_string_pretty(&findx2_policy::IndexPolicy::with_defaults())
-                .unwrap_or_else(|_| "{}".into());
-        let policy_text = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(10)
-                .default_value(&initial_policy)
+        let policy = findx2_policy::IndexPolicy::with_defaults();
+        let new_rule_path = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(r"C:\Windows 或 **\node_modules\**")
         });
         let policy_test_path = cx.new(|cx| {
             InputState::new(window, cx).placeholder(r"C:\Users\me\AppData\Local")
@@ -293,7 +338,10 @@ impl SettingsWindow {
             pipe_name: pipe_name.clone(),
             service_exe: service_exe.clone(),
             excluded: excluded.clone(),
-            policy_text,
+            policy,
+            new_rule_path,
+            new_rule_kind: PolicyRuleKind::Dir,
+            new_rule_scopes: findx2_policy::Scopes::ALL,
             policy_test_path,
             policy_result: String::new(),
             hint: SharedString::from(""),
@@ -379,6 +427,7 @@ impl SettingsWindow {
         }
 
         this.refresh_service(cx);
+        this.request_policy_get(cx);
         this
     }
 
@@ -950,6 +999,9 @@ impl Render for SettingsWindow {
                         .selected(self.tab == tab)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.tab = tab;
+                            if tab == SettingsTab::Index {
+                                this.request_policy_get(cx);
+                            }
                             cx.notify();
                         }))
                 }))
@@ -1427,7 +1479,6 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = self.settings.drives.clone();
-        let drive_rows = roots.len().clamp(1, 4) as f32;
         v_flex()
             .w_full()
             .gap_4()
@@ -1435,14 +1486,10 @@ impl SettingsWindow {
                 settings_card(tokens)
                     .child(section_title("索引范围", tokens))
                     .child(settings_note(
-                        "勾选要扫描的磁盘。都不勾选时扫描全部磁盘。重建索引后生效。",
+                        "勾选要扫描的磁盘；都不勾选 = 全盘。范围保存后到「服务」页重建才会生效。",
                         tokens,
                     ))
-                    .child(div()
-                        .text_sm()
-                        .text_color(tokens.text_secondary)
-                        .child("勾选要扫描的盘。一个都不勾 = 全盘，与命令行默认一致。范围保存后，到「服务」页执行重建才会应用到正式索引。"))
-                    .child(v_flex().id("settings-drives-viewport").h(px(128.)).flex_shrink_0().gap_2().overflow_y_scrollbar()
+                    .child(h_flex().id("settings-drives-viewport").w_full().flex_wrap().gap_2()
                     .when(roots.is_empty(), |this| {
                         this.child(div().text_sm().text_color(tokens.text_tertiary).child("（加载磁盘列表中…）"))
                     })
@@ -1501,22 +1548,261 @@ impl SettingsWindow {
                 settings_card(tokens)
                     .child(section_title("排除策略", tokens))
                     .child(settings_note(
-                        "文件 / 全文 / 压缩包共用同一份服务端策略；每条规则带 file_index、content、archive 三个作用域。这里编辑的是正式索引旁边的 <index>.policy.json。",
+                        "每条规则可分别作用于文件名、全文/OCR、压缩包。默认规则可直接关掉；新增规则后点「应用策略」生效。",
                         tokens,
                     ))
-                    .child(Textarea::new(&self.policy_text).h(px(220.)))
+                    .child(
+                        h_flex()
+                            .id("policy-rule-header")
+                            .w_full()
+                            .h(px(24.))
+                            .gap_2()
+                            .items_center()
+                            .text_xs()
+                            .text_color(tokens.text_tertiary)
+                            .child(div().w(px(28.)).child("启用"))
+                            .child(div().w(px(48.)).child("类型"))
+                            .child(div().flex_1().child("路径 / 模式"))
+                            .child(div().w(px(44.)).child("文件"))
+                            .child(div().w(px(44.)).child("全文"))
+                            .child(div().w(px(52.)).child("压缩包"))
+                            .child(div().w(px(40.)).child("来源"))
+                            .child(div().w(px(44.))),
+                    )
+                    .child(
+                        v_flex()
+                            .id("policy-rules")
+                            .w_full()
+                            .h(px(286.))
+                            .flex_shrink_0()
+                            .gap_1()
+                            .overflow_y_scrollbar()
+                            .children(self.policy.rules.iter().enumerate().map(|(i, rule)| {
+                                let enabled = rule.enabled;
+                                let scopes = rule.scopes;
+                                let text = policy_rule_text(rule);
+                                let kind = policy_rule_kind(rule);
+                                let source = policy_source_label(rule);
+                                h_flex()
+                                    .w_full()
+                                    .h(px(28.))
+                                    .gap_2()
+                                    .items_center()
+                                    .child({
+                                        let entity = cx.entity();
+                                        Checkbox::new(SharedString::from(format!(
+                                            "policy-enabled-{i}"
+                                        )))
+                                        .checked(enabled)
+                                        .on_change(move |checked, _, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                if let Some(r) = this.policy.rules.get_mut(i) {
+                                                    r.enabled = *checked;
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(48.))
+                                            .text_xs()
+                                            .text_color(tokens.text_secondary)
+                                            .child(kind),
+                                    )
+                                    .child(div().flex_1().text_sm().child(text))
+                                    .child({
+                                        let entity = cx.entity();
+                                        Button::new(SharedString::from(format!(
+                                            "policy-scope-file-{i}"
+                                        )))
+                                        .w(px(44.))
+                                        .h(px(22.))
+                                        .label("文件")
+                                        .selected(scopes.file_index)
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                if let Some(r) = this.policy.rules.get_mut(i) {
+                                                    r.scopes.file_index = !r.scopes.file_index;
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                    })
+                                    .child({
+                                        let entity = cx.entity();
+                                        Button::new(SharedString::from(format!(
+                                            "policy-scope-content-{i}"
+                                        )))
+                                        .w(px(44.))
+                                        .h(px(22.))
+                                        .label("全文")
+                                        .selected(scopes.content)
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                if let Some(r) = this.policy.rules.get_mut(i) {
+                                                    r.scopes.content = !r.scopes.content;
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                    })
+                                    .child({
+                                        let entity = cx.entity();
+                                        Button::new(SharedString::from(format!(
+                                            "policy-scope-archive-{i}"
+                                        )))
+                                        .w(px(52.))
+                                        .h(px(22.))
+                                        .label("压缩包")
+                                        .selected(scopes.archive)
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                if let Some(r) = this.policy.rules.get_mut(i) {
+                                                    r.scopes.archive = !r.scopes.archive;
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(40.))
+                                            .text_xs()
+                                            .text_color(tokens.text_tertiary)
+                                            .child(source),
+                                    )
+                                    .child({
+                                        let entity = cx.entity();
+                                        Button::new(SharedString::from(format!(
+                                            "policy-delete-{i}"
+                                        )))
+                                        .ghost()
+                                        .w(px(44.))
+                                        .label("删除")
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                if i < this.policy.rules.len() {
+                                                    this.policy.rules.remove(i);
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                    })
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().child(Input::new(&self.new_rule_path)))
+                            .children(
+                                [
+                                    (PolicyRuleKind::Dir, "目录"),
+                                    (PolicyRuleKind::Glob, "Glob"),
+                                    (PolicyRuleKind::Regex, "正则"),
+                                ]
+                                .into_iter()
+                                .map(|(kind, label)| {
+                                    let entity = cx.entity();
+                                    Button::new(SharedString::from(format!(
+                                        "policy-kind-{}",
+                                        kind.label()
+                                    )))
+                                    .w(px(56.))
+                                    .label(label)
+                                    .selected(self.new_rule_kind == kind)
+                                    .on_click(move |_, _, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            this.new_rule_kind = kind;
+                                            cx.notify();
+                                        });
+                                    })
+                                }),
+                            )
+                            .child({
+                                let entity = cx.entity();
+                                Button::new("policy-add")
+                                    .primary()
+                                    .label("添加")
+                                    .on_click(move |_, window, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            this.add_policy_rule(window, cx)
+                                        })
+                                    })
+                            }),
+                    )
                     .child(
                         h_flex()
                             .gap_2()
-                            .flex_wrap()
+                            .items_center()
+                            .children(
+                                [
+                                    ("文件", true),
+                                    ("全文", false),
+                                    ("压缩包", false),
+                                ]
+                                .into_iter()
+                                .map(|(label, _)| {
+                                    let entity = cx.entity();
+                                    let scope = match label {
+                                        "文件" => findx2_policy::Scope::FileIndex,
+                                        "全文" => findx2_policy::Scope::Content,
+                                        _ => findx2_policy::Scope::Archive,
+                                    };
+                                    let on = self.new_rule_scopes.get(scope);
+                                    Button::new(SharedString::from(format!(
+                                        "new-rule-scope-{label}"
+                                    )))
+                                    .w(px(64.))
+                                    .h(px(24.))
+                                    .label(label)
+                                    .selected(on)
+                                    .on_click(move |_, _, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            match scope {
+                                                findx2_policy::Scope::FileIndex => {
+                                                    this.new_rule_scopes.file_index =
+                                                        !this.new_rule_scopes.file_index
+                                                }
+                                                findx2_policy::Scope::Content => {
+                                                    this.new_rule_scopes.content =
+                                                        !this.new_rule_scopes.content
+                                                }
+                                                findx2_policy::Scope::Archive => {
+                                                    this.new_rule_scopes.archive =
+                                                        !this.new_rule_scopes.archive
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                }),
+                            )
+                            .child(div().flex_1())
                             .child({
                                 let entity = cx.entity();
                                 Button::new("policy-reload")
                                     .label("从服务加载")
-                                    .on_click(move |_, window, cx| {
+                                    .on_click(move |_, _, cx| {
                                         entity.update(cx, |this, cx| {
-                                            this.request_policy_get(window, cx)
+                                            this.request_policy_get(cx)
                                         })
+                                    })
+                            })
+                            .child({
+                                let entity = cx.entity();
+                                Button::new("policy-defaults")
+                                    .label("恢复默认")
+                                    .on_click(move |_, _, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            this.policy =
+                                                findx2_policy::IndexPolicy::with_defaults();
+                                            this.policy_result =
+                                                "已恢复默认规则；点「应用策略」后生效".into();
+                                            cx.notify();
+                                        });
                                     })
                             })
                             .child({
@@ -1965,38 +2251,74 @@ impl SettingsWindow {
         .detach();
     }
 
-    fn request_policy_get(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (ipc, endpoint) = self
-            .session
-            .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
-        let rx = ipc.request(endpoint, findx2_ipc::IpcRequest::PolicyGet);
-        match rx.blocking_recv() {
-            Ok(Ok(findx2_ipc::IpcResponse::Policy { policy })) => {
-                let text = serde_json::to_string_pretty(&policy).unwrap_or_default();
-                self.policy_text
-                    .update(cx, |s, cx| s.set_value(&text, window, cx));
-                self.policy_result = format!("已读取服务端策略：{} 条规则", policy.rules.len());
-            }
-            Ok(Ok(findx2_ipc::IpcResponse::Error { message })) => {
-                self.policy_result = format!("读取策略失败：{message}");
-            }
-            Ok(Ok(_)) => self.policy_result = "读取策略返回了非预期响应".into(),
-            Ok(Err(e)) => self.policy_result = format!("读取策略失败：{e}"),
-            Err(_) => self.policy_result = "读取策略超时".into(),
+    fn add_policy_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.new_rule_path.read(cx).value().trim().to_string();
+        if path.is_empty() {
+            self.policy_result = "请输入目录/模式".into();
+            cx.notify();
+            return;
         }
+        let base = if findx2_policy::is_absolute_rule_path(&path) {
+            findx2_policy::Base::Absolute
+        } else {
+            findx2_policy::Base::AllVolumes
+        };
+        let pattern = match self.new_rule_kind {
+            PolicyRuleKind::Dir => findx2_policy::RulePattern::DirPrefix { base, path },
+            PolicyRuleKind::Glob => findx2_policy::RulePattern::Glob {
+                base,
+                pattern: path,
+            },
+            PolicyRuleKind::Regex => findx2_policy::RulePattern::Regex {
+                base,
+                pattern: path,
+            },
+        };
+        self.policy.revision = self.policy.revision.saturating_add(1);
+        self.policy.rules.push(findx2_policy::ExcludeRule {
+            id: format!("user:{}", self.policy.revision),
+            pattern,
+            scopes: self.new_rule_scopes,
+            source: findx2_policy::RuleSource::User,
+            enabled: self.new_rule_scopes.any(),
+            note: String::new(),
+        });
+        self.new_rule_path
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.policy_result = "已添加到列表；点「应用策略」后生效".into();
         cx.notify();
     }
 
-    fn request_policy_set(&mut self, cx: &mut Context<Self>) {
-        let text = self.policy_text.read(cx).value().to_string();
-        let policy: findx2_policy::IndexPolicy = match serde_json::from_str(&text) {
-            Ok(p) => p,
-            Err(e) => {
-                self.policy_result = format!("策略 JSON 解析失败：{e}");
+    fn request_policy_get(&mut self, cx: &mut Context<Self>) {
+        let (ipc, endpoint) = self
+            .session
+            .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
+        cx.spawn(async move |this, cx| {
+            let result = ipc
+                .request(endpoint, findx2_ipc::IpcRequest::PolicyGet)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(findx2_ipc::IpcResponse::Policy { policy })) => {
+                        this.policy = policy;
+                        this.policy_result =
+                            format!("已读取服务端策略：{} 条规则", this.policy.rules.len());
+                    }
+                    Ok(Ok(findx2_ipc::IpcResponse::Error { message })) => {
+                        this.policy_result = format!("读取策略失败：{message}");
+                    }
+                    Ok(Ok(_)) => this.policy_result = "读取策略返回了非预期响应".into(),
+                    Ok(Err(e)) => this.policy_result = format!("读取策略失败：{e}"),
+                    Err(e) => this.policy_result = format!("读取策略失败：{e}"),
+                }
                 cx.notify();
-                return;
-            }
-        };
+            });
+        })
+        .detach();
+    }
+
+    fn request_policy_set(&mut self, cx: &mut Context<Self>) {
+        let policy = self.policy.clone();
         let (ipc, endpoint) = self
             .session
             .read_with(cx, |s, _| (s.ipc.clone(), s.endpoint.clone()));
@@ -2007,10 +2329,11 @@ impl SettingsWindow {
             let _ = this.update(cx, |this, cx| {
                 this.policy_result = match result {
                     Ok(Ok(findx2_ipc::IpcResponse::Policy { policy })) => {
-                        if policy.rules.is_empty() {
+                        this.policy = policy;
+                        if this.policy.rules.is_empty() {
                             "策略已应用（没有规则）".to_string()
                         } else {
-                            format!("策略已应用：{} 条规则", policy.rules.len())
+                            format!("策略已应用：{} 条规则", this.policy.rules.len())
                         }
                     }
                     Ok(Ok(findx2_ipc::IpcResponse::Error { message })) => {

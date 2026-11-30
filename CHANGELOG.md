@@ -16,7 +16,7 @@
 - 统一排除策略 `IndexPolicy`：文件 / 全文 / 压缩包共用目录前缀、Glob、正则和 `.gitignore`，每条规则可分别作用于三个索引；AppData/.cargo/.rustup 默认只排全文/OCR，保留文件名搜索。
 - 新增 `<index>.policy.json` 与 `<index>.build-id`：旧 `.exclude.json` 自动迁移；文件索引重建后全文/压缩包标记过期，不再静默使用旧 FRN。
 - `.gitignore` 变化经 USN 检测、去抖后只对现有条目做增删，不重新扫盘。
-- 索引页提供策略 JSON 编辑器、从服务加载、应用策略和路径测试。
+- 索引页提供规则表格（启用 / 类型 / 路径 / 三作用域 / 来源 / 删除）、添加规则、恢复默认、从服务加载、应用策略和路径测试。
 
 本文档记�?**FindX 2.x**（Rust / Tauri / Windows）面向用户的显著变更。版本号�?GUI 安装包、Git 标签 `v*` 对齐�?
 
