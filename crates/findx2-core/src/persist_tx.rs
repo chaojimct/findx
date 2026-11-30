@@ -1173,6 +1173,7 @@ mod clone_tests {
         Err(persist_err("n/a"))
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn probe_same_process_compare() {
