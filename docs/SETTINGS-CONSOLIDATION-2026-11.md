@@ -1050,3 +1050,32 @@ struct GitRepo {
 - 压缩包策略变更目前“标记 stale + 后台重扫”，未做按外层 FRN 的增量 writer。
 - 服务页 2 秒自动轮询尚未加定时器（打开页面/操作后刷新）。
 - P3：导入导出、按类型/大小规则、全局 gitignore、每卷 build id。
+
+---
+
+## 14. 端到端安装验证（2026-11-30，2.5.20 candidate）
+
+使用 `installer/FindX-isolated-fixture.iss` 打包并实际安装到 checkout 内的隔离目录，未触碰正式 `C:\Program Files\FindX` 和正式服务。
+
+通过：
+
+- 打包 `FindX-2.5.20-isolated-fixture-setup.exe`，静默安装退出码 0；
+- 安装目录包含 `FindX.exe`、`findx2.exe`、`fx.exe`、`findx2-service.exe`、`pdfium.dll`、`FindX.installed`；
+- 安装版 `FindX.exe` 可正常启动并保持响应；
+- 卸载 `unins000.exe /SILENT` 退出码 0，安装目录被清理；
+- 安装版 service 用 `--fixture-root` 建临时索引，启动成功，写出 `<index>.policy.json`、`<index>.build-id`；
+- 通过命名管道查询正常；
+- 修改策略加入绝对路径规则后重启，`node_modules` 条目从文件索引消失，其他文件保留；
+- 安装版 `findx2 content-index` 能建立内容索引目录；service 重启后补写 `findx-content.json`，记录匹配的 `file_build_id`。
+
+发现并修复：
+
+- isolated fixture 安装脚本漏了 `pdf-worker.exe`，已补上；
+- `.policy.json` 若被记事本保存为 UTF-8 BOM，`serde_json` 会解析失败并回退默认规则。`policy_io` 已增加 BOM 跳过，并补单测；
+- fixture 合成索引的显示路径是 `F:\...`，而 `volume.root_prefix` 是 fixture 目录，导致内置相对规则在 fixture 下不匹配；这是测试夹具限制，正式索引的 `root_prefix` 是 `C:\`，不受影响。
+
+未覆盖：
+
+- 正式安装包覆盖 `C:\Program Files\FindX` 的升级事务（会停生产服务、改正式索引，未在本次自动验证中执行）；
+- 真实磁盘上的全文抽取/OCR（fixture 路径不对应真实文件，CLI 能建库但抽取 0 文档）；
+- GUI 视觉检查（本轮只验证进程可启动/响应，未做截图级验收）。

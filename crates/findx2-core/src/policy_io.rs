@@ -20,7 +20,11 @@ pub fn legacy_sidecar_path(index: &Path) -> PathBuf {
 
 pub fn load(index: &Path) -> Option<IndexPolicy> {
     let bytes = std::fs::read(policy_sidecar_path(index)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice(strip_bom(&bytes)).ok()
+}
+
+fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
 pub fn save(index: &Path, policy: &IndexPolicy) -> std::io::Result<()> {
@@ -38,7 +42,7 @@ pub fn save(index: &Path, policy: &IndexPolicy) -> std::io::Result<()> {
 /// 返回 `None` 表示没有旧边车或格式不可识别。
 pub fn migrate_legacy(index: &Path) -> Option<IndexPolicy> {
     let bytes = std::fs::read(legacy_sidecar_path(index)).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(strip_bom(&bytes)).ok()?;
     let dirs = value.get("excluded_dirs")?.as_array()?;
     let mut policy = IndexPolicy::with_defaults();
     for (i, dir) in dirs.iter().enumerate() {
@@ -87,6 +91,26 @@ pub fn load_or_migrate(index: &Path, extra_dirs: &[String]) -> IndexPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_file_with_utf8_bom_is_readable() {
+        let dir = std::env::temp_dir().join(format!(
+            "findx-policy-bom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("index.bin");
+        let bytes = serde_json::to_vec(&IndexPolicy::with_defaults()).unwrap();
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend(bytes);
+        std::fs::write(policy_sidecar_path(&index), with_bom).unwrap();
+        assert!(load(&index).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn migrates_legacy_dirs_to_absolute_rules() {
