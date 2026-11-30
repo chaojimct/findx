@@ -1,4 +1,4 @@
-# Called by the official Inno script. No force-stop or process-name termination.
+﻿# Called by the official Inno script. No force-stop or process-name termination.
 [CmdletBinding()]
 param(
  [Parameter(Mandatory=$true)][ValidateSet('Prepare','Verify','Commit','Rollback','RequestQuit')][string]$Phase,
