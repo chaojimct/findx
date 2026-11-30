@@ -191,7 +191,7 @@ mod imp {
     ) -> findx2_core::Result<(Vec<RawEntry>, Vec<RawEntry>)> {
         // P1-0 extent 直读优先：自带完整元数据，一次 IO 全拿；失败则走 ENUM 原路。
         // FINDX2_MFT_SOURCE=enum 强制 ENUM，=extents 强制 extent（失败即报错），默认 auto。
-        // 2.5.17 起 extent 解析前应用 NTFS USA/fixup，并对异常 size 自动回退 ENUM。
+        // 2.5.16 起 extent 解析前应用 NTFS USA/fixup，并对异常 size 自动回退 ENUM。
         let mft_source = std::env::var("FINDX2_MFT_SOURCE").unwrap_or_else(|_| "auto".into());
         if mft_source != "enum" {
             match crate::mft_extents::scan_volume_extents(root) {
