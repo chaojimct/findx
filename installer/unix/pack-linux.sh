@@ -99,13 +99,14 @@ cp "$HERE/findx.desktop.in" "$HERE/findx2.service.in" "$STAGE/"
 mkdir -p "$STAGE/icons"
 ICON=
 for cand in \
+  "$REPO/assets/icon.png" \
   "$REPO/gui/src-tauri/icons/128x128.png" \
   "$REPO/gui/src-tauri/icons/icon.png"
  do
   if [[ -f "$cand" ]]; then ICON=$cand; break; fi
 done
 if [[ -z "$ICON" ]]; then
-  echo "missing app icon under gui/src-tauri/icons" >&2
+  echo "missing app icon (assets/icon.png or legacy gui/src-tauri/icons)" >&2
   exit 1
 fi
 cp "$ICON" "$STAGE/icons/findx.png"
