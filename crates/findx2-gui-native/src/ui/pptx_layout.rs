@@ -78,6 +78,7 @@ pub fn render_deck(
         .collect();
     let mut out = Vec::with_capacity(deck.slides.len() + 2);
     let mut para_idx = 0usize;
+    let mut text_cursor = 0usize;
 
     for slide in &deck.slides {
         if let Some(n) = slide.notes_of {
@@ -90,7 +91,14 @@ pub fn render_deck(
             continue;
         }
         if slide.layout.is_some() {
-            out.push(render_layout_slide(deck, slide, hits, tokens, width));
+            out.push(render_layout_slide(
+                deck,
+                slide,
+                hits,
+                tokens,
+                width,
+                &mut text_cursor,
+            ));
             para_idx += slide.paragraphs.len();
         } else {
             out.push(render_text_slide(deck, slide, hits, tokens, &mut para_idx));
@@ -148,6 +156,7 @@ fn render_layout_slide(
     hits: &[Range<usize>],
     tokens: &FindxTokens,
     width: f32,
+    text_cursor: &mut usize,
 ) -> AnyElement {
     let layout = slide.layout.as_ref().expect("checked");
     let aspect = (deck.width_pt / deck.height_pt.max(1.0)).max(0.1);
@@ -165,10 +174,28 @@ fn render_layout_slide(
         .bg(fill_bg(layout.background));
 
     for obj in &layout.objects {
-        card = card.child(render_obj(deck, obj, scale, hits, tokens, 0));
+        card = card.child(render_obj(
+            deck,
+            obj,
+            scale,
+            hits,
+            tokens,
+            &deck.plain,
+            text_cursor,
+            0,
+        ));
     }
     for obj in &slide.objects {
-        card = card.child(render_obj(deck, obj, scale, hits, tokens, 0));
+        card = card.child(render_obj(
+            deck,
+            obj,
+            scale,
+            hits,
+            tokens,
+            &deck.plain,
+            text_cursor,
+            0,
+        ));
     }
 
     let mut wrap = v_flex().w_full().gap(px(2.)).child(card);
@@ -202,6 +229,8 @@ fn render_obj(
     scale: f32,
     hits: &[Range<usize>],
     tokens: &FindxTokens,
+    plain: &str,
+    text_cursor: &mut usize,
     depth: usize,
 ) -> AnyElement {
     if depth > 32 {
@@ -231,9 +260,26 @@ fn render_obj(
             anchor,
             inset,
             autofit,
+            placeholder,
             ..
         } => {
-            let body = text_box(paragraphs, *anchor, *inset, *autofit, scale, hits, tokens);
+            let default_pt = match placeholder.as_deref() {
+                Some("title" | "ctrTitle") => 32.0,
+                Some("body" | "obj" | "subTitle") => 18.0,
+                _ => 18.0,
+            };
+            let body = text_box(
+                paragraphs,
+                *anchor,
+                *inset,
+                *autofit,
+                scale,
+                hits,
+                tokens,
+                plain,
+                text_cursor,
+                default_pt,
+            );
             base.overflow_hidden().child(body).into_any_element()
         }
         SlideObject::Picture {
@@ -284,6 +330,8 @@ fn render_obj(
                     scale,
                     hits,
                     tokens,
+                    plain,
+                    text_cursor,
                     depth + 1,
                 ));
             }
@@ -310,6 +358,8 @@ fn render_obj_with_frame(
     scale: f32,
     hits: &[Range<usize>],
     tokens: &FindxTokens,
+    plain: &str,
+    text_cursor: &mut usize,
     depth: usize,
 ) -> AnyElement {
     // Reuse render_obj by temporarily dispatching on a frame-overridden clone.
@@ -323,7 +373,7 @@ fn render_obj_with_frame(
         | SlideObject::Group { frame, .. }
         | SlideObject::Placeholder { frame, .. } => *frame = f,
     }
-    render_obj(deck, &o, scale, hits, tokens, depth)
+    render_obj(deck, &o, scale, hits, tokens, plain, text_cursor, depth)
 }
 
 fn shape(base: Div, geom: &Geometry, fill: Fill, line: Option<Line>, w: f32, h: f32) -> AnyElement {
@@ -351,8 +401,11 @@ fn text_box(
     inset: [f32; 4],
     autofit: Option<f32>,
     scale: f32,
-    _hits: &[Range<usize>],
+    hits: &[Range<usize>],
     tokens: &FindxTokens,
+    plain: &str,
+    text_cursor: &mut usize,
+    default_pt: f32,
 ) -> AnyElement {
     let k = autofit
         .filter(|v| v.is_finite() && *v > 0.05 && *v <= 1.0)
@@ -374,15 +427,41 @@ fn text_box(
             body = body.child(div().h(px(8.0 * scale)));
             continue;
         }
-        let size_pt = p
+        // Locate this paragraph in the deck's plain text with a forward-only
+        // cursor: the parser keeps paragraph order, so hits map without a
+        // second paragraph index.
+        let from = (*text_cursor).min(plain.len());
+        let start = plain[from..].find(&text).map(|i| from + i).unwrap_or(from);
+        let mut next = start.saturating_add(text.len()).min(plain.len());
+        while next > 0 && !plain.is_char_boundary(next) {
+            next -= 1;
+        }
+        *text_cursor = next;
+        let hit_ranges: Vec<Range<usize>> = hits
+            .iter()
+            .filter_map(|h| {
+                let a = h.start.checked_sub(start)?;
+                let b = h.end.checked_sub(start)?;
+                (b > a && b <= text.len() && text.is_char_boundary(a) && text.is_char_boundary(b))
+                    .then_some(a..b)
+            })
+            .collect();
+
+        let max_pt = p
             .runs
             .iter()
             .map(|r| r.size_pt)
-            .fold(0.0f32, f32::max)
-            .max(12.0);
+            .fold(0.0f32, f32::max);
+        let size_pt = if max_pt > 0.0 { max_pt } else { default_pt };
         let px_size = (size_pt * k * scale * 4.0 / 3.0).clamp(6.0, 400.0);
         let bold = p.runs.iter().any(|r| r.bold);
         let align = p.align;
+        let line_spacing = if p.line_spacing > 0.0 {
+            p.line_spacing
+        } else {
+            1.2
+        };
+
         let mut spans = Vec::new();
         let mut cursor = 0usize;
         for r in &p.runs {
@@ -390,8 +469,33 @@ fn text_box(
             if len == 0 {
                 continue;
             }
-            spans.push((cursor..cursor + len, run_style(r)));
-            cursor += len;
+            let run_start = cursor;
+            let run_end = cursor + len;
+            cursor = run_end;
+            let base = run_style(r);
+            let mut cuts = vec![run_start, run_end];
+            for h in &hit_ranges {
+                let a = h.start.max(run_start);
+                let b = h.end.min(run_end);
+                if b > a {
+                    cuts.push(a);
+                    cuts.push(b);
+                }
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            for w in cuts.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                if b <= a {
+                    continue;
+                }
+                let mut st = base.clone();
+                if hit_ranges.iter().any(|h| h.start <= a && h.end >= b) {
+                    st.background_color = Some(tokens.hit_bg);
+                    st.color = Some(tokens.hit_fg);
+                }
+                spans.push((a..b, st));
+            }
         }
         let mut t = StyledText::new(text.clone());
         if !spans.is_empty() {
@@ -400,9 +504,10 @@ fn text_box(
         let mut line = div()
             .w_full()
             .text_size(px(px_size))
-            .line_height(px(px_size * 1.2))
+            .line_height(px(px_size * line_spacing))
             .text_color(tokens.text_primary)
             .when(bold, |d| d.font_weight(FontWeight::BOLD))
+            .when(p.space_before > 0.0, |d| d.pt(px(p.space_before * scale * 4.0 / 3.0)))
             .child(t);
         line = match align {
             Align::Center => line.flex().justify_center(),

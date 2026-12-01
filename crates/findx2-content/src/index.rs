@@ -397,6 +397,7 @@ pub(crate) fn build_schema() -> (Schema, ContentFields) {
     )
 }
 
+#[derive(Debug, Clone)]
 pub struct DocMeta {
     pub frn: u64,
     pub volume_id: String,
@@ -527,8 +528,8 @@ impl ContentIndex {
             self.fields.size => meta.size,
             self.fields.body => body.to_owned(),
             self.fields.has_macros => u64::from(m.facts.macros),
-            self.fields.has_external_links => m.facts.external_links as u64,
-            self.fields.signed => m.facts.signatures as u64,
+            self.fields.has_external_links => u64::from(m.facts.external_links > 0),
+            self.fields.signed => u64::from(m.facts.signatures > 0),
             self.fields.encrypted => u64::from(m.facts.encrypted || m.facts.rights_managed),
             self.fields.old_format => u64::from(m.facts.old_format),
             self.fields.partial => u64::from(m.flags.partial),
@@ -621,6 +622,50 @@ impl ContentIndex {
     }
 
     /// 快查询：只要 (volume_id, frn, score)，不生成 snippet（展示页按需取）。
+    /// One metadata filter token (`has:macros`, `encrypted:true`, ...).
+    fn meta_term(&self, token: &str) -> Option<tantivy::Term> {
+        let (key, value) = token.split_once(':')?;
+        let field = match (
+            key.to_ascii_lowercase().as_str(),
+            value.to_ascii_lowercase().as_str(),
+        ) {
+            ("has", "macros") => self.fields.has_macros,
+            ("has", "external_links") => self.fields.has_external_links,
+            ("has", "comments") => self.fields.has_comments,
+            ("has", "revisions") => self.fields.has_revisions,
+            ("has", "hidden_text") => self.fields.has_hidden_text,
+            ("has", "embedded") => self.fields.has_embedded,
+            ("has", "headers") => self.fields.has_headers,
+            ("has", "ocr") => self.fields.has_ocr,
+            ("signed" | "encrypted" | "old_format" | "partial", "true" | "1") => match key
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "signed" => self.fields.signed,
+                "encrypted" => self.fields.encrypted,
+                "old_format" => self.fields.old_format,
+                _ => self.fields.partial,
+            },
+            _ => return None,
+        };
+        Some(tantivy::Term::from_field_u64(field, 1))
+    }
+
+    /// Split metadata filters out of the free-text query. Unknown `key:value`
+    /// tokens stay in the text so literal searches still work.
+    fn split_filters(&self, query_text: &str) -> (String, Vec<tantivy::Term>) {
+        let mut text = Vec::new();
+        let mut filters = Vec::new();
+        for token in query_text.split_whitespace() {
+            if let Some(term) = self.meta_term(token) {
+                filters.push(term);
+            } else {
+                text.push(token);
+            }
+        }
+        (text.join(" "), filters)
+    }
+
     pub fn search_ids(&self, query_text: &str, limit: usize) -> Result<Vec<(String, u64, f32)>> {
         self.search_ids_mode(query_text, limit, MatchMode::Any)
     }
@@ -644,46 +689,69 @@ impl ContentIndex {
         let field = self.fields.body;
         let mut tok = HybridTokenizer::new();
 
-        let query: Box<dyn Query> = match mode {
-            MatchMode::All | MatchMode::Any => {
-                let occur = if mode == MatchMode::All {
-                    Occur::Must
-                } else {
-                    Occur::Should
-                };
-                let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-                for word in query_text.split_whitespace() {
-                    let w = word.trim();
-                    if w.is_empty() {
-                        continue;
+        let (query_text, filters) = self.split_filters(query_text);
+        let body_query: Option<Box<dyn Query>> = if query_text.trim().is_empty() {
+            None
+        } else {
+            Some(match mode {
+                MatchMode::All | MatchMode::Any => {
+                    let occur = if mode == MatchMode::All {
+                        Occur::Must
+                    } else {
+                        Occur::Should
+                    };
+                    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+                    for word in query_text.split_whitespace() {
+                        let w = word.trim();
+                        if w.is_empty() {
+                            continue;
+                        }
+                        if let Some(q) = content_word_query(field, &mut tok, w) {
+                            clauses.push((occur, q));
+                        }
                     }
-                    if let Some(q) = content_word_query(field, &mut tok, w) {
-                        clauses.push((occur, q));
+                    if clauses.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    Box::new(BooleanQuery::new(clauses))
+                }
+                MatchMode::Exact => {
+                    // 整串：忽略空白，把所有 token 连成一个短语（要求原文连续）。
+                    let mut terms: Vec<Term> = Vec::new();
+                    for word in query_text.split_whitespace() {
+                        for t in crate::snippet::query_terms(word, &mut tok) {
+                            terms.push(Term::from_field_text(field, &t));
+                        }
+                    }
+                    match terms.len() {
+                        0 => return Ok(Vec::new()),
+                        1 => Box::new(TermQuery::new(
+                            terms.pop().expect("one term"),
+                            IndexRecordOption::WithFreqs,
+                        )),
+                        _ => Box::new(PhraseQuery::new(terms)),
                     }
                 }
-                if clauses.is_empty() {
-                    return Ok(Vec::new());
-                }
-                Box::new(BooleanQuery::new(clauses))
-            }
-            MatchMode::Exact => {
-                // 整串：忽略空白，把所有 token 连成一个短语（要求原文连续）。
-                let mut terms: Vec<Term> = Vec::new();
-                for word in query_text.split_whitespace() {
-                    for t in crate::snippet::query_terms(word, &mut tok) {
-                        terms.push(Term::from_field_text(field, &t));
-                    }
-                }
-                match terms.len() {
-                    0 => return Ok(Vec::new()),
-                    1 => Box::new(TermQuery::new(
-                        terms.pop().expect("one term"),
-                        IndexRecordOption::WithFreqs,
-                    )),
-                    _ => Box::new(PhraseQuery::new(terms)),
-                }
-            }
+            })
         };
+
+        // Combine the free-text query with metadata filters. A filter-only
+        // query (`has:macros`) is valid and returns every matching document.
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> =
+            Vec::with_capacity(filters.len() + usize::from(body_query.is_some()));
+        if let Some(q) = body_query {
+            clauses.push((Occur::Must, q));
+        }
+        for term in filters {
+            clauses.push((
+                Occur::Must,
+                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+            ));
+        }
+        if clauses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query: Box<dyn Query> = Box::new(BooleanQuery::new(clauses));
 
         let top = searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
         let mut out = Vec::with_capacity(top.len());
@@ -1331,6 +1399,57 @@ mod tests {
         let miss = idx.search_ids_mode("岛", 10, MatchMode::All).unwrap();
         assert!(miss.is_empty(), "『岛』不应命中任何文档：{miss:?}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v4_is_reported_as_stale() {
+        let root = std::env::temp_dir().join(format!("findx2-content-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let index_bin = root.join("index.bin");
+        let cdir = content_dir_for(&index_bin);
+        std::fs::create_dir_all(&cdir).unwrap();
+        std::fs::write(cdir.join("meta.json"), "{}").unwrap();
+        std::fs::write(cdir.join("schema_version.json"), "4").unwrap();
+        assert!(schema_mismatch(&index_bin));
+        assert!(open_if_exists(&index_bin).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metadata_filters_combine_with_text() {
+        let dir = std::env::temp_dir().join(format!("findx2-content-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let idx = open_or_create(&dir).unwrap();
+        let mut meta = DocMeta {
+            frn: 1,
+            volume_id: "v".into(),
+            path: "macro.docx".into(),
+            mtime: 0,
+            size: 0,
+            meta: Default::default(),
+        };
+        meta.meta.facts.macros = true;
+        meta.meta.facts.encrypted = false;
+        idx.index_doc(&meta, "季度报告 青松").unwrap();
+        let mut plain = meta.clone();
+        plain.frn = 2;
+        plain.path = "plain.docx".into();
+        plain.meta = Default::default();
+        idx.index_doc(&plain, "季度报告 青松").unwrap();
+        idx.commit().unwrap();
+
+        let only_macro = idx.search_ids("has:macros", 10).unwrap();
+        assert_eq!(only_macro.len(), 1);
+        assert_eq!(only_macro[0].1, 1);
+
+        let macro_and_text = idx.search_ids("has:macros 青松", 10).unwrap();
+        assert_eq!(macro_and_text.len(), 1);
+        assert_eq!(macro_and_text[0].1, 1);
+
+        let none = idx.search_ids("has:macros 不存在", 10).unwrap();
+        assert!(none.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

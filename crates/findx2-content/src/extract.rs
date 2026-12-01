@@ -427,6 +427,31 @@ pub fn extract_text(path: &Path) -> Result<ExtractedText> {
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
+    // A single damaged document must not take down a rayon extraction worker.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        extract_text_inner(path)
+    }));
+    match result {
+        Ok(Ok(t)) => Ok(t),
+        Ok(Err(e)) => sniff_retry(path, &ext, e),
+        Err(_) => {
+            // Still try a sniffed alternative: a mislabeled file can also panic
+            // the nominal extractor while another reader handles it.
+            sniff_retry(
+                path,
+                &ext,
+                Error::Extract(path.display().to_string(), "extractor panic".into()),
+            )
+        }
+    }
+}
+
+fn extract_text_inner(path: &Path) -> Result<ExtractedText> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
     // 图片：可选 OCR（组件未启用时规划阶段已过滤，这里再兜底）。
     if crate::ocr::is_image_ext(&ext) {
         if !crate::ocr::enabled() {
@@ -494,6 +519,62 @@ pub fn extract_text(path: &Path) -> Result<ExtractedText> {
 }
 
 /// 头 4KB 无 NUL 视为文本（Tcl .msg / 误标扩展名的文件）。
+fn sniff_retry(path: &Path, ext: &str, original: Error) -> Result<ExtractedText> {
+    use std::io::Read;
+    const OLE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Err(original);
+    };
+    let mut head = [0u8; 8];
+    let n = f.read(&mut head).unwrap_or(0);
+    let head = &head[..n];
+
+    if head.starts_with(b"PK") {
+        for candidate in ["docx", "xlsx", "pptx"] {
+            if candidate == ext {
+                continue;
+            }
+            let r = match candidate {
+                "docx" => with_embedded_ocr(
+                    path,
+                    &["word/media/"],
+                    crate::office::extract_docx(path),
+                ),
+                "xlsx" => with_embedded_ocr(
+                    path,
+                    &["xl/media/"],
+                    crate::office::extract_sheet_book(path),
+                ),
+                _ => with_embedded_ocr(
+                    path,
+                    &["ppt/media/"],
+                    crate::office::extract_pptx(path),
+                ),
+            };
+            if let Ok((text, ocr_n, ocr_c)) = r {
+                let raw = text.len() as u64;
+                return Ok(finish(path, candidate, text, raw, (ocr_n, ocr_c)));
+            }
+        }
+    } else if head.starts_with(b"%PDF") && ext != "pdf" {
+        if let Ok(text) = crate::office::extract_pdf(path) {
+            let raw = text.len() as u64;
+            return Ok(finish(path, "pdf", text, raw, (0, 0)));
+        }
+    } else if head == OLE && !matches!(ext, "doc" | "xls" | "ppt" | "msg") {
+        if let Ok(text) = crate::ifilter_pool::extract(path) {
+            let raw = text.len() as u64;
+            return Ok(finish(path, "doc", text, raw, (0, 0)));
+        }
+    } else if head.starts_with(b"{\\rtf") && ext != "rtf" {
+        if let Ok(text) = crate::ifilter_pool::extract(path) {
+            let raw = text.len() as u64;
+            return Ok(finish(path, "rtf", text, raw, (0, 0)));
+        }
+    }
+    Err(original)
+}
+
 fn is_probably_text(path: &Path) -> bool {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(path) else {

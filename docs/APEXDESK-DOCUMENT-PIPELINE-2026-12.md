@@ -1118,7 +1118,10 @@ pub partial_samples: Vec<String>, // 最多 20
 | 错误分类 | ✅ | `error.rs`（`ExtractReason`）+ `BuildStats` 计数 |
 | `~$`/`.~lock.` 排除 | ✅ | `build.rs` |
 | facts / 属性 / 隐藏 flags | ✅ | `facts.rs`；schema v5 字段 |
+| facts/partial 查询过滤 | ✅ | `has:macros`/`encrypted:true`/`partial:true` 等 |
 | `partial` 信号 | ✅ | `altChunk`/嵌入对象 + stats |
+| per-file panic 边界 | ✅ | `extract_text` catch_unwind |
+| 失败后的内容嗅探重试 | ✅ | `sniff_retry`（PK/PDF/OLE/RTF） |
 | Office 内嵌图片 OCR | ✅ | `ocr.rs::ocr_bytes` + `office_media.rs`；docx/pptx/xlsx |
 | Word 内嵌图片 | ✅ | `docx_blocks.rs` + `rich_view.rs`（块级；纯图片页保留） |
 | PPTX 版式模型/继承 | ✅ | `pptx_blocks.rs`（尺寸/页序/主题/母版/版式/形状/图片/表格/组合） |
@@ -1127,11 +1130,10 @@ pub partial_samples: Vec<String>, // 最多 20
 
 已知未完成/后续：
 
-- facts/partial 的 **查询语法与 UI**（`has:macros`、badge、诊断页）尚未接；字段已写入 tantivy。
-- PPTX：图表/SmartArt/公式为占位；文本 run 的母版默认样式、旋转/裁剪/精确自动缩小仍是近似；搜索命中在版式卡片内暂不高亮（页级跳转仍在）。
+- facts/partial 的 **结果行 badge / 诊断页 UI** 尚未接；查询语法已经可用。
+- PPTX：图表/SmartArt/公式为占位；文本 run 的母版默认样式、旋转/裁剪/精确自动缩小仍是近似；版式卡片内已能按命中区间高亮。
 - Word：图片按块级放在段落之后，浮动图/旋转/裁剪/单元格内图片定位仍是近似。
-- 内容嗅探重试、PDF 表格抽取、抽取器 fuzz 未做（P2）。
-- per-file `catch_unwind` 尚未加（现有 worker + 构建线程边界仍在）。
+- PDF 表格抽取、抽取器 fuzz 未做（P2）。
 
 验证：
 
