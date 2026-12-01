@@ -909,6 +909,27 @@ impl MainWindow {
                 }
             })
         });
+        // Background PPTX image decodes bump a generation; repaint the
+        // preview when new images are ready instead of blocking the scroll.
+        cx.spawn(async move |this, cx| {
+            let mut seen = crate::ui::pptx_layout::image_ready_gen();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let now = crate::ui::pptx_layout::image_ready_gen();
+                if now != seen {
+                    seen = now;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.deck.is_some() {
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+
         #[cfg(windows)]
         {
             let title = if this.session.read(cx).official_product {

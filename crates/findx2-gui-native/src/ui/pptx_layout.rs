@@ -26,12 +26,28 @@ pub enum RenderQuality {
 }
 
 const IMAGE_CACHE_MAX: usize = 256;
+const MAX_PENDING_IMAGES: usize = 8;
 
-type ImageCache = Mutex<HashMap<u64, Option<Arc<RenderImage>>>>;
+enum ImageSlot {
+    Pending,
+    Ready(Arc<RenderImage>),
+    Failed,
+}
+
+type ImageCache = Mutex<HashMap<u64, ImageSlot>>;
 
 fn image_cache() -> &'static ImageCache {
     static CACHE: OnceLock<ImageCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static IMAGE_READY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PENDING_IMAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Bumped whenever a background image decode finishes; the preview polls it
+/// and repaints without stalling the scroll on JPEG/PNG decoding.
+pub fn image_ready_gen() -> u64 {
+    IMAGE_READY_GEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn image_key(bytes: &[u8]) -> u64 {
@@ -44,18 +60,38 @@ fn image_key(bytes: &[u8]) -> u64 {
 fn cached_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let key = image_key(bytes);
     if let Ok(c) = image_cache().lock() {
-        if let Some(v) = c.get(&key) {
-            return v.clone();
+        match c.get(&key) {
+            Some(ImageSlot::Ready(img)) => return Some(img.clone()),
+            Some(ImageSlot::Pending | ImageSlot::Failed) => return None,
+            None => {}
         }
     }
-    let decoded = crate::preview::decode_archive_image(bytes).ok();
+    if PENDING_IMAGES.load(std::sync::atomic::Ordering::Relaxed) >= MAX_PENDING_IMAGES {
+        return None;
+    }
     if let Ok(mut c) = image_cache().lock() {
         if c.len() >= IMAGE_CACHE_MAX {
-            c.clear();
+            c.retain(|_, v| matches!(v, ImageSlot::Ready(_)));
         }
-        c.insert(key, decoded.clone());
+        c.insert(key, ImageSlot::Pending);
     }
-    decoded
+    PENDING_IMAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let owned = bytes.to_vec();
+    std::thread::spawn(move || {
+        let decoded = crate::preview::decode_archive_image(&owned).ok();
+        if let Ok(mut c) = image_cache().lock() {
+            c.insert(
+                key,
+                match decoded {
+                    Some(img) => ImageSlot::Ready(img),
+                    None => ImageSlot::Failed,
+                },
+            );
+        }
+        PENDING_IMAGES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        IMAGE_READY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    None
 }
 
 fn rgb(c: u32) -> Rgba {
