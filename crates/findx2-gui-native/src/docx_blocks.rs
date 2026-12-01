@@ -1269,6 +1269,27 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn parse_docx_smoke_env() {
+        let Ok(path) = std::env::var("FINDX_DOCX_SMOKE") else {
+            return;
+        };
+        let doc = parse(&path).expect("parse docx smoke");
+        let images = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, DocxBlock::Image(_)))
+            .count();
+        eprintln!(
+            "docx smoke: {} blocks, {images} images, {} plain bytes",
+            doc.blocks.len(),
+            doc.plain.len()
+        );
+        assert!(images >= 1, "generated docx should contain one image");
+        assert!(doc.plain.contains("FindX Word"));
+    }
+
+    #[test]
     fn parse_legacy_doc_smoke_env() {
         let Ok(path) = std::env::var("FINDX_DOC_SMOKE") else {
             return;

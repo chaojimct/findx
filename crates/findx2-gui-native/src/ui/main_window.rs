@@ -379,6 +379,8 @@ pub struct MainWindow {
     deck: Option<crate::pptx_blocks::Deck>,
     /// pptx 命中区间（deck.plain 字节坐标）。
     deck_hits: Vec<std::ops::Range<usize>>,
+    /// PPTX 版式卡片的虚拟滚动句柄。
+    deck_scroll: gpui_kit::UniformListScrollHandle,
     /// xlsx 虚拟列表滚动句柄（点列表项 → 滚到该行）。
     sheet_scroll: gpui_kit::UniformListScrollHandle,
     /// xlsx 横向滚动句柄（列多时横向滚动 + 横向滚动条）。
@@ -784,6 +786,7 @@ impl MainWindow {
             sheet_book: None,
             deck: None,
             deck_hits: Vec::new(),
+            deck_scroll: gpui_kit::UniformListScrollHandle::new(),
             sheet_scroll: gpui_kit::UniformListScrollHandle::new(),
             sheet_hscroll: gpui_kit::ScrollHandle::new(),
             sheet_selected: None,
@@ -2575,6 +2578,15 @@ impl MainWindow {
     }
 
     /// pptx：命中偏移 → render_pptx 输出里的块序号（每页 1 个标题块 + N 段落块）。
+    fn deck_slide_of_offset(deck: &crate::pptx_blocks::Deck, off: usize) -> Option<usize> {
+        let para = match deck.para_starts.binary_search(&off) {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        };
+        deck.para_slide.get(para).copied()
+    }
+
     fn deck_block_of_offset(deck: &crate::pptx_blocks::Deck, off: usize) -> Option<usize> {
         let mut block = 0usize;
         let mut para = 0usize;
@@ -2629,8 +2641,13 @@ impl MainWindow {
         // pptx：页标题 + 段落块。
         if let Some(deck) = self.deck.as_ref() {
             if let Some(off) = self.deck_hits.get(n).map(|r| r.start) {
-                if let Some(block) = Self::deck_block_of_offset(deck, off) {
-                    self.hit_scroll.scroll_to_top_of_item(block);
+                if let Some(slide) = Self::deck_slide_of_offset(deck, off) {
+                    let pos = deck.slides[..slide]
+                        .iter()
+                        .filter(|s| s.notes_of.is_none())
+                        .count();
+                    self.deck_scroll
+                        .scroll_to_item(pos, gpui_kit::ScrollStrategy::Top);
                 }
             }
             return;
@@ -5112,6 +5129,39 @@ impl MainWindow {
         cx.notify();
     }
     /// docx 正文：高变高虚拟列表（ListState），按需渲染可见段，没有段数上限。
+    /// PPTX 版式：固定高度卡片的虚拟列表，只渲染可见页。
+    fn deck_list_view(&mut self, tokens: FindxTokens) -> AnyElement {
+        let Some(deck) = self.deck.clone() else {
+            return div().into_any_element();
+        };
+        let visible = std::rc::Rc::new(crate::ui::pptx_layout::visible_slides(&deck));
+        let count = visible.len();
+        let width = (self.actual_preview_width - 24.).max(120.);
+        let hits = std::rc::Rc::new(self.deck_hits.clone());
+        let list = gpui_kit::uniform_list("pptx-slides", count, move |range, _w, _cx| {
+            let deck = deck.clone();
+            let hits = hits.clone();
+            let visible = visible.clone();
+            let tokens = tokens.clone();
+            range
+                .map(|pos| {
+                    let idx = visible.get(pos).copied().unwrap_or(0);
+                    crate::ui::pptx_layout::render_slide(&deck, idx, &hits, &tokens, width)
+                })
+                .collect::<Vec<_>>()
+        })
+        .track_scroll(&self.deck_scroll)
+        .size_full()
+        .min_h_0();
+        div()
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .child(list)
+            .into_any_element()
+    }
+
     fn docx_list_view(&mut self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
         let Some(doc) = self.docx_doc.clone() else {
             return div().into_any_element();
@@ -6038,6 +6088,8 @@ impl MainWindow {
                                         )),
                                 )
                                 .into_any_element()
+                        } else if self.deck.is_some() {
+                            self.deck_list_view(tokens.clone())
                         } else if self.full_text.len() > 256 * 1024
                             && self.text_lines.len() > 1
                         {

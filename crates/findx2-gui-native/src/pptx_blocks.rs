@@ -2349,6 +2349,33 @@ mod tests {
         assert!(groups[1][0].contains("第二页文本"));
     }
 
+    #[test]
+    fn parse_pptx_smoke_env() {
+        let Ok(path) = std::env::var("FINDX_PPTX_SMOKE") else {
+            return;
+        };
+        let deck = parse(&path).expect("parse pptx smoke");
+        eprintln!(
+            "pptx smoke: {:.1}x{:.1}pt, {} slides, {} paragraphs",
+            deck.width_pt,
+            deck.height_pt,
+            deck.slides.len(),
+            deck.para_starts.len()
+        );
+        let objects: usize = deck.slides.iter().map(|s| s.objects.len()).sum();
+        let pictures: usize = deck
+            .slides
+            .iter()
+            .flat_map(|s| s.objects.iter())
+            .filter(|o| matches!(o, SlideObject::Picture { .. }))
+            .count();
+        eprintln!("pptx smoke: {objects} objects, {pictures} pictures");
+        assert!(!deck.slides.is_empty());
+        assert!(deck.width_pt > 100.0 && deck.height_pt > 100.0);
+        assert!(objects > 0);
+        assert!(pictures >= 1);
+    }
+
     // ------------------------------------------------------------------
     // 合成 pptx 夹具
     // ------------------------------------------------------------------

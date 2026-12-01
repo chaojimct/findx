@@ -107,6 +107,63 @@ pub fn render_deck(
     out
 }
 
+/// Deck 里真正要显示的页（备注页作为尾部幻灯片存在时跳过）。
+pub fn visible_slides(deck: &Deck) -> Vec<usize> {
+    let out: Vec<usize> = deck
+        .slides
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.notes_of.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    if out.is_empty() {
+        (0..deck.slides.len()).collect()
+    } else {
+        out
+    }
+}
+
+/// 渲染单页（`deck.slides[i]`），高度固定为当前宽度的幻灯片比例；
+/// 供 `uniform_list` 逐页调用。
+pub fn render_slide(
+    deck: &Deck,
+    i: usize,
+    hits: &[Range<usize>],
+    tokens: &FindxTokens,
+    width: f32,
+) -> AnyElement {
+    let width = width.max(160.0);
+    let Some(slide) = deck.slides.get(i) else {
+        return div().into_any_element();
+    };
+    let first_para = if deck.para_slide.is_empty() {
+        deck.slides[..i].iter().map(|s| s.paragraphs.len()).sum()
+    } else {
+        deck.para_slide
+            .iter()
+            .position(|&s| s == i)
+            .unwrap_or(deck.para_starts.len())
+    };
+    let mut cursor = deck.para_starts.get(first_para).copied().unwrap_or(0);
+    if slide.layout.is_some() {
+        render_layout_slide(deck, slide, hits, tokens, width, &mut cursor)
+    } else {
+        let aspect = (deck.width_pt / deck.height_pt.max(1.0)).max(0.1);
+        let h = width / aspect;
+        let mut para_idx = first_para;
+        div()
+            .w(px(width))
+            .h(px(h))
+            .overflow_hidden()
+            .mb(px(14.))
+            .border_1()
+            .border_color(tokens.border_soft)
+            .bg(tokens.surface)
+            .child(render_text_slide(deck, slide, hits, tokens, &mut para_idx))
+            .into_any_element()
+    }
+}
+
 fn render_text_slide(
     deck: &Deck,
     slide: &Slide,
