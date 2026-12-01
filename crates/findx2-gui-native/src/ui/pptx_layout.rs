@@ -255,18 +255,29 @@ fn render_layout_slide(
         ));
     }
 
-    let mut wrap = v_flex().w_full().gap(px(2.)).child(card);
+    // Notes are an overlay inside the card so every list item keeps the same
+    // height; uniform_list can then virtualize without measuring each slide.
     if !slide.notes.trim().is_empty() {
-        wrap = wrap.child(
+        card = card.child(
             div()
-                .w_full()
-                .pb(px(8.))
-                .text_sm()
+                .absolute()
+                .left(px(8.))
+                .right(px(8.))
+                .bottom(px(8.))
+                .max_h(px((h * 0.25).clamp(24.0, 120.0)))
+                .overflow_hidden()
+                .px(px(6.))
+                .py(px(3.))
+                .rounded_sm()
+                .border_1()
+                .border_color(tokens.border_soft)
+                .bg(tokens.surface_raised)
+                .text_xs()
                 .text_color(tokens.text_secondary)
                 .child(slide.notes.clone()),
         );
     }
-    wrap.into_any_element()
+    v_flex().w_full().child(card).into_any_element()
 }
 
 fn object_frame(o: &SlideObject) -> Frame {

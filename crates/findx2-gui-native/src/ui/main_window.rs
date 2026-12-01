@@ -3498,6 +3498,7 @@ impl MainWindow {
     fn fetch_deck(&mut self, path: String, cx: &mut Context<Self>) {
         self.deck = None;
         self.deck_hits.clear();
+        self.deck_scroll = gpui_kit::UniformListScrollHandle::new();
         self.sheet_selected = None;
         self.content_loading = true;
         let q = self.effective_query(cx);
@@ -5136,6 +5137,9 @@ impl MainWindow {
         };
         let visible = std::rc::Rc::new(crate::ui::pptx_layout::visible_slides(&deck));
         let count = visible.len();
+        if count == 0 {
+            return div().into_any_element();
+        }
         let width = (self.actual_preview_width - 24.).max(120.);
         let hits = std::rc::Rc::new(self.deck_hits.clone());
         let list = gpui_kit::uniform_list("pptx-slides", count, move |range, _w, _cx| {
