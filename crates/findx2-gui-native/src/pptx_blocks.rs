@@ -1652,7 +1652,12 @@ fn lookup_ph<'a>(defs: &'a [PhDef], idx: Option<u32>, kind: Option<&str>) -> Opt
                 return Some(d);
             }
         }
-        if let Some(d) = defs.iter().find(|d| d.idx == Some(i)) {
+        if let Some(d) = defs.iter().find(|d| {
+            d.idx == Some(i)
+                && (kind.is_none()
+                    || d.kind.is_none()
+                    || d.kind.as_deref() == kind)
+        }) {
             return Some(d);
         }
     }
