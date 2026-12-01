@@ -1,0 +1,494 @@
+//! PPT/PPTX 版式渲染（P0）：把 `pptx_blocks::Slide.layout/objects` 画成
+//! 一张按当前预览宽度缩放的幻灯片卡片。
+//!
+//! 这是自渲染路径的补充，不改 `render_pptx` 的文字大纲：有 `layout` 的页
+//! 走这里，没有的页仍回退到原来的段落流。图表/SmartArt/公式由解析器降级为
+//! `Placeholder`，这里画灰色占位框。
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::docx_blocks::{Align, StyledParagraph, StyledRun, TableBlock};
+use crate::pptx_blocks::{Deck, Fill, Frame, Geometry, Line, Slide, SlideObject, TextAnchor};
+use crate::theme::FindxTokens;
+
+const IMAGE_CACHE_MAX: usize = 256;
+
+type ImageCache = Mutex<HashMap<u64, Option<Arc<RenderImage>>>>;
+
+fn image_cache() -> &'static ImageCache {
+    static CACHE: OnceLock<ImageCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn image_key(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn cached_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let key = image_key(bytes);
+    if let Ok(c) = image_cache().lock() {
+        if let Some(v) = c.get(&key) {
+            return v.clone();
+        }
+    }
+    let decoded = crate::preview::decode_archive_image(bytes).ok();
+    if let Ok(mut c) = image_cache().lock() {
+        if c.len() >= IMAGE_CACHE_MAX {
+            c.clear();
+        }
+        c.insert(key, decoded.clone());
+    }
+    decoded
+}
+
+fn rgb(c: u32) -> Rgba {
+    gpui_kit::rgb(c & 0x00FF_FFFF)
+}
+
+fn fill_bg(f: Fill) -> Rgba {
+    match f {
+        Fill::Solid(c) => rgb(c),
+        Fill::Gradient { from, .. } => rgb(from),
+        Fill::None => rgb(0xFFFFFF),
+    }
+}
+
+/// 渲染整个 deck。`width` 是预览正文可用宽度（px）。
+pub fn render_deck(
+    deck: &Deck,
+    hits: &[Range<usize>],
+    tokens: &FindxTokens,
+    width: f32,
+) -> Vec<AnyElement> {
+    let width = width.max(160.0);
+    let attached_notes: HashSet<usize> = deck
+        .slides
+        .iter()
+        .filter(|s| s.notes_of.is_none() && !s.notes.trim().is_empty())
+        .map(|s| s.number)
+        .collect();
+    let mut out = Vec::with_capacity(deck.slides.len() + 2);
+    let mut para_idx = 0usize;
+
+    for slide in &deck.slides {
+        if let Some(n) = slide.notes_of {
+            // A note slide whose text is already attached to its page is skipped.
+            if attached_notes.contains(&n) {
+                para_idx += slide.paragraphs.len();
+                continue;
+            }
+            out.push(render_text_slide(deck, slide, hits, tokens, &mut para_idx));
+            continue;
+        }
+        if slide.layout.is_some() {
+            out.push(render_layout_slide(deck, slide, hits, tokens, width));
+            para_idx += slide.paragraphs.len();
+        } else {
+            out.push(render_text_slide(deck, slide, hits, tokens, &mut para_idx));
+        }
+    }
+    out
+}
+
+fn render_text_slide(
+    deck: &Deck,
+    slide: &Slide,
+    hits: &[Range<usize>],
+    tokens: &FindxTokens,
+    para_idx: &mut usize,
+) -> AnyElement {
+    let mut body = v_flex().w_full().pt(px(10.)).pb(px(4.)).gap(px(2.)).child(
+        div()
+            .w_full()
+            .pb(px(4.))
+            .border_b_1()
+            .border_color(tokens.border_soft)
+            .text_xs()
+            .text_color(tokens.text_tertiary)
+            .child(match slide.notes_of {
+                Some(n) => format!("备注（第 {n} 页）"),
+                None => format!("第 {} 页", slide.number),
+            }),
+    );
+    for (k, para) in slide.paragraphs.iter().enumerate() {
+        let start = deck.para_starts.get(*para_idx + k).copied().unwrap_or(0);
+        let ranges = local_hits(para, start, hits);
+        let title = k == 0;
+        let mut text = StyledText::new(para.clone());
+        if !ranges.is_empty() {
+            text = text.with_highlights(ranges);
+        }
+        body = body.child(
+            div()
+                .w_full()
+                .py(px(2.))
+                .text_size(px(if title { 20.0 } else { 16.0 }))
+                .line_height(px(if title { 30.0 } else { 24.0 }))
+                .when(title, |d| d.font_weight(FontWeight::BOLD))
+                .text_color(tokens.text_primary)
+                .child(text),
+        );
+    }
+    *para_idx += slide.paragraphs.len();
+    body.into_any_element()
+}
+
+fn render_layout_slide(
+    deck: &Deck,
+    slide: &Slide,
+    hits: &[Range<usize>],
+    tokens: &FindxTokens,
+    width: f32,
+) -> AnyElement {
+    let layout = slide.layout.as_ref().expect("checked");
+    let aspect = (deck.width_pt / deck.height_pt.max(1.0)).max(0.1);
+    let h = width / aspect;
+    let scale = width / deck.width_pt.max(1.0);
+
+    let mut card = div()
+        .relative()
+        .w(px(width))
+        .h(px(h))
+        .overflow_hidden()
+        .mb(px(14.))
+        .border_1()
+        .border_color(tokens.border_soft)
+        .bg(fill_bg(layout.background));
+
+    for obj in &layout.objects {
+        card = card.child(render_obj(deck, obj, scale, hits, tokens, 0));
+    }
+    for obj in &slide.objects {
+        card = card.child(render_obj(deck, obj, scale, hits, tokens, 0));
+    }
+
+    let mut wrap = v_flex().w_full().gap(px(2.)).child(card);
+    if !slide.notes.trim().is_empty() {
+        wrap = wrap.child(
+            div()
+                .w_full()
+                .pb(px(8.))
+                .text_sm()
+                .text_color(tokens.text_secondary)
+                .child(slide.notes.clone()),
+        );
+    }
+    wrap.into_any_element()
+}
+
+fn object_frame(o: &SlideObject) -> Frame {
+    match o {
+        SlideObject::Text { frame, .. }
+        | SlideObject::Shape { frame, .. }
+        | SlideObject::Picture { frame, .. }
+        | SlideObject::Table { frame, .. }
+        | SlideObject::Group { frame, .. }
+        | SlideObject::Placeholder { frame, .. } => *frame,
+    }
+}
+
+fn render_obj(
+    deck: &Deck,
+    o: &SlideObject,
+    scale: f32,
+    hits: &[Range<usize>],
+    tokens: &FindxTokens,
+    depth: usize,
+) -> AnyElement {
+    if depth > 32 {
+        return div().into_any_element();
+    }
+    let f = object_frame(o);
+    if !f.x.is_finite() || !f.y.is_finite() || !f.w.is_finite() || !f.h.is_finite() {
+        return div().into_any_element();
+    }
+    let left = f.x * scale;
+    let top = f.y * scale;
+    let w = (f.w * scale).max(1.0);
+    let h = (f.h * scale).max(1.0);
+    let base = div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(w))
+        .h(px(h));
+
+    match o {
+        SlideObject::Shape {
+            geom, fill, line, ..
+        } => shape(base, geom, *fill, *line, w, h),
+        SlideObject::Text {
+            paragraphs,
+            anchor,
+            inset,
+            autofit,
+            ..
+        } => {
+            let body = text_box(paragraphs, *anchor, *inset, *autofit, scale, hits, tokens);
+            base.overflow_hidden().child(body).into_any_element()
+        }
+        SlideObject::Picture {
+            data,
+            crop,
+            rot,
+            flip_h,
+            flip_v,
+            ..
+        } => {
+            let Some(img_data) = cached_image(data) else {
+                return base
+                    .border_1()
+                    .border_color(tokens.border_soft)
+                    .bg(tokens.surface_raised)
+                    .into_any_element();
+            };
+            // P0：裁剪/旋转先只做模型保留；显示用 Fill，至少版式位置正确。
+            let _ = (crop, rot, flip_h, flip_v);
+            base.child(img(img_data).w(px(w)).h(px(h)).object_fit(ObjectFit::Fill))
+                .into_any_element()
+        }
+        SlideObject::Table { table, .. } => table_box(base, table, scale, tokens),
+        SlideObject::Group {
+            child, children, ..
+        } => {
+            let kx = if child.w.abs() > 0.01 {
+                f.w / child.w
+            } else {
+                1.0
+            };
+            let ky = if child.h.abs() > 0.01 {
+                f.h / child.h
+            } else {
+                1.0
+            };
+            let mut group = base;
+            for c in children {
+                let mut cf = object_frame(c);
+                cf.x = f.x + (cf.x - child.x) * kx;
+                cf.y = f.y + (cf.y - child.y) * ky;
+                cf.w *= kx;
+                cf.h *= ky;
+                group = group.child(render_obj_with_frame(
+                    deck,
+                    c,
+                    cf,
+                    scale,
+                    hits,
+                    tokens,
+                    depth + 1,
+                ));
+            }
+            group.into_any_element()
+        }
+        SlideObject::Placeholder { label, .. } => base
+            .border_1()
+            .border_color(tokens.border_soft)
+            .bg(tokens.surface_raised)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .text_color(tokens.text_tertiary)
+            .child(label.clone())
+            .into_any_element(),
+    }
+}
+
+fn render_obj_with_frame(
+    deck: &Deck,
+    o: &SlideObject,
+    f: Frame,
+    scale: f32,
+    hits: &[Range<usize>],
+    tokens: &FindxTokens,
+    depth: usize,
+) -> AnyElement {
+    // Reuse render_obj by temporarily dispatching on a frame-overridden clone.
+    // Cloning objects is cheap for the small number of group children.
+    let mut o = o.clone();
+    match &mut o {
+        SlideObject::Text { frame, .. }
+        | SlideObject::Shape { frame, .. }
+        | SlideObject::Picture { frame, .. }
+        | SlideObject::Table { frame, .. }
+        | SlideObject::Group { frame, .. }
+        | SlideObject::Placeholder { frame, .. } => *frame = f,
+    }
+    render_obj(deck, &o, scale, hits, tokens, depth)
+}
+
+fn shape(base: Div, geom: &Geometry, fill: Fill, line: Option<Line>, w: f32, h: f32) -> AnyElement {
+    if matches!(geom, Geometry::Line) {
+        return base
+            .h(px(line.map_or(1.5, |l| l.width.max(0.75))))
+            .bg(rgb(line.map_or(0x808080, |l| l.color)))
+            .into_any_element();
+    }
+    let mut d = base.bg(fill_bg(fill));
+    match geom {
+        Geometry::RoundRect => d = d.rounded(px((w.min(h) * 0.12).max(2.0))),
+        Geometry::Ellipse => d = d.rounded_full(),
+        _ => {}
+    }
+    if let Some(l) = line {
+        d = d.border_1().border_color(rgb(l.color));
+    }
+    d.into_any_element()
+}
+
+fn text_box(
+    paragraphs: &[StyledParagraph],
+    anchor: TextAnchor,
+    inset: [f32; 4],
+    autofit: Option<f32>,
+    scale: f32,
+    _hits: &[Range<usize>],
+    tokens: &FindxTokens,
+) -> AnyElement {
+    let k = autofit
+        .filter(|v| v.is_finite() && *v > 0.05 && *v <= 1.0)
+        .unwrap_or(1.0);
+    let mut body = v_flex()
+        .w_full()
+        .h_full()
+        .px(px(inset[0].max(0.0) * scale))
+        .py(px(inset[1].max(0.0) * scale))
+        .gap(px(2.0 * scale));
+    body = match anchor {
+        TextAnchor::Top => body.justify_start(),
+        TextAnchor::Center => body.justify_center(),
+        TextAnchor::Bottom => body.justify_end(),
+    };
+    for p in paragraphs {
+        let text = p.text();
+        if text.trim().is_empty() {
+            body = body.child(div().h(px(8.0 * scale)));
+            continue;
+        }
+        let size_pt = p
+            .runs
+            .iter()
+            .map(|r| r.size_pt)
+            .fold(0.0f32, f32::max)
+            .max(12.0);
+        let px_size = (size_pt * k * scale * 4.0 / 3.0).clamp(6.0, 400.0);
+        let bold = p.runs.iter().any(|r| r.bold);
+        let align = p.align;
+        let mut spans = Vec::new();
+        let mut cursor = 0usize;
+        for r in &p.runs {
+            let len = r.text.len();
+            if len == 0 {
+                continue;
+            }
+            spans.push((cursor..cursor + len, run_style(r)));
+            cursor += len;
+        }
+        let mut t = StyledText::new(text.clone());
+        if !spans.is_empty() {
+            t = t.with_highlights(spans);
+        }
+        let mut line = div()
+            .w_full()
+            .text_size(px(px_size))
+            .line_height(px(px_size * 1.2))
+            .text_color(tokens.text_primary)
+            .when(bold, |d| d.font_weight(FontWeight::BOLD))
+            .child(t);
+        line = match align {
+            Align::Center => line.flex().justify_center(),
+            Align::Right => line.flex().justify_end(),
+            _ => line,
+        };
+        body = body.child(line);
+    }
+    body.into_any_element()
+}
+
+fn run_style(r: &StyledRun) -> HighlightStyle {
+    let mut s = HighlightStyle::default();
+    if r.bold {
+        s.font_weight = Some(FontWeight::BOLD);
+    }
+    if r.italic {
+        s.font_style = Some(FontStyle::Italic);
+    }
+    if r.underline {
+        s.underline = Some(UnderlineStyle {
+            color: None,
+            thickness: px(1.0),
+            wavy: false,
+        });
+    }
+    if let Some(c) = r.color {
+        let rr = ((c >> 16) & 0xFF) as f32 / 255.0;
+        let gg = ((c >> 8) & 0xFF) as f32 / 255.0;
+        let bb = (c & 0xFF) as f32 / 255.0;
+        s.color = Some(gpui_kit::hsla(rr, gg, bb, 1.0));
+    }
+    s
+}
+
+fn table_box(base: Div, table: &TableBlock, scale: f32, tokens: &FindxTokens) -> AnyElement {
+    let cols = table.rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if cols == 0 {
+        return base.into_any_element();
+    }
+    let mut body = v_flex().w_full().h_full();
+    for row in &table.rows {
+        let mut line = h_flex().w_full().flex_1();
+        for c in 0..cols {
+            let text = row
+                .get(c)
+                .map(|cell| {
+                    cell.paragraphs
+                        .iter()
+                        .map(|p| p.text())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            line = line.child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .border_1()
+                    .border_color(tokens.border_soft)
+                    .px(px(4.0 * scale))
+                    .py(px(2.0 * scale))
+                    .text_size(px((12.0 * scale * 4.0 / 3.0).clamp(6.0, 40.0)))
+                    .text_color(tokens.text_primary)
+                    .child(text),
+            );
+        }
+        body = body.child(line);
+    }
+    base.child(body).into_any_element()
+}
+
+fn local_hits(
+    text: &str,
+    start: usize,
+    hits: &[Range<usize>],
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    hits.iter()
+        .filter_map(|h| {
+            let a = h.start.checked_sub(start)?;
+            let b = h.end.checked_sub(start)?;
+            if b > a && b <= text.len() && text.is_char_boundary(a) && text.is_char_boundary(b) {
+                Some((a..b, HighlightStyle::default()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}

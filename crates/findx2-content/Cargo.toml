@@ -7,6 +7,7 @@ description = "findx2 全文内容索引 M0 PoC：文本抽取 + tantivy 倒排�
 
 [dependencies]
 calamine = "0.38"
+cfb = "0.10"
 tantivy = "0.27"
 tantivy-jieba = "0.21"
 encoding_rs = "0.8"
@@ -22,6 +23,7 @@ thiserror = "1"
 memmap2 = "0.9"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 pinyin = "0.11.0"
+sha2 = "0.10"
 # OCR 是可选组件（按需下载）：引擎动态加载组件目录里的 onnxruntime.dll。
 rapidocr-core = { version = "0.3.1", default-features = false, features = ["load-dynamic"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }

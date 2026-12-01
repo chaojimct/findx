@@ -1798,6 +1798,7 @@ fn apply_job(
                 path,
                 mtime,
                 size,
+                meta: t.meta.clone(),
             };
             index.index_doc(&meta, &t.text).map_err(|_| ())?;
             // 辅库同写：拼音文本由原文派生（与回填同一算法），失败不影响主库。
@@ -1909,6 +1910,7 @@ mod merged_search_tests {
                     path: format!("C:\\t\\{frn}.txt"),
                     mtime: 0,
                     size: body.len() as u64,
+                    meta: Default::default(),
                 },
                 body,
             )

@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode, ScrollableElement as _};
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -46,6 +46,7 @@ pub fn render_docx_block(
     match block {
         DocxBlock::Paragraph(p) => render_paragraph(p, start, hit_ranges, tokens),
         DocxBlock::Table(t) => render_table(t, start, hit_ranges, tokens),
+        DocxBlock::Image(ib) => render_docx_image(ib, tokens),
         DocxBlock::Section(label) => div()
             .w_full()
             .pt(px(14.))
@@ -59,8 +60,123 @@ pub fn render_docx_block(
     }
 }
 
-/// 渲染整篇文档（不做窗口裁剪、不截断）。
+// ---------------------------------------------------------------------------
+// docx 内嵌图片（块级渲染 + 解码缓存）
+// ---------------------------------------------------------------------------
+
+/// 解码缓存上限（张）。docx 图片本来就少，超了整表清空足够。
+const DOCX_IMAGE_CACHE_MAX: usize = 256;
+
+/// 已解码图片缓存：字节哈希 → 解码结果（None = 解码失败，避免逐帧重试）。
+type DocxImageCache =
+    std::sync::Mutex<std::collections::HashMap<u64, Option<std::sync::Arc<RenderImage>>>>;
+
+static DOCX_IMAGE_CACHE: std::sync::OnceLock<DocxImageCache> = std::sync::OnceLock::new();
+
+fn docx_image_cache() -> &'static DocxImageCache {
+    DOCX_IMAGE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 图片字节 → 缓存键。
+fn image_cache_key(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// 取已解码图片：命中缓存直接返回，未命中解码一次并回填。
 ///
+/// 虚拟列表滚动时可见块每帧重渲染，必须走缓存，否则每帧解码会卡。
+fn cached_docx_image(bytes: &[u8]) -> Option<std::sync::Arc<RenderImage>> {
+    let key = image_cache_key(bytes);
+    if let Ok(cache) = docx_image_cache().lock() {
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+    }
+    let decoded = crate::preview::decode_archive_image(bytes).ok();
+    if let Ok(mut cache) = docx_image_cache().lock() {
+        if cache.len() >= DOCX_IMAGE_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(key, decoded.clone());
+    }
+    decoded
+}
+
+/// 图片无法显示时的占位块（解码失败 / 超像素预算）。
+fn image_placeholder(alt: Option<&str>, tokens: &FindxTokens) -> AnyElement {
+    let label = match alt.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(alt) => format!("图片无法显示（{alt}）"),
+        None => "图片无法显示".to_string(),
+    };
+    div()
+        .w_full()
+        .my(px(4.))
+        .py(px(10.))
+        .px(px(12.))
+        .rounded_sm()
+        .border_1()
+        .border_color(tokens.border_soft)
+        .bg(tokens.surface_raised)
+        .text_xs()
+        .text_color(tokens.text_tertiary)
+        .child(label)
+        .into_any_element()
+}
+
+/// 渲染 docx 内嵌图片：按版面尺寸（正文宽内等比收敛），带图注（替代文字）。
+fn render_docx_image(block: &crate::docx_blocks::ImageBlock, tokens: &FindxTokens) -> AnyElement {
+    // data 为空 = 解析侧判超像素预算，直接占位，不做解码。
+    let decoded = if block.data.is_empty() {
+        None
+    } else {
+        cached_docx_image(&block.data)
+    };
+    let Some(decoded) = decoded else {
+        return image_placeholder(block.alt.as_deref(), tokens);
+    };
+
+    // 版面尺寸 → 显示尺寸：宽度压到正文宽（≈720px），高度上限 640px，
+    // 全程等比，避免一页只有半张图。
+    const MAX_W: f32 = 720.0;
+    const MAX_H: f32 = 640.0;
+    let mut w = block.width_px.max(1) as f32;
+    let mut h = block.height_px.max(1) as f32;
+    if w > MAX_W {
+        h *= MAX_W / w;
+        w = MAX_W;
+    }
+    if h > MAX_H {
+        w *= MAX_H / h;
+        h = MAX_H;
+    }
+
+    let mut body = v_flex().w_full().py(px(4.)).gap(px(2.)).child(
+        img(decoded)
+            .w(px(w))
+            .h(px(h))
+            .max_w_full()
+            .object_fit(ObjectFit::Contain),
+    );
+    if let Some(alt) = block
+        .alt
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+    {
+        body = body.child(
+            div()
+                .text_xs()
+                .text_color(tokens.text_tertiary)
+                .child(alt.to_string()),
+        );
+    }
+    body.into_any_element()
+}
+
+/// 渲染整篇文档（不做窗口裁剪、不截断）。
 /// 正文虚拟列表走 `render_docx_block`；这个函数用于一次性铺全文的路径
 /// （例如系统版式开关回退）。`focus_block` 仍保留在签名里以兼容调用方，
 /// 但不再据此裁剪内容。
@@ -76,7 +192,6 @@ pub fn render_docx(
     }
     out
 }
-
 
 // ---------------------------------------------------------------------------
 // pptx 幻灯片渲染（按页分组 + 段落 + 命中高亮）
@@ -111,12 +226,12 @@ pub fn render_pptx(
             para_idx += 1;
             let spans = simple_spans(para, start, hits, tokens);
             // 首段当作标题（PowerPoint 习惯），字号略大。
-            let is_title = para_idx == 1 || slide.paragraphs.first().is_some_and(|f| std::ptr::eq(f, para));
-            let size = if is_title {
-                BASE_PX * 1.25
-            } else {
-                BASE_PX
-            };
+            let is_title = para_idx == 1
+                || slide
+                    .paragraphs
+                    .first()
+                    .is_some_and(|f| std::ptr::eq(f, para));
+            let size = if is_title { BASE_PX * 1.25 } else { BASE_PX };
             out.push(
                 div()
                     .w_full()
@@ -234,217 +349,206 @@ pub fn render_sheet(
     let merge_anchor = std::sync::Arc::new(merge_anchor);
     let merge_covered = std::sync::Arc::new(merge_covered);
     let tokens_copy = *tokens;
-    let processor =
-        move |range: std::ops::Range<usize>,
-              _window: &mut gpui_kit::Window,
-              _cx: &mut gpui_kit::App|
-              -> Vec<AnyElement> {
-            let merge_anchor = merge_anchor.clone();
-            let merge_covered = merge_covered.clone();
-            let mut out: Vec<AnyElement> = Vec::with_capacity(range.len());
-            for r in range {
-                let row = sheet_arc.rows.get(r);
-                let row_empty = row.is_none_or(|x| x.is_empty());
-                let mut row_el = h_flex()
-                    .relative()
-                    .w(px(GUTTER_W + CELL_W * cols as f32))
+    let processor = move |range: std::ops::Range<usize>,
+                          _window: &mut gpui_kit::Window,
+                          _cx: &mut gpui_kit::App|
+          -> Vec<AnyElement> {
+        let merge_anchor = merge_anchor.clone();
+        let merge_covered = merge_covered.clone();
+        let mut out: Vec<AnyElement> = Vec::with_capacity(range.len());
+        for r in range {
+            let row = sheet_arc.rows.get(r);
+            let row_empty = row.is_none_or(|x| x.is_empty());
+            let mut row_el = h_flex()
+                .relative()
+                .w(px(GUTTER_W + CELL_W * cols as f32))
+                .h(px(row_h))
+                .flex_shrink_0();
+            row_el = row_el.child(div().w(px(GUTTER_W)).h(px(row_h)).flex_shrink_0());
+            for c in 0..cols {
+                // 合并区域的非锚点格：画空白，保持总宽度不变。
+                if merge_covered.contains(&(r, c)) {
+                    row_el = row_el.child(
+                        div()
+                            .w(px(CELL_W))
+                            .h(px(row_h))
+                            .flex_shrink_0()
+                            .border_r_1()
+                            .border_b_1()
+                            .border_color(tokens_copy.border_soft),
+                    );
+                    continue;
+                }
+                let span = merge_anchor.get(&(r, c)).copied().unwrap_or(1).max(1);
+                let text = if row_empty && c == 0 {
+                    "…（未加载行）"
+                } else {
+                    row.and_then(|x| x.get(c)).map(|s| s.as_str()).unwrap_or("")
+                };
+                // hits 行主序 → 二分查找（O(log n)，无每帧 HashSet 分配）。
+                let is_hit = sheet_arc.hits.binary_search(&(r, c)).is_ok();
+                let is_sel = selected == Some((r, c));
+                let mut cell = div()
+                    .id(SharedString::from(format!("sheet-cell-{r}-{c}")))
+                    .w(px(CELL_W * span as f32))
                     .h(px(row_h))
-                    .flex_shrink_0();
-                row_el = row_el.child(div().w(px(GUTTER_W)).h(px(row_h)).flex_shrink_0());
-                for c in 0..cols {
-                    // 合并区域的非锚点格：画空白，保持总宽度不变。
-                    if merge_covered.contains(&(r, c)) {
-                        row_el = row_el.child(
-                            div()
-                                .w(px(CELL_W))
-                                .h(px(row_h))
-                                .flex_shrink_0()
-                                .border_r_1()
-                                .border_b_1()
-                                .border_color(tokens_copy.border_soft),
-                        );
-                        continue;
-                    }
-                    let span = merge_anchor.get(&(r, c)).copied().unwrap_or(1).max(1);
-                    let text = if row_empty && c == 0 {
-                        "…（未加载行）"
+                    .flex_shrink_0()
+                    .px_1()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(tokens_copy.border_soft)
+                    .text_xs()
+                    .text_color(tokens_copy.text_primary);
+                // 直接点单元格也能选中（显示高亮 + 展开浮层）。
+                if let Some(cb) = on_select_cell.as_ref() {
+                    let cb = cb.clone();
+                    cell = cell.cursor_pointer().on_click(move |_, _, cx| cb(r, c, cx));
+                }
+                if is_sel {
+                    // 选中格：主题强调色描边 + 淡底（AnyTXT 的蓝框效果）
+                    cell = cell
+                        .border_2()
+                        .border_color(tokens_copy.accent)
+                        .bg(tokens_copy.row_selected);
+                }
+                // 命中：只高亮**单元格内匹配到的文字**（不再是整格铺底色）。
+                let content: AnyElement = if is_hit && !text.is_empty() {
+                    let ranges = crate::docx_blocks::match_hits_multi(text, &words);
+                    if ranges.is_empty() {
+                        text.to_string().into_any_element()
                     } else {
-                        row.and_then(|x| x.get(c)).map(|s| s.as_str()).unwrap_or("")
-                    };
-                    // hits 行主序 → 二分查找（O(log n)，无每帧 HashSet 分配）。
-                    let is_hit = sheet_arc.hits.binary_search(&(r, c)).is_ok();
-                    let is_sel = selected == Some((r, c));
-                    let mut cell = div()
-                        .id(SharedString::from(format!("sheet-cell-{r}-{c}")))
-                        .w(px(CELL_W * span as f32))
-                        .h(px(row_h))
-                        .flex_shrink_0()
-                        .px_1()
-                        .flex()
-                        .items_center()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .border_r_1()
-                        .border_b_1()
-                        .border_color(tokens_copy.border_soft)
-                        .text_xs()
-                        .text_color(tokens_copy.text_primary);
-                    // 直接点单元格也能选中（显示高亮 + 展开浮层）。
-                    if let Some(cb) = on_select_cell.as_ref() {
-                        let cb = cb.clone();
-                        cell = cell
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| cb(r, c, cx));
+                        StyledText::new(text.to_string())
+                            .with_highlights(ranges.into_iter().map(|range| {
+                                (
+                                    range,
+                                    HighlightStyle {
+                                        color: Some(tokens_copy.hit_fg),
+                                        background_color: Some(tokens_copy.hit_bg),
+                                        ..Default::default()
+                                    },
+                                )
+                            }))
+                            .into_any_element()
                     }
-                    if is_sel {
-                        // 选中格：主题强调色描边 + 淡底（AnyTXT 的蓝框效果）
-                        cell = cell
+                } else {
+                    text.to_string().into_any_element()
+                };
+                row_el = row_el.child(cell.child(content));
+            }
+            // 行号列固定在左侧：横向滚动时用 -hx 抵消（覆盖在单元格之上）。
+            row_el = row_el.child(
+                div()
+                    .absolute()
+                    .left(px(-hx))
+                    .top(px(0.))
+                    .w(px(GUTTER_W))
+                    .h(px(row_h))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(tokens_copy.border_soft)
+                    .bg(tokens_copy.surface_raised)
+                    .text_xs()
+                    .text_color(tokens_copy.text_tertiary)
+                    .child(format!("{}", r + 1)),
+            );
+            // 选中格的展开浮层：挂在行内 → 位置/列宽天然对齐；
+            // deferred 让它最后绘制（覆盖下面的行），并盖住原单元格。
+            if let Some((sr, sc)) = selected {
+                if sr == r {
+                    if let Some(cell_text) = row
+                        .and_then(|x| x.get(sc))
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let ranges = crate::docx_blocks::match_hits_multi(cell_text, &words);
+                        let addr = format!("{}{}", crate::xlsx_blocks::col_label(sc), r + 1);
+                        let cb = popup_close.clone();
+                        let body = StyledText::new(cell_text.to_string()).with_highlights(
+                            ranges.into_iter().map(|range| {
+                                (
+                                    range,
+                                    HighlightStyle {
+                                        color: Some(gpui_kit::rgb(0x111827).into()),
+                                        background_color: Some(gpui_kit::rgb(0xFFE58A).into()),
+                                        ..Default::default()
+                                    },
+                                )
+                            }),
+                        );
+                        let panel = div()
+                            .w(px(CELL_W))
+                            .max_h(px(popup_max_h.max(row_h * 3.0)))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .rounded_sm()
                             .border_2()
                             .border_color(tokens_copy.accent)
-                            .bg(tokens_copy.row_selected);
-                    }
-                    // 命中：只高亮**单元格内匹配到的文字**（不再是整格铺底色）。
-                    let content: AnyElement = if is_hit && !text.is_empty() {
-                        let ranges = crate::docx_blocks::match_hits_multi(text, &words);
-                        if ranges.is_empty() {
-                            text.to_string().into_any_element()
-                        } else {
-                            StyledText::new(text.to_string())
-                                .with_highlights(ranges.into_iter().map(|range| {
-                                    (
-                                        range,
-                                        HighlightStyle {
-                                            color: Some(tokens_copy.hit_fg),
-                                            background_color: Some(tokens_copy.hit_bg),
-                                            ..Default::default()
-                                        },
-                                    )
-                                }))
-                                .into_any_element()
-                        }
-                    } else {
-                        text.to_string().into_any_element()
-                    };
-                    row_el = row_el.child(cell.child(content));
-                }
-                // 行号列固定在左侧：横向滚动时用 -hx 抵消（覆盖在单元格之上）。
-                row_el = row_el.child(
-                    div()
-                        .absolute()
-                        .left(px(-hx))
-                        .top(px(0.))
-                        .w(px(GUTTER_W))
-                        .h(px(row_h))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .border_r_1()
-                        .border_b_1()
-                        .border_color(tokens_copy.border_soft)
-                        .bg(tokens_copy.surface_raised)
-                        .text_xs()
-                        .text_color(tokens_copy.text_tertiary)
-                        .child(format!("{}", r + 1)),
-                );
-                // 选中格的展开浮层：挂在行内 → 位置/列宽天然对齐；
-                // deferred 让它最后绘制（覆盖下面的行），并盖住原单元格。
-                if let Some((sr, sc)) = selected {
-                    if sr == r {
-                        if let Some(cell_text) = row
-                            .and_then(|x| x.get(sc))
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty())
-                        {
-                            let ranges =
-                                crate::docx_blocks::match_hits_multi(cell_text, &words);
-                            let addr = format!(
-                                "{}{}",
-                                crate::xlsx_blocks::col_label(sc),
-                                r + 1
-                            );
-                            let cb = popup_close.clone();
-                            let body = StyledText::new(cell_text.to_string())
-                                .with_highlights(ranges.into_iter().map(|range| {
-                                    (
-                                        range,
-                                        HighlightStyle {
-                                            color: Some(gpui_kit::rgb(0x111827).into()),
-                                            background_color: Some(
-                                                gpui_kit::rgb(0xFFE58A).into(),
-                                            ),
-                                            ..Default::default()
-                                        },
-                                    )
-                                }));
-                            let panel = div()
-                                .w(px(CELL_W))
-                                .max_h(px(popup_max_h.max(row_h * 3.0)))
-                                .flex()
-                                .flex_col()
-                                .overflow_hidden()
-                                .rounded_sm()
-                                .border_2()
-                                .border_color(tokens_copy.accent)
-                                .bg(gpui_kit::rgb(0xFFFFFF))
-                                .text_xs()
-                                .text_color(gpui_kit::rgb(0x1F2937))
-                                .child(
-                                    h_flex()
-                                        .h(px(row_h))
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .px_1()
-                                        .bg(gpui_kit::rgb(0xF3F4F6))
-                                        .border_b_1()
-                                        .border_color(gpui_kit::rgb(0xD1D5DB))
-                                        .text_color(gpui_kit::rgb(0x374151))
-                                        .child(div().flex_1().min_w_0().child(addr))
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "sheet-popup-close-{r}-{sc}"
-                                                )))
-                                                .px_1()
-                                                .rounded_sm()
-                                                .cursor_pointer()
-                                                .hover(|d| d.bg(gpui_kit::rgb(0xE5E7EB)))
-                                                .child("×")
-                                                .on_click(move |_, _, cx| {
-                                                    if let Some(cb) = &cb {
-                                                        cb(cx);
-                                                    }
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "sheet-popup-body-{r}-{sc}"
-                                        )))
-                                        .flex_shrink_0()
-                                        .max_h(px((popup_max_h - row_h).max(row_h)))
-                                        .overflow_y_scroll()
-                                        .px_1()
-                                        .py(px(2.))
-                                        .child(body),
-                                )
-                                .into_any_element();
-                            row_el = row_el.child(
+                            .bg(gpui_kit::rgb(0xFFFFFF))
+                            .text_xs()
+                            .text_color(gpui_kit::rgb(0x1F2937))
+                            .child(
+                                h_flex()
+                                    .h(px(row_h))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .px_1()
+                                    .bg(gpui_kit::rgb(0xF3F4F6))
+                                    .border_b_1()
+                                    .border_color(gpui_kit::rgb(0xD1D5DB))
+                                    .text_color(gpui_kit::rgb(0x374151))
+                                    .child(div().flex_1().min_w_0().child(addr))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "sheet-popup-close-{r}-{sc}"
+                                            )))
+                                            .px_1()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .hover(|d| d.bg(gpui_kit::rgb(0xE5E7EB)))
+                                            .child("×")
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(cb) = &cb {
+                                                    cb(cx);
+                                                }
+                                            }),
+                                    ),
+                            )
+                            .child(
                                 div()
-                                    .absolute()
-                                    .left(px(GUTTER_W + CELL_W * sc as f32))
-                                    .top(px(0.))
-                                    .w(px(CELL_W))
-                                    .child(gpui_kit::deferred(panel)),
-                            );
-                        }
+                                    .id(SharedString::from(format!("sheet-popup-body-{r}-{sc}")))
+                                    .flex_shrink_0()
+                                    .max_h(px((popup_max_h - row_h).max(row_h)))
+                                    .overflow_y_scroll()
+                                    .px_1()
+                                    .py(px(2.))
+                                    .child(body),
+                            )
+                            .into_any_element();
+                        row_el = row_el.child(
+                            div()
+                                .absolute()
+                                .left(px(GUTTER_W + CELL_W * sc as f32))
+                                .top(px(0.))
+                                .w(px(CELL_W))
+                                .child(gpui_kit::deferred(panel)),
+                        );
                     }
                 }
-                out.push(row_el.into_any_element());
             }
-            out
-        };
+            out.push(row_el.into_any_element());
+        }
+        out
+    };
 
     let total_w = GUTTER_W + CELL_W * cols as f32;
     let list = uniform_list("sheet-rows", row_count, processor)
@@ -634,7 +738,11 @@ pub fn render_md(
                 list.into_any_element()
             }
             MdBlock::Table { headers, rows } => {
-                let mut table = v_flex().w_full().my(px(6.)).border_1().border_color(tokens.border);
+                let mut table = v_flex()
+                    .w_full()
+                    .my(px(6.))
+                    .border_1()
+                    .border_color(tokens.border);
                 let mut off = start;
                 let mut head = h_flex().w_full();
                 for hcell in headers {
@@ -748,11 +856,7 @@ fn render_paragraph(
         Some(lv) => heading_px(lv),
         None => {
             // 段内最大字号（pt→px），用于正文里的大字强调。
-            let max_pt = p
-                .runs
-                .iter()
-                .map(|r| r.size_pt)
-                .fold(0.0f32, f32::max);
+            let max_pt = p.runs.iter().map(|r| r.size_pt).fold(0.0f32, f32::max);
             if max_pt > 0.0 {
                 (max_pt * 4.0 / 3.0).clamp(BASE_PX * 0.75, BASE_PX * 2.2)
             } else {
@@ -775,11 +879,7 @@ fn render_paragraph(
         .filter_map(|h| {
             let a = h.start.saturating_sub(plain_start);
             let b = h.end.saturating_sub(plain_start);
-            if b > a
-                && b <= body.len()
-                && body.is_char_boundary(a)
-                && body.is_char_boundary(b)
-            {
+            if b > a && b <= body.len() && body.is_char_boundary(a) && body.is_char_boundary(b) {
                 Some((a + shift)..(b + shift))
             } else {
                 None

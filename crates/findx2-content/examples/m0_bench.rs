@@ -72,6 +72,7 @@ fn main() {
                         path: p.display().to_string(),
                         mtime: 0,
                         size: t.raw_bytes,
+                        meta: t.meta.clone(),
                     },
                     &t.text,
                 ) {

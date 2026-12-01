@@ -28,6 +28,15 @@ pub struct BuildStats {
     pub failed: u64,
     pub bytes: u64,
     pub docs: u64,
+    /// 加密/IRM/扫描件/超限/部分索引/OCR 的计数。
+    pub encrypted: u64,
+    pub rights_managed: u64,
+    pub needs_ocr: u64,
+    pub too_large: u64,
+    pub damaged: u64,
+    pub partial: u64,
+    pub ocr_docs: u64,
+    pub ocr_images: u64,
     /// 前 100 个失败样本（路径 + 原因），供诊断失败构成用；多了不存。
     pub failed_samples: Vec<String>,
 }
@@ -219,7 +228,11 @@ pub fn compiled_policy_for_store(store: &IndexStore) -> findx2_core::policy::Com
     if let Some(m) = &store.matcher {
         return (**m).clone();
     }
-    let roots: Vec<String> = store.volumes.iter().map(|v| v.root_prefix.clone()).collect();
+    let roots: Vec<String> = store
+        .volumes
+        .iter()
+        .map(|v| v.root_prefix.clone())
+        .collect();
     findx2_core::policy::CompiledPolicy::compile(&store.policy, &roots, None).unwrap_or_else(|_| {
         findx2_core::policy::CompiledPolicy::compile(
             &findx2_core::policy::IndexPolicy::default(),
@@ -241,6 +254,11 @@ pub fn compiled_policy_for_store(store: &IndexStore) -> findx2_core::policy::Com
 /// 只有候选文件才走 `entry_display_path` 做卷归属。
 /// 注意：体积不在规划阶段过滤——store 的 size 可能是陈旧值（0 不代表真空），
 /// 超限/空文件由执行阶段 `should_extract` 实测 stat 后判定。
+/// 小写文件名的锁文件判断：Office `~$name.ext`，LibreOffice `.~lock.name#`。
+fn is_office_lock_name(lower: &[u8]) -> bool {
+    lower.starts_with(b"~$") || lower.starts_with(b".~lock.")
+}
+
 pub fn plan_range_from_store(
     store: &IndexStore,
     vols: &[(String, String)],
@@ -259,7 +277,14 @@ pub fn plan_range_from_store(
         }
         st.scanned += 1;
         // 1) 扩展名预检：无路径拼接、无 stat、无分配。
-        let name_ok = lower_name_supported(&store.name_lower_into(e, &mut lower_buf));
+        // Office/LibreOffice 锁文件（~$report.docx、.~lock.report.docx#）不是文档：
+        // 跳过它们，避免每轮构建多出必然失败的 docx 抽取。
+        let lower = store.name_lower_into(e, &mut lower_buf);
+        if is_office_lock_name(&lower) {
+            st.skipped += 1;
+            continue;
+        }
+        let name_ok = lower_name_supported(&lower);
         if !name_ok {
             st.skipped += 1;
             continue;
@@ -328,6 +353,11 @@ pub fn build_from_plan(
             skipped: u64,
             failed: u64,
             samples: Vec<String>,
+            encrypted: u64,
+            rights_managed: u64,
+            needs_ocr: u64,
+            too_large: u64,
+            damaged: u64,
         },
     }
 
@@ -374,7 +404,7 @@ pub fn build_from_plan(
                 if cancel_ref.load(Ordering::Relaxed) {
                     break;
                 }
-                let extracted: Vec<Option<std::result::Result<(DocMeta, String, u64), String>>> =
+                let extracted: Vec<Option<std::result::Result<(DocMeta, String, u64), Error>>> =
                     extract_pool.install(|| {
                         batch
                             .par_iter()
@@ -397,11 +427,12 @@ pub fn build_from_plan(
                                             path: item.path.clone(),
                                             mtime: item.mtime,
                                             size: item.size,
+                                            meta: t.meta.clone(),
                                         },
                                         t.text,
                                         t.raw_bytes,
                                     ))),
-                                    Err(e) => Some(Err(format!("{e}"))),
+                                    Err(e) => Some(Err(e)),
                                 }
                             })
                             .collect()
@@ -409,14 +440,29 @@ pub fn build_from_plan(
 
                 let mut skipped = 0u64;
                 let mut failed = 0u64;
+                let mut encrypted = 0u64;
+                let mut rights_managed = 0u64;
+                let mut needs_ocr = 0u64;
+                let mut too_large = 0u64;
+                let mut damaged = 0u64;
                 let mut samples: Vec<String> = Vec::new();
                 for slot in extracted {
                     match slot {
                         None => skipped += 1,
-                        Some(Err(reason)) => {
+                        Some(Err(e)) => {
                             failed += 1;
+                            match e.reason() {
+                                Some(crate::error::ExtractReason::Encrypted) => encrypted += 1,
+                                Some(crate::error::ExtractReason::RightsManaged) => {
+                                    rights_managed += 1
+                                }
+                                Some(crate::error::ExtractReason::NeedsOcr) => needs_ocr += 1,
+                                Some(crate::error::ExtractReason::TooLarge) => too_large += 1,
+                                Some(crate::error::ExtractReason::Damaged) => damaged += 1,
+                                _ => {}
+                            }
                             if samples.len() < SAMPLE_PER_BATCH {
-                                samples.push(reason);
+                                samples.push(format!("{e}"));
                             }
                         }
                         Some(Ok((meta, text, raw_bytes))) => {
@@ -432,6 +478,11 @@ pub fn build_from_plan(
                         skipped,
                         failed,
                         samples,
+                        encrypted,
+                        rights_managed,
+                        needs_ocr,
+                        too_large,
+                        damaged,
                     })
                     .is_err()
                 {
@@ -445,6 +496,13 @@ pub fn build_from_plan(
             match msg {
                 BuildMsg::Doc(meta, text, raw_bytes) => {
                     let t0 = std::time::Instant::now();
+                    st.encrypted += u64::from(meta.meta.facts.encrypted);
+                    st.rights_managed += u64::from(meta.meta.facts.rights_managed);
+                    st.partial += u64::from(meta.meta.flags.partial);
+                    if meta.meta.ocr_images > 0 {
+                        st.ocr_docs += 1;
+                        st.ocr_images += meta.meta.ocr_images as u64;
+                    }
                     match cidx.index_doc(&meta, &text) {
                         Ok(()) => {
                             st.extracted += 1;
@@ -476,13 +534,22 @@ pub fn build_from_plan(
                     skipped,
                     failed,
                     samples,
+                    encrypted,
+                    rights_managed,
+                    needs_ocr,
+                    too_large,
+                    damaged,
                 } => {
                     st.skipped += skipped;
                     st.failed += failed;
+                    st.encrypted += encrypted;
+                    st.rights_managed += rights_managed;
+                    st.needs_ocr += needs_ocr;
+                    st.too_large += too_large;
+                    st.damaged += damaged;
                     if st.failed_samples.len() < 100 {
                         let room = 100 - st.failed_samples.len();
-                        st.failed_samples
-                            .extend(samples.into_iter().take(room));
+                        st.failed_samples.extend(samples.into_iter().take(room));
                     }
                     if !progress(st) {
                         cancel.store(true, Ordering::Relaxed);
@@ -532,14 +599,7 @@ pub fn build_from_store(
     let vols = build_vols(store);
     let policy = compiled_policy_for_store(store);
     let mut st = BuildStats::default();
-    let items = plan_range_from_store(
-        store,
-        &vols,
-        0,
-        store.entries.len(),
-        &mut st,
-        &policy,
-    );
+    let items = plan_range_from_store(store, &vols, 0, store.entries.len(), &mut st, &policy);
     eprintln!(
         "[content] plan done candidates={} skipped={}",
         items.len(),
@@ -554,6 +614,14 @@ pub fn build_from_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn office_lock_files_are_not_documents() {
+        assert!(is_office_lock_name(b"~$report.docx"));
+        assert!(is_office_lock_name(b".~lock.report.docx#"));
+        assert!(!is_office_lock_name(b"report.docx"));
+        assert!(!is_office_lock_name(b"~report.docx"));
+    }
 
     #[cfg(windows)]
     #[test]

@@ -324,8 +324,8 @@ pub fn ocr_rgba(width: u32, height: u32, rgba: &[u8]) -> std::result::Result<Str
     for px in rgba.chunks_exact(4).take(pixels) {
         rgb.extend_from_slice(&px[..3]);
     }
-    let img = image::RgbImage::from_raw(width, height, rgb)
-        .ok_or_else(|| "位图构造失败".to_string())?;
+    let img =
+        image::RgbImage::from_raw(width, height, rgb).ok_or_else(|| "位图构造失败".to_string())?;
     ocr_rgb(&img)
 }
 
@@ -372,6 +372,36 @@ pub fn ocr_image_boxes(path: &Path) -> Result<ImageOcr> {
         height,
         lines,
     })
+}
+
+/// OCR image bytes already in memory (images embedded in docx/pptx/xlsx).
+///
+/// This is the same inference path as `ocr_image`, but it avoids materializing a
+/// temp file for every `word/media/*` part.
+pub fn ocr_bytes(bytes: &[u8]) -> Result<String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| Error::Extract("<embedded image>".into(), format!("图片解码失败: {e}")))?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return Err(Error::Extract(
+            "<embedded image>".into(),
+            "图片尺寸无效".into(),
+        ));
+    }
+    if w as u64 * h as u64 > OCR_MAX_PIXELS {
+        return Err(Error::Extract(
+            "<embedded image>".into(),
+            format!("图片分辨率过大（{w}x{h}），跳过 OCR"),
+        ));
+    }
+    let text = ocr_rgb(&img.to_rgb8()).map_err(|e| Error::Extract("<embedded image>".into(), e))?;
+    if text.trim().is_empty() {
+        return Err(Error::Extract(
+            "<embedded image>".into(),
+            "OCR 未识别到文字".into(),
+        ));
+    }
+    Ok(text)
 }
 
 /// OCR an image file (png/jpeg/bmp/tiff/webp/gif).
@@ -425,7 +455,10 @@ mod tests {
     fn embedded_component_manifest_is_consistent() {
         let c = component();
         assert_eq!(c.version, "v1");
-        assert!(!c.zip_sha256.is_empty(), "run scripts/pack-ocr-component.py");
+        assert!(
+            !c.zip_sha256.is_empty(),
+            "run scripts/pack-ocr-component.py"
+        );
         assert!(c.zip_bytes > 0);
         assert!(c.files.len() >= 6);
         assert!(c.files.iter().any(|f| f.name == "onnxruntime.dll"));

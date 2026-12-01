@@ -13,6 +13,10 @@ use crate::{Error, Result};
 /// 富格式单文件解压/解析上限（ooxml 解压后可能膨胀 10 倍以上）。
 pub const RICH_MAX_XML_BYTES: usize = 256 * 1024 * 1024;
 
+/// 一个 OOXML/ODF 包所有 part 实际解压字节的合计上限。
+/// 不信任中央目录声明的大小：按 `Read` 实际读到的字节扣预算。
+const PACKAGE_BUDGET: u64 = 1 << 30;
+
 /// `word/document.xml` 的 `<w:t>`、sheet/slide 的 `<t>`/`<a:t>`：后缀匹配即可，
 /// 忽略命名空间前缀差异（`w:t` vs 裸 `t`），大小写不敏感。
 fn is_text_element(name: &str) -> bool {
@@ -28,15 +32,12 @@ fn collect_zip_xml_text(zip_path: &Path, inner_names: &[&str]) -> Result<String>
 
 /// 固定 part + 按**前缀**匹配的 part 一起收集：
 /// 页眉页脚（header4+ 等编号不固定）、脚注尾注、批注、图表/SmartArt 文本。
-fn collect_zip_xml_text_any(
-    zip_path: &Path,
-    fixed: &[&str],
-    prefixes: &[&str],
-) -> Result<String> {
-    let f = std::fs::File::open(zip_path)
-        .map_err(|e| Error::Io(zip_path.display().to_string(), e))?;
-    let mut zip = zip::ZipArchive::new(f)
-        .map_err(|e| Error::Extract(zip_path.display().to_string(), format!("zip 打开失败: {e}")))?;
+fn collect_zip_xml_text_any(zip_path: &Path, fixed: &[&str], prefixes: &[&str]) -> Result<String> {
+    let f =
+        std::fs::File::open(zip_path).map_err(|e| Error::Io(zip_path.display().to_string(), e))?;
+    let mut zip = zip::ZipArchive::new(f).map_err(|e| {
+        Error::Extract(zip_path.display().to_string(), format!("zip 打开失败: {e}"))
+    })?;
     let mut names: Vec<String> = fixed.iter().map(|s| (*s).to_string()).collect();
     if !prefixes.is_empty() {
         let mut matched: Vec<String> = zip
@@ -53,24 +54,41 @@ fn collect_zip_xml_text_any(
         }
     }
     let mut out = String::new();
+    let mut budget = PACKAGE_BUDGET;
     for inner in &names {
-        let mut entry = match zip.by_name(inner) {
+        let entry = match zip.by_name(inner) {
             Ok(e) => e,
             Err(_) => continue, // 缺某个 part（如无 sharedStrings）是合法现象，跳过
         };
-        if entry.size() > RICH_MAX_XML_BYTES as u64 {
+        let limit = budget.min(RICH_MAX_XML_BYTES as u64);
+        if entry.size() > limit {
             return Err(Error::Extract(
                 zip_path.display().to_string(),
-                format!("{inner} 过大（{}B），疑似 zip 炸弹，跳过", entry.size()),
+                format!("{inner} 过大（{}B），超过解压预算", entry.size()),
             ));
         }
         let mut xml = String::new();
         entry
+            .take(limit.saturating_add(1))
             .read_to_string(&mut xml)
-            .map_err(|e| Error::Extract(zip_path.display().to_string(), format!("{inner} 读取失败: {e}")))?;
-        drop(entry);
+            .map_err(|e| {
+                Error::Extract(
+                    zip_path.display().to_string(),
+                    format!("{inner} 读取失败: {e}"),
+                )
+            })?;
+        if xml.len() as u64 > limit {
+            return Err(Error::Extract(
+                zip_path.display().to_string(),
+                format!("{inner} 实际解压超过预算（{}B）", xml.len()),
+            ));
+        }
+        budget = budget.saturating_sub(xml.len() as u64);
         collect_xml_text(&xml, &mut out).map_err(|e| {
-            Error::Extract(zip_path.display().to_string(), format!("{inner} 解析失败: {e}"))
+            Error::Extract(
+                zip_path.display().to_string(),
+                format!("{inner} 解析失败: {e}"),
+            )
         })?;
         out.push('\n');
     }
@@ -97,7 +115,10 @@ fn collect_xml_text(xml: &str, out: &mut String) -> std::result::Result<(), Stri
     let mut in_text = false;
     let mut run = String::new();
     loop {
-        match reader.read_event_into(&mut buf).map_err(|e| e.to_string())? {
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| e.to_string())?
+        {
             Event::Start(ref e) => {
                 if is_text_element(e.name().as_ref()) {
                     in_text = true;
@@ -131,6 +152,95 @@ fn collect_xml_text(xml: &str, out: &mut String) -> std::result::Result<(), Stri
         buf.clear();
     }
     Ok(())
+}
+
+/// Plain text of an OpenDocument package (`.odt`/`.odp`): `content.xml` text
+/// nodes, with paragraph/heading/row boundaries and cell tabs. Binary data
+/// (embedded images) is skipped.
+pub fn extract_odf_text(path: &Path) -> Result<String> {
+    let f = std::fs::File::open(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+    let mut zip = zip::ZipArchive::new(f)
+        .map_err(|e| Error::Extract(path.display().to_string(), format!("zip 打开失败: {e}")))?;
+    let mut entry = zip.by_name("content.xml").map_err(|e| {
+        Error::Extract(path.display().to_string(), format!("缺少 content.xml: {e}"))
+    })?;
+    if entry.size() > RICH_MAX_XML_BYTES as u64 {
+        return Err(Error::Extract(
+            path.display().to_string(),
+            "content.xml 超过解压上限".into(),
+        ));
+    }
+    let mut xml = String::new();
+    entry
+        .take(RICH_MAX_XML_BYTES as u64 + 1)
+        .read_to_string(&mut xml)
+        .map_err(|e| {
+            Error::Extract(
+                path.display().to_string(),
+                format!("content.xml 读取失败: {e}"),
+            )
+        })?;
+    if xml.len() > RICH_MAX_XML_BYTES {
+        return Err(Error::Extract(
+            path.display().to_string(),
+            "content.xml 超过解压上限".into(),
+        ));
+    }
+
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+    let mut r = Reader::from_str(&xml);
+    r.config_mut().trim_text(false);
+    let mut out = String::new();
+    let mut in_binary = 0usize;
+    let mut buf = Vec::new();
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = e.local_name();
+                let n = name.as_ref();
+                if n == "binary-data" {
+                    in_binary += 1;
+                } else if in_binary == 0 && matches!(n, "p" | "h" | "table-row") {
+                    out.push('\n');
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = e.local_name();
+                let n = name.as_ref();
+                if n == "binary-data" {
+                    in_binary = in_binary.saturating_sub(1);
+                } else if in_binary == 0 && n == "table-cell" {
+                    out.push('\t');
+                }
+            }
+            Ok(Event::Text(t)) if in_binary == 0 => {
+                let s = t.as_ref();
+                out.push_str(
+                    &quick_xml::escape::unescape(s)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| s.to_string()),
+                );
+            }
+            Ok(Event::GeneralRef(r)) if in_binary == 0 => out.push_str(&general_ref(r)),
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    let text = out
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty() {
+        return Err(Error::Extract(
+            path.display().to_string(),
+            "odf 无文本（图片型文档走 OCR）".into(),
+        ));
+    }
+    Ok(text)
 }
 
 pub fn extract_docx(path: &Path) -> Result<String> {
@@ -226,7 +336,6 @@ pub(crate) fn extract_sheet_book(path: &Path) -> Result<String> {
     }
     Ok(out)
 }
-
 
 /// Excel 序列号（1900 日期系统）→ "YYYY-MM-DD"/"HH:MM"。
 ///
@@ -349,19 +458,26 @@ pub fn extract_pptx(path: &Path) -> Result<String> {
         ));
     }
     let mut out = String::new();
+    let mut budget = PACKAGE_BUDGET;
     for name in slides {
-        let mut entry = match zip.by_name(&name) {
+        let entry = match zip.by_name(&name) {
             Ok(e) => e,
             Err(_) => continue,
         };
-        if entry.size() > RICH_MAX_XML_BYTES as u64 {
+        let limit = budget.min(RICH_MAX_XML_BYTES as u64);
+        if entry.size() > limit {
             continue;
         }
         let mut xml = String::new();
-        if entry.read_to_string(&mut xml).is_err() {
+        if entry
+            .take(limit.saturating_add(1))
+            .read_to_string(&mut xml)
+            .is_err()
+            || xml.len() as u64 > limit
+        {
             continue;
         }
-        drop(entry);
+        budget = budget.saturating_sub(xml.len() as u64);
         let mut tmp = String::new();
         if collect_xml_text(&xml, &mut tmp).is_ok() {
             out.push_str(&tmp);
@@ -384,7 +500,9 @@ pub fn extract_pdf(path: &Path) -> Result<String> {
         if let Some(pool) = crate::pdf_pool::global() {
             match pool.extract(path) {
                 Ok(t) => return nonempty_or_scan_err(path, t),
-                Err(_) => return extract_pdf_fallback(path).and_then(|t| nonempty_or_scan_err(path, t)),
+                Err(_) => {
+                    return extract_pdf_fallback(path).and_then(|t| nonempty_or_scan_err(path, t))
+                }
             }
         }
     }
@@ -407,8 +525,7 @@ fn nonempty_or_scan_err(path: &Path, text: String) -> Result<String> {
 /// 公开仅供 benchmark 对比主路径；业务代码一律走 [`extract_pdf`]。
 #[doc(hidden)]
 pub fn extract_pdf_fallback(path: &Path) -> Result<String> {
-    let bytes =
-        std::fs::read(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+    let bytes = std::fs::read(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
     // pdf-extract 遇到不支持的编码（如中文 PDF 常见的 UniGB-UCS2-H）会直接 panic
     // 而不是返回 Err；一个毒文件不能把整个构建线程（rayon worker）带走，
     // 兜底转成 Extract 错误，由调用方计数跳过。
@@ -422,11 +539,7 @@ pub fn extract_pdf_fallback(path: &Path) -> Result<String> {
         let msg = payload
             .downcast_ref::<String>()
             .cloned()
-            .or_else(|| {
-                payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_string())
-            })
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
             .unwrap_or_else(|| "pdf 解析器 panic".to_string());
         Error::Extract(
             path.display().to_string(),
@@ -450,6 +563,28 @@ pub fn extract_pdf_fallback(path: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn odf_text_skips_binary_data() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.odt");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        let opt = zip::write::SimpleFileOptions::default();
+        z.start_file("content.xml", opt).unwrap();
+        z.write_all(
+            r#"<office:document-content xmlns:office="o" xmlns:text="t" xmlns:table="tb"><office:body><text:h>标题</text:h><text:p>正文 <text:span>粗体</text:span></text:p><table:table><table:table-row><table:table-cell><text:p>甲</text:p></table:table-cell><table:table-cell><text:p>乙</text:p></table:table-cell></table:table-row></table:table><office:binary-data>AAAA</office:binary-data></office:body></office:document-content>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        z.finish().unwrap();
+        let text = super::extract_odf_text(&p).unwrap();
+        assert!(text.contains("标题"));
+        assert!(text.contains("正文"));
+        assert!(text.contains("粗体"));
+        assert!(text.contains("甲"));
+        assert!(text.contains("乙"));
+        assert!(!text.contains("AAAA"));
+    }
     use super::*;
     use std::io::Write;
 
@@ -572,12 +707,30 @@ mod tests {
         let mut zip = zip::ZipWriter::new(f);
         let opt = zip::write::SimpleFileOptions::default();
         let parts = [
-            ("[Content_Types].xml", r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>"#),
-            ("_rels/.rels", r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
-            ("xl/workbook.xml", r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="费用表" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
-            ("xl/_rels/workbook.xml.rels", r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
-            ("xl/sharedStrings.xml", r#"<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>全文搜索</t></si></sst>"#),
-            ("xl/worksheets/sheet1.xml", r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>"#),
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="费用表" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/sharedStrings.xml",
+                r#"<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>全文搜索</t></si></sst>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>"#,
+            ),
         ];
         for (n, body) in parts {
             zip.start_file(n, opt).unwrap();
@@ -710,12 +863,30 @@ mod tests {
         let mut zip = zip::ZipWriter::new(f);
         let opt = zip::write::SimpleFileOptions::default();
         let parts = [
-            ("[Content_Types].xml", r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#),
-            ("_rels/.rels", r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
-            ("xl/workbook.xml", r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="表" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
-            ("xl/_rels/workbook.xml.rels", r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
-            ("xl/styles.xml", r#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>"#),
-            ("xl/worksheets/sheet1.xml", r#"<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" s="0"><v>44866</v></c></row></sheetData></worksheet>"#),
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="表" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/styles.xml",
+                r#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" s="0"><v>44866</v></c></row></sheetData></worksheet>"#,
+            ),
         ];
         for (n, body) in parts {
             zip.start_file(n, opt).unwrap();

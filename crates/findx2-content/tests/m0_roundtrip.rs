@@ -36,6 +36,7 @@ fn m0_roundtrip_zh_en_with_snippet() {
                 path: p.display().to_string(),
                 mtime: 0,
                 size: e.raw_bytes,
+                meta: e.meta.clone(),
             },
             &e.text,
         )
@@ -64,6 +65,7 @@ fn m0_roundtrip_zh_en_with_snippet() {
             path: "notes.md".into(),
             mtime: 1,
             size: e.raw_bytes,
+            meta: e.meta.clone(),
         },
         &e.text,
     )

@@ -4,10 +4,12 @@
 //! 零外部进程：不启动 Word，不转 PDF，不转图——纯 Rust 解析，进程内自绘。
 //!
 //! 还原度边界（实测口径）：标题/段落/粗体/斜体/下划线/字号/颜色/对齐/缩进/
-//! 段前后距/表格/列表 ✓；分页、浮动图、文本框、复杂样式继承 ✗。
+//! 段前后距/表格/列表/内嵌图片（inline + anchored，块级顺序）✓；
+//! 分页、浮动图绝对定位、文本框、复杂样式继承 ✗。
 
 use rdocx::Document;
 use std::io::Read as _;
+use std::sync::Arc;
 
 /// 段落对齐（Word `w:jc`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -66,6 +68,107 @@ pub struct TableBlock {
     pub col_weights: Vec<f32>,
 }
 
+/// 内嵌图片（docx `w:drawing` / 老 .doc 图片块），按块级顺序摆放。
+#[derive(Debug, Clone)]
+pub struct ImageBlock {
+    /// 图片原始字节（PNG/JPEG/…）。空 = 不解码，渲染侧画「图片无法显示」占位
+    /// （超过像素预算的图就是这种形态）。
+    pub data: Arc<[u8]>,
+    /// 版面显示宽度（px，96 DPI）。
+    pub width_px: u32,
+    /// 版面显示高度（px，96 DPI）。
+    pub height_px: u32,
+    /// 替代文字（Word `descr`），用于占位提示 / 图注。
+    pub alt: Option<String>,
+    /// 是否浮动锚定（`wp:anchor`）；v1 仍按块级顺序渲染，不还原绝对定位。
+    pub anchor: bool,
+}
+
+/// 单张图片字节上限（24 MiB，与图片预览同一口径）：超过直接跳过。
+const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+/// 单张图片像素上限（50 MP）：超过不解码，只画占位，避免解码时爆内存。
+const MAX_IMAGE_PIXELS: u64 = 50_000_000;
+/// 单文档图片上限：超出预算的图直接丢弃（防止整本图册吃掉内存）。
+const MAX_IMAGES_PER_DOC: usize = 100;
+/// 96 DPI 下 1 px = 9525 EMU（914400 EMU/inch ÷ 96）。
+const EMU_PER_PX: f32 = 9525.0;
+
+/// 单文档图片配额。
+struct ImageBudget {
+    left: usize,
+}
+
+impl ImageBudget {
+    fn new() -> Self {
+        Self {
+            left: MAX_IMAGES_PER_DOC,
+        }
+    }
+
+    /// 领一张配额；用尽返回 false。
+    fn take(&mut self) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
+
+/// EMU → 96 DPI 逻辑像素（Word 版面尺寸）。
+fn emu_to_px(emu: i64) -> u32 {
+    (emu.max(0) as f32 / EMU_PER_PX).round().max(0.0) as u32
+}
+
+/// 从图片头读固有尺寸（不解码像素数据）。
+fn intrinsic_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.into_dimensions().ok()
+}
+
+/// 原始字节 + 版面尺寸 → `ImageBlock`；None = 按预算跳过。
+///
+/// 尺寸优先用版面尺寸（Word 里拖出来的大小），缺失时退回图片固有尺寸，
+/// 再退回 320×240。像素超预算的图保留空 data，渲染侧画占位。
+fn make_image_block(
+    bytes: Option<Vec<u8>>,
+    width_px: Option<u32>,
+    height_px: Option<u32>,
+    alt: Option<String>,
+    anchor: bool,
+    budget: &mut ImageBudget,
+) -> Option<ImageBlock> {
+    let bytes = bytes?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    if !budget.take() {
+        return None;
+    }
+    let intrinsic = intrinsic_size(&bytes);
+    let (width_px, height_px) = match (width_px.filter(|v| *v > 0), height_px.filter(|v| *v > 0)) {
+        (Some(w), Some(h)) => (w, h),
+        _ => intrinsic.unwrap_or((320, 240)),
+    };
+    // 超过 50 MP：不解码，渲染侧画占位。
+    let over_budget = (width_px as u64) * (height_px as u64) > MAX_IMAGE_PIXELS
+        || intrinsic.is_some_and(|(w, h)| (w as u64) * (h as u64) > MAX_IMAGE_PIXELS);
+    let data: Arc<[u8]> = if over_budget {
+        Arc::from(Vec::new())
+    } else {
+        Arc::from(bytes)
+    };
+    Some(ImageBlock {
+        data,
+        width_px,
+        height_px,
+        alt,
+        anchor,
+    })
+}
+
 /// 段落（run 列表 + 版式属性）。
 #[derive(Debug, Clone, Default)]
 pub struct StyledParagraph {
@@ -101,11 +204,13 @@ impl StyledParagraph {
     }
 }
 
-/// 文档块（段落或表格，按文档顺序）。
+/// 文档块（段落 / 表格 / 内嵌图片 / 分区标题，按文档顺序）。
 #[derive(Debug, Clone)]
 pub enum DocxBlock {
     Paragraph(StyledParagraph),
     Table(TableBlock),
+    /// 内嵌图片（块级摆放：跟在所属段落之后）。
+    Image(ImageBlock),
     /// 分区标题（页眉/脚注/批注/文本框…），本身不参与命中文本。
     Section(String),
 }
@@ -123,12 +228,21 @@ pub struct DocxDoc {
 impl DocxDoc {
     /// plain 字节偏移落在第几个块（命中→块 的滚动定位用）。
     /// 返回 Some(block_index)；越界返回最后一个块。
+    ///
+    /// 图片块没有正文文本，起点取当时的 `plain.len()`，可能与紧随其后的
+    /// 段落同起点；同起点一律取**最后一个**块（有文本的那块），保证命中
+    /// 仍落在能高亮的段落上。
     pub fn block_of_offset(&self, off: usize) -> Option<usize> {
         if self.blocks.is_empty() {
             return None;
         }
         match self.block_starts.binary_search(&off) {
-            Ok(i) => Some(i),
+            Ok(mut i) => {
+                while i + 1 < self.block_starts.len() && self.block_starts[i + 1] == off {
+                    i += 1;
+                }
+                Some(i)
+            }
             Err(0) => Some(0),
             Err(i) => Some(i - 1),
         }
@@ -178,15 +292,18 @@ impl DocxDoc {
                 }
                 // 表格行普遍比正文行高（内边距 + 单元格多段），按每行 34px 估。
                 DocxBlock::Table(t) => total += t.rows.len() as f32 * 34.0 + 8.0,
+                // 图片按正文宽（≈700px）等比缩放估高，上限 560px 免得拉爆均值。
+                DocxBlock::Image(img) => {
+                    let w = img.width_px.max(1) as f32;
+                    let h = img.height_px.max(1) as f32;
+                    total += (h * (700.0 / w).min(1.0)).clamp(24.0, 560.0) + 8.0;
+                }
                 DocxBlock::Section(_) => total += 32.0,
             }
         }
         (total / self.blocks.len() as f32).clamp(24.0, 240.0)
     }
-
 }
-
-
 
 // ---------------------------------------------------------------------------
 // 正文之外的文字（页眉页脚 / 脚注尾注 / 批注 / 文本框）
@@ -275,12 +392,7 @@ fn paragraphs_of_xml(xml: &str, only_textbox: bool, out: &mut Vec<String>) {
     }
 }
 
-fn push_section(
-    doc: &mut DocxDoc,
-    plain: &mut String,
-    label: &str,
-    paras: &[String],
-) {
+fn push_section(doc: &mut DocxDoc, plain: &mut String, label: &str, paras: &[String]) {
     if paras.is_empty() {
         return;
     }
@@ -379,6 +491,7 @@ pub fn parse_legacy_doc(path: &str) -> Result<DocxDoc, String> {
 
     let mut out = DocxDoc::default();
     let mut plain = String::new();
+    let mut budget = ImageBudget::new();
     for block in &model.blocks {
         match block {
             rwml::Block::Paragraph(p) => {
@@ -408,8 +521,15 @@ pub fn parse_legacy_doc(path: &str) -> Result<DocxDoc, String> {
                 }
                 out.blocks.push(DocxBlock::Table(table));
             }
-            // 图片/图表暂不渲染；分页/分节忽略（连续视图）。
-            rwml::Block::Image(_) | rwml::Block::Chart(_) => {}
+            // 内嵌图片：rwml 已抽出字节/固有尺寸/替代文字，直接映射成图片块。
+            rwml::Block::Image(img) => {
+                if let Some(block) = rwml_image_block(img, &mut budget) {
+                    out.block_starts.push(plain.len());
+                    out.blocks.push(DocxBlock::Image(block));
+                }
+            }
+            // 图表暂不渲染；分页/分节忽略（连续视图）。
+            rwml::Block::Chart(_) => {}
             rwml::Block::PageBreak | rwml::Block::SectionBreak(_) => {}
         }
     }
@@ -472,7 +592,11 @@ fn convert_rwml_paragraph(p: &rwml::Paragraph) -> StyledParagraph {
         sp.list_ordered = list.ordered;
         let label = list.label.trim();
         sp.list_label = Some(if label.is_empty() {
-            if list.ordered { String::new() } else { "•".to_string() }
+            if list.ordered {
+                String::new()
+            } else {
+                "•".to_string()
+            }
         } else {
             label.to_string()
         });
@@ -502,11 +626,7 @@ fn convert_rwml_paragraph(p: &rwml::Paragraph) -> StyledParagraph {
             italic: r.props.italic,
             underline: r.props.underline,
             strike: r.props.strike,
-            size_pt: r
-                .props
-                .size_half_pt
-                .map(|h| h as f32 / 2.0)
-                .unwrap_or(0.0),
+            size_pt: r.props.size_half_pt.map(|h| h as f32 / 2.0).unwrap_or(0.0),
             color: r
                 .props
                 .color
@@ -547,6 +667,19 @@ fn convert_rwml_table(t: &rwml::Table) -> TableBlock {
     }
 }
 
+/// rwml 图片块 → `ImageBlock`。rwml 已给出字节/固有尺寸/替代文字；
+/// 字节缺失（仅占位节点）或超预算时返回 None。
+fn rwml_image_block(img: &rwml::Image, budget: &mut ImageBudget) -> Option<ImageBlock> {
+    make_image_block(
+        img.bytes.clone(),
+        img.width_px,
+        img.height_px,
+        img.alt.clone(),
+        false,
+        budget,
+    )
+}
+
 fn parse_document(doc: &Document) -> Result<DocxDoc, String> {
     let mut out = DocxDoc::default();
     let mut plain = String::new();
@@ -554,36 +687,47 @@ fn parse_document(doc: &Document) -> Result<DocxDoc, String> {
     let mut list_counters: std::collections::HashMap<(u32, u32), u32> =
         std::collections::HashMap::new();
     let mut last_num: Option<u32> = None;
+    let mut budget = ImageBudget::new();
     for item in doc.body_items() {
         match item {
             rdocx::BodyItemRef::Paragraph(p) => {
-                let para = convert_paragraph(doc, &p, &mut list_counters, &mut last_num);
-                if para.is_empty() {
-                    continue;
+                let mut images = Vec::new();
+                let para = convert_paragraph(
+                    doc,
+                    &p,
+                    &mut list_counters,
+                    &mut last_num,
+                    &mut images,
+                    &mut budget,
+                );
+                // 纯图片段落：文本为空也要保留图片块。
+                if !para.is_empty() {
+                    out.block_starts.push(plain.len());
+                    plain.push_str(&para.text());
+                    plain.push('\n');
+                    out.blocks.push(DocxBlock::Paragraph(para));
                 }
-                out.block_starts.push(plain.len());
-                plain.push_str(&para.text());
-                plain.push('\n');
-                out.blocks.push(DocxBlock::Paragraph(para));
+                push_image_blocks(&mut out, &plain, images);
             }
             rdocx::BodyItemRef::Table(t) => {
                 last_num = None;
                 list_counters.clear();
-                let table = convert_table(doc, &t);
-                if table.rows.is_empty() {
-                    continue;
-                }
-                out.block_starts.push(plain.len());
-                for row in &table.rows {
-                    for cell in row {
-                        for p in &cell.paragraphs {
-                            plain.push_str(&p.text());
-                            plain.push('\t');
+                let (table, images) = convert_table(doc, &t, &mut budget);
+                if !table.rows.is_empty() {
+                    out.block_starts.push(plain.len());
+                    for row in &table.rows {
+                        for cell in row {
+                            for p in &cell.paragraphs {
+                                plain.push_str(&p.text());
+                                plain.push('\t');
+                            }
                         }
+                        plain.push('\n');
                     }
-                    plain.push('\n');
+                    out.blocks.push(DocxBlock::Table(table));
                 }
-                out.blocks.push(DocxBlock::Table(table));
+                // 单元格里的图片：表格之后按块级顺序补上，不丢图。
+                push_image_blocks(&mut out, &plain, images);
             }
             _ => {}
         }
@@ -597,6 +741,8 @@ fn convert_paragraph(
     p: &rdocx::ParagraphRef<'_>,
     list_counters: &mut std::collections::HashMap<(u32, u32), u32>,
     last_num: &mut Option<u32>,
+    images: &mut Vec<ImageBlock>,
+    budget: &mut ImageBudget,
 ) -> StyledParagraph {
     let ppr = doc.effective_paragraph_properties(p);
     let mut para = StyledParagraph {
@@ -656,27 +802,75 @@ fn convert_paragraph(
     }
     for r in p.runs() {
         let rpr = doc.effective_run_properties(p, &r);
-        let text = r.text();
-        if text.is_empty() {
-            continue;
-        }
-        para.runs.push(StyledRun {
-            text,
+        let style = StyledRun {
+            text: String::new(),
             bold: rpr.bold.unwrap_or(false),
             italic: rpr.italic.unwrap_or(false),
             underline: rpr.underline.is_some(),
             strike: rpr.strike.unwrap_or(false),
-            size_pt: rpr
-                .sz
-                .as_ref()
-                .map(|h| h.0 as f32 / 2.0)
-                .unwrap_or(0.0),
+            size_pt: rpr.sz.as_ref().map(|h| h.0 as f32 / 2.0).unwrap_or(0.0),
             color: rpr.color.as_deref().and_then(parse_hex_color),
-        });
+        };
+        for item in r.items() {
+            // 文本类子项逐个成 run（同一 run 的文字/制表/换行/域结果保持顺序）；
+            // `r.text()` 会把 drawing 直接吞掉，所以这里必须走 items()。
+            let styled = |text: &str| StyledRun {
+                text: text.to_string(),
+                ..style.clone()
+            };
+            match item {
+                rdocx::RunItemRef::Text(text) | rdocx::RunItemRef::DeletedText(text) => {
+                    if !text.is_empty() {
+                        para.runs.push(styled(text));
+                    }
+                }
+                rdocx::RunItemRef::Tab => para.runs.push(styled("\t")),
+                rdocx::RunItemRef::Break(_) => para.runs.push(styled("\n")),
+                rdocx::RunItemRef::Field(f) => {
+                    let text = f.cached_result();
+                    if !text.is_empty() {
+                        para.runs.push(styled(text));
+                    }
+                }
+                rdocx::RunItemRef::Drawing(d) => {
+                    if d.kind() != rdocx::DrawingKind::Image {
+                        continue;
+                    }
+                    let Some(rel_id) = d.relationship_id() else {
+                        continue;
+                    };
+                    let Some(bytes) = doc.image_data(rel_id) else {
+                        continue;
+                    };
+                    let img = make_image_block(
+                        Some(bytes),
+                        d.width().map(|l| emu_to_px(l.to_emu())),
+                        d.height().map(|l| emu_to_px(l.to_emu())),
+                        d.description().map(str::to_string),
+                        d.is_anchor(),
+                        budget,
+                    );
+                    if let Some(img) = img {
+                        images.push(img);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     para
 }
 
+/// 图片块压入模型（块级摆放：跟在所属段落/表格之后）。
+///
+/// 图片没有正文文本，`plain` 不变，起点取当前 `plain.len()`；可能与后续
+/// 段落同起点，`block_of_offset` 用「同起点取最后一个块」保证命中有处可落。
+fn push_image_blocks(out: &mut DocxDoc, plain: &str, images: Vec<ImageBlock>) {
+    for img in images {
+        out.block_starts.push(plain.len());
+        out.blocks.push(DocxBlock::Image(img));
+    }
+}
 
 /// `%1.` 之类的编号模板 → 实际标签（`%k` 用第 k 层计数，缺省 start）。
 fn substitute_level_text(
@@ -708,10 +902,16 @@ fn substitute_level_text(
     out
 }
 
-fn convert_table(doc: &Document, t: &rdocx::TableRef<'_>) -> TableBlock {
+fn convert_table(
+    doc: &Document,
+    t: &rdocx::TableRef<'_>,
+    budget: &mut ImageBudget,
+) -> (TableBlock, Vec<ImageBlock>) {
     let rows_n = t.row_count();
     let grid_cols = t.column_count().max(1);
     let mut rows: Vec<Vec<TableCell>> = Vec::with_capacity(rows_n);
+    // 单元格里的图片（表格本身只有段落）：由调用方在表格块之后按块级顺序补上。
+    let mut images: Vec<ImageBlock> = Vec::new();
     let mut cell_counters: std::collections::HashMap<(u32, u32), u32> =
         std::collections::HashMap::new();
     let mut cell_last_num: Option<u32> = None;
@@ -730,8 +930,14 @@ fn convert_table(doc: &Document, t: &rdocx::TableRef<'_>) -> TableBlock {
             if !cont {
                 let mut paragraphs = Vec::new();
                 for cp in cell.paragraphs() {
-                    let para =
-                        convert_paragraph(doc, &cp, &mut cell_counters, &mut cell_last_num);
+                    let para = convert_paragraph(
+                        doc,
+                        &cp,
+                        &mut cell_counters,
+                        &mut cell_last_num,
+                        &mut images,
+                        budget,
+                    );
                     if !para.is_empty() {
                         paragraphs.push(para);
                     }
@@ -765,7 +971,7 @@ fn convert_table(doc: &Document, t: &rdocx::TableRef<'_>) -> TableBlock {
     } else {
         Vec::new()
     };
-    TableBlock { rows, col_weights }
+    (TableBlock { rows, col_weights }, images)
 }
 
 fn convert_align(jc: Option<rdocx_oxml::ST_Jc>) -> Align {
@@ -981,7 +1187,10 @@ mod tests {
         assert_eq!(heading_level(Some(0), None), Some(1));
         assert_eq!(heading_level(None, Some("Heading2")), Some(2));
         assert_eq!(heading_level(None, Some("Normal")), None);
-        assert_eq!(convert_align(Some(rdocx_oxml::ST_Jc::Center)), Align::Center);
+        assert_eq!(
+            convert_align(Some(rdocx_oxml::ST_Jc::Center)),
+            Align::Center
+        );
         assert_eq!(convert_align(Some(rdocx_oxml::ST_Jc::Both)), Align::Both);
     }
 
@@ -1108,9 +1317,7 @@ mod tests {
         zip.start_file("word/document.xml", opt).unwrap();
         let mut body = String::with_capacity(N * 80);
         for i in 0..N {
-            body.push_str(&format!(
-                "<w:p><w:r><w:t>段{i}</w:t></w:r></w:p>"
-            ));
+            body.push_str(&format!("<w:p><w:r><w:t>段{i}</w:t></w:r></w:p>"));
         }
         zip.write_all(
             format!(
@@ -1180,8 +1387,16 @@ mod tests {
         assert_eq!(table.rows[2][0].paragraphs[0].text(), "丙");
         // 列宽比例 ≈ 3:1
         assert_eq!(table.col_weights.len(), 2);
-        assert!((table.col_weights[0] - 0.75).abs() < 0.01, "{:?}", table.col_weights);
-        assert!((table.col_weights[1] - 0.25).abs() < 0.01, "{:?}", table.col_weights);
+        assert!(
+            (table.col_weights[0] - 0.75).abs() < 0.01,
+            "{:?}",
+            table.col_weights
+        );
+        assert!(
+            (table.col_weights[1] - 0.25).abs() < 0.01,
+            "{:?}",
+            table.col_weights
+        );
     }
 
     /// 页眉/脚注/批注/文本框要进预览模型（索引里已有，否则命中对不上）。
@@ -1229,7 +1444,11 @@ mod tests {
 
         let doc = parse(path.to_str().unwrap()).unwrap();
         for want in ["正文甲", "文本框乙", "页眉丙", "脚注丁", "批注戊"] {
-            assert!(doc.plain.contains(want), "plain missing {want}: {}", doc.plain);
+            assert!(
+                doc.plain.contains(want),
+                "plain missing {want}: {}",
+                doc.plain
+            );
         }
         let sections: Vec<&str> = doc
             .blocks
@@ -1303,9 +1522,7 @@ mod tests {
             .blocks
             .iter()
             .filter_map(|b| match b {
-                DocxBlock::Paragraph(p) => {
-                    Some((p.list_label.clone(), p.list_ordered, p.text()))
-                }
+                DocxBlock::Paragraph(p) => Some((p.list_label.clone(), p.list_ordered, p.text())),
                 _ => None,
             })
             .collect();
@@ -1315,5 +1532,222 @@ mod tests {
         assert_eq!(labels[1].0.as_deref(), Some("2."), "{labels:?}");
         assert_eq!(labels[2].0.as_deref(), Some("•"), "{labels:?}");
         assert!(!labels[2].1);
+    }
+
+    // -----------------------------------------------------------------------
+    // 内嵌图片
+    // -----------------------------------------------------------------------
+
+    /// 生成一张 PNG（测试用）。
+    fn tiny_png(w: u32, h: u32) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let rgba = vec![200u8; (w * h * 4) as usize];
+        let mut buf = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut buf)
+            .write_image(&rgba, w, h, image::ExtendedColorType::Rgba8)
+            .expect("encode png");
+        buf
+    }
+
+    /// 一个 run（内嵌 `wp:inline` 图片：pic:pic + a:blip r:embed）。
+    fn image_run(rel_id: &str, descr: &str, emu_w: i64, emu_h: i64) -> String {
+        format!(
+            r#"<w:r><w:drawing><wp:inline><wp:extent cx="{emu_w}" cy="{emu_h}"/><wp:docPr id="1" name="图1" descr="{descr}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="{rel_id}"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+        )
+    }
+
+    /// docx 内嵌图片：转换为 ImageBlock（尺寸/替代文字/字节），纯图片段落保留，
+    /// 图文同段两者都在，block_starts 与 blocks 对齐，plain 不掺图注。
+    #[test]
+    fn docx_inline_image_blocks() {
+        use std::io::Write as _;
+        let png = tiny_png(4, 3);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.docx");
+        let f = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opt = zip::write::SimpleFileOptions::default();
+        zip.start_file("[Content_Types].xml", opt).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        )
+        .unwrap();
+        zip.start_file("_rels/.rels", opt).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("word/_rels/document.xml.rels", opt).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("word/media/image1.png", opt).unwrap();
+        zip.write_all(&png).unwrap();
+        // 段1：纯文本；段2：文字 + 图片；段3：纯图片。
+        let body = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:r><w:t>前文</w:t></w:r></w:p><w:p><w:r><w:t>带图段落</w:t></w:r>{}</w:p><w:p>{}</w:p></w:body></w:document>"#,
+            image_run("rId5", "示例图", 914_400, 685_800),
+            image_run("rId5", "第二图", 457_200, 457_200),
+        );
+        zip.start_file("word/document.xml", opt).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+        zip.finish().unwrap();
+
+        let doc = parse(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            doc.block_starts.len(),
+            doc.blocks.len(),
+            "block_starts 必须与 blocks 一一对应"
+        );
+        // 段落 + 两条图片块（纯图片段落不丢）。
+        let kinds: Vec<&'static str> = doc
+            .blocks
+            .iter()
+            .map(|b| match b {
+                DocxBlock::Paragraph(_) => "p",
+                DocxBlock::Table(_) => "t",
+                DocxBlock::Image(_) => "img",
+                DocxBlock::Section(_) => "s",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["p", "p", "img", "img"], "{:?}", doc.blocks);
+
+        let images: Vec<&ImageBlock> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                DocxBlock::Image(img) => Some(img),
+                _ => None,
+            })
+            .collect();
+        // 914400 EMU = 96px，685800 = 72px（96 DPI）
+        assert_eq!((images[0].width_px, images[0].height_px), (96, 72));
+        assert_eq!(images[0].alt.as_deref(), Some("示例图"));
+        assert!(!images[0].anchor);
+        assert_eq!(images[0].data.as_ref(), png.as_slice());
+        assert_eq!((images[1].width_px, images[1].height_px), (48, 48));
+
+        // 文字段落保留，图注不进 plain（不污染命中）。
+        assert!(doc.plain.contains("前文"));
+        assert!(doc.plain.contains("带图段落"));
+        assert!(!doc.plain.contains("示例图"), "plain: {}", doc.plain);
+
+        // 命中「带图段落」仍映射到文字块（图片块同起点不抢）。
+        let hits = match_hits_multi(&doc.plain, &["带图段落".to_string()]);
+        assert_eq!(hits.len(), 1);
+        let bi = doc.block_of_offset(hits[0].start).expect("block");
+        match &doc.blocks[bi] {
+            DocxBlock::Paragraph(p) => assert_eq!(p.text(), "带图段落"),
+            other => panic!("命中落到非文字块 {other:?}"),
+        }
+    }
+
+    /// run 子项提取：`r.text()` 换成了 `items()`，制表/换行不能丢（命中坐标稳定）。
+    #[test]
+    fn docx_run_items_keep_tabs_and_breaks() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tabbreak.docx");
+        let f = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opt = zip::write::SimpleFileOptions::default();
+        zip.start_file("[Content_Types].xml", opt).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        )
+        .unwrap();
+        zip.start_file("_rels/.rels", opt).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("word/document.xml", opt).unwrap();
+        zip.write_all(
+            r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>甲</w:t><w:tab/><w:t>乙</w:t><w:br/><w:t>丙</w:t></w:r></w:p></w:body></w:document>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        zip.finish().unwrap();
+
+        let doc = parse(path.to_str().unwrap()).unwrap();
+        let para = doc
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                DocxBlock::Paragraph(p) => Some(p),
+                _ => None,
+            })
+            .expect("paragraph");
+        assert_eq!(para.text(), "甲\t乙\n丙");
+        assert_eq!(doc.plain, "甲\t乙\n丙\n");
+    }
+
+    /// 图片块没有文本，起点可能与后续段落相同：同起点取最后一个（可高亮）块。
+    #[test]
+    fn block_of_offset_prefers_text_block_on_duplicate_start() {
+        let img = ImageBlock {
+            data: Arc::from(Vec::new()),
+            width_px: 10,
+            height_px: 10,
+            alt: None,
+            anchor: false,
+        };
+        let mut d = DocxDoc::default();
+        d.plain = "aaa\n".into();
+        d.block_starts = vec![0, 4, 4];
+        d.blocks = vec![
+            DocxBlock::Paragraph(StyledParagraph::default()),
+            DocxBlock::Image(img),
+            DocxBlock::Paragraph(StyledParagraph::default()),
+        ];
+        assert_eq!(d.block_of_offset(0), Some(0));
+        assert_eq!(d.block_of_offset(4), Some(2));
+    }
+
+    /// 老 .doc 的 rwml 图片块 → ImageBlock；字节缺失的占位节点跳过。
+    #[test]
+    fn legacy_rwml_image_block_converts() {
+        let mut budget = ImageBudget::new();
+        let png = tiny_png(4, 3);
+        let img = rwml::Image {
+            alt: Some("旧图".into()),
+            bytes: Some(png.clone()),
+            mime: Some("image/png".into()),
+            width_px: Some(12),
+            height_px: Some(9),
+            rotation_degrees: None,
+            floating_offset_emu: None,
+        };
+        let block = rwml_image_block(&img, &mut budget).expect("image block");
+        assert_eq!((block.width_px, block.height_px), (12, 9));
+        assert_eq!(block.alt.as_deref(), Some("旧图"));
+        assert_eq!(block.data.as_ref(), png.as_slice());
+
+        // 缺尺寸时退回图片固有尺寸（4×3）。
+        let mut no_dims = img.clone();
+        no_dims.width_px = None;
+        no_dims.height_px = None;
+        let block = rwml_image_block(&no_dims, &mut budget).expect("image block");
+        assert_eq!((block.width_px, block.height_px), (4, 3));
+
+        // 未抽到字节的占位图不产生块。
+        let mut no_bytes = img.clone();
+        no_bytes.bytes = None;
+        assert!(rwml_image_block(&no_bytes, &mut budget).is_none());
+    }
+
+    /// 单文档图片配额：最多 100 张，超出丢弃。
+    #[test]
+    fn image_budget_caps_per_document() {
+        let mut budget = ImageBudget::new();
+        let png = tiny_png(1, 1);
+        let mut made = 0;
+        for _ in 0..(MAX_IMAGES_PER_DOC + 5) {
+            if make_image_block(Some(png.clone()), None, None, None, false, &mut budget).is_some() {
+                made += 1;
+            }
+        }
+        assert_eq!(made, MAX_IMAGES_PER_DOC);
     }
 }

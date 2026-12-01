@@ -1,5 +1,48 @@
 use thiserror::Error as ThisError;
 
+/// Coarse reason for a content-extraction failure. Kept separate from the
+/// human-readable message so status/retry policy can count categories without
+/// matching arbitrary text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractReason {
+    Encrypted,
+    RightsManaged,
+    NeedsOcr,
+    TooLarge,
+    Damaged,
+    UnsupportedFormat,
+    Panic,
+    Other,
+}
+
+impl Error {
+    pub fn reason(&self) -> Option<ExtractReason> {
+        let Error::Extract(_, msg) = self else {
+            return None;
+        };
+        let m = msg.to_ascii_lowercase();
+        Some(
+            if m.contains("密码") || m.contains("加密") || m.contains("password") {
+                ExtractReason::Encrypted
+            } else if m.contains("rights") || m.contains("irm") {
+                ExtractReason::RightsManaged
+            } else if m.contains("ocr") || m.contains("无文本") || m.contains("扫描") {
+                ExtractReason::NeedsOcr
+            } else if m.contains("超限") || m.contains("过大") || m.contains("预算") {
+                ExtractReason::TooLarge
+            } else if m.contains("损坏") || m.contains("corrupt") || m.contains("damaged") {
+                ExtractReason::Damaged
+            } else if m.contains("不支持") || m.contains("unsupported") {
+                ExtractReason::UnsupportedFormat
+            } else if m.contains("panic") {
+                ExtractReason::Panic
+            } else {
+                ExtractReason::Other
+            },
+        )
+    }
+}
+
 #[derive(Debug, ThisError)]
 pub enum Error {
     #[error("文本抽取失败 {0}: {1}")]

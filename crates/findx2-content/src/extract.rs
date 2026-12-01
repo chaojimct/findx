@@ -37,7 +37,9 @@ pub fn index_kinds() -> u8 {
 pub fn kind_of_ext(ext: &str) -> u8 {
     match ext {
         "pdf" => INDEX_PDF,
-        "docx" | "xlsx" | "xls" | "pptx" | "doc" | "ppt" | "rtf" | "msg" => INDEX_OFFICE,
+        "docx" | "docm" | "dotx" | "dotm" | "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlsb"
+        | "ods" | "odt" | "odp" | "otp" | "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm"
+        | "doc" | "ppt" | "rtf" | "msg" => INDEX_OFFICE,
         _ => INDEX_TEXT,
     }
 }
@@ -46,7 +48,31 @@ pub fn kind_of_ext(ext: &str) -> u8 {
 pub fn is_rich_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "docx" | "xlsx" | "xls" | "pptx" | "doc" | "ppt" | "rtf" | "msg" | "pdf"
+        "docx"
+            | "docm"
+            | "dotx"
+            | "dotm"
+            | "xlsx"
+            | "xlsm"
+            | "xltx"
+            | "xltm"
+            | "xls"
+            | "xlsb"
+            | "ods"
+            | "odt"
+            | "odp"
+            | "otp"
+            | "pptx"
+            | "pptm"
+            | "potx"
+            | "potm"
+            | "ppsx"
+            | "ppsm"
+            | "doc"
+            | "ppt"
+            | "rtf"
+            | "msg"
+            | "pdf"
     )
 }
 
@@ -79,35 +105,198 @@ pub fn max_bytes_for_ext(ext: &str) -> u64 {
 /// 二进制（exe/dll/zip/7z）、富格式（pdf/docx/xlsx/pptx）走 M1 专用抽取器。
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     // 纯文本
-    "txt", "md", "markdown", "csv", "log", "ini", "cfg", "env", "properties", "text",
+    "txt",
+    "md",
+    "markdown",
+    "csv",
+    "log",
+    "ini",
+    "cfg",
+    "env",
+    "properties",
+    "text",
     // M1 富格式（专用抽取器，见 office.rs）
-    "docx", "xlsx", "xls", "pptx", "pdf",
+    "docx",
+    "docm",
+    "dotx",
+    "dotm",
+    "xlsx",
+    "xlsm",
+    "xltx",
+    "xltm",
+    "xls",
+    "xlsb",
+    "ods",
+    "odt",
+    "odp",
+    "otp",
+    "pptx",
+    "pptm",
+    "potx",
+    "potm",
+    "ppsx",
+    "ppsm",
+    "pdf",
     // 老格式 / 邮件 / RTF：走系统 IFilter（ifilter_pool，worker 进程隔离）
-    "doc", "ppt", "msg", "rtf",
+    "doc",
+    "ppt",
+    "msg",
+    "rtf",
     // 代码
-    "rs", "toml", "json", "json5", "xml", "html", "htm", "xhtml", "js", "mjs", "cjs", "ts",
-    "mts", "cts", "jsx", "tsx", "css", "scss", "less", "sass", "py", "pyi", "go", "java",
-    "kt", "kts", "c", "h", "hpp", "hxx", "cpp", "cc", "cxx", "cs", "swift", "rb", "php",
-    "lua", "r", "pl", "pm", "sh", "bash", "zsh", "fish", "ps1", "psm1", "psd1", "bat",
-    "cmd", "sql", "vue", "svelte", "astro", "yaml", "yml", "lock", "gitignore",
-    "gitattributes", "gitmodules", "editorconfig", "dockerignore", "npmignore", "gradle",
-    "cmake", "make", "mk", "ninja", "proto", "thrift", "graphql", "gql", "tex", "bib",
-    "rst", "adoc", "org", "vim", "el", "ex", "exs", "erl", "hrl", "hs", "ml", "mli",
-    "fs", "fsx", "dart", "scala", "groovy", "jl", "nim", "zig", "v", "sv", "vhd",
-    "tcl", "awk", "sed", "diff", "patch",
+    "rs",
+    "toml",
+    "json",
+    "json5",
+    "xml",
+    "html",
+    "htm",
+    "xhtml",
+    "js",
+    "mjs",
+    "cjs",
+    "ts",
+    "mts",
+    "cts",
+    "jsx",
+    "tsx",
+    "css",
+    "scss",
+    "less",
+    "sass",
+    "py",
+    "pyi",
+    "go",
+    "java",
+    "kt",
+    "kts",
+    "c",
+    "h",
+    "hpp",
+    "hxx",
+    "cpp",
+    "cc",
+    "cxx",
+    "cs",
+    "swift",
+    "rb",
+    "php",
+    "lua",
+    "r",
+    "pl",
+    "pm",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "ps1",
+    "psm1",
+    "psd1",
+    "bat",
+    "cmd",
+    "sql",
+    "vue",
+    "svelte",
+    "astro",
+    "yaml",
+    "yml",
+    "lock",
+    "gitignore",
+    "gitattributes",
+    "gitmodules",
+    "editorconfig",
+    "dockerignore",
+    "npmignore",
+    "gradle",
+    "cmake",
+    "make",
+    "mk",
+    "ninja",
+    "proto",
+    "thrift",
+    "graphql",
+    "gql",
+    "tex",
+    "bib",
+    "rst",
+    "adoc",
+    "org",
+    "vim",
+    "el",
+    "ex",
+    "exs",
+    "erl",
+    "hrl",
+    "hs",
+    "ml",
+    "mli",
+    "fs",
+    "fsx",
+    "dart",
+    "scala",
+    "groovy",
+    "jl",
+    "nim",
+    "zig",
+    "v",
+    "sv",
+    "vhd",
+    "tcl",
+    "awk",
+    "sed",
+    "diff",
+    "patch",
 ];
 
 /// 无扩展名的已知文本文件（小写全名匹配）。
 pub const TEXT_BASENAMES: &[&str] = &[
-    "makefile", "dockerfile", "license", "licence", "authors", "changelog", "readme",
-    "notice", "cmakelists.txt",
+    "makefile",
+    "dockerfile",
+    "license",
+    "licence",
+    "authors",
+    "changelog",
+    "readme",
+    "notice",
+    "cmakelists.txt",
 ];
+
+#[derive(Debug, Default, Clone)]
+pub struct ExtractMeta {
+    pub facts: crate::facts::DocFacts,
+    pub props: crate::facts::DocProps,
+    pub flags: crate::facts::ContentFlags,
+    pub ocr_images: u32,
+    pub ocr_chars: u32,
+}
 
 pub struct ExtractedText {
     /// 分词用正文（已解码）。
     pub text: String,
     /// 抽取字节数（解码前），用于 bench 体积比统计。
     pub raw_bytes: u64,
+    /// 文档事实/属性/隐藏内容/OCR 统计；失败/纯文本时为空。
+    pub meta: ExtractMeta,
+}
+
+fn finish(path: &Path, ext: &str, text: String, raw_bytes: u64, ocr: (u32, u32)) -> ExtractedText {
+    // Plain text/code has no package facts; avoid an extra open per file.
+    let facts = if is_rich_ext(ext) {
+        crate::facts::probe(path, ext)
+    } else {
+        crate::facts::DocFacts::default()
+    };
+    let (props, flags) = crate::facts::props_and_flags(path, ext);
+    ExtractedText {
+        text,
+        raw_bytes,
+        meta: ExtractMeta {
+            facts,
+            props,
+            flags,
+            ocr_images: ocr.0,
+            ocr_chars: ocr.1,
+        },
+    }
 }
 
 /// 纯内存预检：只看文件名（不 stat 不读盘），供全量规划阶段前置过滤。
@@ -188,14 +377,48 @@ pub fn should_extract(path: &Path) -> Option<u64> {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
         const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x400000;
-        if meta.file_attributes()
-            & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+        if meta.file_attributes() & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
             != 0
         {
             return None;
         }
     }
     Some(meta.len())
+}
+
+/// Merge OCR text from embedded Office images. If the normal text extraction
+/// failed because a doc is image-only, OCR text still makes it searchable.
+fn with_embedded_ocr(
+    path: &Path,
+    prefixes: &[&str],
+    text: Result<String>,
+) -> Result<(String, u32, u32)> {
+    let (ocr, n) = crate::office_media::ocr_zip_media(
+        path,
+        prefixes,
+        &crate::office_media::MediaLimits::default(),
+    );
+    let ocr_chars = ocr.chars().count() as u32;
+    match text {
+        Ok(mut t) => {
+            if !ocr.trim().is_empty() {
+                if t.trim().is_empty() {
+                    t = ocr;
+                } else {
+                    t.push_str("\n[图片文字]\n");
+                    t.push_str(&ocr);
+                }
+            }
+            Ok((t, n, ocr_chars))
+        }
+        Err(e) => {
+            if !ocr.trim().is_empty() {
+                Ok((ocr, n, ocr_chars))
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 pub fn extract_text(path: &Path) -> Result<ExtractedText> {
@@ -214,44 +437,46 @@ pub fn extract_text(path: &Path) -> Result<ExtractedText> {
         }
         let text = crate::ocr::ocr_image(path)?;
         let raw_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        return Ok(ExtractedText { text, raw_bytes });
+        let chars = text.chars().count() as u32;
+        return Ok(finish(path, &ext, text, raw_bytes, (1, chars)));
     }
     // M1 富格式走专用抽取器。
     match ext.as_str() {
-        "docx" => {
-            let text = crate::office::extract_docx(path)?;
-            return Ok(ExtractedText {
-                raw_bytes: text.len() as u64,
-                text,
-            });
+        "docx" | "docm" | "dotx" | "dotm" => {
+            let (text, n, c) =
+                with_embedded_ocr(path, &["word/media/"], crate::office::extract_docx(path))?;
+            let raw = text.len() as u64;
+            return Ok(finish(path, &ext, text, raw, (n, c)));
         }
-        "xlsx" | "xls" => {
-            let text = crate::office::extract_sheet_book(path)?;
-            return Ok(ExtractedText {
-                raw_bytes: text.len() as u64,
-                text,
-            });
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlsb" | "ods" => {
+            let (text, n, c) = with_embedded_ocr(
+                path,
+                &["xl/media/"],
+                crate::office::extract_sheet_book(path),
+            )?;
+            let raw = text.len() as u64;
+            return Ok(finish(path, &ext, text, raw, (n, c)));
         }
-        "pptx" => {
-            let text = crate::office::extract_pptx(path)?;
-            return Ok(ExtractedText {
-                raw_bytes: text.len() as u64,
-                text,
-            });
+        "odt" | "odp" | "otp" => {
+            let text = crate::office::extract_odf_text(path)?;
+            let raw = text.len() as u64;
+            return Ok(finish(path, &ext, text, raw, (0, 0)));
+        }
+        "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => {
+            let (text, n, c) =
+                with_embedded_ocr(path, &["ppt/media/"], crate::office::extract_pptx(path))?;
+            let raw = text.len() as u64;
+            return Ok(finish(path, &ext, text, raw, (n, c)));
         }
         "pdf" => {
             let text = crate::office::extract_pdf(path)?;
-            return Ok(ExtractedText {
-                raw_bytes: text.len() as u64,
-                text,
-            });
+            let raw = text.len() as u64;
+            return Ok(finish(path, &ext, text, raw, (0, 0)));
         }
         "doc" | "ppt" | "rtf" => {
             let text = crate::ifilter_pool::extract(path)?;
-            return Ok(ExtractedText {
-                raw_bytes: text.len() as u64,
-                text,
-            });
+            let raw = text.len() as u64;
+            return Ok(finish(path, &ext, text, raw, (0, 0)));
         }
         "msg" => {
             // .msg 有两种：Outlook 二进制邮件，以及 Tcl/系统里的纯文本消息目录。
@@ -260,10 +485,8 @@ pub fn extract_text(path: &Path) -> Result<ExtractedText> {
                 return extract_plain(path);
             }
             let text = crate::ifilter_pool::extract(path)?;
-            return Ok(ExtractedText {
-                raw_bytes: text.len() as u64,
-                text,
-            });
+            let raw = text.len() as u64;
+            return Ok(finish(path, &ext, text, raw, (0, 0)));
         }
         _ => {}
     }
@@ -291,14 +514,31 @@ fn extract_plain(path: &Path) -> Result<ExtractedText> {
         ));
     }
     let (text, _) = decode_best_effort(&raw);
-    Ok(ExtractedText {
-        text,
-        raw_bytes: raw.len() as u64,
-    })
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    Ok(finish(path, &ext, text, raw.len() as u64, (0, 0)))
 }
 
 /// UTF-8 → GB18030 → lossy 三级解码（中文盘存量 GBK 文本可搜是 M0 验收项之一）。
 fn decode_best_effort(raw: &[u8]) -> (String, &'static str) {
+    if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return (String::from_utf8_lossy(rest).into_owned(), "utf-8-bom");
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        return (decode_utf16(rest, true), "utf-16le");
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        return (decode_utf16(rest, false), "utf-16be");
+    }
+    if let Some(le) = sniff_utf16_without_bom(raw) {
+        return (
+            decode_utf16(raw, le),
+            if le { "utf-16le" } else { "utf-16be" },
+        );
+    }
     if let Ok(s) = std::str::from_utf8(raw) {
         return (s.to_owned(), "utf-8");
     }
@@ -307,6 +547,43 @@ fn decode_best_effort(raw: &[u8]) -> (String, &'static str) {
         return (cow.into_owned(), "gb18030");
     }
     (String::from_utf8_lossy(raw).into_owned(), "lossy")
+}
+
+fn decode_utf16(raw: &[u8], le: bool) -> String {
+    let mut units = Vec::with_capacity(raw.len() / 2);
+    for c in raw.chunks_exact(2) {
+        units.push(if le {
+            u16::from_le_bytes([c[0], c[1]])
+        } else {
+            u16::from_be_bytes([c[0], c[1]])
+        });
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// 无 BOM 的 UTF-16 启发式：ASCII 范围文本会有大量 0 高字节/低字节，
+/// 按奇偶位置统计（与 ApexDesk 的 encoding::detect 同一思路）。
+fn sniff_utf16_without_bom(raw: &[u8]) -> Option<bool> {
+    let head = &raw[..raw.len().min(4096) & !1];
+    if head.len() < 4 {
+        return None;
+    }
+    let pairs = head.len() / 2;
+    let odd = head
+        .chunks_exact(2)
+        .filter(|c| c[1] == 0 && c[0] != 0)
+        .count();
+    let even = head
+        .chunks_exact(2)
+        .filter(|c| c[0] == 0 && c[1] != 0)
+        .count();
+    if odd * 10 >= pairs * 3 && even * 10 < pairs {
+        return Some(true);
+    }
+    if even * 10 >= pairs * 3 && odd * 10 < pairs {
+        return Some(false);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -412,7 +689,48 @@ mod tests {
             f.set_len(n).unwrap();
         }
         assert!(should_extract(&txt).is_none(), "65MB txt should be skipped");
-        assert!(should_extract(&docx).is_some(), "65MB docx should be indexed");
+        assert!(
+            should_extract(&docx).is_some(),
+            "65MB docx should be indexed"
+        );
+    }
+
+    #[test]
+    fn office_format_aliases_are_supported() {
+        for ext in [
+            "docm", "dotx", "dotm", "xlsm", "xltx", "xltm", "xlsb", "ods", "pptm", "potx", "potm",
+            "ppsx", "ppsm",
+        ] {
+            assert!(
+                SUPPORTED_EXTENSIONS.contains(&ext),
+                "{ext} should be supported"
+            );
+            assert_eq!(kind_of_ext(ext), INDEX_OFFICE, "{ext}");
+        }
+    }
+
+    #[test]
+    fn utf16_bom_and_without_bom_decode() {
+        let text = "全文搜索 hello";
+        let le: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let be: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+
+        let mut le_bom = vec![0xFF, 0xFE];
+        le_bom.extend_from_slice(&le);
+        let mut be_bom = vec![0xFE, 0xFF];
+        be_bom.extend_from_slice(&be);
+
+        assert_eq!(decode_best_effort(&le_bom).0, text);
+        assert_eq!(decode_best_effort(&be_bom).0, text);
+        assert_eq!(decode_best_effort(&le).0, text);
+        assert_eq!(decode_best_effort(&be).0, text);
+    }
+
+    #[test]
+    fn utf8_bom_is_stripped() {
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice("中文".as_bytes());
+        assert_eq!(decode_best_effort(&raw).0, "中文");
     }
 
     #[test]

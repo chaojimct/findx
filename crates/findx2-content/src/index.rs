@@ -15,8 +15,7 @@ use parking_lot::RwLock;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
 use tantivy::schema::{
-    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, FAST, INDEXED,
-    STORED,
+    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, FAST, INDEXED, STORED,
 };
 use tantivy::tokenizer::Tokenizer;
 use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy, Term};
@@ -28,7 +27,7 @@ use crate::{Error, Result};
 /// 改字段必须 bump 并全量重建。
 /// v4：分词器位置语义改为「词序号」（jieba 词 + ordinal position），
 /// 让 PhraseQuery 真正生效（v3 的 bigram 实验作废）。改分词器/位置必须 bump。
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 pub const TOKENIZER_JIEBA: &str = "jieba_findx";
 
 /// 预览/摘要用的「命中词」：只取 `content:"…"` 里的空格分隔词。
@@ -75,9 +74,7 @@ fn content_word_query(
     tok: &mut HybridTokenizer,
     word: &str,
 ) -> Option<Box<dyn tantivy::query::Query>> {
-    use tantivy::query::{
-        BooleanQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, TermQuery,
-    };
+    use tantivy::query::{BooleanQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, TermQuery};
     use tantivy::Term;
     let terms = crate::snippet::query_terms(word, tok);
     match terms.len() {
@@ -92,10 +89,7 @@ fn content_word_query(
                 prefix.set_max_expansions(1024);
                 Some(Box::new(prefix))
             } else {
-                Some(Box::new(TermQuery::new(
-                    term,
-                    IndexRecordOption::WithFreqs,
-                )))
+                Some(Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)))
             }
         }
         _ => {
@@ -106,8 +100,7 @@ fn content_word_query(
                     .collect(),
             );
             if word.chars().all(is_cjk_char) {
-                let mut prefix =
-                    PhrasePrefixQuery::new(vec![Term::from_field_text(field, word)]);
+                let mut prefix = PhrasePrefixQuery::new(vec![Term::from_field_text(field, word)]);
                 prefix.set_max_expansions(256);
                 Some(Box::new(BooleanQuery::new(vec![
                     (Occur::Should, Box::new(phrase) as Box<dyn Query>),
@@ -148,11 +141,8 @@ pub(crate) fn read_schema_version(dir: &Path) -> Option<u32> {
 }
 
 fn write_schema_version(dir: &Path) -> Result<()> {
-    std::fs::write(
-        dir.join(SCHEMA_VERSION_FILE),
-        SCHEMA_VERSION.to_string(),
-    )
-    .map_err(|e| Error::Io(dir.display().to_string(), e))
+    std::fs::write(dir.join(SCHEMA_VERSION_FILE), SCHEMA_VERSION.to_string())
+        .map_err(|e| Error::Io(dir.display().to_string(), e))
 }
 
 /// 预生成 token 流（tantivy 0.27 未导出 VecTokenStream）。
@@ -308,6 +298,23 @@ pub struct ContentFields {
     pub mtime: Field,
     pub size: Field,
     pub body: Field,
+    pub has_macros: Field,
+    pub has_external_links: Field,
+    pub signed: Field,
+    pub encrypted: Field,
+    pub old_format: Field,
+    pub partial: Field,
+    pub partial_reasons: Field,
+    pub title: Field,
+    pub author: Field,
+    pub company: Field,
+    pub has_comments: Field,
+    pub has_revisions: Field,
+    pub has_hidden_text: Field,
+    pub has_embedded: Field,
+    pub has_headers: Field,
+    pub has_ocr: Field,
+    pub ocr_images: Field,
 }
 
 /// upsert/delete 键：同一 FRN 在不同卷下必须不同。
@@ -334,6 +341,30 @@ pub(crate) fn build_schema() -> (Schema, ContentFields) {
     // v2：body 不再 STORED（全文原文是体积杀手：v1 体积比 86%）。
     // snippet 改按需回读原文生成（snippet.rs），体积只剩倒排。
     let body = sb.add_text_field("body", body_opts);
+    let text_opts = || {
+        TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer(TOKENIZER_JIEBA)
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+        )
+    };
+    let title = sb.add_text_field("title", text_opts());
+    let author = sb.add_text_field("author", text_opts());
+    let company = sb.add_text_field("company", text_opts());
+    let partial_reasons = sb.add_text_field("partial_reasons", STORED);
+    let has_macros = sb.add_u64_field("has_macros", INDEXED | FAST);
+    let has_external_links = sb.add_u64_field("has_external_links", INDEXED | FAST);
+    let signed = sb.add_u64_field("signed", INDEXED | FAST);
+    let encrypted = sb.add_u64_field("encrypted", INDEXED | FAST);
+    let old_format = sb.add_u64_field("old_format", INDEXED | FAST);
+    let partial = sb.add_u64_field("partial", INDEXED | FAST);
+    let has_comments = sb.add_u64_field("has_comments", INDEXED | FAST);
+    let has_revisions = sb.add_u64_field("has_revisions", INDEXED | FAST);
+    let has_hidden_text = sb.add_u64_field("has_hidden_text", INDEXED | FAST);
+    let has_embedded = sb.add_u64_field("has_embedded", INDEXED | FAST);
+    let has_headers = sb.add_u64_field("has_headers", INDEXED | FAST);
+    let has_ocr = sb.add_u64_field("has_ocr", INDEXED | FAST);
+    let ocr_images = sb.add_u64_field("ocr_images", INDEXED | FAST);
     let schema = sb.build();
     (
         schema,
@@ -345,6 +376,23 @@ pub(crate) fn build_schema() -> (Schema, ContentFields) {
             mtime,
             size,
             body,
+            has_macros,
+            has_external_links,
+            signed,
+            encrypted,
+            old_format,
+            partial,
+            partial_reasons,
+            title,
+            author,
+            company,
+            has_comments,
+            has_revisions,
+            has_hidden_text,
+            has_embedded,
+            has_headers,
+            has_ocr,
+            ocr_images,
         },
     )
 }
@@ -355,6 +403,8 @@ pub struct DocMeta {
     pub path: String,
     pub mtime: u64,
     pub size: u64,
+    /// Facts/properties/hidden-content/OCR metadata from the extractor.
+    pub meta: crate::extract::ExtractMeta,
 }
 
 pub struct ContentHit {
@@ -440,7 +490,9 @@ pub fn open_or_create(dir: &Path) -> Result<ContentIndex> {
     // 多线程 writer：抽取（rayon）与分词/写入（tantivy 内部线程池）双并行。
     // 线程/堆按机器自适应（低配机保守，见 BuildConfig）。
     let cfg = crate::build::BuildConfig::auto();
-    let writer = RwLock::new(Some(index.writer_with_num_threads(cfg.index_threads, cfg.heap_bytes)?));
+    let writer = RwLock::new(Some(
+        index.writer_with_num_threads(cfg.index_threads, cfg.heap_bytes)?,
+    ));
     Ok(ContentIndex {
         index: index.clone(),
         fields,
@@ -457,12 +509,15 @@ impl ContentIndex {
     pub fn index_doc(&self, meta: &DocMeta, body: &str) -> Result<()> {
         let w = self.writer.read();
         let Some(w) = w.as_ref() else {
-            return Err(Error::Index("content writer released (build in progress)".into()));
+            return Err(Error::Index(
+                "content writer released (build in progress)".into(),
+            ));
         };
         w.delete_term(Term::from_field_u64(
             self.fields.key,
             doc_key(&meta.volume_id, meta.frn),
         ));
+        let m = &meta.meta;
         w.add_document(doc!(
             self.fields.key => doc_key(&meta.volume_id, meta.frn),
             self.fields.frn => meta.frn,
@@ -471,6 +526,23 @@ impl ContentIndex {
             self.fields.mtime => meta.mtime,
             self.fields.size => meta.size,
             self.fields.body => body.to_owned(),
+            self.fields.has_macros => u64::from(m.facts.macros),
+            self.fields.has_external_links => m.facts.external_links as u64,
+            self.fields.signed => m.facts.signatures as u64,
+            self.fields.encrypted => u64::from(m.facts.encrypted || m.facts.rights_managed),
+            self.fields.old_format => u64::from(m.facts.old_format),
+            self.fields.partial => u64::from(m.flags.partial),
+            self.fields.partial_reasons => m.flags.partial_reasons.join(","),
+            self.fields.title => m.props.title.clone().unwrap_or_default(),
+            self.fields.author => m.props.author.clone().unwrap_or_default(),
+            self.fields.company => m.props.company.clone().unwrap_or_default(),
+            self.fields.has_comments => u64::from(m.flags.has_comments),
+            self.fields.has_revisions => u64::from(m.flags.has_revisions),
+            self.fields.has_hidden_text => u64::from(m.flags.has_hidden_text),
+            self.fields.has_embedded => u64::from(m.flags.has_embedded),
+            self.fields.has_headers => u64::from(m.flags.has_headers),
+            self.fields.has_ocr => u64::from(m.ocr_images > 0),
+            self.fields.ocr_images => m.ocr_images as u64,
         ))?;
         Ok(())
     }
@@ -478,7 +550,9 @@ impl ContentIndex {
     pub fn delete_by_frn(&self, volume_id: &str, frn: u64) -> Result<()> {
         let w = self.writer.read();
         let Some(w) = w.as_ref() else {
-            return Err(Error::Index("content writer released (build in progress)".into()));
+            return Err(Error::Index(
+                "content writer released (build in progress)".into(),
+            ));
         };
         w.delete_term(Term::from_field_u64(
             self.fields.key,
@@ -491,7 +565,9 @@ impl ContentIndex {
         {
             let mut w = self.writer.write();
             let Some(w) = w.as_mut() else {
-                return Err(Error::Index("content writer released (build in progress)".into()));
+                return Err(Error::Index(
+                    "content writer released (build in progress)".into(),
+                ));
             };
             w.commit()?;
         }
@@ -511,7 +587,10 @@ impl ContentIndex {
         let mut w = self.writer.write();
         if w.is_none() {
             let cfg = crate::build::BuildConfig::auto();
-            *w = Some(self.index.writer_with_num_threads(cfg.index_threads, cfg.heap_bytes)?);
+            *w = Some(
+                self.index
+                    .writer_with_num_threads(cfg.index_threads, cfg.heap_bytes)?,
+            );
         }
         Ok(())
     }
@@ -523,12 +602,14 @@ impl ContentIndex {
         let ids = self.index.searchable_segment_ids().map_err(Error::from)?;
         if ids.len() > 1 {
             let fut = {
-            let mut w = self.writer.write();
-            let Some(w) = w.as_mut() else {
-                return Err(Error::Index("content writer released (build in progress)".into()));
+                let mut w = self.writer.write();
+                let Some(w) = w.as_mut() else {
+                    return Err(Error::Index(
+                        "content writer released (build in progress)".into(),
+                    ));
+                };
+                w.merge(&ids)
             };
-            w.merge(&ids)
-        };
             let _ = fut.wait().map_err(Error::from)?;
         }
         self.reader.reload()?;
@@ -718,8 +799,7 @@ impl ContentIndex {
                             Box::new(TermQuery::new(
                                 Term::from_field_text(field, h),
                                 IndexRecordOption::Basic,
-                            ))
-                                as Box<dyn tantivy::query::Query>,
+                            )) as Box<dyn tantivy::query::Query>,
                         ));
                     }
                     if let Ok(re) = RegexQuery::from_pattern(&format!("{tail}.*"), field) {
@@ -741,10 +821,12 @@ impl ContentIndex {
                     Box::new(TermQuery::new(
                         Term::from_field_text(field, t),
                         IndexRecordOption::Basic,
-                    ))
-                        as Box<dyn tantivy::query::Query>,
+                    )) as Box<dyn tantivy::query::Query>,
                 ),
-                (Occur::Should, Box::new(re) as Box<dyn tantivy::query::Query>),
+                (
+                    Occur::Should,
+                    Box::new(re) as Box<dyn tantivy::query::Query>,
+                ),
             ]))
         } else {
             let subs: Vec<(Occur, Box<dyn tantivy::query::Query>)> = terms
@@ -755,8 +837,7 @@ impl ContentIndex {
                         Box::new(TermQuery::new(
                             Term::from_field_text(field, t),
                             IndexRecordOption::Basic,
-                        ))
-                            as Box<dyn tantivy::query::Query>,
+                        )) as Box<dyn tantivy::query::Query>,
                     )
                 })
                 .collect();
@@ -882,9 +963,9 @@ impl ContentIndex {
             if too_big {
                 continue;
             }
-            if let Some((html, total, window_used)) =
-                self.snippets
-                    .for_doc_windowed(path, mtime, query_text, &terms, window_idx)
+            if let Some((html, total, window_used)) = self
+                .snippets
+                .for_doc_windowed(path, mtime, query_text, &terms, window_idx)
             {
                 out.insert(*key, (html, total, window_used));
             }
@@ -937,7 +1018,9 @@ impl ContentIndex {
             .get_first(self.fields.mtime)
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        Ok(self.snippets.all_windows(path, mtime, query_text, &terms, cap))
+        Ok(self
+            .snippets
+            .all_windows(path, mtime, query_text, &terms, cap))
     }
 
     /// 全文文本预览用：一次抽取（缓存）+ 命中 spans；输出截断到 `wire_cap`
@@ -1108,7 +1191,11 @@ mod tests {
         while st.advance() {
             out.push(st.token().position);
         }
-        assert_eq!(out, (0..out.len()).collect::<Vec<_>>(), "position 必须连续无跳号");
+        assert_eq!(
+            out,
+            (0..out.len()).collect::<Vec<_>>(),
+            "position 必须连续无跳号"
+        );
         assert!(out.len() >= 3);
 
         // 标点/空白不占 position：短语可以跨标点。
@@ -1144,7 +1231,9 @@ mod tests {
         index
             .tokenizers()
             .register(TOKENIZER_JIEBA, HybridTokenizer::new());
-        let mut w = index.writer::<tantivy::TantivyDocument>(50_000_000).unwrap();
+        let mut w = index
+            .writer::<tantivy::TantivyDocument>(50_000_000)
+            .unwrap();
         w.add_document(doc!(fields.key => 1u64, fields.body => "我与青松——马春天采访文稿"))
             .unwrap();
         w.add_document(doc!(fields.key => 2u64, fields.body => "马加入春天"))
@@ -1171,10 +1260,7 @@ mod tests {
         assert_eq!(top2.len(), 1);
 
         // 两个词 AND：都连续出现才命中。
-        let both = BooleanQuery::new(vec![
-            (Occur::Must, q1),
-            (Occur::Must, q2),
-        ]);
+        let both = BooleanQuery::new(vec![(Occur::Must, q1), (Occur::Must, q2)]);
         let top3 = searcher
             .search(&both, &TopDocs::with_limit(10).order_by_score())
             .unwrap();
@@ -1186,7 +1272,9 @@ mod tests {
         // 含 CJK 走结巴： smoke 级断言不断言具体切分（词典版本相关）。
         let toks = tokens_of("全文搜索 hello world");
         assert!(toks.len() >= 2);
-        assert!(toks.iter().any(|t| t.contains("全文") || t.contains("搜索")));
+        assert!(toks
+            .iter()
+            .any(|t| t.contains("全文") || t.contains("搜索")));
     }
 
     /// 端到端：建库 → 索引进倒排 → 三种模式检索。
@@ -1202,6 +1290,7 @@ mod tests {
             path: format!("f{frn}.txt"),
             mtime: 0,
             size: 0,
+            meta: Default::default(),
         };
         idx.index_doc(&meta(1), "我与青松——马春天采访文稿").unwrap();
         idx.index_doc(&meta(2), "马加入春天").unwrap();

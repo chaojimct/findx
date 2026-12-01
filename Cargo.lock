@@ -2204,6 +2204,7 @@ name = "findx2-content"
 version = "2.5.20"
 dependencies = [
  "calamine",
+ "cfb",
  "encoding_rs",
  "findx2-core",
  "image",
@@ -2217,6 +2218,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tantivy",
  "tantivy-jieba",
  "tempfile",

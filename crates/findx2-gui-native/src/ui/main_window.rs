@@ -6080,7 +6080,12 @@ impl MainWindow {
                                 crate::ui::rich_view::render_md(doc, &self.md_hits, &tokens)
                             } else if let Some(deck) = self.deck.as_ref() {
                                 // pptx：按页分组 + 段落 + 命中高亮。
-                                crate::ui::rich_view::render_pptx(deck, &self.deck_hits, &tokens)
+                                crate::ui::pptx_layout::render_deck(
+                                    deck,
+                                    &self.deck_hits,
+                                    &tokens,
+                                    (self.actual_preview_width - 24.).max(120.),
+                                )
                             } else {
                                 // 未解析完成或解析失败：回退纯文本列（渐进态）。
                                 let (plain, ranges) = self.hit_text_and_ranges();
