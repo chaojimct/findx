@@ -17,6 +17,14 @@ use crate::docx_blocks::{Align, StyledParagraph, StyledRun, TableBlock};
 use crate::pptx_blocks::{Deck, Fill, Frame, Geometry, Line, Slide, SlideObject, TextAnchor};
 use crate::theme::FindxTokens;
 
+/// Draft mode is used while the slide list is scrolling: no image decode,
+/// simplified text and tables. The settled frame renders at full quality.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RenderQuality {
+    Draft,
+    Full,
+}
+
 const IMAGE_CACHE_MAX: usize = 256;
 
 type ImageCache = Mutex<HashMap<u64, Option<Arc<RenderImage>>>>;
@@ -87,7 +95,14 @@ pub fn render_deck(
                 para_idx += slide.paragraphs.len();
                 continue;
             }
-            out.push(render_text_slide(deck, slide, hits, tokens, &mut para_idx));
+            out.push(render_text_slide(
+                deck,
+                slide,
+                hits,
+                tokens,
+                &mut para_idx,
+                RenderQuality::Full,
+            ));
             continue;
         }
         if slide.layout.is_some() {
@@ -98,10 +113,18 @@ pub fn render_deck(
                 tokens,
                 width,
                 &mut text_cursor,
+                RenderQuality::Full,
             ));
             para_idx += slide.paragraphs.len();
         } else {
-            out.push(render_text_slide(deck, slide, hits, tokens, &mut para_idx));
+            out.push(render_text_slide(
+                deck,
+                slide,
+                hits,
+                tokens,
+                &mut para_idx,
+                RenderQuality::Full,
+            ));
         }
     }
     out
@@ -131,6 +154,7 @@ pub fn render_slide(
     hits: &[Range<usize>],
     tokens: &FindxTokens,
     width: f32,
+    quality: RenderQuality,
 ) -> AnyElement {
     let width = width.max(160.0);
     let Some(slide) = deck.slides.get(i) else {
@@ -146,7 +170,7 @@ pub fn render_slide(
     };
     let mut cursor = deck.para_starts.get(first_para).copied().unwrap_or(0);
     if slide.layout.is_some() {
-        render_layout_slide(deck, slide, hits, tokens, width, &mut cursor)
+        render_layout_slide(deck, slide, hits, tokens, width, &mut cursor, quality)
     } else {
         let aspect = (deck.width_pt / deck.height_pt.max(1.0)).max(0.1);
         let h = width / aspect;
@@ -159,7 +183,14 @@ pub fn render_slide(
             .border_1()
             .border_color(tokens.border_soft)
             .bg(tokens.surface)
-            .child(render_text_slide(deck, slide, hits, tokens, &mut para_idx))
+            .child(render_text_slide(
+                deck,
+                slide,
+                hits,
+                tokens,
+                &mut para_idx,
+                quality,
+            ))
             .into_any_element()
     }
 }
@@ -170,6 +201,7 @@ fn render_text_slide(
     hits: &[Range<usize>],
     tokens: &FindxTokens,
     para_idx: &mut usize,
+    quality: RenderQuality,
 ) -> AnyElement {
     let mut body = v_flex().w_full().pt(px(10.)).pb(px(4.)).gap(px(2.)).child(
         div()
@@ -185,6 +217,17 @@ fn render_text_slide(
             }),
     );
     for (k, para) in slide.paragraphs.iter().enumerate() {
+        if quality == RenderQuality::Draft {
+            body = body.child(
+                div()
+                    .w_full()
+                    .text_size(px(if k == 0 { 20.0 } else { 16.0 }))
+                    .line_height(px(if k == 0 { 26.0 } else { 21.0 }))
+                    .text_color(tokens.text_primary)
+                    .child(para.clone()),
+            );
+            continue;
+        }
         let start = deck.para_starts.get(*para_idx + k).copied().unwrap_or(0);
         let ranges = local_hits(para, start, hits);
         let title = k == 0;
@@ -214,6 +257,7 @@ fn render_layout_slide(
     tokens: &FindxTokens,
     width: f32,
     text_cursor: &mut usize,
+    quality: RenderQuality,
 ) -> AnyElement {
     let layout = slide.layout.as_ref().expect("checked");
     let aspect = (deck.width_pt / deck.height_pt.max(1.0)).max(0.1);
@@ -239,6 +283,7 @@ fn render_layout_slide(
             tokens,
             &deck.plain,
             text_cursor,
+            quality,
             0,
         ));
     }
@@ -251,6 +296,7 @@ fn render_layout_slide(
             tokens,
             &deck.plain,
             text_cursor,
+            quality,
             0,
         ));
     }
@@ -299,6 +345,7 @@ fn render_obj(
     tokens: &FindxTokens,
     plain: &str,
     text_cursor: &mut usize,
+    quality: RenderQuality,
     depth: usize,
 ) -> AnyElement {
     if depth > 32 {
@@ -346,6 +393,7 @@ fn render_obj(
                 tokens,
                 plain,
                 text_cursor,
+                quality,
                 default_pt,
             );
             base.overflow_hidden().child(body).into_any_element()
@@ -358,6 +406,13 @@ fn render_obj(
             flip_v,
             ..
         } => {
+            if quality == RenderQuality::Draft {
+                return base
+                    .border_1()
+                    .border_color(tokens.border_soft)
+                    .bg(tokens.surface_raised)
+                    .into_any_element();
+            }
             let Some(img_data) = cached_image(data) else {
                 return base
                     .border_1()
@@ -370,7 +425,16 @@ fn render_obj(
             base.child(img(img_data).w(px(w)).h(px(h)).object_fit(ObjectFit::Fill))
                 .into_any_element()
         }
-        SlideObject::Table { table, .. } => table_box(base, table, scale, tokens),
+        SlideObject::Table { table, .. } => {
+            if quality == RenderQuality::Draft {
+                base.border_1()
+                    .border_color(tokens.border_soft)
+                    .bg(tokens.surface_raised)
+                    .into_any_element()
+            } else {
+                table_box(base, table, scale, tokens)
+            }
+        }
         SlideObject::Group {
             child, children, ..
         } => {
@@ -400,6 +464,7 @@ fn render_obj(
                     tokens,
                     plain,
                     text_cursor,
+                    quality,
                     depth + 1,
                 ));
             }
@@ -428,6 +493,7 @@ fn render_obj_with_frame(
     tokens: &FindxTokens,
     plain: &str,
     text_cursor: &mut usize,
+    quality: RenderQuality,
     depth: usize,
 ) -> AnyElement {
     // Reuse render_obj by temporarily dispatching on a frame-overridden clone.
@@ -441,7 +507,17 @@ fn render_obj_with_frame(
         | SlideObject::Group { frame, .. }
         | SlideObject::Placeholder { frame, .. } => *frame = f,
     }
-    render_obj(deck, &o, scale, hits, tokens, plain, text_cursor, depth)
+    render_obj(
+        deck,
+        &o,
+        scale,
+        hits,
+        tokens,
+        plain,
+        text_cursor,
+        quality,
+        depth,
+    )
 }
 
 fn shape(base: Div, geom: &Geometry, fill: Fill, line: Option<Line>, w: f32, h: f32) -> AnyElement {
@@ -473,6 +549,7 @@ fn text_box(
     tokens: &FindxTokens,
     plain: &str,
     text_cursor: &mut usize,
+    quality: RenderQuality,
     default_pt: f32,
 ) -> AnyElement {
     let k = autofit
@@ -493,6 +570,18 @@ fn text_box(
         let text = p.text();
         if text.trim().is_empty() {
             body = body.child(div().h(px(8.0 * scale)));
+            continue;
+        }
+        if quality == RenderQuality::Draft {
+            let size = (default_pt * k * scale * 4.0 / 3.0).clamp(6.0, 80.0);
+            body = body.child(
+                div()
+                    .w_full()
+                    .text_size(px(size))
+                    .line_height(px(size * 1.2))
+                    .text_color(tokens.text_primary)
+                    .child(text),
+            );
             continue;
         }
         // Locate this paragraph in the deck's plain text with a forward-only

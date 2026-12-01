@@ -381,6 +381,9 @@ pub struct MainWindow {
     deck_hits: Vec<std::ops::Range<usize>>,
     /// PPTX 版式卡片的虚拟滚动句柄。
     deck_scroll: gpui_kit::UniformListScrollHandle,
+    /// 滚动中先用轻量卡片，停下 140ms 后再补图片/完整文本。
+    deck_settled: bool,
+    deck_scroll_gen: u64,
     /// xlsx 虚拟列表滚动句柄（点列表项 → 滚到该行）。
     sheet_scroll: gpui_kit::UniformListScrollHandle,
     /// xlsx 横向滚动句柄（列多时横向滚动 + 横向滚动条）。
@@ -787,6 +790,8 @@ impl MainWindow {
             deck: None,
             deck_hits: Vec::new(),
             deck_scroll: gpui_kit::UniformListScrollHandle::new(),
+            deck_settled: true,
+            deck_scroll_gen: 0,
             sheet_scroll: gpui_kit::UniformListScrollHandle::new(),
             sheet_hscroll: gpui_kit::ScrollHandle::new(),
             sheet_selected: None,
@@ -3525,6 +3530,8 @@ impl MainWindow {
                 if let Ok(Ok(deck)) = parsed {
                     this.deck_hits = crate::docx_blocks::match_hits_multi(&deck.plain, &needles);
                     this.deck = Some(std::sync::Arc::new(deck));
+                    this.deck_settled = false;
+                    this.note_deck_scroll(cx);
                     this.refresh_list_cache(cx);
                     cx.notify();
                     this.maybe_auto_first_hit(cx);
@@ -5148,8 +5155,31 @@ impl MainWindow {
         cx.notify();
     }
     /// docx 正文：高变高虚拟列表（ListState），按需渲染可见段，没有段数上限。
+    /// Scroll events downgrade the visible cards to draft quality; after a
+    /// short idle they repaint with images and full runs.
+    fn note_deck_scroll(&mut self, cx: &mut Context<Self>) {
+        if self.deck.is_none() {
+            return;
+        }
+        self.deck_settled = false;
+        self.deck_scroll_gen = self.deck_scroll_gen.wrapping_add(1);
+        let scroll_gen = self.deck_scroll_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(140))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.deck_scroll_gen == scroll_gen {
+                    this.deck_settled = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// PPTX 版式：固定高度卡片的虚拟列表，只渲染可见页。
-    fn deck_list_view(&mut self, tokens: FindxTokens) -> AnyElement {
+    fn deck_list_view(&mut self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
         let Some(deck) = self.deck.clone() else {
             return div().into_any_element();
         };
@@ -5160,6 +5190,11 @@ impl MainWindow {
         }
         let width = (self.actual_preview_width - 24.).max(120.);
         let hits = std::rc::Rc::new(self.deck_hits.clone());
+        let quality = if self.deck_settled {
+            crate::ui::pptx_layout::RenderQuality::Full
+        } else {
+            crate::ui::pptx_layout::RenderQuality::Draft
+        };
         let list_tokens = tokens.clone();
         let list = gpui_kit::uniform_list("pptx-slides", count, move |range, _w, _cx| {
             range
@@ -5171,6 +5206,7 @@ impl MainWindow {
                         &hits,
                         &list_tokens,
                         width,
+                        quality,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -5184,6 +5220,7 @@ impl MainWindow {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .on_scroll_wheel(cx.listener(|this, _, _, cx| this.note_deck_scroll(cx)))
             .child(
                 div()
                     .absolute()
@@ -6143,7 +6180,7 @@ impl MainWindow {
                                 )
                                 .into_any_element()
                         } else if self.deck.is_some() {
-                            self.deck_list_view(tokens.clone())
+                            self.deck_list_view(tokens.clone(), cx)
                         } else if self.full_text.len() > 256 * 1024
                             && self.text_lines.len() > 1
                         {
