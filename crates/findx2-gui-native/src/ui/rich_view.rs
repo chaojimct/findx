@@ -61,49 +61,11 @@ pub fn render_docx_block(
 }
 
 // ---------------------------------------------------------------------------
-// docx 内嵌图片（块级渲染 + 解码缓存）
+// docx 内嵌图片（块级渲染 + 后台解码）
 // ---------------------------------------------------------------------------
-
-/// 解码缓存上限（张）。docx 图片本来就少，超了整表清空足够。
-const DOCX_IMAGE_CACHE_MAX: usize = 256;
-
-/// 已解码图片缓存：字节哈希 → 解码结果（None = 解码失败，避免逐帧重试）。
-type DocxImageCache =
-    std::sync::Mutex<std::collections::HashMap<u64, Option<std::sync::Arc<RenderImage>>>>;
-
-static DOCX_IMAGE_CACHE: std::sync::OnceLock<DocxImageCache> = std::sync::OnceLock::new();
-
-fn docx_image_cache() -> &'static DocxImageCache {
-    DOCX_IMAGE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-/// 图片字节 → 缓存键。
-fn image_cache_key(bytes: &[u8]) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    h.finish()
-}
-
-/// 取已解码图片：命中缓存直接返回，未命中解码一次并回填。
-///
-/// 虚拟列表滚动时可见块每帧重渲染，必须走缓存，否则每帧解码会卡。
-fn cached_docx_image(bytes: &[u8]) -> Option<std::sync::Arc<RenderImage>> {
-    let key = image_cache_key(bytes);
-    if let Ok(cache) = docx_image_cache().lock() {
-        if let Some(hit) = cache.get(&key) {
-            return hit.clone();
-        }
-    }
-    let decoded = crate::preview::decode_archive_image(bytes).ok();
-    if let Ok(mut cache) = docx_image_cache().lock() {
-        if cache.len() >= DOCX_IMAGE_CACHE_MAX {
-            cache.clear();
-        }
-        cache.insert(key, decoded.clone());
-    }
-    decoded
-}
+//
+// 解码由 `crate::ui::async_image` 在后台线程完成：可见块每帧重渲染时只查
+// 一次缓存，没解码好就画同尺寸占位，滚动不会被 JPEG/PNG 卡住。
 
 /// 图片无法显示时的占位块（解码失败 / 超像素预算）。
 fn image_placeholder(alt: Option<&str>, tokens: &FindxTokens) -> AnyElement {
@@ -126,20 +88,28 @@ fn image_placeholder(alt: Option<&str>, tokens: &FindxTokens) -> AnyElement {
         .into_any_element()
 }
 
+/// 图片正在后台解码时的占位：尺寸与最终图片一致，解码完成后不跳版式。
+fn image_pending(w: f32, h: f32, tokens: &FindxTokens) -> AnyElement {
+    div()
+        .w(px(w))
+        .h(px(h))
+        .max_w_full()
+        .rounded_sm()
+        .border_1()
+        .border_color(tokens.border_soft)
+        .bg(tokens.surface_raised)
+        .into_any_element()
+}
+
 /// 渲染 docx 内嵌图片：按版面尺寸（正文宽内等比收敛），带图注（替代文字）。
 fn render_docx_image(block: &crate::docx_blocks::ImageBlock, tokens: &FindxTokens) -> AnyElement {
     // data 为空 = 解析侧判超像素预算，直接占位，不做解码。
-    let decoded = if block.data.is_empty() {
-        None
-    } else {
-        cached_docx_image(&block.data)
-    };
-    let Some(decoded) = decoded else {
+    if block.data.is_empty() {
         return image_placeholder(block.alt.as_deref(), tokens);
-    };
+    }
 
     // 版面尺寸 → 显示尺寸：宽度压到正文宽（≈720px），高度上限 640px，
-    // 全程等比，避免一页只有半张图。
+    // 全程等比，避免一页只有半张图。占位与真图共用这套尺寸。
     const MAX_W: f32 = 720.0;
     const MAX_H: f32 = 640.0;
     let mut w = block.width_px.max(1) as f32;
@@ -153,13 +123,24 @@ fn render_docx_image(block: &crate::docx_blocks::ImageBlock, tokens: &FindxToken
         h = MAX_H;
     }
 
-    let mut body = v_flex().w_full().py(px(4.)).gap(px(2.)).child(
-        img(decoded)
-            .w(px(w))
-            .h(px(h))
-            .max_w_full()
-            .object_fit(ObjectFit::Contain),
-    );
+    let mut body = v_flex().w_full().py(px(4.)).gap(px(2.));
+    match crate::ui::async_image::image(block.key, &block.data) {
+        crate::ui::async_image::Decoded::Ready(decoded) => {
+            body = body.child(
+                img(decoded)
+                    .w(px(w))
+                    .h(px(h))
+                    .max_w_full()
+                    .object_fit(ObjectFit::Contain),
+            );
+        }
+        crate::ui::async_image::Decoded::Pending => {
+            body = body.child(image_pending(w, h, tokens));
+        }
+        crate::ui::async_image::Decoded::Failed => {
+            return image_placeholder(block.alt.as_deref(), tokens);
+        }
+    }
     if let Some(alt) = block
         .alt
         .as_deref()

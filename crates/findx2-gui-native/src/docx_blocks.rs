@@ -71,6 +71,8 @@ pub struct TableBlock {
 /// 内嵌图片（docx `w:drawing` / 老 .doc 图片块），按块级顺序摆放。
 #[derive(Debug, Clone)]
 pub struct ImageBlock {
+    /// 解析期算好的内容指纹（渲染帧用它查解码缓存，避免每帧重新哈希）。
+    pub key: u64,
     /// 图片原始字节（PNG/JPEG/…）。空 = 不解码，渲染侧画「图片无法显示」占位
     /// （超过像素预算的图就是这种形态）。
     pub data: Arc<[u8]>,
@@ -160,7 +162,9 @@ fn make_image_block(
     } else {
         Arc::from(bytes)
     };
+    let key = crate::image_key::image_key(&data);
     Some(ImageBlock {
+        key,
         data,
         width_px,
         height_px,
@@ -1708,6 +1712,7 @@ mod tests {
     #[test]
     fn block_of_offset_prefers_text_block_on_duplicate_start() {
         let img = ImageBlock {
+            key: 0,
             data: Arc::from(Vec::new()),
             width_px: 10,
             height_px: 10,

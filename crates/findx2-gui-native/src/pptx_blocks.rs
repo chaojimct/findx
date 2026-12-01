@@ -131,6 +131,8 @@ pub enum SlideObject {
     },
     Picture {
         frame: Frame,
+        /// 解析期算好的内容指纹，渲染帧用它查后台解码缓存。
+        key: u64,
         data: Arc<[u8]>,
         /// [l, t, r, b]，0..1 归一化（srcRect）。
         crop: [f32; 4],
@@ -1873,6 +1875,7 @@ fn parse_pic(
     match data {
         Some(data) => Some(SlideObject::Picture {
             frame,
+            key: crate::image_key::image_key(&data),
             data,
             crop,
             rot: frame.rot,

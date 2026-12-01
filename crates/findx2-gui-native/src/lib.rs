@@ -1,6 +1,7 @@
 //! FindX 原生 GUI 的可测试逻辑与 IPC 客户端。
 //! 窗口代码在同一 crate 的 `main` 里组装。
 pub mod cli;
+pub mod image_key;
 pub mod ipc;
 pub mod isolation;
 pub mod keybindings;

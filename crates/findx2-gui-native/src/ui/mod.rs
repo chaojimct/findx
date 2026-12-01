@@ -1,3 +1,4 @@
+pub mod async_image;
 mod async_publication;
 mod browser_table;
 pub(crate) mod motion;

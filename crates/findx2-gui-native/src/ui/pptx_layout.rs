@@ -5,9 +5,8 @@
 //! 走这里，没有的页仍回退到原来的段落流。图表/SmartArt/公式由解析器降级为
 //! `Placeholder`，这里画灰色占位框。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -23,75 +22,6 @@ use crate::theme::FindxTokens;
 pub enum RenderQuality {
     Draft,
     Full,
-}
-
-const IMAGE_CACHE_MAX: usize = 256;
-const MAX_PENDING_IMAGES: usize = 8;
-
-enum ImageSlot {
-    Pending,
-    Ready(Arc<RenderImage>),
-    Failed,
-}
-
-type ImageCache = Mutex<HashMap<u64, ImageSlot>>;
-
-fn image_cache() -> &'static ImageCache {
-    static CACHE: OnceLock<ImageCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-static IMAGE_READY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static PENDING_IMAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Bumped whenever a background image decode finishes; the preview polls it
-/// and repaints without stalling the scroll on JPEG/PNG decoding.
-pub fn image_ready_gen() -> u64 {
-    IMAGE_READY_GEN.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-fn image_key(bytes: &[u8]) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    h.finish()
-}
-
-fn cached_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    let key = image_key(bytes);
-    if let Ok(c) = image_cache().lock() {
-        match c.get(&key) {
-            Some(ImageSlot::Ready(img)) => return Some(img.clone()),
-            Some(ImageSlot::Pending | ImageSlot::Failed) => return None,
-            None => {}
-        }
-    }
-    if PENDING_IMAGES.load(std::sync::atomic::Ordering::Relaxed) >= MAX_PENDING_IMAGES {
-        return None;
-    }
-    if let Ok(mut c) = image_cache().lock() {
-        if c.len() >= IMAGE_CACHE_MAX {
-            c.retain(|_, v| matches!(v, ImageSlot::Ready(_)));
-        }
-        c.insert(key, ImageSlot::Pending);
-    }
-    PENDING_IMAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let owned = bytes.to_vec();
-    std::thread::spawn(move || {
-        let decoded = crate::preview::decode_archive_image(&owned).ok();
-        if let Ok(mut c) = image_cache().lock() {
-            c.insert(
-                key,
-                match decoded {
-                    Some(img) => ImageSlot::Ready(img),
-                    None => ImageSlot::Failed,
-                },
-            );
-        }
-        PENDING_IMAGES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        IMAGE_READY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    });
-    None
 }
 
 fn rgb(c: u32) -> Rgba {
@@ -435,6 +365,7 @@ fn render_obj(
             base.overflow_hidden().child(body).into_any_element()
         }
         SlideObject::Picture {
+            key,
             data,
             crop,
             rot,
@@ -449,12 +380,17 @@ fn render_obj(
                     .bg(tokens.surface_raised)
                     .into_any_element();
             }
-            let Some(img_data) = cached_image(data) else {
-                return base
-                    .border_1()
-                    .border_color(tokens.border_soft)
-                    .bg(tokens.surface_raised)
-                    .into_any_element();
+            // 图片在后台线程解码；未解码完成时先画同尺寸占位，版式不跳。
+            let img_data = match crate::ui::async_image::image(*key, data) {
+                crate::ui::async_image::Decoded::Ready(img) => img,
+                crate::ui::async_image::Decoded::Pending
+                | crate::ui::async_image::Decoded::Failed => {
+                    return base
+                        .border_1()
+                        .border_color(tokens.border_soft)
+                        .bg(tokens.surface_raised)
+                        .into_any_element();
+                }
             };
             // P0：裁剪/旋转先只做模型保留；显示用 Fill，至少版式位置正确。
             let _ = (crop, rot, flip_h, flip_v);
