@@ -499,8 +499,12 @@ fn text_box(
         // cursor: the parser keeps paragraph order, so hits map without a
         // second paragraph index.
         let from = (*text_cursor).min(plain.len());
-        let start = plain[from..].find(&text).map(|i| from + i).unwrap_or(from);
-        let mut next = start.saturating_add(text.len()).min(plain.len());
+        // `plain` stores trimmed paragraph text; map the trimmed key back into
+        // the styled paragraph so hits apply at the right byte offset.
+        let key = text.trim();
+        let lead = text.len().saturating_sub(text.trim_start().len());
+        let start = plain[from..].find(key).map(|i| from + i).unwrap_or(from);
+        let mut next = start.saturating_add(key.len()).min(plain.len());
         while next > 0 && !plain.is_char_boundary(next) {
             next -= 1;
         }
@@ -510,8 +514,13 @@ fn text_box(
             .filter_map(|h| {
                 let a = h.start.checked_sub(start)?;
                 let b = h.end.checked_sub(start)?;
-                (b > a && b <= text.len() && text.is_char_boundary(a) && text.is_char_boundary(b))
-                    .then_some(a..b)
+                if b > a && b <= key.len() {
+                    let a = a + lead;
+                    let b = b + lead;
+                    (text.is_char_boundary(a) && text.is_char_boundary(b)).then_some(a..b)
+                } else {
+                    None
+                }
             })
             .collect();
 

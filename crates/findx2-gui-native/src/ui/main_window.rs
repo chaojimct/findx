@@ -3483,6 +3483,7 @@ impl MainWindow {
                     this.rebuild_text_view();
                     // 全文到了：用命中词在 docx.plain 内重新定位（拼音已对齐到汉字）。
                     this.recompute_docx_hits(cx);
+                    this.recompute_deck_hits(cx);
                     // xlsx 命中也用全文命中词重算（比摘要窗口的 <b> 更准）。
                     this.recompute_sheet_hits(cx);
                     this.refresh_list_cache(cx);
@@ -4123,6 +4124,7 @@ impl MainWindow {
                             .reset_with_uniform_height(doc.blocks.len(), gpui::px(hint));
                         this.docx_doc = Some(doc);
                         this.recompute_docx_hits(cx);
+                    this.recompute_deck_hits(cx);
                         cx.notify();
                         this.maybe_auto_first_hit(cx);
                     }
@@ -4139,6 +4141,22 @@ impl MainWindow {
     /// 用查询词在 docx.plain 内自算命中（字面 + 拼音对齐）。
     /// 不依赖 service 的 full_spans：两套文本提取器的空白/表格顺序不同，
     /// 跨提取器按字节定位会失败（这是此前"命中列表有、文档内无高亮"的根因）。
+    /// Recompute PPTX hit ranges after the query/full text arrives; without
+    /// this the deck kept the needles from selection time and later content
+    /// searches showed no highlight.
+    fn recompute_deck_hits(&mut self, cx: &mut Context<Self>) {
+        self.deck_hits.clear();
+        let Some(deck) = self.deck.as_ref() else {
+            return;
+        };
+        let q = self.effective_query(cx);
+        let needles = crate::docx_blocks::content_needles_of(&q);
+        if needles.is_empty() {
+            return;
+        }
+        self.deck_hits = crate::docx_blocks::match_hits_multi(&deck.plain, &needles);
+    }
+
     fn recompute_docx_hits(&mut self, cx: &mut Context<Self>) {
         self.docx_hits.clear();
         let Some(doc) = self.docx_doc.as_ref() else {
@@ -5142,15 +5160,18 @@ impl MainWindow {
         }
         let width = (self.actual_preview_width - 24.).max(120.);
         let hits = std::rc::Rc::new(self.deck_hits.clone());
+        let list_tokens = tokens.clone();
         let list = gpui_kit::uniform_list("pptx-slides", count, move |range, _w, _cx| {
-            let deck = deck.clone();
-            let hits = hits.clone();
-            let visible = visible.clone();
-            let tokens = tokens.clone();
             range
                 .map(|pos| {
                     let idx = visible.get(pos).copied().unwrap_or(0);
-                    crate::ui::pptx_layout::render_slide(&deck, idx, &hits, &tokens, width)
+                    crate::ui::pptx_layout::render_slide(
+                        &deck,
+                        idx,
+                        &hits,
+                        &list_tokens,
+                        width,
+                    )
                 })
                 .collect::<Vec<_>>()
         })
@@ -5162,7 +5183,36 @@ impl MainWindow {
             .w_full()
             .flex_1()
             .min_h_0()
-            .child(list)
+            .min_w_0()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .bottom(px(0.))
+                    .right(px(14.))
+                    .child(list),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .w(px(12.))
+                    .child(
+                        Scrollbar::vertical(&self.deck_scroll)
+                            .viewport_from_layout()
+                            .mode(ScrollbarMode::Always)
+                            .styles(|styles| {
+                                styles
+                                    .track(|style| style.bg(tokens.border_soft))
+                                    .thumb(|style| style.bg(tokens.text_tertiary))
+                                    .thumb_hover(|style| style.bg(tokens.text_secondary))
+                                    .thumb_active(|style| style.bg(tokens.accent))
+                            }),
+                    ),
+            )
             .into_any_element()
     }
 

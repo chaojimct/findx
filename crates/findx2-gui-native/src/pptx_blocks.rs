@@ -1661,8 +1661,12 @@ fn lookup_ph<'a>(defs: &'a [PhDef], idx: Option<u32>, kind: Option<&str>) -> Opt
             return Some(d);
         }
     }
-    defs.iter()
-        .find(|d| matches!(d.kind.as_deref(), Some("title")))
+    if kind.is_none() || matches!(kind, Some("title" | "ctrTitle")) {
+        defs.iter()
+            .find(|d| matches!(d.kind.as_deref(), Some("title")))
+    } else {
+        None
+    }
 }
 
 fn merge_ph_def(def: &mut PhDef, src: &PhDef) {
@@ -1716,9 +1720,32 @@ fn inherit_ph(raw: &mut SpRaw, defs: &[PhDef]) {
     }
 }
 
+fn fallback_text_frame(kind: Option<&str>) -> Frame {
+    // A placeholder whose layout/master frame could not be resolved must not
+    // collapse to (0, 0, 0, 0): every text box would then paint on top of the
+    // title. Use a conservative 16:9 title/body box instead.
+    let (x, y, w, h) = if matches!(kind, Some("title" | "ctrTitle")) {
+        (48.0, 36.0, 864.0, 96.0)
+    } else if matches!(kind, Some("body" | "obj" | "subTitle")) {
+        (48.0, 150.0, 864.0, 320.0)
+    } else {
+        (48.0, 48.0, 480.0, 96.0)
+    };
+    Frame {
+        x,
+        y,
+        w,
+        h,
+        ..Default::default()
+    }
+}
+
 fn raw_to_object(raw: SpRaw) -> Option<SlideObject> {
-    let frame = raw.frame.unwrap_or_default();
+    let mut frame = raw.frame.unwrap_or_default();
     let has_text = raw.text.paragraphs.iter().any(|p| !p.is_empty());
+    if has_text && (frame.w <= 0.5 || frame.h <= 0.5) {
+        frame = fallback_text_frame(raw.ph_kind.as_deref());
+    }
     if has_text {
         let placeholder = if raw.has_ph {
             Some(raw.ph_kind.clone().unwrap_or_else(|| "body".to_string()))
