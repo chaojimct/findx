@@ -376,7 +376,7 @@ pub struct MainWindow {
     /// xlsx 工作簿模型（表格网格自绘：行列标 + sheet 页签 + 命中格高亮）。
     sheet_book: Option<crate::xlsx_blocks::Workbook>,
     /// pptx 幻灯片模型（按页分组渲染 + 命中高亮）。
-    deck: Option<crate::pptx_blocks::Deck>,
+    deck: Option<std::sync::Arc<crate::pptx_blocks::Deck>>,
     /// pptx 命中区间（deck.plain 字节坐标）。
     deck_hits: Vec<std::ops::Range<usize>>,
     /// PPTX 版式卡片的虚拟滚动句柄。
@@ -3524,7 +3524,7 @@ impl MainWindow {
                 this.content_loading = false;
                 if let Ok(Ok(deck)) = parsed {
                     this.deck_hits = crate::docx_blocks::match_hits_multi(&deck.plain, &needles);
-                    this.deck = Some(deck);
+                    this.deck = Some(std::sync::Arc::new(deck));
                     this.refresh_list_cache(cx);
                     cx.notify();
                     this.maybe_auto_first_hit(cx);
