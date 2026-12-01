@@ -5212,6 +5212,7 @@ impl MainWindow {
                 .collect::<Vec<_>>()
         })
         .track_scroll(&self.deck_scroll)
+        .on_scroll_wheel(cx.listener(|this, _, _, cx| this.note_deck_scroll(cx)))
         .size_full()
         .min_h_0();
         div()
