@@ -1,5 +1,7 @@
 #[path = "file_actions.rs"]
 mod file_actions;
+#[path = "dual_pane.rs"]
+mod dual_pane;
 use file_actions::FileActions;
 #[path = "file_context.rs"]
 mod file_context;
@@ -330,6 +332,8 @@ pub struct MainWindow {
     /// 跨目录暂存架（Shelf）。
     shelf: crate::shelf::Shelf,
     shelf_open: bool,
+    /// 第二栏（双栏浏览）。
+    dual: Option<dual_pane::DualPane>,
     /// type-ahead 计时基准（单调时钟，避免系统时间跳变）。
     typeahead_epoch: std::time::Instant,
     /// 批量重命名对话框（打开时渲染模态层）。
@@ -814,6 +818,7 @@ impl MainWindow {
             typeahead_suggest: None,
             shelf: Default::default(),
             shelf_open: false,
+            dual: None,
             typeahead_epoch: std::time::Instant::now(),
             bulk_rename: None,
             property_gen: 0,

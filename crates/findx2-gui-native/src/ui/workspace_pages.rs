@@ -65,10 +65,27 @@ impl MainWindow {
                         .child(self.render_directory_tabs(preview, cx))
                         .child(self.render_directory_toolbar(preview, cx))
                         .child(
-                            div()
+                            h_flex()
                                 .flex_1()
                                 .min_h_0()
-                                .child(self.render_workspace_center(window, cx)),
+                                .min_w_0()
+                                .items_stretch()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .min_h_0()
+                                        .child(self.render_workspace_center(window, cx)),
+                                )
+                                .when(self.dual.is_some(), |row| {
+                                    row.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .min_h_0()
+                                            .child(self.render_dual_pane(cx)),
+                                    )
+                                }),
                         ),
                 )
                 .when(preview, |view| {
@@ -955,6 +972,18 @@ impl MainWindow {
                             cx,
                         )
                     })),
+            )
+            .child(
+                Button::new("dual-pane-toggle")
+                    .ghost()
+                    .icon(Icon::default().path("icons/columns-2.svg"))
+                    .tooltip("双栏浏览")
+                    .accessibility_label("双栏浏览")
+                    .w(px(28.))
+                    .h(px(30.))
+                    .px_0()
+                    .selected(self.dual.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_dual_pane(cx))),
             )
             .child(
                 Button::new("shelf-toggle")
