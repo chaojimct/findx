@@ -38,6 +38,8 @@ pub struct Sheet {
     pub merges: Arc<Vec<(usize, usize, usize, usize)>>,
     /// 最大列数（解析时算一次；渲染每帧调用 cols() 时不能重扫全表）。
     pub cols: usize,
+    /// 可选列头（CSV/TSV 第一行作表头；xlsx 为 None，仍显示列字母）。
+    pub header: Option<Vec<String>>,
 }
 
 impl Sheet {
@@ -124,6 +126,7 @@ pub fn parse_inner(path: &str, first_screen: Option<usize>) -> Result<Workbook, 
             total_rows,
             merges: Arc::new(merges),
             cols,
+            header: None,
         });
     }
     // 批注工作表：索引收批注文本，这里让它们可见、可跳转。
@@ -142,6 +145,7 @@ pub fn parse_inner(path: &str, first_screen: Option<usize>) -> Result<Workbook, 
                 total_rows,
                 merges: Arc::new(Vec::new()),
                 cols: 2,
+                header: None,
             });
         }
     }
@@ -733,6 +737,7 @@ pub fn parse_xls(path: &str) -> Result<Workbook, String> {
             total_rows,
             merges: Arc::new(Vec::new()),
             cols,
+            header: None,
         });
     }
     if out.sheets.is_empty() {

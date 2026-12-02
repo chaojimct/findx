@@ -3625,6 +3625,34 @@ impl MainWindow {
     /// xlsx 工作簿解析（命中上下文表格自绘）：calamine 纯 Rust。
     /// 解析阶段只读单元格（不做命中检测），命中由 `recompute_sheet_hits` 另算，
     /// 避免「3 万格 × N 词 × 逐字拼音」把加载拖慢一个数量级。
+    /// CSV/TSV 表格预览：后台嗅探分隔符 + 分块解析，复用 xlsx 网格渲染。
+    fn fetch_csv_table(&mut self, path: String, cx: &mut Context<Self>) {
+        self.sheet_book = None;
+        self.content_loading = true;
+        let model_gen_at_req = self.model_gen;
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let r = crate::csv_table::load(&path).map(|t| t.into_workbook());
+                let _ = tx.send(r);
+            });
+            let parsed = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.model_gen != model_gen_at_req {
+                    return;
+                }
+                this.content_loading = false;
+                if let Ok(Ok(wb)) = parsed {
+                    this.sheet_book = Some(wb);
+                    this.recompute_sheet_hits(cx);
+                    cx.notify();
+                    this.maybe_auto_first_hit(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn fetch_sheet(&mut self, path: String, cx: &mut Context<Self>) {
         self.sheet_book = None;
         self.content_loading = true;
@@ -4897,6 +4925,8 @@ impl MainWindow {
                 self.fetch_md_blocks(hit.path.clone(), cx);
             } else if matches!(ext_l.as_str(), "xlsx" | "xlsm" | "xls") {
                 self.fetch_sheet(hit.path.clone(), cx);
+            } else if matches!(ext_l.as_str(), "csv" | "tsv") {
+                self.fetch_csv_table(hit.path.clone(), cx);
             } else if matches!(ext_l.as_str(), "pptx" | "ppt") {
                 self.fetch_deck(hit.path.clone(), cx);
             }
@@ -6427,7 +6457,10 @@ impl MainWindow {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| {
-                    matches!(e.to_ascii_lowercase().as_str(), "xlsx" | "xlsm" | "xls")
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "xlsx" | "xlsm" | "xls" | "csv" | "tsv"
+                    )
                 })
         });
 

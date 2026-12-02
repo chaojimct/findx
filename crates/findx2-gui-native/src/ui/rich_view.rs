@@ -275,6 +275,14 @@ pub fn render_sheet(
         .flex_shrink_0();
     head = head.child(div().w(px(GUTTER_W)).h(px(24.)).flex_shrink_0());
     for c in 0..cols {
+        // CSV/TSV 第一行作表头：列头显示真实字段名；xlsx 仍显示列字母。
+        let label = sheet
+            .header
+            .as_ref()
+            .and_then(|h| h.get(c))
+            .filter(|h| !h.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| crate::xlsx_blocks::col_label(c));
         head = head.child(
             div()
                 .w(px(CELL_W))
@@ -289,7 +297,10 @@ pub fn render_sheet(
                 .bg(tokens.surface_raised)
                 .text_xs()
                 .text_color(tokens.text_tertiary)
-                .child(crate::xlsx_blocks::col_label(c)),
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(label),
         );
     }
     // 左上角：固定在视口最左侧（横向滚动时补偿 hx）。
