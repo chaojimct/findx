@@ -5,6 +5,7 @@ pub(crate) mod motion;
 pub(super) mod chrome;
 mod file_icon;
 pub mod main_window;
+pub mod quicklook_window;
 pub mod pptx_layout;
 pub mod welcome_window;
 mod native_focus;

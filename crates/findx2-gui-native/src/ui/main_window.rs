@@ -154,6 +154,11 @@ fn solid_over(fg: gpui_kit::Hsla, bg: gpui_kit::Hsla) -> gpui_kit::Hsla {
     .into()
 }
 
+/// 浮层窗口也要用同一套不透明合成色（内容区不能透出桌面）。
+pub(crate) fn solid_overlay(fg: gpui_kit::Hsla, bg: gpui_kit::Hsla) -> gpui_kit::Hsla {
+    solid_over(fg, bg)
+}
+
 fn file_shortcuts_allowed(contexts: &[gpui_kit::KeyContext]) -> bool {
     KeyBindingContextPredicate::parse(FILE_SHORTCUT_CONTEXT)
         .expect("static file shortcut context")
@@ -291,6 +296,8 @@ pub struct MainWindow {
     quicklook_fullscreen: bool,
     /// 浮层内容区尺寸（普通 920x640，全屏时跟随窗口）。
     quicklook_view: (f32, f32),
+    /// 独立浮层窗口是否已打开（打开失败时退回窗口内浮层）。
+    quicklook_window: bool,
     /// 纯文本预览的变高虚拟列表（长行换行，不再省略号截断）。
     preview_text_list: gpui_kit::ListState,
     /// 文本按行切分缓存：(源文本地址, 长度, 行)。
@@ -782,6 +789,7 @@ impl MainWindow {
             quicklook: false,
             quicklook_fullscreen: false,
             quicklook_view: (920., 640.),
+            quicklook_window: false,
             preview_text_list: gpui_kit::ListState::new(
                 0,
                 gpui_kit::ListAlignment::Top,
@@ -5411,6 +5419,25 @@ impl MainWindow {
         ) else {
             return false;
         };
+        if matches!(command, crate::preview::PreviewCommand::Close)
+            && event.keystroke.key == "escape"
+            && self.quicklook
+            && self.quicklook_fullscreen
+        {
+            self.quicklook_fullscreen = false;
+            cx.notify();
+            return true;
+        }
+        self.apply_preview_command(command, event.is_held, cx)
+    }
+
+    /// 预览命令的共享实现：主窗口快捷键与 Space 浮层窗口都走这里。
+    pub(crate) fn apply_preview_command(
+        &mut self,
+        command: crate::preview::PreviewCommand,
+        is_held: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         use crate::preview::PreviewCommand as C;
         match command {
             C::CopyPath => {
@@ -5423,17 +5450,11 @@ impl MainWindow {
                 false
             }
             C::Close => {
-                if event.is_held {
+                if is_held {
                     return true;
                 }
                 if self.quicklook {
-                    if self.quicklook_fullscreen && event.keystroke.key == "escape" {
-                        self.quicklook_fullscreen = false;
-                    } else {
-                        self.quicklook = false;
-                        self.quicklook_fullscreen = false;
-                        self.quicklook_archive = None;
-                    }
+                    self.close_quicklook(cx);
                 } else {
                     self.preview_force = Some(ForceState::Hide);
                 }
@@ -5492,6 +5513,44 @@ impl MainWindow {
                 true
             }
         }
+    }
+
+    pub(crate) fn quicklook_open(&self) -> bool {
+        self.quicklook
+    }
+
+    pub(crate) fn quicklook_fullscreen(&self) -> bool {
+        self.quicklook_fullscreen
+    }
+
+    pub(crate) fn quicklook_title(&self) -> Option<String> {
+        self.preview
+            .meta
+            .as_ref()
+            .map(|meta| meta.name.clone())
+            .or_else(|| self.quicklook_archive.clone())
+    }
+
+    /// 关闭逻辑状态；浮层窗口观察它后自行移除。
+    pub(crate) fn close_quicklook(&mut self, cx: &mut Context<Self>) {
+        self.quicklook = false;
+        self.quicklook_fullscreen = false;
+        self.quicklook_archive = None;
+        self.quicklook_window = false;
+        cx.notify();
+    }
+
+    /// 浮层窗口的内容：临时把预览宽度换成窗口内容宽。
+    pub(crate) fn render_quicklook_body(
+        &mut self,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let old = self.actual_preview_width;
+        self.actual_preview_width = width;
+        let element = self.render_single_preview(false, cx);
+        self.actual_preview_width = old;
+        element
     }
 
     /// PageUp/PageDown：按视口高度滚动当前预览（PDF / 文本 / 长图）。
@@ -8372,7 +8431,8 @@ impl Render for MainWindow {
         // xlsx 命中定位的横向偏移必须在 render 里应用（此时拿到的是上一帧
         // 真实视口宽）；放在创建表格之前，本帧布局即按新偏移绘制。
         // Space 浮层（Quick Look）：920x640 居中卡片，内容只取预览 body。
-        let quicklook_layer: Option<AnyElement> = if self.quicklook {
+        // 独立浮层窗口打开时不重复绘制窗口内浮层（只有开窗失败才回退）。
+        let quicklook_layer: Option<AnyElement> = if self.quicklook && !self.quicklook_window {
             let tokens = Self::tokens(cx);
             let viewport = window.viewport_size();
             self.quicklook_view = if self.quicklook_fullscreen {
@@ -8872,6 +8932,17 @@ impl Render for MainWindow {
                             .unwrap_or_default();
                         eprintln!("[ql] open hit={} ext={ext}", hit.path);
                     }
+                    // 独立无边框浮层窗口：固定 920x640，亚克力跟随 prefs。
+                    // 打开失败时回退到窗口内浮层（quicklook_window=false）。
+                    let main = cx.entity();
+                    let session = this.session.clone();
+                    this.quicklook_window = super::quicklook_window::open(
+                        session,
+                        main,
+                        window.window_handle(),
+                        cx,
+                    )
+                    .is_some();
                 }
                 cx.notify();
             }))
