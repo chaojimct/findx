@@ -259,6 +259,8 @@ pub struct MainWindow {
     quicklook: bool,
     /// 纯文本预览的按行虚拟滚动句柄。
     preview_text_scroll: gpui_kit::UniformListScrollHandle,
+    /// 文本按行切分缓存：(源文本地址, 长度, 行)。
+    preview_text_lines: Option<(usize, usize, std::sync::Arc<Vec<SharedString>>)>,
     search_selection: std::collections::BTreeSet<usize>,
     focus: FocusHandle,
     table_navigation_focus: crate::ui::native_focus::TableNavigationFocus,
@@ -707,6 +709,7 @@ impl MainWindow {
             file_actions: FileActions::default(),
             quicklook: false,
             preview_text_scroll: gpui_kit::UniformListScrollHandle::new(),
+            preview_text_lines: None,
             search_selection: Default::default(),
             focus: cx.focus_handle(),
             identity_key: None,
@@ -5979,15 +5982,23 @@ impl MainWindow {
                     col = col.child(div().text_xs().text_color(tokens.text_tertiary).child(cap));
                 }
                 // 按行虚拟滚动：只渲染可见行，大文件不再整篇布局。
-                let lines: std::sync::Arc<Vec<SharedString>> = std::sync::Arc::new(
-                    self.preview
-                        .text
-                        .as_deref()
-                        .unwrap_or("")
-                        .lines()
-                        .map(|l| SharedString::from(l.to_string()))
-                        .collect(),
-                );
+                // 每帧重建几万行会直接把滚动拖垮：按 (指针, 长度) 缓存，
+                // 只有文本变了才重新切行。
+                let src = self.preview.text.as_deref().unwrap_or("");
+                let key = (src.as_ptr() as usize, src.len());
+                let lines: std::sync::Arc<Vec<SharedString>> =
+                    match &self.preview_text_lines {
+                        Some((p, n, cached)) if (*p, *n) == key => cached.clone(),
+                        _ => {
+                            let built = std::sync::Arc::new(
+                                src.lines()
+                                    .map(|l| SharedString::from(l.to_string()))
+                                    .collect::<Vec<_>>(),
+                            );
+                            self.preview_text_lines = Some((key.0, key.1, built.clone()));
+                            built
+                        }
+                    };
                 let count = lines.len();
                 let text_tokens = tokens.clone();
                 let text_host = div()
