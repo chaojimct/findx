@@ -1054,6 +1054,11 @@ impl MainWindow {
                             Box::new(ContextScope),
                         )
                         .menu_with_icon(
+                            "整理规则…（预览后应用）",
+                            Icon::default().path("icons/funnel.svg"),
+                            Box::new(OpenOrganizer),
+                        )
+                        .menu_with_icon(
                             if blank_favorite {
                                 "取消收藏此目录"
                             } else {

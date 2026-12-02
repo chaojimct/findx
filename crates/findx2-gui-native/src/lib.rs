@@ -67,6 +67,7 @@ pub mod diagnostics_bundle;
 
 pub mod directory_filter;
 pub mod color_tags;
+pub mod organizer;
 pub mod shelf;
 pub mod typeahead;
 pub mod transfer_progress;

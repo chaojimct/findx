@@ -986,6 +986,17 @@ impl MainWindow {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_dual_pane(cx))),
             )
             .child(
+                Button::new("organizer-open")
+                    .ghost()
+                    .icon(Icon::default().path("icons/funnel.svg"))
+                    .tooltip("整理规则（按名称/扩展名/大小/年龄批量处理）")
+                    .accessibility_label("整理规则")
+                    .w(px(28.))
+                    .h(px(30.))
+                    .px_0()
+                    .on_click(cx.listener(|this, _, window, cx| this.open_organizer(window, cx))),
+            )
+            .child(
                 Button::new("shelf-toggle")
                     .ghost()
                     .icon(Icon::default().path("icons/shelving-unit.svg"))

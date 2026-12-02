@@ -2,6 +2,8 @@
 mod file_actions;
 #[path = "dual_pane.rs"]
 mod dual_pane;
+#[path = "organizer_dialog.rs"]
+mod organizer_dialog;
 use file_actions::FileActions;
 #[path = "file_context.rs"]
 mod file_context;
@@ -72,6 +74,7 @@ actions!(
         ContextSelectAll,
         ContextAutoFit,
         ContextShelfAdd,
+        OpenOrganizer,
         UndoLast,
         ToggleQuickLook,
         PreviewResetZoom,
@@ -341,6 +344,8 @@ pub struct MainWindow {
     shelf_open: bool,
     /// 第二栏（双栏浏览）。
     dual: Option<dual_pane::DualPane>,
+    /// 文件夹整理规则对话框。
+    organizer: Option<organizer_dialog::OrganizerDialog>,
     /// type-ahead 计时基准（单调时钟，避免系统时间跳变）。
     typeahead_epoch: std::time::Instant,
     /// 批量重命名对话框（打开时渲染模态层）。
@@ -826,6 +831,7 @@ impl MainWindow {
             shelf: Default::default(),
             shelf_open: false,
             dual: None,
+            organizer: None,
             typeahead_epoch: std::time::Instant::now(),
             bulk_rename: None,
             property_gen: 0,
@@ -9048,6 +9054,14 @@ impl Render for MainWindow {
             // handlers and discard is_held. Scoped NoAction also bypasses the
             // SDK table Escape Cancel; native controls/inputs still win.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.organizer.is_some() {
+                    if event.keystroke.key == "escape" {
+                        this.organizer = None;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.bulk_rename.is_some() {
                     if event.keystroke.key == "escape" {
                         this.bulk_rename = None;
@@ -9246,6 +9260,9 @@ impl Render for MainWindow {
             }))
             .on_action(cx.listener(|this, action: &ContextTagColor, _, cx| {
                 this.set_selected_tag(action.value, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenOrganizer, window, cx| {
+                this.open_organizer(window, cx);
             }))
             .on_action(cx.listener(|this, _: &UndoLast, window, cx| {
                 if this.text_edit_active(window, cx) || this.file_actions.busy {
@@ -9598,6 +9615,12 @@ impl Render for MainWindow {
                 self.bulk_rename
                     .is_some()
                     .then(|| self.render_bulk_rename(cx)),
+                |view, layer| view.child(layer),
+            )
+            .when_some(
+                self.organizer
+                    .is_some()
+                    .then(|| self.render_organizer(cx)),
                 |view, layer| view.child(layer),
             )
             .when_some(shelf_layer, |view, layer| view.child(layer))
