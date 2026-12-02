@@ -8128,13 +8128,19 @@ impl MainWindow {
                                     .justify_center()
                                     .size_full()
                                     .child(
-                                        img(image)
-                                            .id("preview-image")
-                                            .w(px(dw))
-                                            .h(px(dh))
-                                            .object_fit(ObjectFit::Fill)
-                                            .ml(px(f32::from(pan.x)))
-                                            .mt(px(f32::from(pan.y))),
+                                        // 相对偏移只改绘制位置：平移量与命中框
+                                        // 叠加坐标保持同一坐标系（1px 就是 1px）。
+                                        div()
+                                            .relative()
+                                            .left(px(f32::from(pan.x)))
+                                            .top(px(f32::from(pan.y)))
+                                            .child(
+                                                img(image)
+                                                    .id("preview-image")
+                                                    .w(px(dw))
+                                                    .h(px(dh))
+                                                    .object_fit(ObjectFit::Fill),
+                                            ),
                                     ),
                             )
                             .child(overlay),
