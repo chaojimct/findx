@@ -70,6 +70,7 @@ actions!(
         ContextAutoFit,
         UndoLast,
         ToggleQuickLook,
+        PreviewResetZoom,
         WorkspaceBack,
         WorkspaceForward,
         WorkspaceUp,
@@ -188,6 +189,7 @@ pub(crate) fn main_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("home", SelectFirstResult, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("end", SelectLastResult, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-enter", RevealSelected, Some(FILE_SHORTCUT_CONTEXT)),
+        KeyBinding::new("ctrl-0", PreviewResetZoom, Some("PreviewZoom")),
         KeyBinding::new("ctrl-shift-d", ToggleDiag, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-f", FocusSearch, Some("FindXMain")),
         KeyBinding::new("ctrl-k", ToggleCommandPalette, Some("FindXMain")),
@@ -263,6 +265,16 @@ pub struct MainWindow {
     preview_text_lines: Option<(usize, usize, std::sync::Arc<Vec<SharedString>>)>,
     /// 变高列表上一次装载的源文本键（换文本时重置测量值）。
     preview_text_key: Option<(usize, usize)>,
+    /// 图片/PDF 预览缩放（1.0 = 适配窗口；范围 0.1..=8.0）。
+    preview_zoom: f32,
+    /// 图片/PDF 预览平移（相对适配居中的像素偏移）。
+    preview_pan: Point<Pixels>,
+    /// 拖拽平移起点：(按下位置, 当时平移)。
+    preview_drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// 图片/PDF 视口 bounds（上一帧由 canvas 记录；用于光标锚定缩放）。
+    preview_view_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// 缩放视图焦点（Ctrl+0 只在预览视图内生效）。
+    preview_zoom_focus: FocusHandle,
     search_selection: std::collections::BTreeSet<usize>,
     focus: FocusHandle,
     table_navigation_focus: crate::ui::native_focus::TableNavigationFocus,
@@ -717,6 +729,11 @@ impl MainWindow {
             ),
             preview_text_lines: None,
             preview_text_key: None,
+            preview_zoom: 1.0,
+            preview_pan: Default::default(),
+            preview_drag: None,
+            preview_view_bounds: Default::default(),
+            preview_zoom_focus: cx.focus_handle(),
             search_selection: Default::default(),
             focus: cx.focus_handle(),
             identity_key: None,
@@ -4374,6 +4391,111 @@ impl MainWindow {
         .detach();
     }
 
+    /// 图片预览几何：视口尺寸，以及「适配 × 缩放」后的显示尺寸。
+    fn preview_image_geometry(&self, iw: f32, ih: f32) -> (f32, f32, f32, f32) {
+        let b = self.preview_view_bounds.get();
+        let mut bw = f32::from(b.size.width);
+        let mut bh = f32::from(b.size.height);
+        if bw <= 1.0 || bh <= 1.0 {
+            bw = (self.actual_preview_width - 24.0).max(120.0);
+            bh = 420.0;
+        }
+        let iw = iw.max(1.0);
+        let ih = ih.max(1.0);
+        let fit = (bw / iw).min(bh / ih);
+        let scale = fit * self.preview_zoom;
+        (bw, bh, iw * scale, ih * scale)
+    }
+
+    /// PDF 当前页显示尺寸：(视口宽, 视口高, 页宽, 页高)。
+    fn pdf_page_geometry(&self) -> Option<(f32, f32, f32, f32)> {
+        let pdf = self.preview.pdf?;
+        let base = if self.preview_options.fit_width {
+            (self.actual_preview_width - 24.).max(120.)
+        } else {
+            pdf.width * self.preview_options.zoom
+        };
+        let width = (base * self.preview_zoom).clamp(40., 20000.);
+        let height = width * pdf.height / pdf.width.max(1.);
+        let b = self.preview_view_bounds.get();
+        Some((
+            f32::from(b.size.width).max(1.0),
+            f32::from(b.size.height).max(1.0),
+            width,
+            height,
+        ))
+    }
+
+    /// 滚轮缩放：以光标为锚点，光标下的图像内容在缩放前后保持不动。
+    fn preview_zoom_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.preview.image.is_none() {
+            return;
+        }
+        let steps = match event.delta {
+            ScrollDelta::Lines(p) => f32::from(p.y),
+            ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+        };
+        if steps.abs() < 0.01 {
+            return;
+        }
+        let old = self.preview_zoom;
+        let new = (old * 1.15_f32.powf(steps)).clamp(0.1, 8.0);
+        if (new - old).abs() < 1e-4 {
+            return;
+        }
+        let b = self.preview_view_bounds.get();
+        let bw = f32::from(b.size.width);
+        let bh = f32::from(b.size.height);
+        if bw > 1.0 && bh > 1.0 {
+            let ux = f32::from(event.position.x) - f32::from(b.origin.x) - bw * 0.5;
+            let uy = f32::from(event.position.y) - f32::from(b.origin.y) - bh * 0.5;
+            let r = new / old - 1.0;
+            let pan_x = f32::from(self.preview_pan.x);
+            let pan_y = f32::from(self.preview_pan.y);
+            self.preview_pan = point(
+                px(pan_x + (ux - pan_x) * r),
+                px(pan_y + (uy - pan_y) * r),
+            );
+        }
+        self.preview_zoom = new;
+        cx.notify();
+    }
+
+    /// Ctrl+0 / 双击回退：100% → 适配。
+    fn preview_reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.preview_zoom = 1.0;
+        self.preview_pan = Default::default();
+        self.preview_drag = None;
+        cx.notify();
+    }
+
+    /// 双击在「适配」和「100%（原始像素）」之间切换。
+    fn preview_toggle_zoom(&mut self, cx: &mut Context<Self>) {
+        if self.preview_zoom > 1.02 {
+            self.preview_reset_zoom(cx);
+            return;
+        }
+        let (iw, ih) = if let Some(pdf) = self.preview.pdf {
+            (pdf.width.max(1.0), pdf.height.max(1.0))
+        } else {
+            (
+                self.preview.image_width.max(1) as f32,
+                self.preview.image_height.max(1) as f32,
+            )
+        };
+        let b = self.preview_view_bounds.get();
+        let mut bw = f32::from(b.size.width);
+        let mut bh = f32::from(b.size.height);
+        if bw <= 1.0 || bh <= 1.0 {
+            bw = (self.actual_preview_width - 24.0).max(120.0);
+            bh = 420.0;
+        }
+        let fit = (bw / iw).min(bh / ih).max(1e-4);
+        self.preview_zoom = (1.0 / fit).clamp(0.1, 8.0);
+        self.preview_pan = Default::default();
+        cx.notify();
+    }
+
     /// 压缩包预览：元数据 + 条目列表 + 选中条目的文本/图片预览。
     fn archive_view(&mut self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
         let Some(listing) = self.preview.archive.clone() else {
@@ -4714,6 +4836,10 @@ impl MainWindow {
             self.pdf_jump_pending = None;
             self.pdf_scroll_to = None;
             self.system_preview = false;
+            // 换文件：缩放/平移回到「适配」，避免新图沿用上一张的视口。
+            self.preview_zoom = 1.0;
+            self.preview_pan = Default::default();
+            self.preview_drag = None;
         }
         self.preview_snippet = hit.snippet.clone();
         self.snippet_window = hit.snippet_window;
@@ -5550,16 +5676,14 @@ impl MainWindow {
             })
     }
     /// PDF 页面视图：光栅页 + 本页命中黄框（命中上下文与独立预览共用）。
-    fn pdf_page_view(&self, tokens: FindxTokens) -> AnyElement {
+    fn pdf_page_view(&mut self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
         let Some(pdf) = self.preview.pdf else {
             return div().into_any_element();
         };
-        let width = if self.preview_options.fit_width {
-            (self.actual_preview_width - 24.).max(120.)
-        } else {
-            pdf.width * self.preview_options.zoom
-        };
-        let height = width * pdf.height / pdf.width.max(1.);
+        let (_, _, width, height) = self
+            .pdf_page_geometry()
+            .unwrap_or((1.0, 1.0, pdf.width.max(1.0), pdf.height.max(1.0)));
+        let pan = self.preview_pan;
         let show_hl = self.preview.pdf_hl_page == Some(pdf.page)
             && self
                 .preview
@@ -5644,12 +5768,57 @@ impl MainWindow {
                     )),
             );
         }
+        let bounds_cell = self.preview_view_bounds.clone();
+        let bounds_dirty = std::rc::Rc::new(std::cell::Cell::new(false));
+        let bounds_dirty_paint = bounds_dirty.clone();
+        let zoom_owner = cx.entity();
         div()
             .relative()
             .w_full()
             .h_full()
             .min_h_0()
             .min_w_0()
+            .key_context("PreviewZoom")
+            .track_focus(&self.preview_zoom_focus)
+            .on_action(cx.listener(|this, _: &PreviewResetZoom, _, cx| {
+                this.preview_reset_zoom(cx);
+            }))
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                this.preview_zoom_wheel(event, cx);
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.preview_zoom_focus.focus(window, cx);
+                    if event.click_count >= 2 {
+                        this.preview_toggle_zoom(cx);
+                    } else {
+                        this.preview_drag = Some((event.position, this.preview_pan));
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                let Some((start, base)) = this.preview_drag else {
+                    return;
+                };
+                this.preview_pan = point(
+                    px(f32::from(base.x) + f32::from(event.position.x) - f32::from(start.x)),
+                    px(f32::from(base.y) + f32::from(event.position.y) - f32::from(start.y)),
+                );
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.preview_drag.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.preview_drag.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .id("pdf-hit-scroll")
@@ -5657,7 +5826,15 @@ impl MainWindow {
                     .track_scroll(&self.pdf_scroll)
                     .overflow_y_scroll()
                     .overflow_x_scroll()
-                    .child(col.child(stack)),
+                    .child(
+                        col.child(
+                            div()
+                                .relative()
+                                .left(px(f32::from(pan.x)))
+                                .top(px(f32::from(pan.y)))
+                                .child(stack),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -5679,7 +5856,24 @@ impl MainWindow {
                             }),
                     ),
             )
-            .into_any_element()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        let old = bounds_cell.get();
+                        if old.origin != bounds.origin || old.size != bounds.size {
+                            bounds_cell.set(bounds);
+                            bounds_dirty.set(true);
+                        }
+                    },
+                    move |_, _, _, cx| {
+                        if bounds_dirty_paint.replace(false) {
+                            let _ = zoom_owner.update(cx, |_, cx| cx.notify());
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )            .into_any_element()
     }
 
     fn render_single_preview(&mut self, overlay: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -5866,7 +6060,7 @@ impl MainWindow {
                     ),
                 )
                 .into_any_element(),
-            PreviewKind::Image if self.preview.pdf.is_some() => self.pdf_page_view(tokens),
+            PreviewKind::Image if self.preview.pdf.is_some() => self.pdf_page_view(tokens, cx),
             PreviewKind::Image => {
                 let mut col = v_flex()
                     .w_full()
@@ -5911,26 +6105,35 @@ impl MainWindow {
                     );
                 }
                 if let Some(image) = self.preview.image.clone() {
-                    let iw = self.preview.image_width as f32;
-                    let ih = self.preview.image_height as f32;
+                    let iw = self.preview.image_width.max(1) as f32;
+                    let ih = self.preview.image_height.max(1) as f32;
                     let active = self.snippet_window;
+                    let (bw, bh, dw, dh) = self.preview_image_geometry(iw, ih);
+                    let pan = self.preview_pan;
+                    let ox = (bw - dw) * 0.5 + f32::from(pan.x);
+                    let oy = (bh - dh) * 0.5 + f32::from(pan.y);
+                    // 视口 bounds 由 canvas prepaint 记录：滚轮缩放的锚点和
+                    // 绝对定位的居中偏移都依赖上一帧真实尺寸。
+                    let bounds_cell = self.preview_view_bounds.clone();
+                    let zoom_owner = cx.entity();
                     let overlay = canvas(
                         |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            if iw <= 0. || ih <= 0. || rects.is_empty() {
+                        move |bounds, _, window, cx| {
+                            let old = bounds_cell.get();
+                            let changed = old.origin != bounds.origin || old.size != bounds.size;
+                            bounds_cell.set(bounds);
+                            if changed {
+                                let _ = zoom_owner.update(cx, |_, cx| cx.notify());
+                            }
+                            if rects.is_empty() {
                                 return;
                             }
                             let bw = f32::from(bounds.size.width);
                             let bh = f32::from(bounds.size.height);
-                            if bw <= 0. || bh <= 0. {
-                                return;
-                            }
-                            // object_fit(Contain)：等比缩放 + 居中留黑边。
-                            let scale = (bw / iw).min(bh / ih);
-                            let dw = iw * scale;
-                            let dh = ih * scale;
-                            let ox = f32::from(bounds.origin.x) + (bw - dw) * 0.5;
-                            let oy = f32::from(bounds.origin.y) + (bh - dh) * 0.5;
+                            let dw = iw * (dw / iw.max(1.0));
+                            let dh = ih * (dh / ih.max(1.0));
+                            let ox = f32::from(bounds.origin.x) + (bw - dw) * 0.5 + f32::from(pan.x);
+                            let oy = f32::from(bounds.origin.y) + (bh - dh) * 0.5 + f32::from(pan.y);
                             window.with_content_mask(
                                 Some(ContentMask { bounds }),
                                 |window| {
@@ -5973,12 +6176,74 @@ impl MainWindow {
                             .w_full()
                             .flex_1()
                             .min_h(px(80.))
+                            .overflow_hidden()
+                            .key_context("PreviewZoom")
+                            .track_focus(&self.preview_zoom_focus)
+                            .on_action(cx.listener(|this, _: &PreviewResetZoom, _, cx| {
+                                this.preview_reset_zoom(cx);
+                            }))
+                            .on_scroll_wheel(cx.listener(
+                                |this, event: &ScrollEvent, _, cx| {
+                                    this.preview_zoom_wheel(event, cx);
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    this.preview_zoom_focus.focus(window, cx);
+                                    if event.click_count >= 2 {
+                                        this.preview_toggle_zoom(cx);
+                                    } else {
+                                        this.preview_drag =
+                                            Some((event.position, this.preview_pan));
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(
+                                |this, event: &MouseMoveEvent, _, cx| {
+                                    let Some((start, base)) = this.preview_drag else {
+                                        return;
+                                    };
+                                    this.preview_pan = point(
+                                        px(f32::from(base.x)
+                                            + f32::from(event.position.x)
+                                            - f32::from(start.x)),
+                                        px(f32::from(base.y)
+                                            + f32::from(event.position.y)
+                                            - f32::from(start.y)),
+                                    );
+                                    cx.notify();
+                                },
+                            ))
+                            .on_mouse_up(MouseButton::Left, cx.listener(
+                                |this, _, _, cx| {
+                                    if this.preview_drag.take().is_some() {
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .on_mouse_up_out(MouseButton::Left, cx.listener(
+                                |this, _, _, cx| {
+                                    if this.preview_drag.take().is_some() {
+                                        cx.notify();
+                                    }
+                                },
+                            ))
                             .child(
-                                img(image)
-                                    .id("preview-image")
-                                    .object_fit(ObjectFit::Contain)
-                                    .w_full()
-                                    .h_full(),
+                                div()
+                                    .absolute()
+                                    .left(px(ox))
+                                    .top(px(oy))
+                                    .w(px(dw))
+                                    .h(px(dh))
+                                    .child(
+                                        img(image)
+                                            .id("preview-image")
+                                            .object_fit(ObjectFit::Fill)
+                                            .size_full(),
+                                    ),
                             )
                             .child(overlay),
                     );
@@ -6217,7 +6482,7 @@ impl MainWindow {
                                 .flex_1()
                                 .min_h_0()
                                 .min_w_0()
-                                .child(self.pdf_page_view(tokens))
+                                .child(self.pdf_page_view(tokens, cx))
                                 .into_any_element()
                         } else if sheet_preview && self.sheet_book.is_some() {
                             // xlsx：专用表格布局。页签固定，网格自带横/纵滚动条，
