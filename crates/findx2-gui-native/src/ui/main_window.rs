@@ -7055,6 +7055,41 @@ impl MainWindow {
                             .child(note.clone()),
                     );
                 }
+                // 图片操作栏：与 Ctrl+滚轮共用 preview_zoom。
+                col = col.child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new("img-zoom-out")
+                                .label("−")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preview_zoom =
+                                        (this.preview_zoom / 1.25).clamp(0.1, 8.0);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().text_xs().child(format!(
+                            "{:.0}%",
+                            self.preview_zoom * 100.0
+                        )))
+                        .child(
+                            Button::new("img-zoom-in")
+                                .label("+")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preview_zoom =
+                                        (this.preview_zoom * 1.25).clamp(0.1, 8.0);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("img-zoom-fit")
+                                .label("适应")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preview_reset_zoom(cx);
+                                })),
+                        ),
+                );
                 let show_hl = self.preview.image_hl_gen == Some(self.search_gen)
                     && self.preview.image_hl_path.as_deref()
                         == self.preview.meta.as_ref().map(|m| m.path.as_str());
