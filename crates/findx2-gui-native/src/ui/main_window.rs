@@ -9457,17 +9457,23 @@ impl Render for MainWindow {
                     shared.material.set(material);
                     shared.dark.set(dark);
                     let main = cx.entity();
-                    match super::quicklook_window::open(
-                        main,
-                        window.window_handle(),
-                        shared,
-                        cx,
-                    ) {
-                        Some((_, popup)) => {
-                            this.quicklook_window = true;
-                            this.quicklook_popup = Some(popup);
+                    // 独立亚克力窗口在部分机器上会 fail-fast（ucrtbase 0xc0000409），
+                    // 默认关闭，设置 FINDX_ACRYLIC_POPUP=1 才启用；否则走窗口内浮层。
+                    if std::env::var_os("FINDX_ACRYLIC_POPUP").is_none() {
+                        this.quicklook_window = false;
+                    } else {
+                        match super::quicklook_window::open(
+                            main,
+                            window.window_handle(),
+                            shared,
+                            cx,
+                        ) {
+                            Some((_, popup)) => {
+                                this.quicklook_window = true;
+                                this.quicklook_popup = Some(popup);
+                            }
+                            None => this.quicklook_window = false,
                         }
-                        None => this.quicklook_window = false,
                     }
                 }
                 cx.notify();
