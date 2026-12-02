@@ -3635,6 +3635,7 @@ impl MainWindow {
         }
         let path_fast = path.clone();
         let path_full = path.clone();
+        let path_fast_for_update = path.clone();
         cx.spawn(async move |this, cx| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
@@ -3642,13 +3643,22 @@ impl MainWindow {
             });
             let parsed = rx.await;
             let _ = this.update(cx, |this, cx| {
-                if this.model_gen != model_gen_at_req {
+                // 浮层和面板共用同一份模型：只要路径还是当前预览目标，
+                // 就不能因为身份核对的代际变化把结果丢掉。
+                let still_target = this
+                    .preview
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| m.path == path_fast_for_update);
+                if this.model_gen != model_gen_at_req && !still_target {
+                    eprintln!("[ql] sheet discarded gen mismatch");
                     return;
                 }
                 this.content_loading = false;
                 if let Ok(Ok(mut wb)) = parsed {
                     let words = this.hit_words(cx);
                     crate::xlsx_blocks::recompute_hits(&mut wb, &words);
+                    eprintln!("[ql] sheet ready sheets={}", wb.sheets.len());
                     this.sheet_book = Some(wb);
                     this.refresh_list_cache(cx);
                     cx.notify();
