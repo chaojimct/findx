@@ -212,13 +212,31 @@ jobs:
           test -s SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Compose release body from CHANGELOG
+        if: needs.meta.outputs.version != '2.5.3'
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re
+          version = os.environ["VERSION"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf8")
+          # 取该版本在 CHANGELOG 里的整段；找不到时退回一行版本号。
+          pattern = r"^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)"
+          m = re.search(pattern, text, re.S | re.M)
+          body = m.group(1).strip() if m else f"FindX {version}"
+          pathlib.Path("release-body.md").write_text(body + "\n", encoding="utf8")
+          print(body[:400])
+          PY
+
       - name: Create GitHub Release
         if: needs.meta.outputs.version != '2.5.3'
         uses: softprops/action-gh-release@v2
         with:
           name: FindX ${{ needs.meta.outputs.version }}
           files: dist/*
-          generate_release_notes: true
+          body_path: release-body.md
 
       - name: Create new 2.5.3 Release without overwrite
         if: needs.meta.outputs.version == '2.5.3'

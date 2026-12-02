@@ -223,6 +223,18 @@ pub fn updater_allowed(official_product: bool) -> bool {
     official_product
 }
 
+/// 安装时用来校验「装完是不是目标版本」的版本号。
+///
+/// 必须取自更新信息里的**目标版本**。传当前运行版本会让
+/// `run_setup_and_wait` 认为「已装的就是它」，直接拒绝安装。
+pub fn install_target_version(state: &OfficialUpdateState) -> String {
+    state
+        .info
+        .as_ref()
+        .and_then(|i| i.latest_version.clone())
+        .unwrap_or_default()
+}
+
 pub fn should_auto_check(official_product: bool, auto_check_enabled: bool, last_unix: i64) -> bool {
     if !official_product || !auto_check_enabled {
         return false;
@@ -341,7 +353,7 @@ pub fn update_card_model(
                 status = Some(line);
             }
             if let Some(notes) = info.release_notes.as_ref() {
-                body = notes.clone();
+                body = plain_notes(notes);
             }
             if info.download_url.is_none() {
                 if let Some(err) = info.error.as_ref() {
@@ -589,6 +601,41 @@ pub fn version_from_release_tag(tag: &str) -> Option<semver::Version> {
         i += 1;
     }
     best
+}
+
+/// Release notes come from GitHub markdown, but the About card is plain text.
+/// Strip the markers that would otherwise show up literally (stars, hashes,
+/// backticks, bullet dashes) and keep the line structure.
+fn plain_notes(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    for raw in md.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            continue;
+        }
+        let mut text = trimmed.trim_start_matches('#').trim_start().to_string();
+        if let Some(rest) = text.strip_prefix("- ") {
+            text = format!("· {rest}");
+        }
+        text = text.replace("**", "").replace("__", "").replace('`', "");
+        // [label](url) -> label
+        while let Some(open) = text.find('[') {
+            let Some(close) = text[open..].find("](") else { break };
+            let close = open + close;
+            let Some(end) = text[close..].find(')') else { break };
+            let end = close + end;
+            let label = text[open + 1..close].to_string();
+            text.replace_range(open..=end, &label);
+        }
+        out.push_str(text.trim_end());
+        out.push('\n');
+    }
+    // 折叠空行，避免卡片里出现大段空白。
+    while out.contains("\n\n\n") {
+        out = out.replace("\n\n\n", "\n\n");
+    }
+    out.trim().to_string()
 }
 
 fn truncate_notes(body: &Option<String>) -> Option<String> {
@@ -1574,6 +1621,29 @@ fn start_silent_setup_macos(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// 安装校验必须用目标版本：传当前版本会让「安装更新」直接报
+    /// 「已安装版本已是 2.5.20 无需重复安装」（2.6.1 的真实回归）。
+    #[test]
+    fn install_target_is_the_release_version() {
+        let mut info = UpdateInfo::current_only("2.5.20");
+        info.latest_version = Some("2.6.1".into());
+        info.has_update = true;
+        let state = OfficialUpdateState {
+            info: Some(info),
+            ..Default::default()
+        };
+        assert_eq!(install_target_version(&state), "2.6.1");
+        assert_eq!(install_target_version(&OfficialUpdateState::default()), "");
+    }
+
+    #[test]
+    fn plain_notes_strips_markdown_markers() {
+        let md = "## 改动\n- 断点续建\n**Full Changelog**: https://example/x\n\n";
+        assert_eq!(
+            plain_notes(md),
+            "改动\n· 断点续建\nFull Changelog: https://example/x"
+        );
+    }
     #[test]
     fn sha256_hex_matches_known_vectors() {
         assert_eq!(

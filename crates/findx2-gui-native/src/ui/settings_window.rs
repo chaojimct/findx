@@ -3547,6 +3547,10 @@ impl SettingsWindow {
         let Some(path) = self.session.read(cx).update_state.downloaded_path.clone() else {
             return;
         };
+        // 这里要的是**目标版本**（下载到的那个安装包），不是当前版本。
+        // 传当前版本会让 run_setup_and_wait 认为"已装的就是它"，直接拒绝安装。
+        let target_version =
+            crate::update_logic::install_target_version(&self.session.read(cx).update_state);
         self.session.update(cx, |s, _| {
             s.update_state.busy = true;
             s.update_state.progress = None;
@@ -3564,10 +3568,9 @@ impl SettingsWindow {
             let (tx, rx) = std::sync::mpsc::channel::<Ev>();
             let stage_tx = tx.clone();
             std::thread::spawn(move || {
-                let current = env!("CARGO_PKG_VERSION");
                 let outcome = run_setup_and_wait(
                     std::path::Path::new(&path),
-                    current,
+                    &target_version,
                     move |stage| {
                         let _ = stage_tx.send(Ev::Stage(stage));
                     },
