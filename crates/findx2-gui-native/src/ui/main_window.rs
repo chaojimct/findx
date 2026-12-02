@@ -5131,6 +5131,12 @@ impl MainWindow {
         let ih = ih.max(1.0);
         let fit = (bw / iw).min(bh / ih);
         let scale = fit * self.preview_zoom;
+        eprintln!(
+            "[img] iw={iw:.0} ih={ih:.0} bw={bw:.0} bh={bh:.0} fit={fit:.3} zoom={:.2} dw={:.0} dh={:.0}",
+            self.preview_zoom,
+            iw * scale,
+            ih * scale
+        );
         (bw, bh, iw * scale, ih * scale)
     }
 
@@ -7257,17 +7263,21 @@ impl MainWindow {
                                 },
                             ))
                             .child(
+                                // 居中放置，不用绝对定位：绝对定位依赖 canvas bounds，
+                                // 一旦 bounds 是图片自身尺寸就会被裁成一条。
                                 div()
-                                    .absolute()
-                                    .left(px(ox))
-                                    .top(px(oy))
-                                    .w(px(dw))
-                                    .h(px(dh))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size_full()
                                     .child(
                                         img(image)
                                             .id("preview-image")
+                                            .w(px(dw))
+                                            .h(px(dh))
                                             .object_fit(ObjectFit::Fill)
-                                            .size_full(),
+                                            .ml(px(f32::from(pan.x)))
+                                            .mt(px(f32::from(pan.y))),
                                     ),
                             )
                             .child(overlay),
