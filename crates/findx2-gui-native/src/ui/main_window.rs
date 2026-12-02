@@ -3641,6 +3641,7 @@ impl MainWindow {
         let path_fast = path.clone();
         let path_full = path.clone();
         let path_fast_for_update = path.clone();
+        let path_full_for_update = path.clone();
         cx.spawn(async move |this, cx| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
@@ -3678,7 +3679,14 @@ impl MainWindow {
             let full = rx2.await;
             let _ = this.update(cx, |this, cx| {
                 // 用户可能已经切走：大表全扫要十几秒，晚到的结果必须丢弃。
-                if this.model_gen != model_gen_at_req {
+                // 但只要路径仍是当前预览目标，代际变化不该作废全表结果
+                //（否则表里会一直显示「未加载行」）。
+                let still_target = this
+                    .preview
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| m.path == path_full_for_update);
+                if this.model_gen != model_gen_at_req && !still_target {
                     return;
                 }
                 this.content_loading = false;
