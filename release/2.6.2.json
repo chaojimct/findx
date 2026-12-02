@@ -1,0 +1,21 @@
+{
+  "version": "2.6.2",
+  "baseline": "2.6.1",
+  "channel": "stable",
+  "publish_ready": true,
+  "windows_gui": "native",
+  "gates": [
+    { "id": "in-app-update-target-version", "priority": "P0", "required": true, "passed": true },
+    { "id": "in-app-update-install-guard", "priority": "P0", "required": true, "passed": true },
+    { "id": "release-body-from-changelog", "priority": "P1", "required": true, "passed": true },
+    { "id": "update-notes-plain-text", "priority": "P1", "required": true, "passed": true },
+    { "id": "workspace-check-all-targets", "priority": "P0", "required": true, "passed": true },
+    { "id": "workspace-tests", "priority": "P0", "required": true, "passed": true }
+  ],
+  "engine_binary_baseline": "Updater fix on top of 2.6.1. No index or extraction changes: content schema stays v5, file index v6 unchanged. GUI/service/CLI must be installed together.",
+  "gate_evidence": "release/2.6.2.md",
+  "limitations": [
+    "2.5.20 and 2.6.1 clients still contain the broken updater guard: updating from them must be done by running the setup manually once.",
+    "The About card shows a bounded plain-text excerpt of the release body (GitHub markdown is stripped), not a rendered changelog."
+  ]
+}
