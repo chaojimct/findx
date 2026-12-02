@@ -7071,7 +7071,7 @@ impl MainWindow {
                         .items_center()
                         .child(
                             Button::new("img-zoom-out")
-                                .label("−")
+                                .icon(Icon::default().path("icons/minus.svg"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.preview_zoom =
                                         (this.preview_zoom / 1.25).clamp(0.1, 8.0);
@@ -7084,7 +7084,7 @@ impl MainWindow {
                         )))
                         .child(
                             Button::new("img-zoom-in")
-                                .label("+")
+                                .icon(Icon::default().path("icons/plus.svg"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.preview_zoom =
                                         (this.preview_zoom * 1.25).clamp(0.1, 8.0);
@@ -7093,7 +7093,7 @@ impl MainWindow {
                         )
                         .child(
                             Button::new("img-zoom-fit")
-                                .label("适应")
+                                .icon(Icon::default().path("icons/move-horizontal.svg"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.preview_reset_zoom(cx);
                                 })),
