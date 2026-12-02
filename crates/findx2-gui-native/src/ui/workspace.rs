@@ -11,6 +11,12 @@ mod usage_ui;
 mod inspector_ui;
 use super::super::browser_table::{BrowserTable, MIN_WIDTHS as BROWSER_MIN_WIDTHS};
 use super::*;
+
+/// 目录标签拖出窗口时携带的路径（松开后在新窗口打开）。
+#[derive(Clone, Debug)]
+pub(super) struct TabDragPayload {
+    pub path: std::path::PathBuf,
+}
 use crate::{
     browser::{self, FileAction},
     disk_usage::{self, Limits, Progress, Scan},
@@ -3759,6 +3765,14 @@ mod tests {
             r"\\server\public"
         );
     }
+    #[test]
+    fn tab_drag_payload_is_path_addressed_and_cloneable() {
+        let payload = super::TabDragPayload {
+            path: std::path::PathBuf::from("C:\\A"),
+        };
+        assert_eq!(payload.clone().path, std::path::PathBuf::from("C:\\A"));
+    }
+
     #[test]
     fn property_sort_orders_values_and_keeps_blanks_last() {
         use findx2_ipc::SearchHitDto;

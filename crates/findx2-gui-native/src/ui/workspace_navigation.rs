@@ -583,6 +583,22 @@ impl MainWindow {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_directory_tab(index, cx)
                             }))
+                            // 拖出标签 = 在新窗口打开该目录（松开即开窗）。
+                            .on_drag(
+                                super::TabDragPayload { path: path.clone() },
+                                |payload, _, _, cx| {
+                                    let name = payload
+                                        .path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| {
+                                            payload.path.to_string_lossy().into_owned()
+                                        });
+                                    cx.new(|_| crate::ui::browser_table::DragGhost {
+                                        label: format!("在新窗口打开：{name}"),
+                                    })
+                                },
+                            )
                             // Middle-click closes a tab (browser convention).
                             .on_mouse_down(
                                 MouseButton::Middle,

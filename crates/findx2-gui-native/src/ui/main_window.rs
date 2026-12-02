@@ -5564,6 +5564,30 @@ impl MainWindow {
         element
     }
 
+    /// 把目录标签拖出后在新窗口打开：复用整套主窗口，不另建只读浏览器。
+    pub(crate) fn open_tab_in_new_window(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(560.), px(400.))),
+            ..gpui_kit::component::TitleBar::window_options()
+        };
+        let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+            window.set_window_title("FindX");
+            let session = session.clone();
+            let view = cx.new(|cx| MainWindow::new(session, window, cx));
+            view.update(cx, |main, cx| {
+                main.workspace_navigate(path.clone(), ViewMode::Directory, None, false, cx);
+            });
+            view
+        });
+        if opened.is_err() {
+            self.transient_file_notice("无法打开新窗口".into(), cx);
+        }
+        cx.notify();
+    }
+
     /// 选中项加入暂存架（跨目录收集，最后一起复制/移动/删除）。
     pub(crate) fn shelf_add_selected(&mut self, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = self
@@ -9036,6 +9060,11 @@ impl Render for MainWindow {
                 } else { cx.propagate(); }
             }))
             .key_context("FindXMain")
+            .on_drop::<workspace::TabDragPayload>(
+                cx.listener(|this, payload: &workspace::TabDragPayload, _, cx| {
+                    this.open_tab_in_new_window(payload.path.clone(), cx);
+                }),
+            )
             .track_focus(&self.focus)
             .size_full()
             .min_w_0()
