@@ -257,6 +257,8 @@ pub struct MainWindow {
     file_actions: FileActions,
     /// Space 浮层预览（Quick Look）。
     quicklook: bool,
+    /// 纯文本预览的按行虚拟滚动句柄。
+    preview_text_scroll: gpui_kit::UniformListScrollHandle,
     search_selection: std::collections::BTreeSet<usize>,
     focus: FocusHandle,
     table_navigation_focus: crate::ui::native_focus::TableNavigationFocus,
@@ -704,6 +706,7 @@ impl MainWindow {
             table_navigation_focus: Default::default(),
             file_actions: FileActions::default(),
             quicklook: false,
+            preview_text_scroll: gpui_kit::UniformListScrollHandle::new(),
             search_selection: Default::default(),
             focus: cx.focus_handle(),
             identity_key: None,
@@ -5974,31 +5977,34 @@ impl MainWindow {
                     };
                     col = col.child(div().text_xs().text_color(tokens.text_tertiary).child(cap));
                 }
-                // 大文本：整段塞进一个 div 会让布局把每一行都排一遍（几万行就卡死）。
-                // 这里按行截断到前 N 行，超出部分明确提示；真正的虚拟滚动
-                // （uniform_list 按行渲染）在下一步接上。
-                const MAX_TEXT_LINES: usize = 4000;
-                let full = self.preview.text.as_deref().unwrap_or("");
-                let mut shown = String::with_capacity(full.len().min(512 * 1024));
-                let mut lines = 0usize;
-                let mut capped = false;
-                for line in full.split_inclusive('\n') {
-                    if lines >= MAX_TEXT_LINES {
-                        capped = true;
-                        break;
-                    }
-                    shown.push_str(line);
-                    lines += 1;
-                }
-                if capped {
-                    shown.push_str(&format!("\n…（仅显示前 {MAX_TEXT_LINES} 行，全文共 {} 行）", full.lines().count()));
-                }
+                // 按行虚拟滚动：只渲染可见行，大文件不再整篇布局。
+                let lines: std::sync::Arc<Vec<SharedString>> = std::sync::Arc::new(
+                    self.preview
+                        .text
+                        .as_deref()
+                        .unwrap_or("")
+                        .lines()
+                        .map(|l| SharedString::from(l.to_string()))
+                        .collect(),
+                );
+                let count = lines.len();
+                let text_tokens = tokens.clone();
                 col.child(
-                    div()
-                        .w_full()
-                        .text_sm()
-                        .text_color(tokens.text_primary)
-                        .child(shown),
+                    gpui_kit::uniform_list("preview-text-lines", count, move |range, _w, _cx| {
+                        range
+                            .map(|i| {
+                                div()
+                                    .w_full()
+                                    .text_sm()
+                                    .text_color(text_tokens.text_primary)
+                                    .child(lines.get(i).cloned().unwrap_or_default())
+                                    .into_any_element()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .track_scroll(&self.preview_text_scroll)
+                    .size_full()
+                    .min_h_0(),
                 )
                 .into_any_element()
             }
@@ -6076,8 +6082,7 @@ impl MainWindow {
 
         let scrollable_body = matches!(
             self.preview.kind,
-            PreviewKind::Text
-                | PreviewKind::Directory
+            PreviewKind::Directory
                 | PreviewKind::Unsupported
                 | PreviewKind::Error
         );
