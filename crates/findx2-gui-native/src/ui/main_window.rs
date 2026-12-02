@@ -7196,6 +7196,7 @@ impl MainWindow {
                         div()
                             .relative()
                             .w_full()
+                            .h_full()
                             .flex_1()
                             .min_h(px(80.))
                             .overflow_hidden()
