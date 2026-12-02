@@ -6609,7 +6609,15 @@ impl Render for MainWindow {
                             // 主题色可能带 alpha（glass 材质），叠在遮罩上会透出列表；
                             // 这里按不透明背景合成一次，卡片始终是实心的。
                             .bg(solid_over(tokens.surface, tokens.bg))
-                            .child(self.render_single_preview(true, cx)),
+                            // 直接复用面板的完整内容链（docx/pdf/表格/版式都在这条链里），
+                            // 只把宽度临时改成浮层宽度；body 只是 Text 分支的兜底。
+                            .child({
+                                let old = self.actual_preview_width;
+                                self.actual_preview_width = 920.0;
+                                let element = self.render_single_preview(false, cx);
+                                self.actual_preview_width = old;
+                                element
+                            }),
                     )
                 )
                 .with_priority(gpui_kit::base::POPUP_PRIORITY)
