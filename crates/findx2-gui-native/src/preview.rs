@@ -352,6 +352,27 @@ pub fn is_image_ext(ext: &str) -> bool {
     )
 }
 
+/// 缩放时保持光标下的内容不动，返回新的平移量。
+///
+/// 坐标系：内容中心在 center + pan + scroll，光标在 cursor。先换算出光标
+/// 相对内容中心的位置，再按新旧比例反推平移，这样 PDF 页面比视口高、已经
+/// 向下滚过（scroll 为负）时锚点也精确落在光标处。
+pub fn zoom_anchor_pan(
+    pan: f32,
+    cursor: f32,
+    center: f32,
+    scroll: f32,
+    old_scale: f32,
+    new_scale: f32,
+) -> f32 {
+    if !(old_scale > 0.0) || !new_scale.is_finite() || !cursor.is_finite() || !center.is_finite() {
+        return pan;
+    }
+    let k = new_scale / old_scale;
+    let u = cursor - center - scroll;
+    pan + (u - pan) * (1.0 - k)
+}
+
 /// 浮层 / 图片预览的键盘命令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewCommand {
@@ -977,6 +998,27 @@ fn load_directory(path: &Path) -> Result<(Vec<DirEntryPreview>, usize, bool), St
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn zoom_anchor_keeps_the_point_under_the_cursor() {
+        // 光标在中心右侧 100px：放大 2 倍后内容中心必须左移 100px。
+        assert!((zoom_anchor_pan(0.0, 600.0, 500.0, 0.0, 1.0, 2.0) + 100.0).abs() < 0.01);
+        // 页面已向下滚动（offset 为负）：仍按同一内容点锚定。
+        let pan = zoom_anchor_pan(0.0, 500.0, 500.0, -300.0, 1.0, 2.0);
+        assert!((pan + 300.0).abs() < 0.01);
+        // 校验：缩放后光标下的内容点仍是同一个 p。
+        let p_before = (500.0 - 500.0 + 300.0) / 1.0;
+        let p_after = (500.0 - 500.0 + 300.0 - pan) / 2.0;
+        assert!((p_before - p_after).abs() < 0.01);
+        // 缩小同样成立。
+        let pan = zoom_anchor_pan(-40.0, 700.0, 500.0, -120.0, 2.0, 1.0);
+        let p_before = (700.0 - 500.0 + 120.0 + 40.0) / 2.0;
+        let p_after = (700.0 - 500.0 + 120.0 - pan) / 1.0;
+        assert!((p_before - p_after).abs() < 0.01);
+        // 非法输入不产生 NaN。
+        assert_eq!(zoom_anchor_pan(5.0, 1.0, 1.0, 0.0, 0.0, 2.0), 5.0);
+        assert_eq!(zoom_anchor_pan(5.0, f32::NAN, 1.0, 0.0, 1.0, 2.0), 5.0);
+    }
 
     #[test]
     fn preview_commands_map_keys_and_respect_modifiers() {

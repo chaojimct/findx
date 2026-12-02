@@ -5584,14 +5584,33 @@ impl MainWindow {
         let bw = f32::from(b.size.width);
         let bh = f32::from(b.size.height);
         if bw > 1.0 && bh > 1.0 {
-            let ux = f32::from(event.position.x) - f32::from(b.origin.x) - bw * 0.5;
-            let uy = f32::from(event.position.y) - f32::from(b.origin.y) - bh * 0.5;
-            let r = new / old - 1.0;
+            // PDF 页可能比视口高：滚动偏移参与锚点换算，缩放前后光标下的
+            // 内容点保持不动（图片的滚动偏移恒为 0）。
+            let (scroll_x, scroll_y) = if self.preview.pdf.is_some() {
+                let o = self.pdf_scroll.offset();
+                (f32::from(o.x), f32::from(o.y))
+            } else {
+                (0.0, 0.0)
+            };
             let pan_x = f32::from(self.preview_pan.x);
             let pan_y = f32::from(self.preview_pan.y);
             self.preview_pan = point(
-                px(pan_x + (ux - pan_x) * r),
-                px(pan_y + (uy - pan_y) * r),
+                px(crate::preview::zoom_anchor_pan(
+                    pan_x,
+                    f32::from(event.position.x),
+                    f32::from(b.origin.x) + bw * 0.5,
+                    scroll_x,
+                    old,
+                    new,
+                )),
+                px(crate::preview::zoom_anchor_pan(
+                    pan_y,
+                    f32::from(event.position.y),
+                    f32::from(b.origin.y) + bh * 0.5,
+                    scroll_y,
+                    old,
+                    new,
+                )),
             );
         }
         self.preview_zoom = new;
