@@ -4,6 +4,8 @@ mod file_actions;
 mod dual_pane;
 #[path = "organizer_dialog.rs"]
 mod organizer_dialog;
+#[path = "speed_test.rs"]
+mod speed_test;
 use file_actions::FileActions;
 #[path = "file_context.rs"]
 mod file_context;
@@ -75,6 +77,7 @@ actions!(
         ContextAutoFit,
         ContextShelfAdd,
         OpenOrganizer,
+        OpenSpeedTest,
         UndoLast,
         ToggleQuickLook,
         PreviewResetZoom,
@@ -346,6 +349,8 @@ pub struct MainWindow {
     dual: Option<dual_pane::DualPane>,
     /// 文件夹整理规则对话框。
     organizer: Option<organizer_dialog::OrganizerDialog>,
+    /// 应用内测速页。
+    speed_test: Option<speed_test::SpeedTest>,
     /// type-ahead 计时基准（单调时钟，避免系统时间跳变）。
     typeahead_epoch: std::time::Instant,
     /// 批量重命名对话框（打开时渲染模态层）。
@@ -832,6 +837,7 @@ impl MainWindow {
             shelf_open: false,
             dual: None,
             organizer: None,
+            speed_test: None,
             typeahead_epoch: std::time::Instant::now(),
             bulk_rename: None,
             property_gen: 0,
@@ -9062,6 +9068,16 @@ impl Render for MainWindow {
                     cx.stop_propagation();
                     return;
                 }
+                if let Some(test) = this.speed_test.as_mut() {
+                    if event.keystroke.key == "escape" {
+                        test.cancel
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        this.speed_test = None;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.bulk_rename.is_some() {
                     if event.keystroke.key == "escape" {
                         this.bulk_rename = None;
@@ -9263,6 +9279,9 @@ impl Render for MainWindow {
             }))
             .on_action(cx.listener(|this, _: &OpenOrganizer, window, cx| {
                 this.open_organizer(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSpeedTest, _, cx| {
+                this.open_speed_test(cx);
             }))
             .on_action(cx.listener(|this, _: &UndoLast, window, cx| {
                 if this.text_edit_active(window, cx) || this.file_actions.busy {
@@ -9621,6 +9640,12 @@ impl Render for MainWindow {
                 self.organizer
                     .is_some()
                     .then(|| self.render_organizer(cx)),
+                |view, layer| view.child(layer),
+            )
+            .when_some(
+                self.speed_test
+                    .is_some()
+                    .then(|| self.render_speed_test(cx)),
                 |view, layer| view.child(layer),
             )
             .when_some(shelf_layer, |view, layer| view.child(layer))

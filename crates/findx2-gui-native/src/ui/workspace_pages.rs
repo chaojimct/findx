@@ -974,6 +974,17 @@ impl MainWindow {
                     })),
             )
             .child(
+                Button::new("speed-test-open")
+                    .ghost()
+                    .icon(Icon::default().path("icons/gauge.svg"))
+                    .tooltip("应用内测速（当前目录枚举/过滤/排序）")
+                    .accessibility_label("应用内测速")
+                    .w(px(28.))
+                    .h(px(30.))
+                    .px_0()
+                    .on_click(cx.listener(|this, _, _, cx| this.open_speed_test(cx))),
+            )
+            .child(
                 Button::new("dual-pane-toggle")
                     .ghost()
                     .icon(Icon::default().path("icons/columns-2.svg"))

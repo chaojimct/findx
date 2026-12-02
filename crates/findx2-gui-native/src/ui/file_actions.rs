@@ -1059,6 +1059,11 @@ impl MainWindow {
                             Box::new(OpenOrganizer),
                         )
                         .menu_with_icon(
+                            "应用内测速…",
+                            Icon::default().path("icons/gauge.svg"),
+                            Box::new(OpenSpeedTest),
+                        )
+                        .menu_with_icon(
                             if blank_favorite {
                                 "取消收藏此目录"
                             } else {

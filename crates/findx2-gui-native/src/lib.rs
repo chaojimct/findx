@@ -31,6 +31,7 @@ pub mod preview_worker;
 pub mod office_host;
 
 pub mod address_commands;
+pub mod bench;
 pub mod autostart;
 pub mod service_control;
 
