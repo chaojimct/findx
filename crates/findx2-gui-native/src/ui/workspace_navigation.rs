@@ -56,6 +56,31 @@ impl MainWindow {
         let current = self.workspace.location.clone();
         let mode = self.workspace.mode;
         self.workspace.path_error = None;
+        // 地址栏命令：先当相对路径（存在就不抢），再当程序在当前目录启动。
+        let trimmed = draft.trim();
+        let path_exists = std::path::Path::new(trimmed).exists()
+            || current.join(trimmed).exists();
+        if !trimmed.is_empty()
+            && !path_exists
+            && let Some(command) = crate::address_commands::parse(trimmed)
+        {
+            self.cancel_path_edit(cx);
+            match command.launch(&current) {
+                Ok(()) => {
+                    self.workspace.status = format!(
+                        "已在 {} 启动 {}",
+                        current.display(),
+                        command.program()
+                    );
+                }
+                Err(error) => {
+                    self.workspace.path_error = Some(error.clone());
+                    self.workspace.status = error;
+                }
+            }
+            cx.notify();
+            return;
+        }
         // The home label is virtual: confirming it (or an empty edit) refreshes
         // the overview instead of failing filesystem validation.
         if is_home_path(&current)

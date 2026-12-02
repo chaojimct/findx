@@ -30,6 +30,7 @@ pub mod preview_worker;
 #[cfg(windows)]
 pub mod office_host;
 
+pub mod address_commands;
 pub mod autostart;
 pub mod service_control;
 
