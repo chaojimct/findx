@@ -352,6 +352,18 @@ pub fn is_image_ext(ext: &str) -> bool {
     )
 }
 
+/// 图片列表里上一张/下一张的目标位（循环）；空列表没有目标。
+pub fn step_media_position(current: Option<usize>, len: usize, delta: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match current {
+        Some(pos) if pos < len => (pos as isize + delta).rem_euclid(len as isize) as usize,
+        _ if delta < 0 => len - 1,
+        _ => 0,
+    })
+}
+
 pub fn is_text_ext(ext: &str) -> bool {
     matches!(
         ext,
@@ -922,6 +934,19 @@ fn load_directory(path: &Path) -> Result<(Vec<DirEntryPreview>, usize, bool), St
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn media_step_wraps_and_handles_empty_lists() {
+        assert_eq!(step_media_position(None, 0, 1), None);
+        assert_eq!(step_media_position(Some(0), 0, 1), None);
+        assert_eq!(step_media_position(Some(0), 3, 1), Some(1));
+        assert_eq!(step_media_position(Some(2), 3, 1), Some(0));
+        assert_eq!(step_media_position(Some(0), 3, -1), Some(2));
+        assert_eq!(step_media_position(None, 3, 1), Some(0));
+        assert_eq!(step_media_position(None, 3, -1), Some(2));
+        // 越界的位置（列表刚换过）从边界重新开始。
+        assert_eq!(step_media_position(Some(9), 3, 1), Some(0));
+    }
 
     #[test]
     fn classifies_common_extensions() {

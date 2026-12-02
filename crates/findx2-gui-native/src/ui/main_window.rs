@@ -287,6 +287,10 @@ pub struct MainWindow {
     file_actions: FileActions,
     /// Space 浮层预览（Quick Look）。
     quicklook: bool,
+    /// Space 浮层是否铺满窗口（库视图之外的全屏看图）。
+    quicklook_fullscreen: bool,
+    /// 浮层内容区尺寸（普通 920x640，全屏时跟随窗口）。
+    quicklook_view: (f32, f32),
     /// 纯文本预览的变高虚拟列表（长行换行，不再省略号截断）。
     preview_text_list: gpui_kit::ListState,
     /// 文本按行切分缓存：(源文本地址, 长度, 行)。
@@ -772,6 +776,8 @@ impl MainWindow {
             table_navigation_focus: Default::default(),
             file_actions: FileActions::default(),
             quicklook: false,
+            quicklook_fullscreen: false,
+            quicklook_view: (920., 640.),
             preview_text_list: gpui_kit::ListState::new(
                 0,
                 gpui_kit::ListAlignment::Top,
@@ -5116,6 +5122,195 @@ impl MainWindow {
         .detach();
     }
 
+    /// 当前目录里可连续浏览的图片行（保持列表顺序）。
+    fn image_rows(&self) -> Vec<usize> {
+        if self.workspace.mode != ViewMode::Directory {
+            return Vec::new();
+        }
+        self.workspace
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| {
+                !h.is_directory
+                    && std::path::Path::new(&h.name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| crate::preview::is_image_ext(&e.to_ascii_lowercase()))
+                        .unwrap_or(false)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 当前图片在目录图片列表里的位置：(序号, 总数)，序号从 1 开始。
+    fn image_position(&self) -> Option<(usize, usize)> {
+        let rows = self.image_rows();
+        let selected = self.workspace.selected?;
+        let pos = rows.iter().position(|&r| r == selected)?;
+        Some((pos + 1, rows.len()))
+    }
+
+    /// 上一张 / 下一张：沿目录图片列表循环选择，并把浮层预览切过去。
+    fn quicklook_step_media(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.workspace.mode != ViewMode::Directory || self.preview.kind != PreviewKind::Image {
+            return;
+        }
+        let rows = self.image_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let current = self
+            .workspace
+            .selected
+            .and_then(|c| rows.iter().position(|&r| r == c));
+        let Some(next) = crate::preview::step_media_position(current, rows.len(), delta) else {
+            return;
+        };
+        let ix = rows[next];
+        self.workspace_select(ix, cx);
+        self.workspace.table.update(cx, |t, cx| {
+            t.set_selected_row(ix, cx);
+            t.scroll_to_row(ix, cx);
+        });
+        // 右栏关着时 preview_active_selection 不装载；浮层必须显式加载。
+        if self.quicklook {
+            self.request_preview(cx, false);
+        }
+        cx.notify();
+    }
+
+    /// 图片预览工具条：与 PDF 页操作条同一套 20x24 ghost 图标按钮。
+    fn render_image_toolbar(&self, cx: &Context<Self>) -> AnyElement {
+        let (position, total) = self.image_position().unwrap_or((0, 0));
+        let has_list = total > 0;
+        h_flex()
+            .gap(px(2.))
+            .items_center()
+            .child(
+                Button::new("img-prev-file")
+                    .ghost()
+                    .icon(Icon::default().path("icons/chevrons-left.svg"))
+                    .tooltip("上一张图片（←）")
+                    .accessibility_label("上一张图片")
+                    .w(px(20.))
+                    .h(px(24.))
+                    .px_0()
+                    .text_xs()
+                    .disabled(!has_list || !self.preview_is_current())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.quicklook_step_media(-1, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .id("image-position-counter")
+                    .role(gpui_kit::accesskit::Role::Label)
+                    .aria_label(format!("第 {position} / {total} 张图片"))
+                    .w(px(38.))
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .child(if has_list {
+                        format!("{position}/{total}")
+                    } else {
+                        "—/—".into()
+                    }),
+            )
+            .child(
+                Button::new("img-next-file")
+                    .ghost()
+                    .icon(Icon::default().path("icons/chevrons-right.svg"))
+                    .tooltip("下一张图片（→）")
+                    .accessibility_label("下一张图片")
+                    .w(px(20.))
+                    .h(px(24.))
+                    .px_0()
+                    .text_xs()
+                    .disabled(!has_list || !self.preview_is_current())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.quicklook_step_media(1, cx)
+                    })),
+            )
+            .child(
+                Button::new("img-zoom-out")
+                    .icon(Icon::default().path("icons/minus.svg"))
+                    .ghost()
+                    .w(px(20.))
+                    .h(px(24.))
+                    .px_0()
+                    .text_xs()
+                    .tooltip("缩小（-）")
+                    .accessibility_label("缩小")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.preview_zoom = (this.preview_zoom / 1.25).clamp(0.1, 8.0);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .w(px(38.))
+                    .whitespace_nowrap()
+                    .child(format!("{:.0}%", self.preview_zoom * 100.0)),
+            )
+            .child(
+                Button::new("img-zoom-in")
+                    .icon(Icon::default().path("icons/plus.svg"))
+                    .ghost()
+                    .w(px(20.))
+                    .h(px(24.))
+                    .px_0()
+                    .text_xs()
+                    .tooltip("放大（+）")
+                    .accessibility_label("放大")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.preview_zoom = (this.preview_zoom * 1.25).clamp(0.1, 8.0);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("img-zoom-fit")
+                    .icon(Icon::default().path("icons/move-horizontal.svg"))
+                    .ghost()
+                    .w(px(20.))
+                    .h(px(24.))
+                    .px_0()
+                    .text_xs()
+                    .tooltip("适应窗口（0）")
+                    .accessibility_label("适应窗口")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.preview_reset_zoom(cx);
+                    })),
+            )
+            .when(self.quicklook, |bar| {
+                bar.child(
+                    Button::new("img-fullscreen")
+                        .ghost()
+                        .icon(Icon::default().path(if self.quicklook_fullscreen {
+                            "icons/minimize.svg"
+                        } else {
+                            "icons/maximize.svg"
+                        }))
+                        .tooltip(if self.quicklook_fullscreen {
+                            "还原浮层（Esc）"
+                        } else {
+                            "全屏浮层（F）"
+                        })
+                        .accessibility_label("切换全屏浮层")
+                        .selected(self.quicklook_fullscreen)
+                        .w(px(20.))
+                        .h(px(24.))
+                        .px_0()
+                        .text_xs()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.quicklook_fullscreen = !this.quicklook_fullscreen;
+                            cx.notify();
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
     /// 图片预览几何：视口尺寸，以及「适配 × 缩放」后的显示尺寸。
     fn preview_image_geometry(&self, iw: f32, ih: f32) -> (f32, f32, f32, f32) {
         // 不能用 preview_view_bounds 算 fit：那个 canvas 就在图片自己里面，
@@ -5123,7 +5318,7 @@ impl MainWindow {
         // 用面板宽度推导视口，浮层用固定可用高度。
         let bw = (self.actual_preview_width - 24.0).max(160.0);
         let bh = if self.quicklook {
-            500.0
+            (self.quicklook_view.1 - 120.0).max(240.0)
         } else {
             (bw * 0.78).max(360.0)
         };
@@ -5492,6 +5687,7 @@ impl MainWindow {
             return;
         };
         self.quicklook = true;
+        self.quicklook_fullscreen = false;
         self.quicklook_archive = Some(entry_path);
         self.select_archive_entry(idx, cx);
     }
@@ -7064,61 +7260,8 @@ impl MainWindow {
                             .child(note.clone()),
                     );
                 }
-                // 图片操作栏：与 Ctrl+滚轮共用 preview_zoom。
-                col = col.child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(
-                            Button::new("img-zoom-out")
-                                .icon(Icon::default().path("icons/minus.svg"))
-                                .ghost()
-                                .w(px(20.))
-                                .h(px(24.))
-                                .px_0()
-                                .text_xs()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.preview_zoom =
-                                        (this.preview_zoom / 1.25).clamp(0.1, 8.0);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().text_xs().child(format!(
-                            "{:.0}%",
-                            self.preview_zoom * 100.0
-                        )))
-                        .child(
-                            Button::new("img-zoom-in")
-                                .icon(Icon::default().path("icons/plus.svg"))
-                                .ghost()
-                                .w(px(20.))
-                                .h(px(24.))
-                                .px_0()
-                                .text_xs()
-                                .ghost()
-                                .w(px(20.))
-                                .h(px(24.))
-                                .px_0()
-                                .text_xs()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.preview_zoom =
-                                        (this.preview_zoom * 1.25).clamp(0.1, 8.0);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("img-zoom-fit")
-                                .icon(Icon::default().path("icons/move-horizontal.svg"))
-                                .ghost()
-                                .w(px(20.))
-                                .h(px(24.))
-                                .px_0()
-                                .text_xs()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.preview_reset_zoom(cx);
-                                })),
-                        ),
-                );
+                // 图片操作栏：与 PDF 页操作条同样的 20x24 ghost 图标按钮。
+                col = col.child(self.render_image_toolbar(cx));
                 let show_hl = self.preview.image_hl_gen == Some(self.search_gen)
                     && self.preview.image_hl_path.as_deref()
                         == self.preview.meta.as_ref().map(|m| m.path.as_str());
@@ -8003,6 +8146,12 @@ impl Render for MainWindow {
         // Space 浮层（Quick Look）：920x640 居中卡片，内容只取预览 body。
         let quicklook_layer: Option<AnyElement> = if self.quicklook {
             let tokens = Self::tokens(cx);
+            let viewport = window.viewport_size();
+            self.quicklook_view = if self.quicklook_fullscreen {
+                (viewport.width.as_f32(), viewport.height.as_f32())
+            } else {
+                (920.0_f32.min(viewport.width.as_f32()), 640.0_f32.min(viewport.height.as_f32()))
+            };
             Some(
                 deferred(
                 div()
@@ -8016,6 +8165,7 @@ impl Render for MainWindow {
                     .bg(gpui_kit::black().opacity(0.45))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         this.quicklook = false;
+                        this.quicklook_fullscreen = false;
                         this.quicklook_archive = None;
                         cx.notify();
                     }))
@@ -8024,12 +8174,12 @@ impl Render for MainWindow {
                             .relative()
                             // 内容区点击不再冒泡到背板：只有点卡片外面才关闭。
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .w(px(920.))
-                            .h(px(640.))
-                            .max_w_full()
-                            .max_h_full()
+                            .when(self.quicklook_fullscreen, |v| v.size_full())
+                            .when(!self.quicklook_fullscreen, |v| {
+                                v.w(px(920.)).h(px(640.)).max_w_full().max_h_full()
+                            })
                             .overflow_hidden()
-                            .rounded_lg()
+                            .when(!self.quicklook_fullscreen, |v| v.rounded_lg())
                             .border_1()
                             .border_color(tokens.border)
                             // 关掉透明：主题 surface 自带 glass alpha，必须合成到
@@ -8039,7 +8189,7 @@ impl Render for MainWindow {
                             // 只把宽度临时改成浮层宽度；body 只是 Text 分支的兜底。
                             .child({
                                 let old = self.actual_preview_width;
-                                self.actual_preview_width = 920.0;
+                                self.actual_preview_width = self.quicklook_view.0;
                                 let element = self.render_single_preview(false, cx);
                                 self.actual_preview_width = old;
                                 element
@@ -8446,6 +8596,7 @@ impl Render for MainWindow {
                     return;
                 }
                 this.quicklook = !this.quicklook;
+                this.quicklook_fullscreen = false;
                 if this.quicklook {
                     // 普通文件浮层：清掉上一次压缩包条目的内容。
                     this.quicklook_archive = None;
@@ -8475,8 +8626,13 @@ impl Render for MainWindow {
                     return;
                 }
                 if this.quicklook {
-                    this.quicklook = false;
-                    this.quicklook_archive = None;
+                    // 全屏浮层先退全屏；再按 Esc 才关闭。
+                    if this.quicklook_fullscreen {
+                        this.quicklook_fullscreen = false;
+                    } else {
+                        this.quicklook = false;
+                        this.quicklook_archive = None;
+                    }
                     cx.notify();
                     return;
                 }
