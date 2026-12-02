@@ -5968,7 +5968,8 @@ impl MainWindow {
                 col.into_any_element()
             }
             PreviewKind::Text => {
-                let mut col = v_flex().w_full().px_3().py_2().gap_2();
+                // 列表要占满剩余高度，否则 uniform_list 拿到 0 高，正文一片空白。
+                let mut col = v_flex().w_full().h_full().min_h_0().px_3().py_2().gap_2();
                 if let Some(enc) = &self.preview.text_encoding {
                     let cap = if self.preview.truncated {
                         format!("{enc}，仅显示开头部分")
@@ -6003,7 +6004,7 @@ impl MainWindow {
                             .collect::<Vec<_>>()
                     })
                     .track_scroll(&self.preview_text_scroll)
-                    .size_full()
+                    .flex_1()
                     .min_h_0(),
                 )
                 .into_any_element()
