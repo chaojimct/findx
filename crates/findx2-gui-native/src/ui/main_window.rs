@@ -275,6 +275,12 @@ pub struct MainWindow {
     preview_view_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// 缩放视图焦点（Ctrl+0 只在预览视图内生效）。
     preview_zoom_focus: FocusHandle,
+    /// 压缩包虚拟路径（当前浏览的目录，空 = 根）。
+    archive_dir: String,
+    /// 已展开的压缩包目录路径。
+    archive_expanded: std::collections::BTreeSet<String>,
+    /// 浮层里正在预览的压缩包条目（None = 普通文件浮层）。
+    quicklook_archive: Option<String>,
     search_selection: std::collections::BTreeSet<usize>,
     focus: FocusHandle,
     table_navigation_focus: crate::ui::native_focus::TableNavigationFocus,
@@ -734,6 +740,9 @@ impl MainWindow {
             preview_drag: None,
             preview_view_bounds: Default::default(),
             preview_zoom_focus: cx.focus_handle(),
+            archive_dir: String::new(),
+            archive_expanded: std::collections::BTreeSet::new(),
+            quicklook_archive: None,
             search_selection: Default::default(),
             focus: cx.focus_handle(),
             identity_key: None,
@@ -4524,7 +4533,42 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// 压缩包预览：元数据 + 条目列表 + 选中条目的文本/图片预览。
+    /// 当前虚拟路径下展开后的可见行（深度, 条目）；最多 2000 行防爆。
+    fn archive_visible_rows(
+        &self,
+        listing: &findx2_archive::ArchiveListing,
+    ) -> Vec<(usize, crate::archive_tree::TreeEntry)> {
+        fn walk(
+            entries: &[findx2_archive::ArchiveEntry],
+            dir: &str,
+            depth: usize,
+            expanded: &std::collections::BTreeSet<String>,
+            out: &mut Vec<(usize, crate::archive_tree::TreeEntry)>,
+        ) {
+            if out.len() >= 2000 {
+                return;
+            }
+            for child in crate::archive_tree::children(entries, dir) {
+                let open = child.is_dir && expanded.contains(&child.path);
+                let path = child.path.clone();
+                out.push((depth, child));
+                if open {
+                    walk(entries, &path, depth + 1, expanded, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            &listing.entries,
+            &self.archive_dir,
+            0,
+            &self.archive_expanded,
+            &mut out,
+        );
+        out
+    }
+
+    /// 压缩包：元数据、面包屑、目录树（文件夹展开/收起，文件点开浮层预览）。
     fn archive_view(&mut self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
         let Some(listing) = self.preview.archive.clone() else {
             return div().p_3().child("压缩包内容不可用").into_any_element();
@@ -4535,8 +4579,7 @@ impl MainWindow {
             .min_h_0()
             .px_3()
             .py_2()
-            .gap_2()
-            .overflow_y_scrollbar();
+            .gap_2();
         col = col.child(
             div()
                 .text_xs()
@@ -4576,42 +4619,112 @@ impl MainWindow {
                     .child(format!("名称：{name}")),
             );
         }
-        for (k, v) in listing.metadata.fields.iter().take(6) {
-            col = col.child(
-                div()
-                    .text_xs()
-                    .text_color(tokens.text_secondary)
-                    .child(format!("{k}：{v}")),
-            );
+        // 面包屑：压缩包名 / 目录 / 子目录，点击任意一级跳转。
+        let root_label = self
+            .preview
+            .meta
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "压缩包".into());
+        let root_active = self.archive_dir.is_empty();
+        let mut crumbs_row = h_flex().w_full().min_w_0().items_center().gap_1();
+        crumbs_row = crumbs_row.child(
+            div()
+                .id("archive-crumb-root")
+                .px_1()
+                .py_0p5()
+                .rounded_sm()
+                .text_xs()
+                .when(root_active, |v| v.bg(tokens.border_soft))
+                .cursor_pointer()
+                .child(root_label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.archive_dir.clear();
+                    cx.notify();
+                })),
+        );
+        let parts = crate::archive_tree::crumbs(&self.archive_dir);
+        let mut acc = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            acc = crate::archive_tree::join(&acc, part);
+            let target = acc.clone();
+            let active = i + 1 == parts.len();
+            crumbs_row = crumbs_row
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.text_tertiary)
+                        .child("/"),
+                )
+                .child(
+                    div()
+                        .id(("archive-crumb", i))
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .text_xs()
+                        .when(active, |v| v.bg(tokens.border_soft))
+                        .cursor_pointer()
+                        .child(part.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.archive_dir = target.clone();
+                            cx.notify();
+                        })),
+                );
         }
-        let shown = listing.entries.len().min(500);
-        let mut rows = v_flex()
+        col = col.child(crumbs_row);
+        // 目录树：文件夹单击展开/收起，双击进入；文件单击打开 Space 浮层。
+        let rows = self.archive_visible_rows(&listing);
+        let mut tree = v_flex()
+            .id("archive-tree")
             .w_full()
             .gap_0p5()
-            .max_h(px(300.))
+            .max_h(px(460.))
             .overflow_y_scrollbar();
-        for (i, e) in listing.entries.iter().take(shown).enumerate() {
-            let selected = self.preview.archive_selected == Some(i);
-            let size = if e.is_dir {
-                String::new()
+        if rows.is_empty() {
+            tree = tree.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_tertiary)
+                    .child("此目录没有条目"),
+            );
+        }
+        for (depth, entry) in rows.iter() {
+            let is_dir = entry.is_dir;
+            let expanded = is_dir && self.archive_expanded.contains(&entry.path);
+            let path = entry.path.clone();
+            let size = if is_dir {
+                if entry.child_count > 0 {
+                    format!("{} 项", entry.child_count)
+                } else {
+                    String::new()
+                }
             } else {
-                crate::search_logic::format_size(e.size, false)
+                crate::search_logic::format_size(entry.size, false)
             };
-            let name = if e.encrypted {
-                format!("{}（加密）", e.path)
-            } else {
-                e.path.clone()
-            };
-            let row = h_flex()
-                .id(("archive-entry", i))
+            let mut row = h_flex()
+                .id(SharedString::from(format!("archive-entry-{}", entry.path)))
                 .h(px(22.))
-                .px_1()
+                .pl(px(6.0 + *depth as f32 * 14.0))
+                .pr_1()
                 .items_center()
-                .gap_2()
+                .gap_1()
                 .rounded_sm()
-                .when(selected, |v| v.bg(tokens.border_soft))
+                .cursor_pointer()
                 .child(
-                    Icon::new(if e.is_dir {
+                    div()
+                        .w(px(12.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(tokens.text_tertiary)
+                        .child(if is_dir {
+                            if expanded { "▾" } else { "▸" }
+                        } else {
+                            ""
+                        }),
+                )
+                .child(
+                    Icon::new(if is_dir {
                         IconName::Folder
                     } else {
                         IconName::File
@@ -4626,7 +4739,11 @@ impl MainWindow {
                         .min_w_0()
                         .text_ellipsis()
                         .text_xs()
-                        .child(name),
+                        .child(if entry.encrypted {
+                            format!("{}（加密）", entry.name)
+                        } else {
+                            entry.name.clone()
+                        }),
                 )
                 .child(
                     div()
@@ -4634,24 +4751,86 @@ impl MainWindow {
                         .text_xs()
                         .text_color(tokens.text_tertiary)
                         .child(size),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_archive_entry(i, cx);
+                );
+            if is_dir {
+                row = row.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if event.click_count() >= 2 {
+                        this.archive_dir = path.clone();
+                    } else if !this.archive_expanded.remove(&path) {
+                        this.archive_expanded.insert(path.clone());
+                    }
+                    cx.notify();
                 }));
-            rows = rows.child(row);
+            } else {
+                row = row.on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_archive_entry_overlay(path.clone(), cx);
+                }));
+            }
+            tree = tree.child(row);
         }
-        col = col.child(rows);
-        if listing.entries.len() > shown {
+        col = col.child(tree);
+        if rows.len() >= 2000 {
             col = col.child(
                 div()
                     .text_xs()
                     .text_color(tokens.text_tertiary)
-                    .child(format!(
-                        "仅显示前 {shown} 条（共 {} 条）；可用包外文件名搜索定位。",
-                        listing.total_entries
-                    )),
+                    .child("仅显示前 2000 行；用面包屑进入子目录收窄范围"),
             );
         }
+        col.child(
+            div()
+                .text_xs()
+                .text_color(tokens.text_tertiary)
+                .child("单击文件夹展开/收起，双击进入；单击文件在 Space 浮层中查看"),
+        )
+        .into_any_element()
+    }
+
+    /// 单击压缩包内文件：打开 Space 浮层并加载该条目（不再占用面板内区域）。
+    fn open_archive_entry_overlay(&mut self, entry_path: String, cx: &mut Context<Self>) {
+        let Some(idx) = self.preview.archive.as_ref().and_then(|l| {
+            l.entries
+                .iter()
+                .position(|e| crate::archive_tree::normalize(&e.path) == entry_path)
+        }) else {
+            return;
+        };
+        self.quicklook = true;
+        self.quicklook_archive = Some(entry_path);
+        self.select_archive_entry(idx, cx);
+    }
+
+    /// 浮层中的压缩包条目：标题 + 条目文本或图片。
+    fn render_archive_entry_overlay(&self, entry: &str, tokens: FindxTokens) -> AnyElement {
+        let mut col = v_flex().w_full().h_full().min_h_0().px_4().py_3().gap_2();
+        col = col.child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::File)
+                        .w(px(16.))
+                        .h(px(16.))
+                        .text_color(tokens.text_secondary),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_ellipsis()
+                        .child(entry.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(tokens.text_tertiary)
+                        .child("Space / Esc 关闭"),
+                ),
+        );
         if let Some(note) = &self.preview.archive_entry_note {
             col = col.child(
                 div()
@@ -4663,8 +4842,10 @@ impl MainWindow {
         if let Some(text) = &self.preview.archive_entry_text {
             col = col.child(
                 div()
+                    .id("archive-entry-text")
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .max_h(px(260.))
                     .overflow_y_scrollbar()
                     .rounded_sm()
                     .border_1()
@@ -4674,20 +4855,13 @@ impl MainWindow {
                     .text_xs()
                     .child(text.clone()),
             );
-        }
-        if let Some(image) = &self.preview.archive_entry_image {
-            col = col.child(
-                img(image.clone())
-                    .max_h(px(260.))
-                    .object_fit(ObjectFit::Contain),
-            );
-        }
-        if self.preview.archive_selected.is_none() && listing.entries.iter().any(|e| !e.is_dir) {
+        } else if let Some(image) = &self.preview.archive_entry_image {
             col = col.child(
                 div()
-                    .text_xs()
-                    .text_color(tokens.text_tertiary)
-                    .child("点击条目预览文本/图片；Office/PDF 条目会提取到临时文件。"),
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(img(image.clone()).object_fit(ObjectFit::Contain).size_full()),
             );
         }
         col.into_any_element()
@@ -4868,6 +5042,10 @@ impl MainWindow {
             self.preview_zoom = 1.0;
             self.preview_pan = Default::default();
             self.preview_drag = None;
+            // 换压缩包：虚拟路径与展开态从头开始。
+            self.archive_dir.clear();
+            self.archive_expanded.clear();
+            self.quicklook_archive = None;
         }
         self.preview_snippet = hit.snippet.clone();
         self.snippet_window = hit.snippet_window;
@@ -5908,6 +6086,12 @@ impl MainWindow {
 
     fn render_single_preview(&mut self, overlay: bool, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Self::tokens(cx);
+        // Space 浮层里的压缩包条目：只画条目内容，不画压缩包列表。
+        if self.quicklook {
+            if let Some(entry) = self.quicklook_archive.clone() {
+                return self.render_archive_entry_overlay(&entry, tokens);
+            }
+        }
         let wrap = self.session.read(cx).settings.preview_wrap;
         let header = match &self.preview.meta {
             Some(meta) => {
@@ -6989,6 +7173,7 @@ impl Render for MainWindow {
                     .bg(gpui_kit::black().opacity(0.45))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         this.quicklook = false;
+                        this.quicklook_archive = None;
                         cx.notify();
                     }))
                     .child(
@@ -7392,6 +7577,8 @@ impl Render for MainWindow {
                 }
                 this.quicklook = !this.quicklook;
                 if this.quicklook {
+                    // 普通文件浮层：清掉上一次压缩包条目的内容。
+                    this.quicklook_archive = None;
                     // 浮层和面板一样要「内容视图」：否则 docx/xlsx/pptx 只会给文本摘录。
                     this.preview_snippet_view = true;
                     this.preview_active_selection(cx);
@@ -7419,6 +7606,7 @@ impl Render for MainWindow {
                 }
                 if this.quicklook {
                     this.quicklook = false;
+                    this.quicklook_archive = None;
                     cx.notify();
                     return;
                 }
