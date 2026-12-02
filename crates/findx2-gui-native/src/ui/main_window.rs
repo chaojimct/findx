@@ -1793,6 +1793,16 @@ impl MainWindow {
                             session.connected = false;
                             session.last_error = Some(err.clone());
                             session.index_status = status_logic::disconnected_status(&err);
+                            // 服务掉线（崩溃/被停）：构建态必须显式变“中断”，
+                            // 否则设置页会永远停在崩溃那一刻的百分比。
+                            if session.content_index.state
+                                == findx2_ipc::content_state::BUILDING
+                            {
+                                session.content_index.state =
+                                    findx2_ipc::content_state::FAILED.to_string();
+                                session.content_index.detail =
+                                    "服务已停止，构建中断；再次重建会从断点继续".into();
+                            }
                         }
                     }
                     cx.notify();

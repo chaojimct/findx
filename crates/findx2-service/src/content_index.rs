@@ -1235,6 +1235,144 @@ fn tmp_build_dir(final_cdir: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// 重建断点：每完成一个规划分片（`build_from_plan` 返回时内部已 commit）
+/// 就落盘一次。进程被杀 / 断电 / 服务崩溃后，下次重建直接从该分片继续，
+/// 最多重做 `PLAN_CHUNK` 条（10k）规划项，而不是从 0 再扫 200 多万条。
+///
+/// 只有文件索引 build id、schema 版本、条目数、scope 全部一致时才复用；
+/// 连续失败 3 次也丢弃断点，避免卡死在同一个坏分片。
+#[derive(Clone)]
+struct BuildResume {
+    build_id: String,
+    schema: u32,
+    scope: String,
+    start: usize,
+    entry_total: usize,
+    attempts: u32,
+    tmp: String,
+    st: findx2_content::BuildStats,
+}
+
+fn resume_path(final_cdir: &Path) -> PathBuf {
+    let mut s = final_cdir.as_os_str().to_owned();
+    s.push(".resume");
+    PathBuf::from(s)
+}
+
+fn scope_name(scope: BuildScope) -> &'static str {
+    match scope {
+        BuildScope::All => "all",
+        BuildScope::Ocr => "ocr",
+    }
+}
+
+fn read_build_id(index_bin: &Path) -> String {
+    let mut p = index_bin.as_os_str().to_owned();
+    p.push(".build-id");
+    std::fs::read_to_string(PathBuf::from(p))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn save_resume(final_cdir: &Path, r: &BuildResume) {
+    let st = &r.st;
+    let body = format!(
+        "build_id={}\nschema={}\nscope={}\nstart={}\nentry_total={}\nattempts={}\ntmp={}\nscanned={}\nextracted={}\nskipped={}\nfailed={}\nbytes={}\ndocs={}\nencrypted={}\nrights_managed={}\nneeds_ocr={}\ntoo_large={}\ndamaged={}\npartial={}\nocr_docs={}\nocr_images={}\n",
+        r.build_id,
+        r.schema,
+        r.scope,
+        r.start,
+        r.entry_total,
+        r.attempts,
+        r.tmp,
+        st.scanned,
+        st.extracted,
+        st.skipped,
+        st.failed,
+        st.bytes,
+        st.docs,
+        st.encrypted,
+        st.rights_managed,
+        st.needs_ocr,
+        st.too_large,
+        st.damaged,
+        st.partial,
+        st.ocr_docs,
+        st.ocr_images,
+    );
+    let path = resume_path(final_cdir);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn load_resume(final_cdir: &Path) -> Option<BuildResume> {
+    let txt = std::fs::read_to_string(resume_path(final_cdir)).ok()?;
+    let mut map: HashMap<&str, &str> = HashMap::new();
+    for line in txt.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            map.insert(k.trim(), v.trim());
+        }
+    }
+    let num = |k: &str| -> u64 { map.get(k).and_then(|v| v.parse().ok()).unwrap_or(0) };
+    let st = findx2_content::BuildStats {
+        scanned: num("scanned"),
+        extracted: num("extracted"),
+        skipped: num("skipped"),
+        failed: num("failed"),
+        bytes: num("bytes"),
+        docs: num("docs"),
+        encrypted: num("encrypted"),
+        rights_managed: num("rights_managed"),
+        needs_ocr: num("needs_ocr"),
+        too_large: num("too_large"),
+        damaged: num("damaged"),
+        partial: num("partial"),
+        ocr_docs: num("ocr_docs"),
+        ocr_images: num("ocr_images"),
+        failed_samples: Vec::new(),
+    };
+    Some(BuildResume {
+        build_id: map.get("build_id")?.to_string(),
+        schema: num("schema") as u32,
+        scope: map.get("scope")?.to_string(),
+        start: num("start") as usize,
+        entry_total: num("entry_total") as usize,
+        attempts: num("attempts") as u32,
+        tmp: map.get("tmp")?.to_string(),
+        st,
+    })
+}
+
+fn clear_resume(final_cdir: &Path) {
+    let _ = std::fs::remove_file(resume_path(final_cdir));
+}
+
+/// 清掉遗留的 `<content>.build-*` 临时目录（崩溃/取消留下的半成品）。
+fn sweep_stale_build_dirs(final_cdir: &Path, keep: Option<&Path>) {
+    let Some(parent) = final_cdir.parent() else {
+        return;
+    };
+    let Some(name) = final_cdir.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{name}.build-");
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let fname = entry.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        if fname.starts_with(&prefix) && keep != Some(p.as_path()) {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
 /// 原子 promote：`final → backup` → `tmp → final` → 删 backup。
 /// Windows 下旧目录可能被正在进行的搜索 mmap 占用：rename 失败则整体放弃，
 /// 旧索引继续服务，调用方（GUI）提示重试；tmp 保留供下次复用/清理。
@@ -1272,25 +1410,52 @@ fn run_build(
     scope: BuildScope,
 ) {
     let final_cdir = findx2_content::content_dir_for(&index_bin);
-    // 复用追加可直接写 final（增量 worker 已停，无 writer 冲突）；
-    // 重建/新建走 tmp + promote，旧索引构建期间照常服务。
-    let use_tmp = rebuild || !final_cdir.join("meta.json").is_file();
-    let cdir = if use_tmp {
-        tmp_build_dir(&final_cdir)
-    } else {
-        final_cdir.clone()
-    };
-    if use_tmp {
-        if cdir.exists() {
-            let _ = std::fs::remove_dir_all(&cdir);
-        }
-    }
     let build_epoch = hub()
         .lock()
         .ok()
         .and_then(|g| g.build.as_ref().map(|b| b.epoch))
         .unwrap_or(0);
     let entry_len = engine.index_store().entries.len();
+    // 复用追加可直接写 final（增量 worker 已停，无 writer 冲突）；
+    // 重建/新建走 tmp + promote，旧索引构建期间照常服务。
+    let use_tmp = rebuild || !final_cdir.join("meta.json").is_file();
+    // 上次重建没跑完（进程被杀 / 断电 / 服务崩溃 / 构建报错）时接着跑：
+    // 断点里的分片偏移可复用（entry 下标只追加不移动），要求文件索引 build id、
+    // schema、条目数、scope 全部一致，否则当过期断点丢弃。
+    let resume = if use_tmp {
+        load_resume(&final_cdir).filter(|r| {
+            r.attempts < 3
+                && r.entry_total == entry_len
+                && r.schema == SCHEMA_VERSION
+                && r.scope == scope_name(scope)
+                && r.build_id == read_build_id(&index_bin)
+                && Path::new(&r.tmp).join("meta.json").is_file()
+        })
+    } else {
+        None
+    };
+    if let Some(r) = &resume {
+        tracing::info!(
+            "内容索引重建断点续建：从 {} / {} 条继续（已完成第 {} 次尝试）",
+            r.start,
+            r.entry_total,
+            r.attempts
+        );
+    }
+    let cdir = if let Some(r) = &resume {
+        PathBuf::from(&r.tmp)
+    } else if use_tmp {
+        tmp_build_dir(&final_cdir)
+    } else {
+        final_cdir.clone()
+    };
+    if use_tmp && resume.is_none() {
+        if cdir.exists() {
+            let _ = std::fs::remove_dir_all(&cdir);
+        }
+        // 之前崩溃/失败留下的半成品临时目录：全新重建时一并清掉。
+        sweep_stale_build_dirs(&final_cdir, Some(cdir.as_path()));
+    }
     {
         let mut g = match hub().lock() {
             Ok(g) => g,
@@ -1310,10 +1475,14 @@ fn run_build(
             findx2_content::compiled_policy_for_store(&g),
         )
     };
-    let mut st = findx2_content::BuildStats::default();
+    let mut st = resume
+        .as_ref()
+        .map(|r| r.st.clone())
+        .unwrap_or_default();
+    let attempt = resume.as_ref().map(|r| r.attempts + 1).unwrap_or(1);
     let mut first = true;
     let mut result: Result<u64, findx2_content::Error> = Ok(0);
-    let mut start = 0usize;
+    let mut start = resume.as_ref().map(|r| r.start).unwrap_or(0);
     while start < entry_len {
         if cancel_flag.load(Ordering::Acquire) {
             result = Err(findx2_content::Error::Cancelled);
@@ -1360,7 +1529,8 @@ fn run_build(
                 b.failed = st.failed;
             }
         }
-        let rebuild_flag = first && (rebuild || use_tmp);
+        // 续建时目录里已经有已入库文档，绝不能走 `rebuild`（会删目录重来）。
+        let rebuild_flag = first && resume.is_none() && (rebuild || use_tmp);
         first = false;
         let flag = cancel_flag.clone();
         match findx2_content::build_from_plan(&items, &cdir, rebuild_flag, &mut st, |s| {
@@ -1381,12 +1551,31 @@ fn run_build(
             }
         }
         start = end;
+        // 分片完成（build_from_plan 返回前已 commit）→ 落断点。
+        // 崩溃最多让当前分片重做，不会把之前几十分钟的进度全丢。
+        if use_tmp {
+            save_resume(
+                &final_cdir,
+                &BuildResume {
+                    build_id: read_build_id(&index_bin),
+                    schema: SCHEMA_VERSION,
+                    scope: scope_name(scope).to_string(),
+                    start,
+                    entry_total: entry_len,
+                    attempts: attempt,
+                    tmp: cdir.to_string_lossy().to_string(),
+                    st: st.clone(),
+                },
+            );
+        }
     }
     let docs = match result {
         Err(findx2_content::Error::Cancelled) => {
             if use_tmp {
                 let _ = std::fs::remove_dir_all(&cdir);
             }
+            // 显式取消 = 放弃进度，下次“重建”从零开始。
+            clear_resume(&final_cdir);
             let mut g = match hub().lock() {
                 Ok(g) => g,
                 Err(_) => return,
@@ -1426,9 +1615,8 @@ fn run_build(
             return;
         }
         Err(e) => {
-            if use_tmp {
-                let _ = std::fs::remove_dir_all(&cdir);
-            }
+            // 失败（磁盘满 / 解析崩溃等）保留半成品 + 断点：空间腾出来后
+            // 再点“重建”会从最后一个分片继续，而不是重扫全盘。
             let mut g = match hub().lock() {
                 Ok(g) => g,
                 Err(_) => return,
@@ -1518,6 +1706,8 @@ fn run_build(
             return;
         }
     }
+    // 主库已经就位：断点作废（拼音辅库重建失败不影响主库）。
+    clear_resume(&final_cdir);
     let cidx = match findx2_content::open_if_exists(&index_bin) {
         Some(c) => Arc::new(c),
         None => {
@@ -1970,5 +2160,73 @@ mod merged_search_tests {
             full: None,
         };
         assert!(merged2.search_content("qw", 50, ContentMatchMode::All).unwrap().is_empty());
+    }
+
+    /// 断点文件必须能原样读回：崩溃续建靠它恢复「扫到哪」和累计计数。
+    #[test]
+    fn build_resume_roundtrips_offset_and_stats() {
+        let case = tempfile::tempdir().unwrap();
+        let final_cdir = case.path().join("index.bin.content");
+        let st = findx2_content::BuildStats {
+            scanned: 561_796,
+            extracted: 72_308,
+            skipped: 3_901,
+            failed: 79,
+            bytes: 2_860_000_000,
+            docs: 72_308,
+            encrypted: 12,
+            rights_managed: 3,
+            needs_ocr: 5,
+            too_large: 7,
+            damaged: 11,
+            partial: 9,
+            ocr_docs: 4,
+            ocr_images: 21,
+            failed_samples: vec!["ignored".into()],
+        };
+        save_resume(
+            &final_cdir,
+            &BuildResume {
+                build_id: "4a5253a01cef9f4af4034346060bc2c3".into(),
+                schema: SCHEMA_VERSION,
+                scope: "all".into(),
+                start: 40_000,
+                entry_total: 2_379_882,
+                attempts: 2,
+                tmp: r"C:\ProgramData\FindX\index.bin.content.build-1".into(),
+                st: st.clone(),
+            },
+        );
+        let back = load_resume(&final_cdir).expect("resume file");
+        assert_eq!(back.start, 40_000);
+        assert_eq!(back.entry_total, 2_379_882);
+        assert_eq!(back.schema, SCHEMA_VERSION);
+        assert_eq!(back.scope, "all");
+        assert_eq!(back.attempts, 2);
+        assert_eq!(back.build_id, "4a5253a01cef9f4af4034346060bc2c3");
+        assert_eq!(back.st.scanned, 561_796);
+        assert_eq!(back.st.extracted, 72_308);
+        assert_eq!(back.st.bytes, 2_860_000_000);
+        assert_eq!(back.st.ocr_images, 21);
+        // 断点不保留失败样本（体积大且只是诊断用的前 100 条）。
+        assert!(back.st.failed_samples.is_empty());
+
+        clear_resume(&final_cdir);
+        assert!(load_resume(&final_cdir).is_none());
+    }
+
+    /// 全新重建要清掉上次崩溃留下的 `*.build-*` 半成品目录。
+    #[test]
+    fn sweep_removes_orphan_build_dirs() {
+        let case = tempfile::tempdir().unwrap();
+        let final_cdir = case.path().join("index.bin.content");
+        std::fs::create_dir_all(&final_cdir).unwrap();
+        let orphan = case.path().join("index.bin.content.build-111");
+        let keep = case.path().join("index.bin.content.build-222");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::create_dir_all(&keep).unwrap();
+        sweep_stale_build_dirs(&final_cdir, Some(keep.as_path()));
+        assert!(!orphan.exists(), "orphan build dir should be removed");
+        assert!(keep.exists(), "active build dir must be kept");
     }
 }

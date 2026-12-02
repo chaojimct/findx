@@ -96,12 +96,14 @@ impl BuildConfig {
                 queue: 128,
             }
         } else {
+            // 多核机：抽取（IO + 解析）吃满剩余核，入库线程留 8 条；
+            // 16 核机器上 8 条抽取线程实测只用到半机，这里放到 12。
             Self {
                 index_threads: 8,
                 heap_bytes: 1536 << 20,
                 batch: 1024,
                 read_mbps: 0,
-                extract_threads: 8,
+                extract_threads: cpus.saturating_sub(4).clamp(8, 14),
                 queue: 256,
             }
         };
