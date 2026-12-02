@@ -127,6 +127,20 @@ const FILE_SHORTCUT_CONTEXT: &str = "FindXMain && !Input";
 // Match the same ancestor depth as GPUI's keymap. `eval` only examines the
 // deepest node; a focused DataTable would otherwise fail FindXMain and make
 // every raw Space/Enter/Escape look like text editing.
+/// 把半透明前景合成到一个不透明背景上，得到实心颜色。
+fn solid_over(fg: gpui_kit::Hsla, bg: gpui_kit::Hsla) -> gpui_kit::Hsla {
+    let f: gpui_kit::Rgba = fg.into();
+    let b: gpui_kit::Rgba = bg.into();
+    let a = f.a.clamp(0.0, 1.0);
+    gpui_kit::Rgba {
+        r: f.r * a + b.r * (1.0 - a),
+        g: f.g * a + b.g * (1.0 - a),
+        b: f.b * a + b.b * (1.0 - a),
+        a: 1.0,
+    }
+    .into()
+}
+
 fn file_shortcuts_allowed(contexts: &[gpui_kit::KeyContext]) -> bool {
     KeyBindingContextPredicate::parse(FILE_SHORTCUT_CONTEXT)
         .expect("static file shortcut context")
@@ -6578,8 +6592,9 @@ impl Render for MainWindow {
                             .rounded_lg()
                             .border_1()
                             .border_color(tokens.border)
-                            .bg(tokens.bg)
-                            .bg(tokens.surface)
+                            // 主题色可能带 alpha（glass 材质），叠在遮罩上会透出列表；
+                            // 这里按不透明背景合成一次，卡片始终是实心的。
+                            .bg(solid_over(tokens.surface, tokens.bg))
                             .child(self.render_single_preview(true, cx)),
                     )
                 )
@@ -6957,9 +6972,26 @@ impl Render for MainWindow {
                 }
                 this.quicklook = !this.quicklook;
                 if this.quicklook {
+                    // 浮层和面板一样要「内容视图」：否则 docx/xlsx/pptx 只会给文本摘录。
+                    this.preview_snippet_view = true;
                     this.preview_active_selection(cx);
-                    // 面板关着时上面的调用可能只做身份核对；这里显式按当前选中项加载。
+                    // 面板关着时上面的调用只做身份核对；这里显式加载。
                     this.request_preview(cx, true);
+                    if let Some(hit) = this.active_workspace_hit() {
+                        let ext = std::path::Path::new(&hit.path)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        match ext.as_str() {
+                            "docx" | "doc" => this.fetch_docx_blocks(hit.path.clone(), cx),
+                            "md" | "markdown" => this.fetch_md_blocks(hit.path.clone(), cx),
+                            "xlsx" | "xlsm" | "xls" => this.fetch_sheet(hit.path.clone(), cx),
+                            "pptx" | "ppt" => this.fetch_deck(hit.path.clone(), cx),
+                            _ => {}
+                        }
+                        this.fetch_full_text(hit.entry_idx, cx);
+                    }
                 }
                 cx.notify();
             }))
