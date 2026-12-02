@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 #[derive(Clone, Debug)]
@@ -33,6 +33,27 @@ pub struct Clipboard {
     pub sources: Vec<Source>,
     pub cut: bool,
 }
+/// Live batch counters shared with the UI (atomic: background worker writes,
+/// the 250 ms status ticker reads).
+#[derive(Default, Debug)]
+pub struct BatchProgress {
+    pub total_bytes: AtomicU64,
+    pub done_bytes: AtomicU64,
+    pub items_total: AtomicUsize,
+    pub items_done: AtomicUsize,
+    pub failed: AtomicUsize,
+}
+
+impl BatchProgress {
+    pub fn new(items_total: usize, total_bytes: u64) -> Self {
+        Self {
+            total_bytes: AtomicU64::new(total_bytes),
+            items_total: AtomicUsize::new(items_total),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Outcome {
     pub completed: Vec<PathBuf>,
@@ -40,6 +61,17 @@ pub struct Outcome {
     pub cancelled: bool,
 }
 pub fn transfer(clipboard: &Clipboard, directory: &Path, cancel: &Arc<AtomicBool>) -> Outcome {
+    transfer_with_progress(clipboard, directory, cancel, None)
+}
+
+/// Same transfer loop, optionally publishing per-item byte progress (the total
+/// is summed from the identity stamps captured when the clipboard was filled).
+pub fn transfer_with_progress(
+    clipboard: &Clipboard,
+    directory: &Path,
+    cancel: &Arc<AtomicBool>,
+    progress: Option<&BatchProgress>,
+) -> Outcome {
     let mut result = Outcome::default();
     for source in &clipboard.sources {
         if cancel.load(Ordering::Acquire) {
@@ -63,6 +95,16 @@ pub fn transfer(clipboard: &Clipboard, directory: &Path, cancel: &Arc<AtomicBool
                 cancel,
             )
         })();
+        if let Some(progress) = progress {
+            // 失败项也算「已处理」，否则 ETA 会停在 100% 之前。
+            progress
+                .done_bytes
+                .fetch_add(source.stamp.size, Ordering::Relaxed);
+            progress.items_done.fetch_add(1, Ordering::Relaxed);
+            if outcome.is_err() {
+                progress.failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         match outcome {
             Ok(()) => result.completed.push(source.path.clone()),
             Err(e) => result.failed.push((source.path.clone(), e)),

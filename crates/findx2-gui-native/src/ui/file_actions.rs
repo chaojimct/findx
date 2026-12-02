@@ -126,6 +126,12 @@ pub(super) struct FileActions {
     undo: Vec<UndoEntry>,
     pub(super) busy: bool,
     cancel: Arc<AtomicBool>,
+    /// 批处理进度（后台 worker 写、状态条读）。
+    batch_progress: Arc<file_transfer::BatchProgress>,
+    /// 4s 窗口速度 / 1.5s 停滞 / 100h ETA。
+    batch_meter: crate::transfer_progress::SpeedMeter,
+    batch_started: Option<std::time::Instant>,
+    batch_speed_text: String,
     report: Vec<String>,
     pub(super) summary: String,
     show_report: bool,
@@ -1947,12 +1953,73 @@ impl MainWindow {
         let cancel = self.file_actions.cancel.clone();
         let clipboard = self.file_actions.clipboard.clone();
         let generation = self.file_actions.clipboard_generation;
+        // 速度/ETA 需要总量：剪贴板建立时已核对过每项的大小。
+        let total_bytes = clipboard.sources.iter().map(|s| s.stamp.size).sum();
+        let progress = Arc::new(file_transfer::BatchProgress::new(
+            clipboard.sources.len(),
+            total_bytes,
+        ));
+        self.file_actions.batch_progress = progress.clone();
+        self.file_actions.batch_meter.reset(0);
+        self.file_actions.batch_started = Some(std::time::Instant::now());
+        self.file_actions.batch_speed_text.clear();
         self.file_actions.summary = "正在处理文件，可导航或取消；完成项不会自动撤销".into();
+        let worker_progress = progress.clone();
+        // 250ms 更新一次速度/ETA（4s 窗口；1.5s 无进展显示停滞）。
+        let tick_progress = progress.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if !this.file_actions.busy {
+                            return false;
+                        }
+                        let now = this
+                            .file_actions
+                            .batch_started
+                            .map(|t| t.elapsed().as_millis() as u64)
+                            .unwrap_or(0);
+                        let done = tick_progress.done_bytes.load(Ordering::Relaxed);
+                        this.file_actions.batch_meter.observe(now, done);
+                        let total = tick_progress.total_bytes.load(Ordering::Relaxed);
+                        let report = this.file_actions.batch_meter.report(now, total);
+                        let speed = crate::transfer_progress::format_speed(report.speed_bps);
+                        let eta = report
+                            .eta_secs
+                            .map(crate::transfer_progress::format_eta)
+                            .filter(|s| !s.is_empty());
+                        this.file_actions.batch_speed_text = match (speed.is_empty(), eta) {
+                            (true, _) => if report.stalled { "停滞".into() } else { String::new() },
+                            (false, Some(eta)) => format!("{speed} · 剩余 {eta}"),
+                            (false, None) => speed,
+                        };
+                        if report.stalled && !this.file_actions.batch_speed_text.starts_with("停滞") {
+                            this.file_actions.batch_speed_text =
+                                format!("{} · 停滞", this.file_actions.batch_speed_text);
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(
-                    async move { file_transfer::transfer(&clipboard, &target, &cancel) },
-                )
+                .background_spawn(async move {
+                    file_transfer::transfer_with_progress(
+                        &clipboard,
+                        &target,
+                        &cancel,
+                        Some(&worker_progress),
+                    )
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.file_actions.busy = false;
@@ -2003,12 +2070,75 @@ impl MainWindow {
     }
     pub(super) fn render_file_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Self::tokens(cx);
+        let done_items = self
+            .file_actions
+            .batch_progress
+            .items_done
+            .load(Ordering::Relaxed);
+        let total_items = self
+            .file_actions
+            .batch_progress
+            .items_total
+            .load(Ordering::Relaxed);
+        let done_bytes = self
+            .file_actions
+            .batch_progress
+            .done_bytes
+            .load(Ordering::Relaxed);
+        let total_bytes = self
+            .file_actions
+            .batch_progress
+            .total_bytes
+            .load(Ordering::Relaxed);
+        let ratio = if total_bytes > 0 {
+            (done_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
+        } else if total_items > 0 {
+            (done_items as f32 / total_items as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         v_flex()
             .w_full()
             .flex_shrink_0()
             .bg(t.surface)
             .border_t_1()
             .border_color(t.border)
+            .when(self.file_actions.busy, |v| {
+                v.child(
+                    v_flex()
+                        .w_full()
+                        .px_3()
+                        .pt_1()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(t.text_secondary)
+                                .child(format!(
+                                    "批处理 {done_items} / {total_items} 项 · {} / {}",
+                                    crate::search_logic::format_size(done_bytes, false),
+                                    crate::search_logic::format_size(total_bytes, false)
+                                ))
+                                .child(self.file_actions.batch_speed_text.clone()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_sm()
+                                .bg(t.border_soft)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_sm()
+                                        .bg(t.accent)
+                                        .w(gpui_kit::relative(ratio)),
+                                ),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .w_full()

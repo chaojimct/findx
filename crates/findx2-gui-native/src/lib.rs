@@ -67,6 +67,7 @@ pub mod diagnostics_bundle;
 
 pub mod directory_filter;
 pub mod typeahead;
+pub mod transfer_progress;
 
 #[cfg(windows)]
 pub mod native_tray;
