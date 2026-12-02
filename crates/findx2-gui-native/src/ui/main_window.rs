@@ -6034,6 +6034,8 @@ impl MainWindow {
                             .right_0()
                             .bottom_0()
                             .w(px(12.))
+                            // 实心底，别让正文从滚动条槽里透出来
+                            .bg(tokens.surface)
                             .child(
                                 Scrollbar::vertical(&self.preview_text_scroll)
                                     .viewport_from_layout()
