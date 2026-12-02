@@ -69,6 +69,7 @@ actions!(
         ContextScope,
         ContextSelectAll,
         ContextAutoFit,
+        ContextShelfAdd,
         UndoLast,
         ToggleQuickLook,
         PreviewResetZoom,
@@ -326,6 +327,9 @@ pub struct MainWindow {
     typeahead: crate::typeahead::TypeAhead,
     /// 本地无命中时的建议行：在当前目录中做一次范围搜索。
     typeahead_suggest: Option<String>,
+    /// 跨目录暂存架（Shelf）。
+    shelf: crate::shelf::Shelf,
+    shelf_open: bool,
     /// type-ahead 计时基准（单调时钟，避免系统时间跳变）。
     typeahead_epoch: std::time::Instant,
     /// 批量重命名对话框（打开时渲染模态层）。
@@ -808,6 +812,8 @@ impl MainWindow {
             quicklook_archive: None,
             typeahead: Default::default(),
             typeahead_suggest: None,
+            shelf: Default::default(),
+            shelf_open: false,
             typeahead_epoch: std::time::Instant::now(),
             bulk_rename: None,
             property_gen: 0,
@@ -5553,6 +5559,283 @@ impl MainWindow {
         element
     }
 
+    /// 选中项加入暂存架（跨目录收集，最后一起复制/移动/删除）。
+    pub(crate) fn shelf_add_selected(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self
+            .selected_file_hits()
+            .into_iter()
+            .map(|hit| PathBuf::from(&hit.path))
+            .collect();
+        if paths.is_empty() {
+            self.transient_file_notice("请先选择要暂存的文件".into(), cx);
+            return;
+        }
+        let count = paths.len();
+        let added = self.shelf.add(paths);
+        self.shelf_open = true;
+        self.transient_file_notice(
+            if added == 0 {
+                "所选项目已在暂存架中".into()
+            } else {
+                format!("已加入暂存架：{added} 项（共 {count} 项，{} 项目前在架）", self.shelf.len())
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 把暂存架里的项目复制/移动到当前目录；移动成功后从架上移除。
+    fn shelf_transfer(&mut self, cut: bool, cx: &mut Context<Self>) {
+        if self.shelf.is_empty() || self.file_actions.busy {
+            return;
+        }
+        let target = self.workspace.location.clone();
+        let mut sources = Vec::new();
+        for path in self.shelf.items() {
+            if let Ok(stamp) = crate::file_identity::capture(path) {
+                sources.push(crate::file_transfer::Source {
+                    path: path.clone(),
+                    stamp,
+                });
+            }
+        }
+        if sources.is_empty() {
+            self.transient_file_notice("暂存架里的项目都已不存在".into(), cx);
+            self.shelf.prune_missing();
+            cx.notify();
+            return;
+        }
+        let clipboard = crate::file_transfer::Clipboard { sources, cut };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.file_actions.cancel = cancel.clone();
+        self.file_actions.busy = true;
+        let verb = if cut { "移动" } else { "复制" };
+        cx.spawn(async move |this, cx| {
+            let out = cx
+                .background_spawn(async move {
+                    crate::file_transfer::transfer(&clipboard, &target, &cancel)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.file_actions.busy = false;
+                if cut {
+                    for path in &out.completed {
+                        this.shelf.remove(path);
+                    }
+                }
+                let failed = out.failed.len();
+                this.transient_file_notice(
+                    format!(
+                        "暂存架{verb}完成：{} 项{}{}",
+                        out.completed.len(),
+                        if failed > 0 {
+                            format!("，失败 {failed} 项")
+                        } else {
+                            String::new()
+                        },
+                        if out.cancelled { "（已取消）" } else { "" }
+                    ),
+                    cx,
+                );
+                this.workspace_refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 暂存架项目删除到回收站。
+    fn shelf_delete(&mut self, cx: &mut Context<Self>) {
+        if self.shelf.is_empty() || self.file_actions.busy {
+            return;
+        }
+        let hits: Vec<SearchHitDto> = self
+            .shelf
+            .items()
+            .iter()
+            .map(|path| SearchHitDto {
+                name: path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+                path: path.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .collect();
+        self.shelf.clear();
+        self.delete_hits_to_recycle_bin(hits, cx);
+        cx.notify();
+    }
+
+    fn render_shelf(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.shelf.prune_missing();
+        let tokens = Self::tokens(cx);
+        let busy = self.file_actions.busy;
+        let items = self.shelf.items().to_vec();
+        let owner = cx.entity();
+        let mut list = v_flex().w_full().gap_1();
+        for path in items.iter().take(200) {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let parent = path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let remove_owner = owner.clone();
+            let remove_path = path.clone();
+            list = list.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .px_1()
+                    .py(px(2.))
+                    .rounded_sm()
+                    .hover(|s| s.bg(tokens.hover))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_xs()
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_xs()
+                            .text_color(tokens.text_tertiary)
+                            .child(parent),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "shelf-remove-{}",
+                            remove_path.display()
+                        )))
+                        .ghost()
+                        .icon(IconName::Close)
+                        .w(px(18.))
+                        .h(px(18.))
+                        .px_0()
+                        .tooltip("从暂存架移除")
+                        .on_click(move |_, _, cx| {
+                            remove_owner.update(cx, |this, cx| {
+                                this.shelf.remove(&remove_path);
+                                cx.notify();
+                            })
+                        }),
+                    ),
+            );
+        }
+        if items.is_empty() {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_tertiary)
+                    .child("暂存架是空的：在任意目录选中文件，右键「添加到暂存架」。"),
+            );
+        }
+        v_flex()
+            .w_full()
+            .h_full()
+            .gap_2()
+            .p_2()
+            .bg(tokens.surface_raised)
+            .border_1()
+            .border_color(tokens.border)
+            .rounded_md()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Icon::default()
+                            .path("icons/shelving-unit.svg")
+                            .size_4()
+                            .text_color(tokens.text_secondary),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .child(format!("暂存架 · {} 项", items.len())),
+                    )
+                    .child(
+                        Button::new("shelf-copy")
+                            .ghost()
+                            .label("复制到此目录")
+                            .h(px(24.))
+                            .text_xs()
+                            .disabled(busy || items.is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| this.shelf_transfer(false, cx))),
+                    )
+                    .child(
+                        Button::new("shelf-move")
+                            .ghost()
+                            .label("移动到此目录")
+                            .h(px(24.))
+                            .text_xs()
+                            .disabled(busy || items.is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| this.shelf_transfer(true, cx))),
+                    )
+                    .child(
+                        Button::new("shelf-delete")
+                            .ghost()
+                            .icon(Icon::default().path("icons/trash.svg"))
+                            .h(px(24.))
+                            .w(px(24.))
+                            .px_0()
+                            .tooltip("删除暂存项到回收站")
+                            .disabled(busy || items.is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| this.shelf_delete(cx))),
+                    )
+                    .child(
+                        Button::new("shelf-clear")
+                            .ghost()
+                            .label("清空")
+                            .h(px(24.))
+                            .text_xs()
+                            .disabled(items.is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.shelf.clear();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("shelf-close")
+                            .ghost()
+                            .icon(IconName::Close)
+                            .h(px(24.))
+                            .w(px(24.))
+                            .px_0()
+                            .tooltip("关闭暂存架")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.shelf_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(list),
+            )
+            .into_any_element()
+    }
+
     /// PageUp/PageDown：按视口高度滚动当前预览（PDF / 文本 / 长图）。
     fn preview_scroll_page(&mut self, dir: isize, cx: &mut Context<Self>) {
         if self.preview.pdf.is_some() {
@@ -8509,6 +8792,28 @@ impl Render for MainWindow {
         } else {
             None
         };
+        // 跨目录暂存架：目录页底部浮出，不改变表格布局。
+        let shelf_layer: Option<AnyElement> = if self.shelf_open
+            && self.settings_page.is_none()
+            && self.workspace.mode == ViewMode::Directory
+        {
+            Some(
+                deferred(
+                    div()
+                        .id("shelf-overlay")
+                        .absolute()
+                        .left(px(220.))
+                        .right(px(24.))
+                        .bottom(px(36.))
+                        .h(px(220.))
+                        .child(self.render_shelf(cx)),
+                )
+                .with_priority(gpui_kit::base::POPUP_PRIORITY)
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
         self.apply_sheet_scroll_to();
         self.apply_pdf_scroll();
         // Each window converges its own backdrop: a cross-window update
@@ -8840,6 +9145,9 @@ impl Render for MainWindow {
                     this.context_action(15, window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &ContextShelfAdd, _, cx| {
+                this.shelf_add_selected(cx);
+            }))
             .on_action(cx.listener(|this, _: &UndoLast, window, cx| {
                 if this.text_edit_active(window, cx) || this.file_actions.busy {
                     return;
@@ -9193,6 +9501,7 @@ impl Render for MainWindow {
                     .then(|| self.render_bulk_rename(cx)),
                 |view, layer| view.child(layer),
             )
+            .when_some(shelf_layer, |view, layer| view.child(layer))
             .when_some(quicklook_layer, |view, layer| view.child(layer))
             .when_some(self.onboarding.clone(), |view, page| {
                 view.child(

@@ -956,6 +956,21 @@ impl MainWindow {
                         )
                     })),
             )
+            .child(
+                Button::new("shelf-toggle")
+                    .ghost()
+                    .icon(Icon::default().path("icons/shelving-unit.svg"))
+                    .tooltip(format!("暂存架（{} 项）", self.shelf.len()))
+                    .accessibility_label("暂存架")
+                    .w(px(28.))
+                    .h(px(30.))
+                    .px_0()
+                    .selected(self.shelf_open)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.shelf_open = !this.shelf_open;
+                        cx.notify();
+                    })),
+            )
                         .into_any_element()
     }
 

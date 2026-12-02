@@ -125,7 +125,7 @@ pub(super) struct FileActions {
     /// 最近的、可撤销的文件操作（最多 32 条，先进后出）。
     undo: Vec<UndoEntry>,
     pub(super) busy: bool,
-    cancel: Arc<AtomicBool>,
+    pub(super) cancel: Arc<AtomicBool>,
     /// 批处理进度（后台 worker 写、状态条读）。
     batch_progress: Arc<file_transfer::BatchProgress>,
     /// 4s 窗口速度 / 1.5s 停滞 / 100h ETA。
@@ -1173,6 +1173,12 @@ impl MainWindow {
             !paste,
         )
         .menu_with_icon_and_disabled(
+            "添加到暂存架",
+            Icon::default().path("icons/shelving-unit.svg"),
+            Box::new(ContextShelfAdd),
+            hits.is_empty() || busy,
+        )
+        .menu_with_icon_and_disabled(
             "重命名…",
             Icon::default().path("icons/square-pen.svg"),
             Box::new(ContextRename),
@@ -1485,6 +1491,23 @@ impl MainWindow {
             // 新建文件夹：目录页空白处/根目录。
             15 if self.workspace.mode == ViewMode::Directory && current_root => {
                 self.create_folder_in_current_dir(cx)
+            }
+            // 添加到跨目录暂存架。
+            16 if !hits.is_empty() => {
+                let paths = hits
+                    .iter()
+                    .map(|h| PathBuf::from(&h.path))
+                    .collect::<Vec<_>>();
+                let added = self.shelf.add(paths);
+                if added > 0 {
+                    self.shelf_open = true;
+                }
+                let total = self.shelf.len();
+                self.transient_file_notice(
+                    format!("已加入暂存架：{added} 项（共 {total} 项）"),
+                    cx,
+                );
+                cx.notify();
             }
             12 if self.workspace.mode != ViewMode::Usage => {
                 let search = self.workspace.mode == ViewMode::Search;
