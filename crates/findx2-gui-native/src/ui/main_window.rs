@@ -6605,6 +6605,8 @@ impl Render for MainWindow {
                     .child(
                         div()
                             .relative()
+                            // 内容区点击不再冒泡到背板：只有点卡片外面才关闭。
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .w(px(920.))
                             .h(px(640.))
                             .max_w_full()
