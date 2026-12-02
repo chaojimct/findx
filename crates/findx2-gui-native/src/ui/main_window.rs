@@ -323,6 +323,8 @@ pub struct MainWindow {
     bulk_rename: Option<BulkRenameDialog>,
     /// 属性列读取代次（旧结果作废）。
     property_gen: u64,
+    /// 属性列读取取消标记（换目录/换列/重新发布时置位）。
+    property_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     search_selection: std::collections::BTreeSet<usize>,
     focus: FocusHandle,
     table_navigation_focus: crate::ui::native_focus::TableNavigationFocus,
@@ -798,6 +800,7 @@ impl MainWindow {
             typeahead_epoch: std::time::Instant::now(),
             bulk_rename: None,
             property_gen: 0,
+            property_cancel: Default::default(),
             search_selection: Default::default(),
             focus: cx.focus_handle(),
             identity_key: None,
@@ -2224,6 +2227,9 @@ impl MainWindow {
 
     /// 目录行发布后异步读取属性列（最多 500 行，旧代次结果丢弃）。
     pub(super) fn schedule_property_read(&mut self, cx: &mut Context<Self>) {
+        // 离开目录/关闭属性列也要让旧读取停下。
+        self.property_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
         if self.workspace.mode != ViewMode::Directory {
             return;
         }
@@ -2241,6 +2247,12 @@ impl MainWindow {
         let total_cells = paths.len() * props.len();
         self.property_gen = self.property_gen.wrapping_add(1);
         let generation = self.property_gen;
+        // 新的读取让旧读取立刻停下（换目录/换列/重新发布时不再白读）。
+        self.property_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.property_cancel =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = self.property_cancel.clone();
         self.workspace.prop_pending = !paths.is_empty();
         self.workspace.prop_total = total_cells;
         self.workspace.prop_loaded = 0;
@@ -2251,11 +2263,15 @@ impl MainWindow {
         if paths.is_empty() {
             return;
         }
+        let paths_for_rows = paths.clone();
         cx.spawn(async move |this, cx| {
             let values = cx
                 .background_spawn(async move {
                     let mut out: Vec<Vec<Option<String>>> = Vec::with_capacity(paths.len());
                     for path in &paths {
+                        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
                         let mut row = Vec::with_capacity(props.len());
                         for column in &props {
                             row.push(crate::property_columns::read(path, column.id));
@@ -2272,10 +2288,13 @@ impl MainWindow {
                 let mut map = std::collections::HashMap::new();
                 let mut loaded = 0usize;
                 for (row, cells) in values.into_iter().enumerate() {
+                    let Some(path) = paths_for_rows.get(row).cloned() else {
+                        continue;
+                    };
                     for (col, value) in cells.into_iter().enumerate() {
                         if let Some(value) = value {
                             loaded += 1;
-                            map.insert((row, col), value);
+                            map.insert((path.clone(), col), value);
                         }
                     }
                 }
@@ -2285,6 +2304,30 @@ impl MainWindow {
                     t.delegate_mut().prop_values = map;
                     t.refresh(cx);
                 });
+                // 属性列排序：值到货后一次性重排，避免边读边跳。
+                if matches!(this.workspace.sort_spec, Some((c, _)) if c >= 4) {
+                    let focus = this
+                        .workspace
+                        .selected
+                        .and_then(|i| this.workspace.rows.get(i))
+                        .map(|h| h.path.clone());
+                    let mut rows = std::mem::take(&mut this.workspace.rows);
+                    this.sort_rows_for_spec(&mut rows, cx);
+                    this.workspace.rows = rows;
+                    this.workspace.selected = focus.as_ref().and_then(|p| {
+                        this.workspace.rows.iter().position(|h| &h.path == p)
+                    });
+                    this.workspace.selected_rows = this.workspace.selected.into_iter().collect();
+                    let rows = this.workspace.rows.clone();
+                    let selected = this.workspace.selected;
+                    this.workspace.table.update(cx, |t, cx| {
+                        t.delegate_mut().hits = rows;
+                        t.refresh(cx);
+                        if let Some(ix) = selected {
+                            t.set_selected_row(ix, cx);
+                        }
+                    });
+                }
                 cx.notify();
             });
         })

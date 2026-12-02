@@ -47,6 +47,63 @@ pub fn format_bitrate(bps: u64) -> String {
     }
 }
 
+/// 属性值的排序键：把 "1:02:05" / "1920 x 1080" / "8.0 Mbps" 归一为数字，
+/// 其余（作者、日期文本）保持大小写不敏感字符串比较。
+fn numeric_sort_value(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // YYYY-MM-DD 开头的日期按字符串（零填充 ISO 字典序 = 时间序）。
+    let bytes = t.as_bytes();
+    if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+        return None;
+    }
+    // h:mm:ss / m:ss
+    if t.contains(':') && t.chars().all(|c| c.is_ascii_digit() || c == ':') {
+        let mut secs = 0.0;
+        for part in t.split(':') {
+            secs = secs * 60.0 + part.parse::<f64>().ok()?;
+        }
+        return Some(secs);
+    }
+    // "1920 x 1080" → 1920；"8.0 Mbps" → 8e6；"192 kbps" → 192e3。
+    let mut num = String::new();
+    for ch in t.chars() {
+        if ch.is_ascii_digit() || (ch == '.' && !num.contains('.')) {
+            num.push(ch);
+        } else if !num.is_empty() {
+            break;
+        }
+    }
+    let value = num.parse::<f64>().ok()?;
+    let lowered = t.to_ascii_lowercase();
+    if lowered.contains("mbps") || lowered.contains("mbit") {
+        Some(value * 1_000_000.0)
+    } else if lowered.contains("kbps") || lowered.contains("kbit") {
+        Some(value * 1_000.0)
+    } else {
+        Some(value)
+    }
+}
+
+/// 按属性列值排序：数字优先，文本其次，空值永远最后（与升降序无关）。
+pub fn compare_values(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a, b) = (a.filter(|s| !s.is_empty()), b.filter(|s| !s.is_empty()));
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => match (numeric_sort_value(a), numeric_sort_value(b)) {
+            (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => a.to_lowercase().cmp(&b.to_lowercase()),
+        },
+    }
+}
+
 /// 读一个属性列。Non-Windows 或没有 store 时返回 None（显示占位符）。
 pub fn read(path: &str, id: &str) -> Option<String> {
     #[cfg(windows)]
@@ -206,6 +263,20 @@ mod tests {
         let text_path = text_path.strip_prefix(r"\\?\").unwrap_or(&text_path);
         let text = read(text_path, "dimensions").expect("dimensions");
         assert!(text.contains('x'), "{text}");
+    }
+
+    #[test]
+    fn values_sort_numerically_and_blanks_stay_last() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_values(Some("1920 x 1080"), Some("1280 x 720")), Ordering::Greater);
+        assert_eq!(compare_values(Some("1:02:05"), Some("5:00")), Ordering::Greater);
+        assert_eq!(compare_values(Some("8.0 Mbps"), Some("192 kbps")), Ordering::Greater);
+        assert_eq!(compare_values(Some("2024-01-02 03:04"), Some("2023-12-31 23:59")), Ordering::Greater);
+        assert_eq!(compare_values(None, Some("x")), Ordering::Greater);
+        assert_eq!(compare_values(Some("x"), None), Ordering::Less);
+        assert_eq!(compare_values(None, None), Ordering::Equal);
+        assert_eq!(compare_values(Some(""), Some("x")), Ordering::Greater);
+        assert_eq!(compare_values(Some("abc"), Some("ABD")), Ordering::Less);
     }
 
     #[test]

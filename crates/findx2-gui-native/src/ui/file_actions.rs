@@ -799,10 +799,14 @@ impl MainWindow {
             .and_then(|i| self.workspace.rows.get(i))
             .map(|h| h.path.clone());
         self.workspace.sort_spec = spec;
-        match spec {
-            Some((c, d)) => super::workspace::sort_directory_rows(&mut self.workspace.rows, c, d),
-            None => super::workspace::sort_directory_rows(&mut self.workspace.rows, 0, false),
+        // 属性列用已读到的值排序；缺失值排最后，读取完成后再排一次。
+        let mut rows = std::mem::take(&mut self.workspace.rows);
+        if spec.is_some() {
+            self.sort_rows_for_spec(&mut rows, cx);
+        } else {
+            super::workspace::sort_directory_rows(&mut rows, 0, false);
         }
+        self.workspace.rows = rows;
         self.workspace.selected_rows = paths
             .iter()
             .filter_map(|p| {

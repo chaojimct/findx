@@ -21,8 +21,9 @@ pub(super) struct BrowserTable {
     /// 属性列（IPropertyStore；空 = 关闭）。
     pub props: Vec<crate::property_columns::PropertyColumn>,
     pub prop_widths: Vec<f32>,
-    /// (行, 属性列序号) → 已格式化值；缺失 = 未读到/读取中。
-    pub prop_values: std::collections::HashMap<(usize, usize), String>,
+    /// (文件路径, 属性列序号) → 已格式化值；缺失 = 未读到/读取中。
+    /// 以路径为键，排序换行后取值不会错位；目录刷新也不会串行。
+    pub prop_values: std::collections::HashMap<(String, usize), String>,
     pub more: bool,
     pub allocated: bool,
 }
@@ -312,7 +313,7 @@ impl TableDelegate for BrowserTable {
         if col >= 4 {
             return Some(
                 self.prop_values
-                    .get(&(row, col - 4))
+                    .get(&(hit.path.clone(), col - 4))
                     .cloned()
                     .unwrap_or_else(|| "—".into())
                     .into(),
@@ -397,7 +398,7 @@ impl TableDelegate for BrowserTable {
         if col >= 4 {
             let value = self
                 .prop_values
-                .get(&(row, col - 4))
+                .get(&(hit.path.clone(), col - 4))
                 .cloned()
                 .unwrap_or_else(|| "…".into());
             return div()

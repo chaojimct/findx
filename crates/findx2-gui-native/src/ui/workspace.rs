@@ -172,6 +172,34 @@ pub(super) fn sort_directory_rows(rows: &mut [SearchHitDto], col: usize, descend
         key_ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 }
+/// 属性列排序：文件夹仍在前；有值的按属性值比较（数字优先），
+/// 没有值的行无论升降序都排在最后。
+pub(in crate::ui) fn sort_directory_rows_property(
+    rows: &mut [SearchHitDto],
+    values: &std::collections::HashMap<String, String>,
+    descending: bool,
+) {
+    rows.sort_by(|a, b| {
+        let group = b.is_directory.cmp(&a.is_directory);
+        if group != std::cmp::Ordering::Equal {
+            return group;
+        }
+        let va = values.get(&a.path).map(String::as_str);
+        let vb = values.get(&b.path).map(String::as_str);
+        // 缺失值的方向不跟随升降序，永远最后。
+        let order = match (va.is_some_and(|v| !v.is_empty()), vb.is_some_and(|v| !v.is_empty())) {
+            (false, false) => std::cmp::Ordering::Equal,
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, false) => std::cmp::Ordering::Less,
+            (true, true) => {
+                let order = crate::property_columns::compare_values(va, vb);
+                if descending { order.reverse() } else { order }
+            }
+        };
+        order.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
 fn sort_type_key(hit: &SearchHitDto) -> String {
     if hit.is_directory {
         String::new()
@@ -1288,6 +1316,37 @@ impl MainWindow {
         }
         (filled, measured)
     }
+    /// 排序与列头图标共用一个规格；属性列读当前已到货的值（缺失排最后，
+    /// 读取完成后再排一次）。
+    pub(in crate::ui) fn sort_rows_for_spec(&self, rows: &mut Vec<SearchHitDto>, cx: &App) {
+        let Some((col, descending)) = self.workspace.sort_spec else {
+            return;
+        };
+        if col >= 4 {
+            let values = self.property_values_for_sort(col - 4, cx);
+            sort_directory_rows_property(rows, &values, descending);
+        } else {
+            sort_directory_rows(rows, col, descending);
+        }
+    }
+
+    /// (路径 → 属性值) 只取一列，供属性列排序使用。
+    pub(in crate::ui) fn property_values_for_sort(
+        &self,
+        prop_col: usize,
+        cx: &App,
+    ) -> std::collections::HashMap<String, String> {
+        self.workspace
+            .table
+            .read(cx)
+            .delegate()
+            .prop_values
+            .iter()
+            .filter(|((_, c), _)| *c == prop_col)
+            .map(|((path, _), value)| (path.clone(), value.clone()))
+            .collect()
+    }
+
     pub(super) fn set_workspace_rows(
         &mut self,
         rows: Vec<SearchHitDto>,
@@ -1302,9 +1361,7 @@ impl MainWindow {
         // scan; measured values flip the allocation column via the shared flag.
         let allocated = if self.workspace.mode == ViewMode::Directory {
             let (filled, measured) = self.fill_scan_sizes(&mut rows);
-            if let Some((col, descending)) = self.workspace.sort_spec {
-                sort_directory_rows(&mut rows, col, descending);
-            }
+            self.sort_rows_for_spec(&mut rows, cx);
             allocated || (filled && measured)
         } else {
             allocated
@@ -1460,9 +1517,7 @@ impl MainWindow {
         // never disagree with the row order.
         let mut rows = rows;
         if self.workspace.mode == ViewMode::Directory {
-            if let Some((col, descending)) = self.workspace.sort_spec {
-                sort_directory_rows(&mut rows, col, descending);
-            }
+            self.sort_rows_for_spec(&mut rows, cx);
         }
         self.workspace.rows_epoch = Some((self.workspace.list_generation, self.workspace.filter_generation));
         self.workspace.selected = focus.as_ref().and_then(|p| {
@@ -3703,6 +3758,34 @@ mod tests {
             r"\\server\public"
         );
     }
+    #[test]
+    fn property_sort_orders_values_and_keeps_blanks_last() {
+        use findx2_ipc::SearchHitDto;
+        use std::collections::HashMap;
+        let hit = |name: &str, dir: bool| SearchHitDto {
+            name: name.into(),
+            path: format!("C:\\x\\{name}"),
+            is_directory: dir,
+            ..Default::default()
+        };
+        let mut rows = vec![
+            hit("blank.txt", false),
+            hit("fast.mp4", false),
+            hit("slow.mp4", false),
+            hit("folder", true),
+        ];
+        let mut values = HashMap::new();
+        values.insert("C:\\x\\fast.mp4".to_string(), "8.0 Mbps".to_string());
+        values.insert("C:\\x\\slow.mp4".to_string(), "192 kbps".to_string());
+        super::sort_directory_rows_property(&mut rows, &values, false);
+        let names: Vec<_> = rows.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["folder", "slow.mp4", "fast.mp4", "blank.txt"]);
+        super::sort_directory_rows_property(&mut rows, &values, true);
+        let names: Vec<_> = rows.iter().map(|h| h.name.as_str()).collect();
+        // 降序只翻转有值的行；没有值的行仍然在最后。
+        assert_eq!(names, ["folder", "fast.mp4", "slow.mp4", "blank.txt"]);
+    }
+
     #[test]
     fn new_navigation_discards_forward_branch() {
         let a = Route {
