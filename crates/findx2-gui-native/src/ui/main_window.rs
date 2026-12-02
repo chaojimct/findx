@@ -6083,15 +6083,8 @@ impl MainWindow {
             .overflow_hidden()
             // 浮层跟随设置里的窗口材质：纯色=实心，其余按“背景不透明度”透出。
             .bg(if self.quicklook {
-                let (mat, opacity) = self
-                    .session
-                    .read_with(cx, |s, _| (s.prefs.window_material, s.prefs.material_opacity));
-                let alpha = if mat == crate::window_material::WindowMaterial::Solid {
-                    1.0
-                } else {
-                    opacity.clamp(0.25, 1.0)
-                };
-                tokens.surface.opacity(alpha)
+                // 浮层自己铺材质色，面板本体透明，避免两层不透明面叠在一起。
+                tokens.surface.opacity(0.0)
             } else {
                 tokens.surface
             })
@@ -6594,12 +6587,21 @@ impl Render for MainWindow {
         // Space 浮层（Quick Look）：920x640 居中卡片，内容只取预览 body。
         let quicklook_layer: Option<AnyElement> = if self.quicklook {
             let tokens = Self::tokens(cx);
+            let (mat, opacity) = self
+                .session
+                .read_with(cx, |s, _| (s.prefs.window_material, s.prefs.material_opacity));
+            let chrome_alpha = if mat == crate::window_material::WindowMaterial::Solid {
+                1.0
+            } else {
+                opacity.clamp(0.25, 1.0)
+            };
             Some(
                 deferred(
                 div()
                     .id("quicklook-overlay")
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -6619,9 +6621,7 @@ impl Render for MainWindow {
                             .rounded_lg()
                             .border_1()
                             .border_color(tokens.border)
-                            // 主题色可能带 alpha（glass 材质），叠在遮罩上会透出列表；
-                            // 这里按不透明背景合成一次，卡片始终是实心的。
-                            .bg(solid_over(tokens.surface, tokens.bg))
+                            .bg(tokens.surface.opacity(chrome_alpha))
                             // 直接复用面板的完整内容链（docx/pdf/表格/版式都在这条链里），
                             // 只把宽度临时改成浮层宽度；body 只是 Text 分支的兜底。
                             .child({
