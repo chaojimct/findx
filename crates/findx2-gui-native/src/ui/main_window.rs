@@ -6081,7 +6081,20 @@ impl MainWindow {
             .min_h_0()
             .flex_shrink_0()
             .overflow_hidden()
-            .bg(tokens.surface)
+            // 浮层跟随设置里的窗口材质：纯色=实心，其余按“背景不透明度”透出。
+            .bg(if self.quicklook {
+                let (mat, opacity) = self
+                    .session
+                    .read_with(cx, |s, _| (s.prefs.window_material, s.prefs.material_opacity));
+                let alpha = if mat == crate::window_material::WindowMaterial::Solid {
+                    1.0
+                } else {
+                    opacity.clamp(0.25, 1.0)
+                };
+                tokens.surface.opacity(alpha)
+            } else {
+                tokens.surface
+            })
             .border_l_1()
             .border_color(tokens.border)
             .child(header)
