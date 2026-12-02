@@ -281,6 +281,10 @@ pub struct MainWindow {
     archive_expanded: std::collections::BTreeSet<String>,
     /// 浮层里正在预览的压缩包条目（None = 普通文件浮层）。
     quicklook_archive: Option<String>,
+    /// 文件列表 type-ahead 缓冲（600ms、拼音/首字母前缀）。
+    typeahead: crate::typeahead::TypeAhead,
+    /// type-ahead 计时基准（单调时钟，避免系统时间跳变）。
+    typeahead_epoch: std::time::Instant,
     search_selection: std::collections::BTreeSet<usize>,
     focus: FocusHandle,
     table_navigation_focus: crate::ui::native_focus::TableNavigationFocus,
@@ -749,6 +753,8 @@ impl MainWindow {
             archive_dir: String::new(),
             archive_expanded: std::collections::BTreeSet::new(),
             quicklook_archive: None,
+            typeahead: Default::default(),
+            typeahead_epoch: std::time::Instant::now(),
             search_selection: Default::default(),
             focus: cx.focus_handle(),
             identity_key: None,
@@ -1969,6 +1975,107 @@ impl MainWindow {
             .scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
         self.preview_snippet.clear();
         self.snippet_window = 0;
+    }
+
+    /// type-ahead：当前列表已加载行上的拼音/首字母前缀定位。
+    /// 返回 true 表示按键已消费（调用方 stop_propagation）。
+    fn typeahead_input(&mut self, ch: char, cx: &mut Context<Self>) -> bool {
+        let now = self.typeahead_epoch.elapsed().as_millis() as u64;
+        let Some(query) = self.typeahead.input(ch, now) else {
+            return false;
+        };
+        let (rows, directory) = if self.workspace.mode == ViewMode::Directory {
+            (&self.workspace.rows, true)
+        } else {
+            (&self.hits, false)
+        };
+        if rows.is_empty() {
+            return false;
+        }
+        let matches = crate::directory_filter::typeahead_matches(rows, &query.text);
+        if matches.is_empty() {
+            return false;
+        }
+        let current = if directory {
+            self.workspace.selected
+        } else {
+            self.selected
+        };
+        let pos = current.and_then(|c| matches.iter().position(|m| *m == c));
+        let ix = if query.cycle {
+            let next = pos.map(|p| (p + 1) % matches.len()).unwrap_or(0);
+            matches[next]
+        } else {
+            matches[pos.unwrap_or(0)]
+        };
+        if directory {
+            self.workspace_select(ix, cx);
+            self.workspace.table.update(cx, |t, cx| {
+                t.set_selected_row(ix, cx);
+                t.scroll_to_row(ix, cx);
+            });
+        } else {
+            self.set_selected(Some(ix), cx);
+            self.table.update(cx, |t, cx| {
+                t.set_selected_row(ix, cx);
+                t.scroll_to_row(ix, cx);
+            });
+        }
+        cx.notify();
+        true
+    }
+
+    /// 文本输入框聚焦时绝不拦截字符/删除键。
+    fn typeahead_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.text_edit_active(window, cx) {
+            return false;
+        }
+        let now = self.typeahead_epoch.elapsed().as_millis() as u64;
+        let active = self.typeahead.is_active_at(now);
+        match event.keystroke.key.as_str() {
+            "escape" if active => {
+                self.typeahead.cancel();
+                cx.notify();
+                true
+            }
+            "backspace" if active => {
+                let Some(query) = self.typeahead.backspace(now) else {
+                    cx.notify();
+                    return true;
+                };
+                let (rows, directory) = if self.workspace.mode == ViewMode::Directory {
+                    (&self.workspace.rows, true)
+                } else {
+                    (&self.hits, false)
+                };
+                if let Some(ix) = crate::directory_filter::typeahead_matches(rows, &query.text).first().copied() {
+                    if directory {
+                        self.workspace_select(ix, cx);
+                        self.workspace.table.update(cx, |t, cx| {
+                            t.set_selected_row(ix, cx);
+                            t.scroll_to_row(ix, cx);
+                        });
+                    } else {
+                        self.set_selected(Some(ix), cx);
+                        self.table.update(cx, |t, cx| {
+                            t.set_selected_row(ix, cx);
+                            t.scroll_to_row(ix, cx);
+                        });
+                    }
+                }
+                cx.notify();
+                true
+            }
+            key => {
+                let mods = &event.keystroke.modifiers;
+                let plain = !mods.control && !mods.alt && !mods.platform && !mods.function;
+                let mut chars = key.chars();
+                if plain && let (Some(ch), None) = (chars.next(), chars.next()) {
+                    return self.typeahead_input(ch, cx);
+                }
+                false
+            }
+        }
     }
 
     fn set_selected(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
@@ -7439,6 +7546,11 @@ impl Render for MainWindow {
             // SDK table Escape Cancel; native controls/inputs still win.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key=="escape" && !this.text_edit_active(window,cx) && this.dismiss_usage_facts(){cx.notify();cx.stop_propagation();return;}
+                // type-ahead 优先于文件快捷键：字母/Backspace/Esc 只在列表有匹配时消费。
+                if this.workspace.mode != ViewMode::Usage && this.typeahead_key(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 use crate::ui::native_focus::{FileKey, FileKeyRoute, route_file_key};
                 if FileKey::parse(&event.keystroke).is_none() {
                     return;

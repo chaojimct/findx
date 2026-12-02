@@ -66,6 +66,7 @@ pub mod command_palette;
 pub mod diagnostics_bundle;
 
 pub mod directory_filter;
+pub mod typeahead;
 
 #[cfg(windows)]
 pub mod native_tray;

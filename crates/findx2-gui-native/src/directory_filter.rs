@@ -89,6 +89,41 @@ pub fn filter_rows(
     }
 }
 
+/// Type-ahead candidates: prefix matches on already-loaded row names using the
+/// exact same ib-matcher configuration as filtering (full pinyin + initials).
+/// Prefix means the match starts at the first scalar, so "bj" matches 北京…
+pub fn typeahead_matches(rows: &[SearchHitDto], query: &str) -> Vec<usize> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(feature = "pinyin")]
+    {
+        let config = ib_matcher::matcher::MatchConfig::builder()
+            .pinyin(ib_matcher::matcher::PinyinMatchConfig::notations(
+                ib_matcher::pinyin::PinyinNotation::Ascii
+                    | ib_matcher::pinyin::PinyinNotation::AsciiFirstLetter,
+            ))
+            .build();
+        let matcher = config.matcher::<str>(query);
+        rows.iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let m = matcher.find(row.name.as_str())?;
+                (m.start() == 0 && m.end() > 0).then_some(i)
+            })
+            .collect()
+    }
+    #[cfg(not(feature = "pinyin"))]
+    {
+        let q = query.to_lowercase();
+        rows.iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.name.to_lowercase().starts_with(&q).then_some(i))
+            .collect()
+    }
+}
+
 /// Single publication gate for both membership and marks; late work cannot
 /// paint a newer query, directory, refresh snapshot, or another workspace.
 pub(crate) fn can_publish(
@@ -226,6 +261,24 @@ mod tests {
             out.iter().map(|r| r.entry_idx).collect::<Vec<_>>(),
             vec![2, 3, 4]
         );
+    }
+    #[cfg(feature = "pinyin")]
+    #[test]
+    fn typeahead_matches_prefix_full_pinyin_and_initials() {
+        let r = rows();
+        assert_eq!(typeahead_matches(&r, "bj"), vec![0, 2, 5]);
+        assert_eq!(typeahead_matches(&r, "beijing"), vec![0, 2, 5]);
+        // 非前缀的拼音/字面命中不参与 type-ahead。
+        assert!(typeahead_matches(&r, "旅游").is_empty());
+        assert_eq!(typeahead_matches(&r, "readme"), vec![3]);
+        assert!(typeahead_matches(&r, "*").is_empty());
+    }
+
+    #[test]
+    fn typeahead_never_matches_past_the_first_scalar() {
+        let r = rows();
+        assert!(typeahead_matches(&r, "京").is_empty());
+        assert_eq!(typeahead_matches(&r, "").len(), 0);
     }
     #[cfg(feature = "pinyin")]
     #[test]
