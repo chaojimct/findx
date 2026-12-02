@@ -3596,6 +3596,7 @@ impl MainWindow {
     /// 解析阶段只读单元格（不做命中检测），命中由 `recompute_sheet_hits` 另算，
     /// 避免「3 万格 × N 词 × 逐字拼音」把加载拖慢一个数量级。
     fn fetch_sheet(&mut self, path: String, cx: &mut Context<Self>) {
+        eprintln!("[ql] fetch_sheet {path}");
         self.sheet_book = None;
         self.content_loading = true;
         // 阶段一：首屏快照（只读前 1200 行），立刻出表格。
@@ -3618,6 +3619,10 @@ impl MainWindow {
                     if let Ok(Ok(mut wb)) = parsed {
                         let words = this.hit_words(cx);
                         crate::xlsx_blocks::recompute_hits(&mut wb, &words);
+                        eprintln!(
+                            "[ql] sheet ready sheets={}",
+                            wb.sheets.len()
+                        );
                         this.sheet_book = Some(wb);
                         this.refresh_list_cache(cx);
                         cx.notify();
@@ -6988,14 +6993,36 @@ impl Render for MainWindow {
                             .and_then(|e| e.to_str())
                             .map(|e| e.to_ascii_lowercase())
                             .unwrap_or_default();
-                        match ext.as_str() {
-                            "docx" | "doc" => this.fetch_docx_blocks(hit.path.clone(), cx),
-                            "md" | "markdown" => this.fetch_md_blocks(hit.path.clone(), cx),
-                            "xlsx" | "xlsm" | "xls" => this.fetch_sheet(hit.path.clone(), cx),
-                            "pptx" | "ppt" => this.fetch_deck(hit.path.clone(), cx),
-                            _ => {}
-                        }
-                        this.fetch_full_text(hit.entry_idx, cx);
+                        eprintln!("[ql] open hit={} ext={ext}", hit.path);
+                        // 选中项的身份核对会在 request_preview 之后换代，把刚发出的
+                        // 模型解析结果丢掉；等它稳定后再补一次（同一路径才补）。
+                        let retry_path = hit.path.clone();
+                        let retry_ext = ext.clone();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(450))
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                if !this.quicklook {
+                                    return;
+                                }
+                                let same = this
+                                    .selected_file_hits()
+                                    .first()
+                                    .is_some_and(|h| h.path == retry_path);
+                                if !same {
+                                    return;
+                                }
+                                match retry_ext.as_str() {
+                                    "docx" | "doc" => this.fetch_docx_blocks(retry_path, cx),
+                                    "md" | "markdown" => this.fetch_md_blocks(retry_path, cx),
+                                    "xlsx" | "xlsm" | "xls" => this.fetch_sheet(retry_path, cx),
+                                    "pptx" | "ppt" => this.fetch_deck(retry_path, cx),
+                                    _ => {}
+                                }
+                            });
+                        })
+                        .detach();
                     }
                 }
                 cx.notify();
