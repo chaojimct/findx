@@ -71,6 +71,7 @@ actions!(
         UndoLast,
         ToggleQuickLook,
         PreviewResetZoom,
+        BulkRename,
         WorkspaceBack,
         WorkspaceForward,
         WorkspaceUp,
@@ -190,6 +191,7 @@ pub(crate) fn main_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("end", SelectLastResult, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-enter", RevealSelected, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-0", PreviewResetZoom, Some("PreviewZoom")),
+        KeyBinding::new("ctrl-shift-r", BulkRename, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-shift-d", ToggleDiag, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-f", FocusSearch, Some("FindXMain")),
         KeyBinding::new("ctrl-k", ToggleCommandPalette, Some("FindXMain")),
@@ -252,6 +254,21 @@ struct ListGroup {
 /// 编号列表行高（px，uniform_list 固定行高）。
 const LIST_ROW_H: f32 = 20.0;
 
+/// 批量重命名对话框的输入与实时预览（纯 plan 在 `batch_rename` 模块）。
+struct BulkRenameDialog {
+    find: Entity<InputState>,
+    replace: Entity<InputState>,
+    prefix: Entity<InputState>,
+    suffix: Entity<InputState>,
+    counter_start: Entity<InputState>,
+    counter: bool,
+    case: crate::batch_rename::CaseMode,
+    paths: Vec<PathBuf>,
+    existing: std::collections::HashSet<String>,
+    entries: Vec<crate::batch_rename::RenameEntry>,
+    message: Option<String>,
+}
+
 pub struct MainWindow {
     #[cfg(windows)]
     tray: Option<crate::native_tray::Tray>,
@@ -285,6 +302,8 @@ pub struct MainWindow {
     typeahead: crate::typeahead::TypeAhead,
     /// type-ahead 计时基准（单调时钟，避免系统时间跳变）。
     typeahead_epoch: std::time::Instant,
+    /// 批量重命名对话框（打开时渲染模态层）。
+    bulk_rename: Option<BulkRenameDialog>,
     search_selection: std::collections::BTreeSet<usize>,
     focus: FocusHandle,
     table_navigation_focus: crate::ui::native_focus::TableNavigationFocus,
@@ -755,6 +774,7 @@ impl MainWindow {
             quicklook_archive: None,
             typeahead: Default::default(),
             typeahead_epoch: std::time::Instant::now(),
+            bulk_rename: None,
             search_selection: Default::default(),
             focus: cx.focus_handle(),
             identity_key: None,
@@ -2076,6 +2096,367 @@ impl MainWindow {
                 false
             }
         }
+    }
+
+    /// 打开批量重命名（仅同一目录下的多个普通文件）。
+    fn open_bulk_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bulk_rename.is_some() {
+            return;
+        }
+        let hits = self.selected_file_hits();
+        let Some(first) = hits.first() else {
+            self.transient_file_notice("请先选择要重命名的文件".into(), cx);
+            return;
+        };
+        let parent = PathBuf::from(&first.path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        let paths: Vec<PathBuf> = hits
+            .iter()
+            .filter(|h| !h.is_directory)
+            .map(|h| PathBuf::from(&h.path))
+            .filter(|p| p.parent() == Some(parent.as_path()))
+            .collect();
+        if paths.len() < 2 {
+            self.transient_file_notice("批量重命名至少需要选择 2 个文件".into(), cx);
+            return;
+        }
+        let existing: std::collections::HashSet<String> = std::fs::read_dir(&parent)
+            .map(|it| {
+                it.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let find = cx.new(|cx| InputState::new(window, cx).placeholder("查找"));
+        let replace = cx.new(|cx| InputState::new(window, cx).placeholder("替换为"));
+        let prefix = cx.new(|cx| InputState::new(window, cx).placeholder("前缀"));
+        let suffix = cx.new(|cx| InputState::new(window, cx).placeholder("后缀"));
+        let counter_start = cx.new(|cx| InputState::new(window, cx).placeholder("1"));
+        self.bulk_rename = Some(BulkRenameDialog {
+            find: find.clone(),
+            replace: replace.clone(),
+            prefix: prefix.clone(),
+            suffix: suffix.clone(),
+            counter_start: counter_start.clone(),
+            counter: false,
+            case: crate::batch_rename::CaseMode::Keep,
+            paths,
+            existing,
+            entries: Vec::new(),
+            message: None,
+        });
+        find.update(cx, |input, cx| input.focus(window, cx));
+        for input in [find, replace, prefix, suffix, counter_start] {
+            self._subscriptions.push(cx.subscribe(
+                &input,
+                |this, _, _: &InputEvent, cx| {
+                    this.recompute_bulk_rename(cx);
+                },
+            ));
+        }
+        self.recompute_bulk_rename(cx);
+    }
+
+    fn recompute_bulk_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.bulk_rename.as_mut() else {
+            return;
+        };
+        let start = dialog
+            .counter_start
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(1);
+        let opts = crate::batch_rename::RenameOptions {
+            find: dialog.find.read(cx).value().to_string(),
+            replace: dialog.replace.read(cx).value().to_string(),
+            prefix: dialog.prefix.read(cx).value().to_string(),
+            suffix: dialog.suffix.read(cx).value().to_string(),
+            counter: dialog.counter,
+            counter_start: start,
+            counter_pad: 2,
+            case: dialog.case,
+        };
+        dialog.entries = crate::batch_rename::plan(&dialog.paths, &opts, &dialog.existing);
+        if dialog.entries.iter().any(|e| e.is_blocking()) {
+            dialog.message = Some("存在冲突：修正高亮项后才能应用".into());
+        } else {
+            dialog.message = None;
+        }
+        cx.notify();
+    }
+
+    fn render_bulk_rename(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = Self::tokens(cx);
+        let Some(dialog) = self.bulk_rename.as_ref() else {
+            return div().into_any_element();
+        };
+        let blocking = dialog.entries.iter().any(|e| e.is_blocking());
+        let any_change = dialog.entries.iter().any(|e| e.changed());
+        let count = dialog.entries.len();
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            v_flex()
+                .flex_1()
+                .min_w(px(90.))
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.text_tertiary)
+                        .child(label),
+                )
+                .child(Input::new(input).w_full().h(px(28.)))
+                .into_any_element()
+        };
+        let mut rows = v_flex().w_full().gap_0p5();
+        for entry in dialog.entries.iter().take(120) {
+            let from_name = entry
+                .from
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let conflict = entry.conflict;
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .text_xs()
+                    .when(entry.is_blocking(), |v| v.bg(tokens.warning.opacity(0.12)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_ellipsis()
+                            .text_color(tokens.text_secondary)
+                            .child(from_name),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(tokens.text_tertiary)
+                            .child("→"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_ellipsis()
+                            .when(entry.is_blocking(), |v| v.text_color(tokens.warning))
+                            .child(entry.new_name.clone()),
+                    )
+                    .when_some(conflict, |v, c| {
+                        v.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(tokens.text_tertiary)
+                                .child(c.label()),
+                        )
+                    }),
+            );
+        }
+        let preview_note = if count > 120 {
+            format!("仅显示前 120 项（共 {count} 项）")
+        } else {
+            format!("共 {count} 项")
+        };
+        let apply = cx.entity();
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                v_flex()
+                    .w(px(560.))
+                    .max_w_full()
+                    .max_h_full()
+                    .m_4()
+                    .p_4()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.surface_raised)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(format!("批量重命名 · {count} 项")),
+                            )
+                            .child("Esc 取消"),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(field("查找", &dialog.find))
+                            .child(field("替换为", &dialog.replace)),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(field("前缀", &dialog.prefix))
+                            .child(field("后缀", &dialog.suffix))
+                            .when(dialog.counter, |v| v.child(field("起始编号", &dialog.counter_start))),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("bulk-counter")
+                                    .ghost()
+                                    .label("计数器")
+                                    .selected(dialog.counter)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(d) = this.bulk_rename.as_mut() {
+                                            d.counter = !d.counter;
+                                        }
+                                        this.recompute_bulk_rename(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("bulk-case")
+                                    .ghost()
+                                    .label(format!("大小写：{}", dialog.case.label()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(d) = this.bulk_rename.as_mut() {
+                                            d.case = d.case.next();
+                                        }
+                                        this.recompute_bulk_rename(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(if blocking {
+                                        tokens.warning
+                                    } else {
+                                        tokens.text_tertiary
+                                    })
+                                    .child(
+                                        dialog
+                                            .message
+                                            .clone()
+                                            .unwrap_or_else(|| preview_note.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("bulk-rename-preview")
+                            .w_full()
+                            .max_h(px(260.))
+                            .overflow_y_scrollbar()
+                            .gap_0p5()
+                            .border_1()
+                            .border_color(tokens.border_soft)
+                            .rounded_sm()
+                            .p_2()
+                            .child(rows),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("bulk-cancel")
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bulk_rename = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("bulk-apply")
+                                    .primary()
+                                    .label("应用重命名")
+                                    .disabled(blocking || !any_change)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = apply.update(cx, |this, cx| {
+                                            this.apply_bulk_rename(cx);
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn apply_bulk_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.bulk_rename.take() else {
+            return;
+        };
+        if dialog.entries.is_empty()
+            || dialog.entries.iter().any(|e| e.is_blocking())
+            || !dialog.entries.iter().any(|e| e.changed())
+        {
+            self.bulk_rename = Some(dialog);
+            return;
+        }
+        let entries = dialog.entries;
+        let tag = format!("{}", std::process::id());
+        let plan = crate::batch_rename::two_phase(&entries, &tag);
+        let undo: Vec<(PathBuf, PathBuf)> = entries
+            .iter()
+            .filter(|e| e.changed())
+            .map(|e| (e.from.clone(), e.to.clone()))
+            .collect();
+        let count = undo.len();
+        self.file_actions.busy = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    for step in &plan.stage {
+                        std::fs::rename(&step.from, &step.to).map_err(|e| {
+                            format!("{} → {}：{e}", step.from.display(), step.to.display())
+                        })?;
+                    }
+                    for step in &plan.finish {
+                        std::fs::rename(&step.from, &step.to).map_err(|e| {
+                            format!("{} → {}：{e}", step.from.display(), step.to.display())
+                        })?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.file_actions.busy = false;
+                match result {
+                    Ok(()) => {
+                        for (from, to) in undo {
+                            this.record_rename_undo(from, to);
+                        }
+                        this.transient_file_notice(format!("已重命名 {count} 项"), cx);
+                        this.workspace.scan_stale = true;
+                        this.workspace.cache.clear();
+                        this.workspace_refresh(cx);
+                    }
+                    Err(e) => {
+                        this.transient_file_notice(format!("批量重命名未完成：{e}"), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn set_selected(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
@@ -5416,6 +5797,7 @@ impl MainWindow {
             crate::command_palette::PaletteCommand { id: "workspace_back", label: "后退", keywords: &["back"], group: "导航" },
             crate::command_palette::PaletteCommand { id: "workspace_forward", label: "前进", keywords: &["forward"], group: "导航" },
             crate::command_palette::PaletteCommand { id: "reveal_selected", label: "在目录中定位", keywords: &["reveal", "locate"], group: "文件" },
+            crate::command_palette::PaletteCommand { id: "bulk_rename", label: "批量重命名", keywords: &["rename", "batch", "批量"], group: "文件" },
         ]
     }
 
@@ -5452,6 +5834,7 @@ impl MainWindow {
                 if !self.text_edit_active(window, cx) { self.workspace_history(true, cx); }
             }
             "reveal_selected" => self.reveal_selected(cx),
+            "bulk_rename" => self.open_bulk_rename(window, cx),
             _ => {}
         }
     }
@@ -7545,6 +7928,19 @@ impl Render for MainWindow {
             // handlers and discard is_held. Scoped NoAction also bypasses the
             // SDK table Escape Cancel; native controls/inputs still win.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.bulk_rename.is_some() {
+                    if event.keystroke.key == "escape" {
+                        this.bulk_rename = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.text_edit_active(window, cx) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key=="escape" && !this.text_edit_active(window,cx) && this.dismiss_usage_facts(){cx.notify();cx.stop_propagation();return;}
                 // type-ahead 优先于文件快捷键：字母/Backspace/Esc 只在列表有匹配时消费。
                 if this.workspace.mode != ViewMode::Usage && this.typeahead_key(event, window, cx) {
@@ -7765,6 +8161,9 @@ impl Render for MainWindow {
                 ));
                 this.preview_active_selection(cx);
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &BulkRename, window, cx| {
+                this.open_bulk_rename(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleQuickLook, window, cx| {
                 if this.text_edit_active(window, cx) {
@@ -8034,6 +8433,12 @@ impl Render for MainWindow {
                     cx,
                 ))
             })
+            .when_some(
+                self.bulk_rename
+                    .is_some()
+                    .then(|| self.render_bulk_rename(cx)),
+                |view, layer| view.child(layer),
+            )
             .when_some(quicklook_layer, |view, layer| view.child(layer))
             .when_some(self.onboarding.clone(), |view, page| {
                 view.child(

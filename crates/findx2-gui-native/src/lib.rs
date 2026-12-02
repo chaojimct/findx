@@ -68,6 +68,7 @@ pub mod diagnostics_bundle;
 pub mod directory_filter;
 pub mod typeahead;
 pub mod transfer_progress;
+pub mod batch_rename;
 
 #[cfg(windows)]
 pub mod native_tray;
