@@ -2389,13 +2389,19 @@ mod tests {
         let Ok(path) = std::env::var("FINDX_PPTX_SMOKE") else {
             return;
         };
+        let started = std::time::Instant::now();
         let deck = parse(&path).expect("parse pptx smoke");
+        let elapsed = started.elapsed();
+        let layouts = deck.slides.iter().filter(|s| s.layout.is_some()).count();
         eprintln!(
-            "pptx smoke: {:.1}x{:.1}pt, {} slides, {} paragraphs",
+            "pptx smoke: {:.1}x{:.1}pt, {} slides ({} with layout), {} paragraphs, plain={} bytes, parse={:?}",
             deck.width_pt,
             deck.height_pt,
             deck.slides.len(),
-            deck.para_starts.len()
+            layouts,
+            deck.para_starts.len(),
+            deck.plain.len(),
+            elapsed
         );
         let objects: usize = deck.slides.iter().map(|s| s.objects.len()).sum();
         let pictures: usize = deck
