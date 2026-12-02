@@ -5120,7 +5120,9 @@ impl MainWindow {
         let mut bh = f32::from(b.size.height);
         if bw <= 1.0 || bh <= 1.0 {
             bw = (self.actual_preview_width - 24.0).max(120.0);
-            bh = 420.0;
+            // 按真实视口高度算 fit，而不是写死 420：否则图片只占顶部一条。
+            let viewport_h = f32::from(self.preview_view_bounds.get().size.height);
+            bh = if viewport_h > 1.0 { viewport_h } else { 420.0 };
         }
         let iw = iw.max(1.0);
         let ih = ih.max(1.0);
