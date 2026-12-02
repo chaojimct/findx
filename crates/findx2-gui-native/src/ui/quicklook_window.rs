@@ -1,26 +1,41 @@
 //! Space 快速预览的独立无边框窗口（WS_POPUP + DWM 亚克力）。
 //!
-//! 预览模型仍由 MainWindow 持有：本窗口只负责窗框、亚克力材质与键盘路由，
-//! 内容直接复用 MainWindow 的预览链，避免出现第二套解析/缓存。
+//! 预览模型仍由 MainWindow 持有；本窗口只负责窗框、亚克力材质与键盘路由。
+//! 内容元素由 MainWindow 在每次渲染时构建好放进 QuickLookShared，窗口渲染
+//! 期间绝不触碰 MainWindow（否则会和窗口创建时的租约冲突）。
 use super::main_window::MainWindow;
-use crate::session::AppSession;
 use crate::theme::FindxTokens;
 use crate::window_material::{self, WindowMaterial};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 const CARD_W: f32 = 920.0;
 const CARD_H: f32 = 640.0;
 
+/// MainWindow 与浮层窗口之间唯一共享的状态载体。
+#[derive(Default)]
+pub(crate) struct QuickLookShared {
+    /// 当前预览元素（MainWindow 渲染时重建；窗口取走绘制）。
+    pub body: RefCell<Option<AnyElement>>,
+    pub title: RefCell<String>,
+    pub open: Cell<bool>,
+    pub fullscreen: Cell<bool>,
+    pub material: Cell<WindowMaterial>,
+    pub dark: Cell<bool>,
+    /// 每次内容更新自增，窗口据此判断是否需要 resize/重绘。
+    pub revision: Cell<u64>,
+}
+
 pub struct QuickLookWindow {
     main: Entity<MainWindow>,
-    session: Entity<AppSession>,
     focus: FocusHandle,
     main_handle: AnyWindowHandle,
+    shared: Rc<QuickLookShared>,
     applied_material: Option<WindowMaterial>,
-    /// 当前窗口尺寸是否已按全屏开关调整过。
     fullscreen: bool,
     /// 是否已经请求关闭（避免一帧内重复 remove_window）。
     closing: bool,
@@ -29,25 +44,26 @@ pub struct QuickLookWindow {
 impl QuickLookWindow {
     fn new(
         main: Entity<MainWindow>,
-        session: Entity<AppSession>,
         main_handle: AnyWindowHandle,
+        shared: Rc<QuickLookShared>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // WindowKind::PopUp 已经去掉了标题栏/边框；再补上真正的
+        // WS_POPUP 位，确保它是弹出式顶层窗口而不是普通重叠窗口。
+        #[cfg(windows)]
+        set_ws_popup(window);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let view = Self {
+        Self {
             main,
-            session,
             focus,
             main_handle,
+            shared,
             applied_material: None,
             fullscreen: false,
             closing: false,
-        };
-        // 预览模型/选中项变化都必须让浮层重绘；内容由 MainWindow 提供。
-        cx.observe(&view.main.clone(), |_, _, cx| cx.notify()).detach();
-        view
+        }
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -55,8 +71,9 @@ impl QuickLookWindow {
             return;
         }
         self.closing = true;
-        self.main
-            .update(cx, |main, cx| main.close_quicklook(cx));
+        self.shared.open.set(false);
+        let main = self.main.clone();
+        let _ = main.update(cx, |main, cx| main.note_quicklook_closed(cx));
         window.remove_window();
         let handle = self.main_handle;
         cx.defer(move |cx| {
@@ -73,27 +90,56 @@ impl QuickLookWindow {
     }
 }
 
+#[cfg(windows)]
+fn set_ws_popup(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_POPUP,
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut _);
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        SetWindowLongW(hwnd, GWL_STYLE, style | WS_POPUP.0 as i32);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 impl Render for QuickLookWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.main.read(cx).quicklook_open() {
+        if !self.shared.open.get() {
             if !self.closing {
                 self.closing = true;
                 window.remove_window();
             }
             return div().into_any_element();
         }
-        let (material, dark) = self.session.read_with(cx, |s, _| {
-            (s.prefs.window_material, s.effective_theme().is_dark())
-        });
+        let material = self.shared.material.get();
+        let dark = self.shared.dark.get();
         if self.applied_material != Some(material) {
             self.applied_material =
                 Some(window_material::apply_to_window(window, material, dark));
         }
-        // 全屏开关由内容里的按钮/快捷键写入 MainWindow；这里同步窗口尺寸。
-        let want_full = self.main.read(cx).quicklook_fullscreen();
+        // 全屏开关由内容里的按钮/快捷键写入共享状态；这里同步窗口尺寸。
+        let want_full = self.shared.fullscreen.get();
         if want_full != self.fullscreen {
             self.fullscreen = want_full;
-            let size = if want_full {
+            let next = if want_full {
                 self.main_handle
                     .update(cx, |_, window, _| window.viewport_size())
                     .ok()
@@ -101,18 +147,19 @@ impl Render for QuickLookWindow {
             } else {
                 size(px(CARD_W), px(CARD_H))
             };
-            window.resize(size);
+            window.resize(next);
         }
         let tokens = *cx.global::<FindxTokens>();
         let solid = self.applied_material.unwrap_or(material) == WindowMaterial::Solid;
-        let title = self
-            .main
-            .read(cx)
-            .quicklook_title()
-            .unwrap_or_else(|| "快速预览".to_string());
-        let width = window.viewport_size().width.as_f32();
-        let body = {
+        let title = self.shared.title.borrow().clone();
+        // 首帧内容由 MainWindow 建好后放进共享格（创建窗口时的同步绘制
+        // 正处于 MainWindow 的 update 中，不能回头借阅它）。之后的普通
+        // 重绘没有租约，可以直接重建；两种情况都不会跨 update 借阅。
+        let body = if let Some(body) = self.shared.body.borrow_mut().take() {
+            body
+        } else {
             let main = self.main.clone();
+            let width = window.viewport_size().width.as_f32();
             main.update(cx, |main, cx| main.render_quicklook_body(width, cx))
         };
         let header_bg = if solid {
@@ -148,18 +195,8 @@ impl Render for QuickLookWindow {
                     return;
                 };
                 cx.stop_propagation();
-                if matches!(command, crate::preview::PreviewCommand::Close)
-                    && !event.is_held
-                {
+                if matches!(command, crate::preview::PreviewCommand::Close) && !event.is_held {
                     this.close(window, cx);
-                    return;
-                }
-                if matches!(command, crate::preview::PreviewCommand::CopyPath) {
-                    let main = this.main.clone();
-                    main.update(cx, |main, cx| {
-                        main.apply_preview_command(command, event.is_held, cx)
-                    });
-                    cx.notify();
                     return;
                 }
                 this.dispatch(command, cx);
@@ -225,12 +262,13 @@ impl Render for QuickLookWindow {
 }
 
 /// 打开（或聚焦）Space 浮层窗口：固定 920x640，只在创建时居中一次。
-pub fn open(
-    session: Entity<AppSession>,
+/// 返回窗口句柄与实体，MainWindow 用实体触发重绘。
+pub(crate) fn open(
     main: Entity<MainWindow>,
     main_handle: AnyWindowHandle,
+    shared: Rc<QuickLookShared>,
     cx: &mut App,
-) -> Option<AnyWindowHandle> {
+) -> Option<(AnyWindowHandle, Entity<QuickLookWindow>)> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(
             size(px(CARD_W), px(CARD_H)),
@@ -247,12 +285,9 @@ pub fn open(
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
-        let session_for_view = session.clone();
-        let main_for_view = main.clone();
-        cx.new(|cx| QuickLookWindow::new(main_for_view, session_for_view, main_handle, window, cx))
+        cx.new(|cx| QuickLookWindow::new(main, main_handle, shared, window, cx))
     })
     .ok()
-    .map(|(handle, _)| handle)
 }
 
 #[cfg(test)]
@@ -263,13 +298,11 @@ mod tests {
 
     #[test]
     fn card_is_fixed_and_centered_once() {
-        // P6 约定：固定 920x640；只有首次 open 时 WindowBounds::centered。
         assert_eq!((CARD_W, CARD_H), (920.0, 640.0));
     }
 
     #[test]
     fn content_stays_opaque_under_every_material() {
-        // 标题/边框可以半透明，内容区必须合成到不透明背景。
         let fg: gpui_kit::Hsla = gpui_kit::rgba(0xffffff33).into();
         let bg: gpui_kit::Hsla = gpui_kit::rgba(0x101010ff).into();
         let content = super::super::main_window::solid_overlay(fg, bg);
@@ -282,7 +315,10 @@ mod tests {
             WindowMaterial::AcrylicThin,
             WindowMaterial::AcrylicStandard,
         ] {
-            assert_eq!(material == WindowMaterial::Solid, !material.translucent_chrome());
+            assert_eq!(
+                material == WindowMaterial::Solid,
+                !material.translucent_chrome()
+            );
         }
     }
 }

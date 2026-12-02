@@ -314,6 +314,10 @@ pub struct MainWindow {
     quicklook_view: (f32, f32),
     /// 独立浮层窗口是否已打开（打开失败时退回窗口内浮层）。
     quicklook_window: bool,
+    /// 与浮层窗口共享的内容/状态（渲染期间不跨实体借阅）。
+    quicklook_shared: std::rc::Rc<super::quicklook_window::QuickLookShared>,
+    /// 浮层窗口实体：内容更新后主动触发一次重绘。
+    quicklook_popup: Option<Entity<super::quicklook_window::QuickLookWindow>>,
     /// 纯文本预览的变高虚拟列表（长行换行，不再省略号截断）。
     preview_text_list: gpui_kit::ListState,
     /// 文本按行切分缓存：(源文本地址, 长度, 行)。
@@ -815,6 +819,8 @@ impl MainWindow {
             quicklook_fullscreen: false,
             quicklook_view: (920., 640.),
             quicklook_window: false,
+            quicklook_shared: Default::default(),
+            quicklook_popup: None,
             preview_text_list: gpui_kit::ListState::new(
                 0,
                 gpui_kit::ListAlignment::Top,
@@ -5567,6 +5573,21 @@ impl MainWindow {
         self.quicklook_fullscreen = false;
         self.quicklook_archive = None;
         self.quicklook_window = false;
+        self.quicklook_shared.open.set(false);
+        // 浮层窗口正在关闭自己时不要回调它（实体处于 update 租约中）。
+        if let Some(popup) = self.quicklook_popup.take() {
+            popup.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    /// 浮层窗口已自行关闭：只清状态，不回调窗口实体。
+    pub(crate) fn note_quicklook_closed(&mut self, cx: &mut Context<Self>) {
+        self.quicklook = false;
+        self.quicklook_fullscreen = false;
+        self.quicklook_archive = None;
+        self.quicklook_window = false;
+        self.quicklook_shared.open.set(false);
         cx.notify();
     }
 
@@ -8895,6 +8916,35 @@ impl Render for MainWindow {
         } else {
             None
         };
+        // 独立浮层窗口：内容由这里构建并放进共享格；窗口绘制时只取走元素，
+        // 绝不跨实体借阅（窗口创建/绘制可以发生在本窗口的 update 内）。
+        if self.quicklook && self.quicklook_window {
+            let viewport = window.viewport_size();
+            self.quicklook_view = if self.quicklook_fullscreen {
+                (viewport.width.as_f32(), viewport.height.as_f32())
+            } else {
+                (
+                    920.0_f32.min(viewport.width.as_f32()),
+                    640.0_f32.min(viewport.height.as_f32()),
+                )
+            };
+            let body = self.render_quicklook_body(self.quicklook_view.0, cx);
+            let shared = self.quicklook_shared.clone();
+            shared.body.replace(Some(body));
+            shared.title.replace(self.quicklook_title().unwrap_or_default());
+            shared.open.set(true);
+            shared.fullscreen.set(self.quicklook_fullscreen);
+            let (material, dark) = self.session.read_with(cx, |s, _| {
+                (s.prefs.window_material, s.effective_theme().is_dark())
+            });
+            shared.material.set(material);
+            shared.dark.set(dark);
+            if let Some(popup) = self.quicklook_popup.clone() {
+                popup.update(cx, |_, cx| cx.notify());
+            }
+        } else if !self.quicklook {
+            self.quicklook_shared.open.set(false);
+        }
         // 跨目录暂存架：目录页底部浮出，不改变表格布局。
         let shelf_layer: Option<AnyElement> = if self.shelf_open
             && self.settings_page.is_none()
@@ -9352,9 +9402,18 @@ impl Render for MainWindow {
                 if this.active_workspace_hit().is_none() {
                     return;
                 }
-                this.quicklook = !this.quicklook;
-                this.quicklook_fullscreen = false;
                 if this.quicklook {
+                    if this.quicklook_fullscreen {
+                        this.quicklook_fullscreen = false;
+                        cx.notify();
+                        return;
+                    }
+                    this.close_quicklook(cx);
+                    return;
+                }
+                this.quicklook = true;
+                this.quicklook_fullscreen = false;
+                {
                     // 普通文件浮层：清掉上一次压缩包条目的内容。
                     this.quicklook_archive = None;
                     // 浮层和面板一样要「内容视图」：否则 docx/xlsx/pptx 只会给文本摘录。
@@ -9377,15 +9436,33 @@ impl Render for MainWindow {
                     }
                     // 独立无边框浮层窗口：固定 920x640，亚克力跟随 prefs。
                     // 打开失败时回退到窗口内浮层（quicklook_window=false）。
+                    // 先构建首帧内容：窗口创建时会同步绘制，绘制期间不能再
+                    // 借 MainWindow（否则与外层 update 的租约冲突）。
+                    let width = this.quicklook_view.0;
+                    let body = this.render_quicklook_body(width, cx);
+                    let shared = this.quicklook_shared.clone();
+                    shared.body.replace(Some(body));
+                    shared.title.replace(this.quicklook_title().unwrap_or_default());
+                    shared.open.set(true);
+                    shared.fullscreen.set(false);
+                    let (material, dark) = this.session.read_with(cx, |s, _| {
+                        (s.prefs.window_material, s.effective_theme().is_dark())
+                    });
+                    shared.material.set(material);
+                    shared.dark.set(dark);
                     let main = cx.entity();
-                    let session = this.session.clone();
-                    this.quicklook_window = super::quicklook_window::open(
-                        session,
+                    match super::quicklook_window::open(
                         main,
                         window.window_handle(),
+                        shared,
                         cx,
-                    )
-                    .is_some();
+                    ) {
+                        Some((_, popup)) => {
+                            this.quicklook_window = true;
+                            this.quicklook_popup = Some(popup);
+                        }
+                        None => this.quicklook_window = false,
+                    }
                 }
                 cx.notify();
             }))
@@ -9398,8 +9475,7 @@ impl Render for MainWindow {
                     if this.quicklook_fullscreen {
                         this.quicklook_fullscreen = false;
                     } else {
-                        this.quicklook = false;
-                        this.quicklook_archive = None;
+                        this.close_quicklook(cx);
                     }
                     cx.notify();
                     return;
