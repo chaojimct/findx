@@ -504,6 +504,39 @@ impl MainWindow {
                     })
                     .unwrap()
             })
+            // type-ahead 无本地命中：底部建议行，回车在当前目录做范围搜索。
+            .when_some(self.typeahead_suggest.clone(), |view, text| {
+                let label = format!("在当前目录中搜索 \"{text}\"");
+                view.child(
+                    div()
+                        .absolute()
+                        .left(px(10.))
+                        .right(px(10.))
+                        .bottom(px(10.))
+                        .child(
+                            Button::new("typeahead-scoped-search")
+                                .ghost()
+                                .w_full()
+                                .label(label)
+                                .tooltip("回车执行；Esc 取消")
+                                .accessibility_label("在当前目录中搜索")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.typeahead_suggest = None;
+                                    this.typeahead.cancel();
+                                    this.begin_scoped_search(
+                                        this.workspace.location.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    let text = text.clone();
+                                    this.search.update(cx, |input, cx| {
+                                        input.set_value(text, window, cx)
+                                    });
+                                    this.schedule_search(window, cx);
+                                })),
+                        ),
+                )
+            })
             .into_any_element()
     }
 

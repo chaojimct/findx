@@ -2075,6 +2075,7 @@ impl MainWindow {
         if !self.file_rows_current(false) || ix >= self.workspace.rows.len() {
             return;
         }
+        self.typeahead_suggest = None;
         self.record_single_selection(false, Some(ix));
         self.workspace.selected = Some(ix);
         self.workspace.operation = None;

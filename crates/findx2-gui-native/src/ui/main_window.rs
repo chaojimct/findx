@@ -317,6 +317,8 @@ pub struct MainWindow {
     quicklook_archive: Option<String>,
     /// 文件列表 type-ahead 缓冲（600ms、拼音/首字母前缀）。
     typeahead: crate::typeahead::TypeAhead,
+    /// 本地无命中时的建议行：在当前目录中做一次范围搜索。
+    typeahead_suggest: Option<String>,
     /// type-ahead 计时基准（单调时钟，避免系统时间跳变）。
     typeahead_epoch: std::time::Instant,
     /// 批量重命名对话框（打开时渲染模态层）。
@@ -797,6 +799,7 @@ impl MainWindow {
             archive_expanded: std::collections::BTreeSet::new(),
             quicklook_archive: None,
             typeahead: Default::default(),
+            typeahead_suggest: None,
             typeahead_epoch: std::time::Instant::now(),
             bulk_rename: None,
             property_gen: 0,
@@ -2041,8 +2044,17 @@ impl MainWindow {
         }
         let matches = crate::directory_filter::typeahead_matches(rows, &query.text);
         if matches.is_empty() {
+            // 本地没有匹配：连续 3 个字符后给一条「在当前目录中搜索」建议。
+            if let Some(text) =
+                crate::typeahead::suggest_scoped_search(&query.text, directory, 0)
+            {
+                self.typeahead_suggest = Some(text);
+                cx.notify();
+                return true;
+            }
             return false;
         }
+        self.typeahead_suggest = None;
         let current = if directory {
             self.workspace.selected
         } else {
@@ -2080,12 +2092,27 @@ impl MainWindow {
         let now = self.typeahead_epoch.elapsed().as_millis() as u64;
         let active = self.typeahead.is_active_at(now);
         match event.keystroke.key.as_str() {
-            "escape" if active => {
+            "enter" if self.typeahead_suggest.is_some() => {
+                let text = self.typeahead_suggest.take().unwrap_or_default();
                 self.typeahead.cancel();
+                if !text.is_empty() {
+                    self.begin_scoped_search(self.workspace.location.clone(), window, cx);
+                    self.search.update(cx, |input, cx| {
+                        input.set_value(text, window, cx)
+                    });
+                    self.schedule_search(window, cx);
+                }
+                cx.notify();
+                true
+            }
+            "escape" if active || self.typeahead_suggest.is_some() => {
+                self.typeahead.cancel();
+                self.typeahead_suggest = None;
                 cx.notify();
                 true
             }
             "backspace" if active => {
+                self.typeahead_suggest = None;
                 let Some(query) = self.typeahead.backspace(now) else {
                     cx.notify();
                     return true;
@@ -2697,6 +2724,7 @@ impl MainWindow {
 
     fn set_selected(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         if !self.file_rows_current(true) { return; }
+        self.typeahead_suggest = None;
         self.record_single_selection(true, index);
         if self.selected != index {
             if index.is_some() {
