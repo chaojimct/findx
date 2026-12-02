@@ -1,0 +1,24 @@
+{
+  "version": "2.6.1",
+  "baseline": "2.6.0",
+  "channel": "stable",
+  "publish_ready": true,
+  "windows_gui": "native",
+  "gates": [
+    { "id": "content-build-resume-checkpoint", "priority": "P0", "required": true, "passed": true },
+    { "id": "content-build-resume-validation", "priority": "P0", "required": true, "passed": true },
+    { "id": "content-build-failure-keeps-partial", "priority": "P0", "required": true, "passed": true },
+    { "id": "content-stale-build-dir-sweep", "priority": "P1", "required": true, "passed": true },
+    { "id": "content-build-interrupted-status", "priority": "P1", "required": true, "passed": true },
+    { "id": "content-extract-thread-scaling", "priority": "P1", "required": true, "passed": true },
+    { "id": "workspace-check-all-targets", "priority": "P0", "required": true, "passed": true },
+    { "id": "workspace-tests", "priority": "P0", "required": true, "passed": true }
+  ],
+  "engine_binary_baseline": "Build-resilience release on top of 2.6.0. Content schema stays v5 (index.bin v6 / content schema v5 unchanged), so 2.6.1 does not force another rebuild. Service and GUI must be installed together.",
+  "gate_evidence": "release/2.6.1.md",
+  "limitations": [
+    "Checkpoints are written every PLAN_CHUNK (10k) entries; a crash can redo at most one chunk (~3 minutes on a warm disk).",
+    "A rebuild started by 2.6.0 writes no checkpoint, so installing 2.6.1 mid-build restarts from zero once.",
+    "Full-text rebuild still takes roughly 1.5-3 hours for a 2.4M-entry volume; schema bumps always require one full pass."
+  ]
+}
