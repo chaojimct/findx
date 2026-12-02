@@ -7072,6 +7072,11 @@ impl MainWindow {
                         .child(
                             Button::new("img-zoom-out")
                                 .icon(Icon::default().path("icons/minus.svg"))
+                                .ghost()
+                                .w(px(20.))
+                                .h(px(24.))
+                                .px_0()
+                                .text_xs()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.preview_zoom =
                                         (this.preview_zoom / 1.25).clamp(0.1, 8.0);
@@ -7085,6 +7090,16 @@ impl MainWindow {
                         .child(
                             Button::new("img-zoom-in")
                                 .icon(Icon::default().path("icons/plus.svg"))
+                                .ghost()
+                                .w(px(20.))
+                                .h(px(24.))
+                                .px_0()
+                                .text_xs()
+                                .ghost()
+                                .w(px(20.))
+                                .h(px(24.))
+                                .px_0()
+                                .text_xs()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.preview_zoom =
                                         (this.preview_zoom * 1.25).clamp(0.1, 8.0);
@@ -7094,6 +7109,11 @@ impl MainWindow {
                         .child(
                             Button::new("img-zoom-fit")
                                 .icon(Icon::default().path("icons/move-horizontal.svg"))
+                                .ghost()
+                                .w(px(20.))
+                                .h(px(24.))
+                                .px_0()
+                                .text_xs()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.preview_reset_zoom(cx);
                                 })),
