@@ -352,6 +352,49 @@ pub fn is_image_ext(ext: &str) -> bool {
     )
 }
 
+/// 浮层 / 图片预览的键盘命令。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewCommand {
+    Close,
+    StepPrev,
+    StepNext,
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    Fullscreen,
+    PageUp,
+    PageDown,
+    CopyPath,
+}
+
+/// Keystroke → preview command. Modifiers other than a bare Ctrl+C never
+/// produce a preview command, so Ctrl+wheel/Ctrl+0 and text input keep their
+/// normal meaning.
+pub fn preview_command(
+    key: &str,
+    control: bool,
+    alt: bool,
+    platform: bool,
+    function: bool,
+) -> Option<PreviewCommand> {
+    if control || alt || platform || function {
+        return (control && !alt && !platform && !function && key == "c")
+            .then_some(PreviewCommand::CopyPath);
+    }
+    match key {
+        "escape" | "space" => Some(PreviewCommand::Close),
+        "left" => Some(PreviewCommand::StepPrev),
+        "right" => Some(PreviewCommand::StepNext),
+        "+" | "=" | "add" => Some(PreviewCommand::ZoomIn),
+        "-" | "subtract" | "_" => Some(PreviewCommand::ZoomOut),
+        "0" => Some(PreviewCommand::Fit),
+        "f" => Some(PreviewCommand::Fullscreen),
+        "pageup" => Some(PreviewCommand::PageUp),
+        "pagedown" => Some(PreviewCommand::PageDown),
+        _ => None,
+    }
+}
+
 /// 图片列表里上一张/下一张的目标位（循环）；空列表没有目标。
 pub fn step_media_position(current: Option<usize>, len: usize, delta: isize) -> Option<usize> {
     if len == 0 {
@@ -934,6 +977,28 @@ fn load_directory(path: &Path) -> Result<(Vec<DirEntryPreview>, usize, bool), St
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn preview_commands_map_keys_and_respect_modifiers() {
+        use PreviewCommand::*;
+        assert_eq!(preview_command("escape", false, false, false, false), Some(Close));
+        assert_eq!(preview_command("space", false, false, false, false), Some(Close));
+        assert_eq!(preview_command("left", false, false, false, false), Some(StepPrev));
+        assert_eq!(preview_command("right", false, false, false, false), Some(StepNext));
+        assert_eq!(preview_command("=", false, false, false, false), Some(ZoomIn));
+        assert_eq!(preview_command("+", false, false, false, false), Some(ZoomIn));
+        assert_eq!(preview_command("-", false, false, false, false), Some(ZoomOut));
+        assert_eq!(preview_command("0", false, false, false, false), Some(Fit));
+        assert_eq!(preview_command("f", false, false, false, false), Some(Fullscreen));
+        assert_eq!(preview_command("pageup", false, false, false, false), Some(PageUp));
+        assert_eq!(preview_command("pagedown", false, false, false, false), Some(PageDown));
+        assert_eq!(preview_command("c", true, false, false, false), Some(CopyPath));
+        // 其它修饰键/组合不抢：文本输入、Ctrl+0、Alt+方向键维持原义。
+        assert_eq!(preview_command("c", false, false, false, false), None);
+        assert_eq!(preview_command("0", true, false, false, false), None);
+        assert_eq!(preview_command("left", false, true, false, false), None);
+        assert_eq!(preview_command("a", false, false, false, false), None);
+    }
 
     #[test]
     fn media_step_wraps_and_handles_empty_lists() {

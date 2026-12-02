@@ -5311,6 +5311,144 @@ impl MainWindow {
             .into_any_element()
     }
 
+    /// 图片/浮层是否接收专用预览快捷键（输入框聚焦时不抢键）。
+    fn preview_shortcut_active(&self, window: &Window) -> bool {
+        self.preview_zoom_focus.is_focused(window)
+            && matches!(
+                self.preview.kind,
+                PreviewKind::Image | PreviewKind::Text | PreviewKind::Empty
+            )
+    }
+
+    /// 图片/PDF 预览的键盘操作；返回 true 表示按键已消费。
+    fn preview_shortcut_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.text_edit_active(window, cx) {
+            return false;
+        }
+        let mods = &event.keystroke.modifiers;
+        let Some(command) = crate::preview::preview_command(
+            event.keystroke.key.as_str(),
+            mods.control,
+            mods.alt,
+            mods.platform,
+            mods.function,
+        ) else {
+            return false;
+        };
+        use crate::preview::PreviewCommand as C;
+        match command {
+            C::CopyPath => {
+                if let Some(meta) = self.preview.meta.as_ref() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(meta.path.clone()));
+                    self.workspace.status = "已复制预览文件路径".into();
+                    cx.notify();
+                    return true;
+                }
+                false
+            }
+            C::Close => {
+                if event.is_held {
+                    return true;
+                }
+                if self.quicklook {
+                    if self.quicklook_fullscreen && event.keystroke.key == "escape" {
+                        self.quicklook_fullscreen = false;
+                    } else {
+                        self.quicklook = false;
+                        self.quicklook_fullscreen = false;
+                        self.quicklook_archive = None;
+                    }
+                } else {
+                    self.preview_force = Some(ForceState::Hide);
+                }
+                cx.notify();
+                true
+            }
+            C::StepPrev => {
+                self.quicklook_step_media(-1, cx);
+                true
+            }
+            C::StepNext => {
+                self.quicklook_step_media(1, cx);
+                true
+            }
+            C::ZoomIn => {
+                if self.preview.pdf.is_some() {
+                    self.pdf_action("plus", cx);
+                } else {
+                    self.preview_zoom = (self.preview_zoom * 1.25).clamp(0.1, 8.0);
+                    cx.notify();
+                }
+                true
+            }
+            C::ZoomOut => {
+                if self.preview.pdf.is_some() {
+                    self.pdf_action("minus", cx);
+                } else {
+                    self.preview_zoom = (self.preview_zoom / 1.25).clamp(0.1, 8.0);
+                    cx.notify();
+                }
+                true
+            }
+            C::Fit => {
+                if self.preview.pdf.is_some() {
+                    self.pdf_action("fit", cx);
+                } else {
+                    self.preview_reset_zoom(cx);
+                }
+                true
+            }
+            C::Fullscreen => {
+                if self.quicklook {
+                    self.quicklook_fullscreen = !self.quicklook_fullscreen;
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }
+            C::PageUp => {
+                self.preview_scroll_page(-1, cx);
+                true
+            }
+            C::PageDown => {
+                self.preview_scroll_page(1, cx);
+                true
+            }
+        }
+    }
+
+    /// PageUp/PageDown：按视口高度滚动当前预览（PDF / 文本 / 长图）。
+    fn preview_scroll_page(&mut self, dir: isize, cx: &mut Context<Self>) {
+        if self.preview.pdf.is_some() {
+            let b = self.preview_view_bounds.get();
+            let viewport = f32::from(b.size.height).max(120.0);
+            let offset = self.pdf_scroll.offset();
+            let max = self.pdf_scroll.max_offset();
+            let y = (f32::from(offset.y) - dir as f32 * viewport * 0.9)
+                .clamp(-f32::from(max.y), 0.0);
+            self.pdf_scroll.set_offset(point(offset.x, px(y)));
+        } else if matches!(self.preview.kind, PreviewKind::Image) {
+            let b = self.preview_view_bounds.get();
+            let viewport = f32::from(b.size.height).max(120.0);
+            self.preview_pan = point(
+                self.preview_pan.x,
+                px(f32::from(self.preview_pan.y) - dir as f32 * viewport * 0.5),
+            );
+        } else if matches!(self.preview.kind, PreviewKind::Text) {
+            let b = self.preview_view_bounds.get();
+            let viewport = f32::from(b.size.height).max(120.0);
+            self.preview_text_list
+                .scroll_by(px(dir as f32 * viewport * 0.9));
+        }
+        cx.notify();
+    }
+
     /// 图片预览几何：视口尺寸，以及「适配 × 缩放」后的显示尺寸。
     fn preview_image_geometry(&self, iw: f32, ih: f32) -> (f32, f32, f32, f32) {
         // 不能用 preview_view_bounds 算 fit：那个 canvas 就在图片自己里面，
@@ -6806,7 +6944,7 @@ impl MainWindow {
                             } else {
                                 IconName::Plus
                             })
-                            .tooltip(if id == "minus" { "缩小" } else { "放大" })
+                            .tooltip(if id == "minus" { "缩小（-）" } else { "放大（+）" })
                             .accessibility_label(if id == "minus" { "缩小" } else { "放大" })
                             .w(px(20.))
                             .h(px(24.))
@@ -6822,7 +6960,7 @@ impl MainWindow {
                     .disabled(!self.preview_is_current())
                     .ghost()
                     .icon(Icon::default().path("icons/move-horizontal.svg"))
-                    .tooltip("适应宽度")
+                    .tooltip("适应宽度（0）")
                     .accessibility_label("适宽")
                     .selected(self.preview_options.fit_width)
                     .w(px(22.))
@@ -8193,7 +8331,26 @@ impl Render for MainWindow {
                                 let element = self.render_single_preview(false, cx);
                                 self.actual_preview_width = old;
                                 element
-                            }),
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(6.))
+                                    .left_0()
+                                    .right_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(tokens.bg.opacity(0.72))
+                                            .text_xs()
+                                            .text_color(tokens.text_secondary)
+                                            .child("← → 切换图片 · +/− 缩放 · 0 适应 · F 全屏 · PageUp/PageDown 滚动 · Ctrl+C 复制路径 · Esc/Space 关闭"),
+                                    ),
+                            ),
                     )
                 )
                 .with_priority(gpui_kit::base::POPUP_PRIORITY)
@@ -8355,6 +8512,13 @@ impl Render for MainWindow {
                     if this.text_edit_active(window, cx) {
                         return;
                     }
+                    cx.stop_propagation();
+                    return;
+                }
+                // 浮层/图片预览的专用快捷键优先于文件列表键位。
+                if (this.quicklook || this.preview_shortcut_active(window))
+                    && this.preview_shortcut_key(event, window, cx)
+                {
                     cx.stop_propagation();
                     return;
                 }
