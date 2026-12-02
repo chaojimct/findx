@@ -1,0 +1,35 @@
+{
+  "version": "2.6.0",
+  "baseline": "2.5.20",
+  "channel": "stable",
+  "publish_ready": true,
+  "windows_gui": "native",
+  "gates": [
+    { "id": "content-schema-v5-stale", "priority": "P0", "required": true, "passed": true },
+    { "id": "document-facts-properties", "priority": "P0", "required": true, "passed": true },
+    { "id": "metadata-filters", "priority": "P0", "required": true, "passed": true },
+    { "id": "embedded-image-ocr", "priority": "P0", "required": true, "passed": true },
+    { "id": "extraction-encoding-coverage", "priority": "P1", "required": true, "passed": true },
+    { "id": "office-format-aliases", "priority": "P1", "required": true, "passed": true },
+    { "id": "decompression-budget", "priority": "P0", "required": true, "passed": true },
+    { "id": "office-lockfile-exclusion", "priority": "P1", "required": true, "passed": true },
+    { "id": "extraction-error-taxonomy", "priority": "P1", "required": true, "passed": true },
+    { "id": "partial-index-flags", "priority": "P1", "required": true, "passed": true },
+    { "id": "docx-inline-images", "priority": "P1", "required": true, "passed": true },
+    { "id": "pptx-layout-preview", "priority": "P0", "required": true, "passed": true },
+    { "id": "pptx-virtual-scroll", "priority": "P0", "required": true, "passed": true },
+    { "id": "pptx-hit-highlight-jump", "priority": "P0", "required": true, "passed": true },
+    { "id": "background-image-decode", "priority": "P0", "required": true, "passed": true },
+    { "id": "real-deck-parse-smoke", "priority": "P1", "required": true, "passed": true },
+    { "id": "workspace-check-all-targets", "priority": "P0", "required": true, "passed": true },
+    { "id": "workspace-tests", "priority": "P0", "required": true, "passed": true }
+  ],
+  "engine_binary_baseline": "Document preview and content pipeline release on top of 2.5.20. File index (index.bin v6, MFT/USN) unchanged. Content index schema moves v4 -> v5 (document facts, embedded-image OCR text, metadata filter fields); old v4 content indexes are reported stale and are not rebuilt automatically. service/CLI/gui must be installed together.",
+  "gate_evidence": "release/2.6.0.md",
+  "limitations": [
+    "Content index (schema v5) rebuild is user-initiated and can take minutes on large indexes.",
+    "PPTX rendering is a self-drawn approximation: SmartArt, equations and advanced effects degrade to placeholders, and complex decks can differ from PowerPoint.",
+    "Embedded-image OCR quality depends on the bundled OCR model and runs only when content OCR is enabled.",
+    "Official CI packages are rebuilt from source and are not byte-identical to local output."
+  ]
+}
