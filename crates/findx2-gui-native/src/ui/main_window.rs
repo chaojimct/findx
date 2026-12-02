@@ -6621,7 +6621,9 @@ impl Render for MainWindow {
                             .rounded_lg()
                             .border_1()
                             .border_color(tokens.border)
-                            .bg(tokens.surface.opacity(chrome_alpha))
+                            // 假透明在窗口内不可读（内容会透上来），先恢复实心；
+                            // 真亚克力走独立浮层窗口。
+                            .bg(tokens.surface)
                             // 直接复用面板的完整内容链（docx/pdf/表格/版式都在这条链里），
                             // 只把宽度临时改成浮层宽度；body 只是 Text 分支的兜底。
                             .child({
