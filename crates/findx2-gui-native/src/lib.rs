@@ -69,6 +69,7 @@ pub mod directory_filter;
 pub mod typeahead;
 pub mod transfer_progress;
 pub mod batch_rename;
+pub mod property_columns;
 
 #[cfg(windows)]
 pub mod native_tray;

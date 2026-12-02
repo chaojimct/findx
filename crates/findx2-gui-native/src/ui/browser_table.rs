@@ -3,6 +3,7 @@
 use crate::search_logic::{format_size, format_time};
 use findx2_ipc::SearchHitDto;
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Icon, IconName, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -17,6 +18,11 @@ pub(super) struct BrowserTable {
     /// 剪切板中的路径（规范化 key）：行淡化提示"将移动"。
     pub cut: std::collections::HashSet<String>,
     pub widths: [f32; 4],
+    /// 属性列（IPropertyStore；空 = 关闭）。
+    pub props: Vec<crate::property_columns::PropertyColumn>,
+    pub prop_widths: Vec<f32>,
+    /// (行, 属性列序号) → 已格式化值；缺失 = 未读到/读取中。
+    pub prop_values: std::collections::HashMap<(usize, usize), String>,
     pub more: bool,
     pub allocated: bool,
 }
@@ -161,17 +167,24 @@ impl TableDelegate for BrowserTable {
                     .unwrap_or((false, false))
             })
             .unwrap_or((false, false));
-        let label = match col_ix {
-            0 => "名称",
-            1 => {
-                if self.allocated {
-                    "实际占用"
-                } else {
-                    "大小"
+        let label = if col_ix >= 4 {
+            self.props
+                .get(col_ix - 4)
+                .map(|c| c.label)
+                .unwrap_or("属性")
+        } else {
+            match col_ix {
+                0 => "名称",
+                1 => {
+                    if self.allocated {
+                        "实际占用"
+                    } else {
+                        "大小"
+                    }
                 }
+                2 => "类型",
+                _ => "修改时间",
             }
-            2 => "类型",
-            _ => "修改时间"
         };
         let tokens = *cx.global::<crate::theme::FindxTokens>();
         h_flex()
@@ -219,6 +232,14 @@ impl TableDelegate for BrowserTable {
                     view.apply_directory_sort(col_ix, next, cx);
                 });
             })
+            .context_menu({
+                let owner = self.owner.clone();
+                move |menu, window, cx| {
+                    owner
+                        .update(cx, |view, cx| view.property_header_menu(menu, window, cx))
+                        .unwrap()
+                }
+            })
     }
     fn context_menu(
         &mut self,
@@ -238,12 +259,28 @@ impl TableDelegate for BrowserTable {
             .unwrap_or_else(|_| panic!("menu owner closed during event"))
     }
     fn columns_count(&self, _: &App) -> usize {
-        4
+        4 + self.props.len()
     }
     fn rows_count(&self, _: &App) -> usize {
         self.hits.len()
     }
     fn column(&self, ix: usize, _: &App) -> Column {
+        if ix >= 4 {
+            let prop = self.props[ix - 4];
+            let width = self
+                .prop_widths
+                .get(ix - 4)
+                .copied()
+                .unwrap_or(prop.default_width);
+            let mut column = Column::new(prop.id, prop.label)
+                .width(px(width))
+                .min_width(px(64.))
+                .max_width(px(600.))
+                .movable(false)
+                .resizable(true);
+            column.align = TextAlign::Left;
+            return column;
+        }
         let (key, label) = [
             ("name", "名称"),
             ("size", "大小"),
@@ -272,6 +309,15 @@ impl TableDelegate for BrowserTable {
     }
     fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
         let hit = self.hits.get(row)?;
+        if col >= 4 {
+            return Some(
+                self.prop_values
+                    .get(&(row, col - 4))
+                    .cloned()
+                    .unwrap_or_else(|| "—".into())
+                    .into(),
+            );
+        }
         Some(
             match col {
                 0 => hit.name.clone(),
@@ -346,6 +392,21 @@ impl TableDelegate for BrowserTable {
                             ),
                         ),
                 )
+                .into_any_element();
+        }
+        if col >= 4 {
+            let value = self
+                .prop_values
+                .get(&(row, col - 4))
+                .cloned()
+                .unwrap_or_else(|| "…".into());
+            return div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_color(tokens.text_secondary)
+                .child(value)
                 .into_any_element();
         }
         let text = match col {

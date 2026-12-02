@@ -66,6 +66,11 @@ pub struct LocalPrefs {
     pub browser_fit_columns: bool,
     #[serde(default)]
     pub browser_column_widths: Option<[f32; 4]>,
+    /// 目录页属性列（IPropertyStore）：列 id 顺序 + 持久化宽度。
+    #[serde(default)]
+    pub browser_property_columns: Vec<String>,
+    #[serde(default)]
+    pub browser_property_widths: Vec<f32>,
     #[serde(default)]
     pub last_official_update_check_unix: i64,
     #[serde(default)]
@@ -115,6 +120,8 @@ impl Default for LocalPrefs {
             search_fit_columns: true,
             browser_fit_columns: true,
             browser_column_widths: None,
+            browser_property_columns: Vec::new(),
+            browser_property_widths: Vec::new(),
             last_official_update_check_unix: 0,
             window_material: crate::window_material::WindowMaterial::default(),
             material_opacity: default_material_opacity(),

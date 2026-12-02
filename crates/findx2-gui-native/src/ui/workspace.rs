@@ -290,6 +290,10 @@ pub(super) struct Workspace {
     history: History,
     pub(in crate::ui) cache: HashMap<String, (Vec<SearchHitDto>, bool)>,
     pub(super) list_generation: u64,
+    /// 属性列异步读取状态（状态栏「已读取 N/M」）。
+    pub(super) prop_pending: bool,
+    pub(super) prop_loaded: usize,
+    pub(super) prop_total: usize,
     /// Bumped on every ViewMode change; drives the page-enter slide.
     /// (Same generation-counter pattern as `list_generation`.)
     pub(in crate::ui) page_epoch: u64,
@@ -401,6 +405,9 @@ impl Workspace {
                     owner: owner.clone(),
                     hits: vec![],
                     cut: Default::default(),
+                    props: Vec::new(),
+                    prop_widths: Vec::new(),
+                    prop_values: Default::default(),
                     widths,
                     more: false,
                     allocated: false,
@@ -469,6 +476,9 @@ impl Workspace {
             cache: HashMap::new(),
             list_generation: 0,
         page_epoch: 0,
+            prop_pending: false,
+            prop_loaded: 0,
+            prop_total: 0,
             rows_epoch: None,
             list_cancel: Arc::new(AtomicBool::new(false)),
             size_fill_cancel: Arc::new(AtomicBool::new(false)),
@@ -547,6 +557,9 @@ impl Workspace {
                     owner: owner.clone(),
                     hits: vec![],
                     cut: Default::default(),
+                    props: Vec::new(),
+                    prop_widths: Vec::new(),
+                    prop_values: Default::default(),
                     widths,
                     more: false,
                     allocated: true,
@@ -748,15 +761,30 @@ impl MainWindow {
                         this.workspace_select(*ix, cx);
                         this.workspace_enter(cx);
                     }
-                    TableEvent::ColumnWidthsChanged(w) if w.len() == 4 => {
+                    TableEvent::ColumnWidthsChanged(w) => {
+                        let prop_count = this
+                            .workspace
+                            .table
+                            .read(cx)
+                            .delegate()
+                            .props
+                            .len();
+                        if w.len() != 4 + prop_count {
+                            return;
+                        }
                         let widths = std::array::from_fn(|i| {
                             w[i].as_f32().clamp(BROWSER_MIN_WIDTHS[i], 1600.)
                         });
-                        this.workspace
-                            .table
-                            .update(cx, |t, _| t.delegate_mut().widths = widths);
+                        let prop_widths: Vec<f32> = (4..4 + prop_count)
+                            .map(|i| w[i].as_f32().clamp(64., 600.))
+                            .collect();
+                        this.workspace.table.update(cx, |t, _| {
+                            t.delegate_mut().widths = widths;
+                            t.delegate_mut().prop_widths = prop_widths.clone();
+                        });
                         this.session.update(cx, |s, cx| {
                             s.prefs.browser_column_widths = Some(widths);
+                            s.prefs.browser_property_widths = prop_widths;
                             s.prefs.browser_column_schema = 2;
                             s.prefs.browser_fit_columns = false;
                             crate::session::persist_prefs(s.prefs.clone(), cx);
@@ -782,7 +810,7 @@ impl MainWindow {
         if state.validate().is_err()||state.tabs.is_empty(){return;}
         let widths=self.workspace.table.read(cx).delegate().widths;let mut tabs=Vec::new();
         for path in &state.tabs{
-            let owner=cx.weak_entity();let table=cx.new(|cx|TableState::new(BrowserTable{owner,hits:vec![],cut:Default::default(),widths,more:false,allocated:false},window,cx).col_movable(false).col_resizable(true).row_selectable(true).col_selectable(false));
+            let owner=cx.weak_entity();let table=cx.new(|cx|TableState::new(BrowserTable{owner,hits:vec![],cut:Default::default(),props:Vec::new(),prop_widths:Vec::new(),prop_values:Default::default(),widths,more:false,allocated:false},window,cx).col_movable(false).col_resizable(true).row_selectable(true).col_selectable(false));
             self.subscribe_workspace_table(table.clone(),cx);
             let mut page=self.workspace.tabs[0].clone();page.table=table;page.location=PathBuf::from(path);page.rows.clear();page.all_rows=Arc::new(vec![]);page.selected_rows.clear();page.selected=None;page.filter.clear();page.history=History::default();page.needs_load=true;tabs.push(page);
         }
@@ -892,6 +920,9 @@ impl MainWindow {
                     owner: owner.clone(),
                     hits: vec![],
                     cut: Default::default(),
+                    props: Vec::new(),
+                    prop_widths: Vec::new(),
+                    prop_values: Default::default(),
                     widths,
                     more: false,
                     allocated: false,
@@ -1458,6 +1489,9 @@ impl MainWindow {
         });
         if self.workspace.mode != ViewMode::Search {
             self.preview_active_selection(cx);
+        }
+        if self.workspace.mode == ViewMode::Directory {
+            self.schedule_property_read(cx);
         }
         cx.notify();
     }
@@ -3108,7 +3142,17 @@ impl MainWindow {
     }
 
     pub(super) fn workspace_footer_label(&self) -> String {
-        let detail = self.workspace_scan_status();
+        let mut detail = self.workspace_scan_status();
+        if self.workspace.mode == ViewMode::Directory && self.workspace.prop_total > 0 {
+            if self.workspace.prop_pending {
+                detail.push_str(" · 正在读取属性…");
+            } else {
+                detail.push_str(&format!(
+                    " · 已读取 {}/{}",
+                    self.workspace.prop_loaded, self.workspace.prop_total
+                ));
+            }
+        }
         if self.workspace.engine_usage {
             let scene_visible =
                 self.workspace.usage_scene.is_some() && self.scan_node().is_some();

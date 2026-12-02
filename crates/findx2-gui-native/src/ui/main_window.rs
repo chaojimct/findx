@@ -31,6 +31,7 @@ use crate::session::AppSession;
 use crate::settings_logic::ContentDefaultMode;
 use crate::status_logic::{self, IndexStatusView};
 use crate::theme::FindxTokens;
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 
 actions!(
@@ -94,6 +95,16 @@ actions!(
         ToggleSidebar,
     ]
 );
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = findx_native, no_json)]
+pub struct TogglePropertyColumn {
+    pub id: SharedString,
+}
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = findx_native, no_json)]
+pub struct ClearPropertyColumns;
 
 // Sidebar context-menu actions carry their own path. That removes the need for
 // an `on_mouse_down(Right)` handler on every row, which made GPUI apply the
@@ -304,6 +315,8 @@ pub struct MainWindow {
     typeahead_epoch: std::time::Instant,
     /// 批量重命名对话框（打开时渲染模态层）。
     bulk_rename: Option<BulkRenameDialog>,
+    /// 属性列读取代次（旧结果作废）。
+    property_gen: u64,
     search_selection: std::collections::BTreeSet<usize>,
     focus: FocusHandle,
     table_navigation_focus: crate::ui::native_focus::TableNavigationFocus,
@@ -775,6 +788,7 @@ impl MainWindow {
             typeahead: Default::default(),
             typeahead_epoch: std::time::Instant::now(),
             bulk_rename: None,
+            property_gen: 0,
             search_selection: Default::default(),
             focus: cx.focus_handle(),
             identity_key: None,
@@ -919,6 +933,7 @@ impl MainWindow {
             _preview_task: None,
         };
 
+        this.apply_property_columns_to_tables(cx);
         if let Some(page) = onboarding {
             this._subscriptions.push(cx.subscribe_in(
                 &page,
@@ -2096,6 +2111,175 @@ impl MainWindow {
                 false
             }
         }
+    }
+
+    /// 读取偏好里的属性列（未知 id 忽略，宽度夹紧）。
+    fn property_columns_from_prefs(
+        &self,
+        cx: &Context<Self>,
+    ) -> (Vec<crate::property_columns::PropertyColumn>, Vec<f32>) {
+        let prefs = &self.session.read(cx).prefs;
+        let cols: Vec<_> = prefs
+            .browser_property_columns
+            .iter()
+            .filter_map(|id| crate::property_columns::by_id(id))
+            .collect();
+        let widths = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                prefs
+                    .browser_property_widths
+                    .get(i)
+                    .copied()
+                    .unwrap_or(c.default_width)
+                    .clamp(64., 600.)
+            })
+            .collect();
+        (cols, widths)
+    }
+
+    /// 把偏好中的属性列同步到所有目录表格，并触发一次异步读取。
+    fn apply_property_columns_to_tables(&mut self, cx: &mut Context<Self>) {
+        let (cols, widths) = self.property_columns_from_prefs(cx);
+        let mut tables = vec![self.workspace.table.clone()];
+        for page in self.workspace.tabs.iter() {
+            tables.push(page.table.clone());
+        }
+        for table in tables {
+            table.update(cx, |t, cx| {
+                let d = t.delegate_mut();
+                d.props = cols.clone();
+                d.prop_widths = widths.clone();
+                d.prop_values.clear();
+                t.refresh(cx);
+            });
+        }
+        self.schedule_property_read(cx);
+    }
+
+    pub(crate) fn set_property_columns(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| crate::property_columns::by_id(id).is_some())
+            .collect();
+        self.session.update(cx, |s, cx| {
+            s.prefs.browser_property_columns = ids;
+            crate::session::persist_prefs(s.prefs.clone(), cx);
+        });
+        self.apply_property_columns_to_tables(cx);
+        cx.notify();
+    }
+
+    fn toggle_property_column(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut ids = self.session.read(cx).prefs.browser_property_columns.clone();
+        if let Some(pos) = ids.iter().position(|e| e == id) {
+            ids.remove(pos);
+        } else if crate::property_columns::by_id(id).is_some() {
+            ids.push(id.to_string());
+        }
+        self.set_property_columns(ids, cx);
+    }
+
+    /// 表头右键：勾选/取消属性列（持久化）。
+    pub(crate) fn property_header_menu(
+        &mut self,
+        menu: PopupMenu,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PopupMenu {
+        let enabled = self.session.read(cx).prefs.browser_property_columns.clone();
+        let mut menu = menu;
+        for column in crate::property_columns::COLUMNS.iter() {
+            let on = enabled.iter().any(|id| id == column.id);
+            menu = menu.menu_with_icon_and_disabled(
+                if on {
+                    format!("✓ {}", column.label)
+                } else {
+                    column.label.to_string()
+                },
+                if on { IconName::Check } else { IconName::File },
+                Box::new(TogglePropertyColumn {
+                    id: column.id.into(),
+                }),
+                false,
+            );
+        }
+        menu.separator().menu_with_icon_and_disabled(
+            "清除属性列",
+            IconName::Close,
+            Box::new(ClearPropertyColumns),
+            enabled.is_empty(),
+        )
+    }
+
+    /// 目录行发布后异步读取属性列（最多 500 行，旧代次结果丢弃）。
+    pub(super) fn schedule_property_read(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.mode != ViewMode::Directory {
+            return;
+        }
+        let props = self.workspace.table.read(cx).delegate().props.clone();
+        if props.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = self
+            .workspace
+            .rows
+            .iter()
+            .take(500)
+            .map(|h| h.path.clone())
+            .collect();
+        let total_cells = paths.len() * props.len();
+        self.property_gen = self.property_gen.wrapping_add(1);
+        let generation = self.property_gen;
+        self.workspace.prop_pending = !paths.is_empty();
+        self.workspace.prop_total = total_cells;
+        self.workspace.prop_loaded = 0;
+        self.workspace.table.update(cx, |t, cx| {
+            t.delegate_mut().prop_values.clear();
+            t.refresh(cx);
+        });
+        if paths.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let values = cx
+                .background_spawn(async move {
+                    let mut out: Vec<Vec<Option<String>>> = Vec::with_capacity(paths.len());
+                    for path in &paths {
+                        let mut row = Vec::with_capacity(props.len());
+                        for column in &props {
+                            row.push(crate::property_columns::read(path, column.id));
+                        }
+                        out.push(row);
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.property_gen != generation {
+                    return;
+                }
+                let mut map = std::collections::HashMap::new();
+                let mut loaded = 0usize;
+                for (row, cells) in values.into_iter().enumerate() {
+                    for (col, value) in cells.into_iter().enumerate() {
+                        if let Some(value) = value {
+                            loaded += 1;
+                            map.insert((row, col), value);
+                        }
+                    }
+                }
+                this.workspace.prop_pending = false;
+                this.workspace.prop_loaded = loaded;
+                this.workspace.table.update(cx, |t, cx| {
+                    t.delegate_mut().prop_values = map;
+                    t.refresh(cx);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 打开批量重命名（仅同一目录下的多个普通文件）。
@@ -8164,6 +8348,12 @@ impl Render for MainWindow {
             }))
             .on_action(cx.listener(|this, _: &BulkRename, window, cx| {
                 this.open_bulk_rename(window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &TogglePropertyColumn, _, cx| {
+                this.toggle_property_column(action.id.as_ref(), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClearPropertyColumns, _, cx| {
+                this.set_property_columns(Vec::new(), cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleQuickLook, window, cx| {
                 if this.text_edit_active(window, cx) {
