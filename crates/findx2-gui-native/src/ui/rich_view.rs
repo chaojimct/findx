@@ -631,11 +631,22 @@ pub fn render_md(
     hit_ranges: &[Range<usize>],
     tokens: &FindxTokens,
 ) -> Vec<AnyElement> {
+    (0..doc.blocks.len())
+        .map(|i| render_md_block(doc, i, hit_ranges, tokens))
+        .collect()
+}
+
+/// 单个 md 块（虚拟列表按块渲染用；命中区间是 plain 字节坐标）。
+pub fn render_md_block(
+    doc: &crate::markdown_blocks::MdDoc,
+    ix: usize,
+    hit_ranges: &[Range<usize>],
+    tokens: &FindxTokens,
+) -> AnyElement {
     use crate::markdown_blocks::MdBlock;
-    let mut out: Vec<AnyElement> = Vec::with_capacity(doc.blocks.len());
-    for (i, block) in doc.blocks.iter().enumerate() {
-        let start = doc.block_starts.get(i).copied().unwrap_or(0);
-        let el: AnyElement = match block {
+    let block = &doc.blocks[ix];
+    let start = doc.block_starts.get(ix).copied().unwrap_or(0);
+    let el: AnyElement = match block {
             MdBlock::Heading { level, text } => {
                 let px_size = heading_px(*level);
                 let spans = simple_spans(text, start, hit_ranges, tokens);
@@ -784,10 +795,8 @@ pub fn render_md(
                 .h(px(1.))
                 .bg(tokens.border_soft)
                 .into_any_element(),
-        };
-        out.push(el);
-    }
-    out
+    };
+    el
 }
 
 /// 单段纯文本 + 命中高亮（md 没有 run 级样式，只需命中覆盖）。

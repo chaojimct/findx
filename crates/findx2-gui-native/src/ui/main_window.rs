@@ -418,6 +418,11 @@ pub struct MainWindow {
     docx_hint_restored: bool,
     /// md/txt 块模型（命中上下文富文本自绘；与 docx 共用渲染器）。
     md_doc: Option<crate::markdown_blocks::MdDoc>,
+    /// md 块的高变高虚拟列表（大 md 只渲染可见块）。
+    md_list: gpui_kit::ListState,
+    /// md 块平均高度估值与「布局后补提示」标记（同 docx）。
+    md_avg_h: f32,
+    md_hint_restored: bool,
     /// md 命中区间（md.plain 字节坐标）。
     md_hits: Vec<std::ops::Range<usize>>,
     /// xlsx 工作簿模型（表格网格自绘：行列标 + sheet 页签 + 命中格高亮）。
@@ -847,6 +852,13 @@ impl MainWindow {
             docx_avg_h: 40.0,
             docx_hint_restored: false,
             md_doc: None,
+            md_list: gpui_kit::ListState::new(
+                0,
+                gpui_kit::ListAlignment::Top,
+                gpui::px(42.),
+            ),
+            md_avg_h: 42.0,
+            md_hint_restored: false,
             md_hits: Vec::new(),
             sheet_book: None,
             deck: None,
@@ -5732,6 +5744,77 @@ impl MainWindow {
             .into_any_element()
     }
 
+    /// md 块虚拟列表：与 docx 相同的变高列表 + 右侧滚动条。
+    fn md_list_view(&mut self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
+        let Some(doc) = self.md_doc.clone() else {
+            return div().into_any_element();
+        };
+        if self.md_list.item_count() != doc.blocks.len() {
+            self.md_hint_restored = false;
+            self.md_list
+                .reset_with_uniform_height(doc.blocks.len(), gpui::px(self.md_avg_h));
+        }
+        // 首次布局会把 height hint 清成 0：布局后补一次统一高度（同 docx）。
+        if !self.md_hint_restored && self.md_list.item_count() > 24 {
+            let expected = self.md_list.item_count() as f32 * self.md_avg_h * 0.5;
+            if self.md_list.max_offset_for_scrollbar().y < gpui::px(expected) {
+                self.md_list
+                    .clone()
+                    .with_uniform_item_height(gpui::px(self.md_avg_h));
+                self.md_hint_restored = true;
+                cx.notify();
+            }
+        }
+        let hits = std::rc::Rc::new(self.md_hits.clone());
+        let list = gpui_kit::list(self.md_list.clone(), move |ix, _w, _cx| {
+            let hits = hits.clone();
+            div()
+                .w_full()
+                .min_w_0()
+                .child(crate::ui::rich_view::render_md_block(
+                    &doc, ix, &hits, &tokens,
+                ))
+                .into_any_element()
+        })
+        .size_full()
+        .min_h_0();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(12.))
+                    .bottom(px(0.))
+                    .right(px(14.))
+                    .child(list),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .w(px(12.))
+                    .child(
+                        Scrollbar::vertical(&self.md_list)
+                            .viewport_from_layout()
+                            .mode(ScrollbarMode::Always)
+                            .styles(|styles| {
+                                styles
+                                    .track(|style| style.bg(tokens.border_soft))
+                                    .thumb(|style| style.bg(tokens.text_tertiary))
+                                    .thumb_hover(|style| style.bg(tokens.text_secondary))
+                                    .thumb_active(|style| style.bg(tokens.accent))
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// 预览视图条：左侧当前视图的操作（PDF 页码/缩放），右侧「系统版式」开关。
     fn render_view_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // 只有 PDF 需要额外的页操作条；系统版式按钮在文件头右侧。
@@ -6692,6 +6775,8 @@ impl MainWindow {
                                 .into_any_element()
                         } else if self.docx_doc.is_some() {
                             self.docx_list_view(tokens, cx)
+                        } else if self.md_doc.is_some() {
+                            self.md_list_view(tokens, cx)
                         } else if self.preview.pdf.is_some() {
                             // PDF：命中上下文里也显示真文档页面 + 命中黄框，
                             // 而不是退化成纯文本流。
