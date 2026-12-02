@@ -1,4 +1,4 @@
-﻿#[path = "file_actions.rs"]
+#[path = "file_actions.rs"]
 mod file_actions;
 use file_actions::FileActions;
 #[path = "file_context.rs"]
@@ -257,10 +257,12 @@ pub struct MainWindow {
     file_actions: FileActions,
     /// Space 浮层预览（Quick Look）。
     quicklook: bool,
-    /// 纯文本预览的按行虚拟滚动句柄。
-    preview_text_scroll: gpui_kit::UniformListScrollHandle,
+    /// 纯文本预览的变高虚拟列表（长行换行，不再省略号截断）。
+    preview_text_list: gpui_kit::ListState,
     /// 文本按行切分缓存：(源文本地址, 长度, 行)。
     preview_text_lines: Option<(usize, usize, std::sync::Arc<Vec<SharedString>>)>,
+    /// 变高列表上一次装载的源文本键（换文本时重置测量值）。
+    preview_text_key: Option<(usize, usize)>,
     search_selection: std::collections::BTreeSet<usize>,
     focus: FocusHandle,
     table_navigation_focus: crate::ui::native_focus::TableNavigationFocus,
@@ -708,8 +710,13 @@ impl MainWindow {
             table_navigation_focus: Default::default(),
             file_actions: FileActions::default(),
             quicklook: false,
-            preview_text_scroll: gpui_kit::UniformListScrollHandle::new(),
+            preview_text_list: gpui_kit::ListState::new(
+                0,
+                gpui_kit::ListAlignment::Top,
+                gpui::px(18.),
+            ),
             preview_text_lines: None,
+            preview_text_key: None,
             search_selection: Default::default(),
             focus: cx.focus_handle(),
             identity_key: None,
@@ -5979,7 +5986,7 @@ impl MainWindow {
                 col.into_any_element()
             }
             PreviewKind::Text => {
-                // 列表要占满剩余高度，否则 uniform_list 拿到 0 高，正文一片空白。
+                // 列表要占满剩余高度；变高虚拟列表只测量可见行，长行按宽度换行。
                 let mut col = v_flex().w_full().h_full().min_h_0().px_3().py_2().gap_2();
                 if let Some(enc) = &self.preview.text_encoding {
                     let cap = if self.preview.truncated {
@@ -6008,32 +6015,41 @@ impl MainWindow {
                         }
                     };
                 let count = lines.len();
+                // 变高列表：行宽/行高随换行变化，换文本时整体重置测量值。
+                if self.preview_text_key != Some(key)
+                    || self.preview_text_list.item_count() != count
+                {
+                    self.preview_text_key = Some(key);
+                    self.preview_text_list
+                        .reset_with_uniform_height(count, gpui::px(18.));
+                }
                 let text_tokens = tokens.clone();
+                let list = gpui_kit::list(self.preview_text_list.clone(), move |ix, _w, _cx| {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_sm()
+                        .text_color(text_tokens.text_primary)
+                        .child(lines.get(ix).cloned().unwrap_or_default())
+                        .into_any_element()
+                })
+                .size_full()
+                .min_h_0();
                 let text_host = div()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    // 右侧留出 12px 滚动条槽，文字不压在条下面。
                     .child(
-                    gpui_kit::uniform_list("preview-text-lines", count, move |range, _w, _cx| {
-                        range
-                            .map(|i| {
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_sm()
-                                    .text_color(text_tokens.text_primary)
-                                    .child(lines.get(i).cloned().unwrap_or_default())
-                                    .into_any_element()
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .track_scroll(&self.preview_text_scroll)
-                    .size_full()
-                    .min_h_0(),
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right(px(12.))
+                            .bottom_0()
+                            .child(list),
                     )
                     .child(
                         div()
@@ -6045,7 +6061,7 @@ impl MainWindow {
                             // 实心底，别让正文从滚动条槽里透出来
                             .bg(tokens.surface)
                             .child(
-                                Scrollbar::vertical(&self.preview_text_scroll)
+                                Scrollbar::vertical(&self.preview_text_list)
                                     .viewport_from_layout()
                                     .mode(ScrollbarMode::Always)
                                     .styles(|styles| {
