@@ -147,6 +147,44 @@ pub(super) struct FileActions {
     pending_drop_target: Option<PathBuf>,
 }
 impl MainWindow {
+    /// 剪切板上处于「剪切」态的来源路径（规范化 key，供列表淡化）。
+    pub(super) fn cut_paths(&self) -> std::collections::HashSet<String> {
+        if !self.file_actions.clipboard.cut {
+            return std::collections::HashSet::new();
+        }
+        self.file_actions
+            .clipboard
+            .sources
+            .iter()
+            .map(|s| crate::file_transfer::path_key(&s.path))
+            .collect()
+    }
+
+    /// 剪贴板变化后立刻同步两处表格的淡化集合（含未激活标签页）。
+    pub(super) fn sync_cut_marks(&mut self, cx: &mut Context<Self>) {
+        let cut = self.cut_paths();
+        self.table.update(cx, |t, cx| {
+            if t.delegate().cut != cut {
+                t.delegate_mut().cut = cut.clone();
+                t.refresh(cx);
+            }
+        });
+        let mut tables = Vec::new();
+        tables.push(self.workspace.table.clone());
+        for page in self.workspace.tabs.iter() {
+            tables.push(page.table.clone());
+        }
+        for table in tables {
+            table.update(cx, |t, cx| {
+                if t.delegate().cut != cut {
+                    t.delegate_mut().cut = cut.clone();
+                    t.refresh(cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
     pub(crate) fn file_menu_is_open(&self) -> bool {
         self.file_actions.native_menu.is_open() || self.file_actions.keyboard_menu.is_some()
     }
@@ -1823,6 +1861,7 @@ impl MainWindow {
                     Ok(sources) => {
                         let count = sources.len();
                         this.file_actions.clipboard = Clipboard { sources, cut };
+                    this.sync_cut_marks(cx);
                         // Mirror the paths to the OS clipboard so Explorer can
                         // paste them; internal flow is unchanged. Best effort.
                         let paths = this
@@ -1939,6 +1978,7 @@ impl MainWindow {
                         .clipboard
                         .sources
                         .retain(|s| !result.completed.contains(&s.path));
+                    this.sync_cut_marks(cx);
                 }
                 this.workspace.cache.clear();
                 this.workspace.scan_stale = true;

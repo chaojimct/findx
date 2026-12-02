@@ -680,6 +680,7 @@ impl MainWindow {
             TableState::new(
                 ResultsTable {
                     hits: Vec::new(),
+                    cut: Default::default(),
                     widths,
                     more: false,
                     content_suffix: SharedString::default(),

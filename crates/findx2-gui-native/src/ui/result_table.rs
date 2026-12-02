@@ -12,6 +12,8 @@ pub(super) const MIN_WIDTHS: [f32; 4] = [160., 160., 72., 150.];
 
 pub(super) struct ResultsTable {
     pub hits: Vec<SearchHitDto>,
+    /// 剪切板中的路径（规范化 key）：行淡化提示"将移动"。
+    pub cut: std::collections::HashSet<String>,
     pub widths: [f32; 4],
     pub more: bool,
     /// 全文/混合模式时名称列头的后缀标记（`·全文` / `·混合`），低调区分。
@@ -39,8 +41,17 @@ impl TableDelegate for ResultsTable {
             .filter(|h| h.is_directory)
             .map(|h| PathBuf::from(h.path.clone()));
         let tokens = *cx.global::<crate::theme::FindxTokens>();
+        let cut = self
+            .hits
+            .get(row)
+            .is_some_and(|h| {
+                self.cut
+                    .contains(&crate::file_transfer::path_key(std::path::Path::new(&h.path)))
+            });
         div()
             .id(("row", row))
+            // 剪切板来源行淡化（粘贴/Ctrl+C 后集合更新即恢复）。
+            .when(cut, |v| v.opacity(0.55))
             // Selection is a full-row fill, never an accent underline.
             .border_b_1()
             .border_color(tokens.border_soft)

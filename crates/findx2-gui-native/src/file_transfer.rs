@@ -15,6 +15,19 @@ pub struct Source {
     pub path: PathBuf,
     pub stamp: FileStamp,
 }
+/// Normalized path key used by the cut-row fade (case-insensitive, slash
+/// canonical, verbatim prefix stripped). One implementation for the clipboard
+/// set and the table lookups so they can never drift.
+pub fn path_key(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+    };
+    s.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
 #[derive(Clone, Default)]
 pub struct Clipboard {
     pub sources: Vec<Source>,

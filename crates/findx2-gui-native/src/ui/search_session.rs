@@ -152,6 +152,7 @@ impl MainWindow {
             TableState::new(
                 ResultsTable {
                     hits: vec![],
+                    cut: Default::default(),
                     widths,
                     more: false,
                     content_suffix: SharedString::default(),

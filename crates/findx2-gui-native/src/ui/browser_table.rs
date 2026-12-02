@@ -14,6 +14,8 @@ pub(super) const MIN_WIDTHS: [f32; 4] = [180., 88., 88., 150.];
 pub(super) struct BrowserTable {
     pub owner: WeakEntity<super::main_window::MainWindow>,
     pub hits: Vec<SearchHitDto>,
+    /// 剪切板中的路径（规范化 key）：行淡化提示"将移动"。
+    pub cut: std::collections::HashSet<String>,
     pub widths: [f32; 4],
     pub more: bool,
     pub allocated: bool,
@@ -76,8 +78,16 @@ impl TableDelegate for BrowserTable {
         let press_dir = drop_dir.clone();
         let drop_owner = owner.clone();
         let tokens = *cx.global::<crate::theme::FindxTokens>();
+        let cut = self
+            .hits
+            .get(row)
+            .is_some_and(|h| {
+                self.cut
+                    .contains(&crate::file_transfer::path_key(std::path::Path::new(&h.path)))
+            });
         div()
             .id(("row", row))
+            .when(cut, |v| v.opacity(0.55))
             .border_b_1()
             .border_color(tokens.border_soft)
             .when(selected, |v| v.bg(tokens.row_selected))
