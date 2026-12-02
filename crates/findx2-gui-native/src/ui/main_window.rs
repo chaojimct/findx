@@ -295,6 +295,8 @@ pub struct MainWindow {
     preview_text_key: Option<(usize, usize)>,
     /// 图片/PDF 预览缩放（1.0 = 适配窗口；范围 0.1..=8.0）。
     preview_zoom: f32,
+    /// 当前缩放对应的图片路径：换图时自动回到"长边适配"。
+    preview_zoom_path: Option<String>,
     /// 图片/PDF 预览平移（相对适配居中的像素偏移）。
     preview_pan: Point<Pixels>,
     /// 拖拽平移起点：(按下位置, 当时平移)。
@@ -778,6 +780,7 @@ impl MainWindow {
             preview_text_lines: None,
             preview_text_key: None,
             preview_zoom: 1.0,
+            preview_zoom_path: None,
             preview_pan: Default::default(),
             preview_drag: None,
             preview_view_bounds: Default::default(),
@@ -7098,6 +7101,13 @@ impl MainWindow {
                 } else {
                     Vec::new()
                 };
+                // 换图时回到长边适配（100% = contain），不再沿用上一张的缩放。
+                let cur_path = self.preview.meta.as_ref().map(|m| m.path.clone());
+                if cur_path.is_some() && self.preview_zoom_path != cur_path {
+                    self.preview_zoom_path = cur_path;
+                    self.preview_zoom = 1.0;
+                    self.preview_pan = Default::default();
+                }
                 if !rects.is_empty() {
                     let active = self.snippet_window.min(rects.len() - 1);
                     let note = if rects.len() == 1 {
