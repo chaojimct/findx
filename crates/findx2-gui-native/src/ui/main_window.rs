@@ -6001,6 +6001,10 @@ impl MainWindow {
                             .map(|i| {
                                 div()
                                     .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_sm()
                                     .text_color(text_tokens.text_primary)
                                     .child(lines.get(i).cloned().unwrap_or_default())
