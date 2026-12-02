@@ -97,6 +97,15 @@ fn capture_selection_sources(
     Ok::<_, String>(sources)
 }
 
+/// 可撤销的操作（Ctrl+Z）。只记录能安全逆转的：重命名、移动、复制、新建文件夹。
+/// 删除不在此列——它已经进回收站，由用户在回收站还原，避免"撤销删除"和回收站状态打架。
+enum UndoEntry {
+    Rename { from: PathBuf, to: PathBuf },
+    Move { from: PathBuf, to: PathBuf },
+    Copy { to: PathBuf },
+    NewFolder { path: PathBuf },
+}
+
 #[derive(Default)]
 pub(super) struct FileActions {
     pub(super) keyboard_menu: Option<Entity<PopupMenu>>,
@@ -113,6 +122,8 @@ pub(super) struct FileActions {
     pointer_event: Option<(bool, usize)>,
     anchor: Option<(String, usize)>,
     pub(super) confirm_target: Option<PathBuf>,
+    /// 最近的、可撤销的文件操作（最多 32 条，先进后出）。
+    undo: Vec<UndoEntry>,
     pub(super) busy: bool,
     cancel: Arc<AtomicBool>,
     report: Vec<String>,
@@ -949,6 +960,12 @@ impl MainWindow {
             return menu
                 .menu_with_icon("刷新", IconName::RefreshCw, Box::new(WorkspaceRefresh))
                 .menu_with_icon_and_disabled(
+                    "撤销上一步 (Ctrl+Z)",
+                    Icon::default().path("icons/undo-2.svg"),
+                    Box::new(UndoLast),
+                    self.file_actions.busy,
+                )
+                .menu_with_icon_and_disabled(
                     "全选（当前已加载）",
                     IconName::Check,
                     Box::new(ContextSelectAll),
@@ -1184,6 +1201,63 @@ impl MainWindow {
             false
         }
     }
+    /// 记下可撤销操作，最多 32 条。
+    pub(super) fn push_undo(&mut self, entry: UndoEntry) {
+        self.file_actions.undo.push(entry);
+        if self.file_actions.undo.len() > 32 {
+            self.file_actions.undo.remove(0);
+        }
+    }
+
+    pub(super) fn record_rename_undo(&mut self, from: PathBuf, to: PathBuf) {
+        self.push_undo(UndoEntry::Rename { from, to });
+    }
+
+    pub(super) fn record_move_undo(&mut self, from: PathBuf, to: PathBuf) {
+        self.push_undo(UndoEntry::Move { from, to });
+    }
+
+    pub(super) fn record_copy_undo(&mut self, to: PathBuf) {
+        self.push_undo(UndoEntry::Copy { to });
+    }
+
+    /// Ctrl+Z：撤销上一步（重命名/移动/复制/新建文件夹）。
+    pub(crate) fn undo_last(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.file_actions.undo.pop() else {
+            self.transient_file_notice("没有可撤销的操作".into(), cx);
+            return;
+        };
+        let (result, what) = match &entry {
+            UndoEntry::Rename { from, to } | UndoEntry::Move { from, to } => {
+                let what = format!("{} → {}", to.display(), from.display());
+                let r = if !to.exists() {
+                    Err("目标已不存在，无法撤销".to_string())
+                } else if from.exists() {
+                    Err(format!("原位置已有同名项：{}", from.display()))
+                } else {
+                    std::fs::rename(to, from).map_err(|e| format!("撤销失败：{e}"))
+                };
+                (r, what)
+            }
+            UndoEntry::Copy { to } => (
+                recycle_paths(std::slice::from_ref(to)),
+                format!("删除复制出的 {}", to.display()),
+            ),
+            UndoEntry::NewFolder { path } => (
+                recycle_paths(std::slice::from_ref(path)),
+                format!("删除新建的 {}", path.display()),
+            ),
+        };
+        match result {
+            Ok(()) => {
+                self.transient_file_notice(format!("已撤销：{what}"), cx);
+                self.workspace_refresh(cx);
+            }
+            Err(e) => self.transient_file_notice(e, cx),
+        }
+        cx.notify();
+    }
+
     /// 删除到回收站（Del / 菜单）。用 Shell 的 SHFileOperation + FOF_ALLOWUNDO，
     /// 和资源管理器同一个语义：可撤销、不永久删除，删除项在回收站里。
     pub(crate) fn delete_hits_to_recycle_bin(
@@ -1236,6 +1310,9 @@ impl MainWindow {
         let name = unique_folder_name(&parent);
         match std::fs::create_dir(parent.join(&name)) {
             Ok(()) => {
+                self.push_undo(UndoEntry::NewFolder {
+                    path: parent.join(&name),
+                });
                 self.transient_file_notice(format!("已新建文件夹：{name}"), cx);
                 self.workspace_refresh(cx);
             }

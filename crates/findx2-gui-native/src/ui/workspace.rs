@@ -3051,6 +3051,9 @@ impl MainWindow {
         let cancel = self.workspace.op_cancel.clone();
         self.workspace.op_hint = "正在后台执行；复制可取消，已提交的重命名/移动不可撤回。".into();
         let selected = display_path(&dst);
+        // 撤销用：进后台前留一份源/目标（后台闭包会消费掉原来的）。
+        let undo_from = src.clone();
+        let undo_to = dst.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -3062,6 +3065,15 @@ impl MainWindow {
                 this.workspace.op_busy = false;
                 match result {
                     Ok(()) => {
+                        match action {
+                            FileAction::Rename => {
+                                this.record_rename_undo(undo_from, undo_to)
+                            }
+                            FileAction::Move => {
+                                this.record_move_undo(undo_from, undo_to)
+                            }
+                            FileAction::Copy => this.record_copy_undo(undo_to),
+                        }
                         this.file_actions.summary =
                             format!("{}完成；搜索索引稍后同步。", action.label());
                         this.workspace.op_hint.clear();
