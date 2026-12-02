@@ -66,6 +66,7 @@ pub mod command_palette;
 pub mod diagnostics_bundle;
 
 pub mod directory_filter;
+pub mod color_tags;
 pub mod shelf;
 pub mod typeahead;
 pub mod transfer_progress;

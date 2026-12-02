@@ -71,6 +71,9 @@ pub struct LocalPrefs {
     pub browser_property_columns: Vec<String>,
     #[serde(default)]
     pub browser_property_widths: Vec<f32>,
+    /// 文件颜色标签：归一化路径 -> ColorTag 序号。
+    #[serde(default)]
+    pub browser_file_tags: std::collections::BTreeMap<String, u8>,
     #[serde(default)]
     pub last_official_update_check_unix: i64,
     #[serde(default)]
@@ -122,6 +125,7 @@ impl Default for LocalPrefs {
             browser_column_widths: None,
             browser_property_columns: Vec::new(),
             browser_property_widths: Vec::new(),
+            browser_file_tags: std::collections::BTreeMap::new(),
             last_official_update_check_unix: 0,
             window_material: crate::window_material::WindowMaterial::default(),
             material_opacity: default_material_opacity(),

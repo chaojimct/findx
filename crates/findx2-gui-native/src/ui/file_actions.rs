@@ -1179,6 +1179,30 @@ impl MainWindow {
             hits.is_empty() || busy,
         )
         .menu_with_icon_and_disabled(
+            "颜色标签：红色",
+            Icon::default().path("icons/circle.svg"),
+            Box::new(ContextTagColor { value: 0 }),
+            hits.is_empty() || busy,
+        )
+        .menu_with_icon_and_disabled(
+            "颜色标签：绿色",
+            Icon::default().path("icons/circle.svg"),
+            Box::new(ContextTagColor { value: 3 }),
+            hits.is_empty() || busy,
+        )
+        .menu_with_icon_and_disabled(
+            "颜色标签：蓝色",
+            Icon::default().path("icons/circle.svg"),
+            Box::new(ContextTagColor { value: 4 }),
+            hits.is_empty() || busy,
+        )
+        .menu_with_icon_and_disabled(
+            "清除颜色标签",
+            Icon::default().path("icons/circle-slash.svg"),
+            Box::new(ContextTagColor { value: 255 }),
+            hits.is_empty() || busy,
+        )
+        .menu_with_icon_and_disabled(
             "重命名…",
             Icon::default().path("icons/square-pen.svg"),
             Box::new(ContextRename),

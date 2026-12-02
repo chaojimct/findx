@@ -439,6 +439,7 @@ impl Workspace {
                     owner: owner.clone(),
                     hits: vec![],
                     cut: Default::default(),
+                    tags: Default::default(),
                     props: Vec::new(),
                     prop_widths: Vec::new(),
                     prop_values: Default::default(),
@@ -591,6 +592,7 @@ impl Workspace {
                     owner: owner.clone(),
                     hits: vec![],
                     cut: Default::default(),
+                    tags: Default::default(),
                     props: Vec::new(),
                     prop_widths: Vec::new(),
                     prop_values: Default::default(),
@@ -844,7 +846,7 @@ impl MainWindow {
         if state.validate().is_err()||state.tabs.is_empty(){return;}
         let widths=self.workspace.table.read(cx).delegate().widths;let mut tabs=Vec::new();
         for path in &state.tabs{
-            let owner=cx.weak_entity();let table=cx.new(|cx|TableState::new(BrowserTable{owner,hits:vec![],cut:Default::default(),props:Vec::new(),prop_widths:Vec::new(),prop_values:Default::default(),widths,more:false,allocated:false},window,cx).col_movable(false).col_resizable(true).row_selectable(true).col_selectable(false));
+            let owner=cx.weak_entity();let table=cx.new(|cx|TableState::new(BrowserTable{owner,hits:vec![],cut:Default::default(),tags:Default::default(),props:Vec::new(),prop_widths:Vec::new(),prop_values:Default::default(),widths,more:false,allocated:false},window,cx).col_movable(false).col_resizable(true).row_selectable(true).col_selectable(false));
             self.subscribe_workspace_table(table.clone(),cx);
             let mut page=self.workspace.tabs[0].clone();page.table=table;page.location=PathBuf::from(path);page.rows.clear();page.all_rows=Arc::new(vec![]);page.selected_rows.clear();page.selected=None;page.filter.clear();page.history=History::default();page.needs_load=true;tabs.push(page);
         }
@@ -954,6 +956,7 @@ impl MainWindow {
                     owner: owner.clone(),
                     hits: vec![],
                     cut: Default::default(),
+                    tags: Default::default(),
                     props: Vec::new(),
                     prop_widths: Vec::new(),
                     prop_values: Default::default(),
@@ -1539,6 +1542,7 @@ impl MainWindow {
         self.workspace.table.update(cx, |t, cx| {
             t.delegate_mut().hits = rows;
             t.delegate_mut().cut = self.cut_paths();
+            t.delegate_mut().tags = self.file_tag_map(cx);
             t.delegate_mut().allocated = allocated;
             t.refresh(cx);
             if let Some(ix) = selected {

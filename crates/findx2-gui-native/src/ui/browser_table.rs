@@ -17,6 +17,8 @@ pub(super) struct BrowserTable {
     pub hits: Vec<SearchHitDto>,
     /// 剪切板中的路径（规范化 key）：行淡化提示"将移动"。
     pub cut: std::collections::HashSet<String>,
+    /// 颜色标签：归一化路径 -> ColorTag 序号。
+    pub tags: std::collections::BTreeMap<String, u8>,
     pub widths: [f32; 4],
     /// 属性列（IPropertyStore；空 = 关闭）。
     pub props: Vec<crate::property_columns::PropertyColumn>,
@@ -92,12 +94,21 @@ impl TableDelegate for BrowserTable {
                 self.cut
                     .contains(&crate::file_transfer::path_key(std::path::Path::new(&h.path)))
             });
+        let tag = self
+            .hits
+            .get(row)
+            .and_then(|h| self.tags.get(&crate::color_tags::tag_key(&h.path)))
+            .and_then(|index| crate::color_tags::ColorTag::from_index(*index));
         div()
             .id(("row", row))
             .when(cut, |v| v.opacity(0.55))
             .border_b_1()
             .border_color(tokens.border_soft)
             .when(selected, |v| v.bg(tokens.row_selected))
+            // 颜色标签用低饱和底色提示；选中态保持主题色优先。
+            .when_some(tag.filter(|_| !selected), |v, tag| {
+                v.bg(rgba((tag.rgb() << 8) | 0x26))
+            })
             .on_drag(
                 FileDragPayload { hits: drag_hits },
                 |payload, _, _, cx| {
@@ -365,6 +376,22 @@ impl TableDelegate for BrowserTable {
                     hit.is_directory,
                     tokens,
                 ))
+                .when_some(
+                    self.tags
+                        .get(&crate::color_tags::tag_key(&hit.path))
+                        .and_then(|index| crate::color_tags::ColorTag::from_index(*index)),
+                    |cell, tag| {
+                        cell.child(
+                            div()
+                                .ml_1()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(rgba((tag.rgb() << 8) | 0xff)),
+                        )
+                    },
+                )
                 .child(
                     div()
                         .ml_2()

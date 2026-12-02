@@ -109,6 +109,13 @@ pub struct TogglePropertyColumn {
 #[action(namespace = findx_native, no_json)]
 pub struct ClearPropertyColumns;
 
+/// 给选中项设置颜色标签；255 = 清除。
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = findx_native, no_json)]
+pub struct ContextTagColor {
+    pub value: u8,
+}
+
 // Sidebar context-menu actions carry their own path. That removes the need for
 // an `on_mouse_down(Right)` handler on every row, which made GPUI apply the
 // pressed/hover style on right-click and leave a stale highlight behind.
@@ -5588,6 +5595,61 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// 当前颜色标签表（归一化路径 -> 序号）。
+    pub(crate) fn file_tag_map(&self, cx: &App) -> std::collections::BTreeMap<String, u8> {
+        self.session.read(cx).prefs.browser_file_tags.clone()
+    }
+
+    fn apply_tags_to_tables(&mut self, cx: &mut Context<Self>) {
+        let tags = self.file_tag_map(cx);
+        let mut tables = vec![self.workspace.table.clone()];
+        for page in self.workspace.tabs.iter() {
+            tables.push(page.table.clone());
+        }
+        for table in tables {
+            table.update(cx, |t, cx| {
+                t.delegate_mut().tags = tags.clone();
+                t.refresh(cx);
+            });
+        }
+    }
+
+    pub(crate) fn set_selected_tag(&mut self, value: u8, cx: &mut Context<Self>) {
+        let hits = self.selected_file_hits();
+        if hits.is_empty() {
+            self.transient_file_notice("请先选择文件".into(), cx);
+            return;
+        }
+        let keys: Vec<String> = hits
+            .iter()
+            .map(|h| crate::color_tags::tag_key(&h.path))
+            .collect();
+        let label = crate::color_tags::ColorTag::from_index(value)
+            .map(|t| t.label())
+            .unwrap_or("默认");
+        let count = keys.len();
+        self.session.update(cx, |session, cx| {
+            for key in keys {
+                if value == 255 {
+                    session.prefs.browser_file_tags.remove(&key);
+                } else {
+                    session.prefs.browser_file_tags.insert(key, value);
+                }
+            }
+            crate::session::persist_prefs(session.prefs.clone(), cx);
+        });
+        self.apply_tags_to_tables(cx);
+        self.transient_file_notice(
+            if value == 255 {
+                format!("已清除 {count} 项的颜色标签")
+            } else {
+                format!("已标记 {count} 项为{label}")
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     /// 选中项加入暂存架（跨目录收集，最后一起复制/移动/删除）。
     pub(crate) fn shelf_add_selected(&mut self, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = self
@@ -9181,6 +9243,9 @@ impl Render for MainWindow {
             )
             .on_action(cx.listener(|this, _: &ContextShelfAdd, _, cx| {
                 this.shelf_add_selected(cx);
+            }))
+            .on_action(cx.listener(|this, action: &ContextTagColor, _, cx| {
+                this.set_selected_tag(action.value, cx);
             }))
             .on_action(cx.listener(|this, _: &UndoLast, window, cx| {
                 if this.text_edit_active(window, cx) || this.file_actions.busy {
