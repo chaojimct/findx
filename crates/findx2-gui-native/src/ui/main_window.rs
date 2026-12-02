@@ -5118,15 +5118,15 @@ impl MainWindow {
 
     /// 图片预览几何：视口尺寸，以及「适配 × 缩放」后的显示尺寸。
     fn preview_image_geometry(&self, iw: f32, ih: f32) -> (f32, f32, f32, f32) {
-        let b = self.preview_view_bounds.get();
-        let mut bw = f32::from(b.size.width);
-        let mut bh = f32::from(b.size.height);
-        if bw <= 1.0 || bh <= 1.0 {
-            bw = (self.actual_preview_width - 24.0).max(120.0);
-            // 按真实视口高度算 fit，而不是写死 420：否则图片只占顶部一条。
-            let viewport_h = f32::from(self.preview_view_bounds.get().size.height);
-            bh = if viewport_h > 1.0 { viewport_h } else { 420.0 };
-        }
+        // 不能用 preview_view_bounds 算 fit：那个 canvas 就在图片自己里面，
+        // 尺寸由图片决定，等于拿图片的尺寸去算图片该多大（死循环，永远不变）。
+        // 用面板宽度推导视口，浮层用固定可用高度。
+        let bw = (self.actual_preview_width - 24.0).max(160.0);
+        let bh = if self.quicklook {
+            500.0
+        } else {
+            (bw * 0.78).max(360.0)
+        };
         let iw = iw.max(1.0);
         let ih = ih.max(1.0);
         let fit = (bw / iw).min(bh / ih);
