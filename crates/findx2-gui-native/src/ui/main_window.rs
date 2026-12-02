@@ -5990,7 +5990,12 @@ impl MainWindow {
                 );
                 let count = lines.len();
                 let text_tokens = tokens.clone();
-                col.child(
+                let text_host = div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
                     gpui_kit::uniform_list("preview-text-lines", count, move |range, _w, _cx| {
                         range
                             .map(|i| {
@@ -6004,10 +6009,30 @@ impl MainWindow {
                             .collect::<Vec<_>>()
                     })
                     .track_scroll(&self.preview_text_scroll)
-                    .flex_1()
+                    .size_full()
                     .min_h_0(),
-                )
-                .into_any_element()
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .bottom_0()
+                            .w(px(12.))
+                            .child(
+                                Scrollbar::vertical(&self.preview_text_scroll)
+                                    .viewport_from_layout()
+                                    .mode(ScrollbarMode::Always)
+                                    .styles(|styles| {
+                                        styles
+                                            .track(|style| style.bg(tokens.border_soft))
+                                            .thumb(|style| style.bg(tokens.text_tertiary))
+                                            .thumb_hover(|style| style.bg(tokens.text_secondary))
+                                            .thumb_active(|style| style.bg(tokens.accent))
+                                    }),
+                            ),
+                    );
+                col.child(text_host).into_any_element()
             }
             PreviewKind::Archive => self.archive_view(tokens, cx),
             PreviewKind::Directory => {
