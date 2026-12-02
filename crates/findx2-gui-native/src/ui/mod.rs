@@ -11,6 +11,7 @@ mod native_focus;
 mod result_table;
 pub mod rich_view;
 pub mod settings_window;
+pub mod ui_stall;
 pub mod update_card;
 
 use gpui_kit::*;

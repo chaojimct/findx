@@ -582,6 +582,8 @@ impl MainWindow {
     pub fn new(session: Entity<AppSession>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // 启动时清掉外部遗留的置顶（FindX 自身不设 topmost）。
         super::chrome::ensure_not_topmost(window);
+        // FINDX_TRACE_STALL=1 时记录 UI 线程被卡超过阈值的事件（默认不开销）。
+        crate::ui::ui_stall::start(cx);
         cx.bind_keys(main_key_bindings());
         // The first render converges the saved backdrop (see
         // `applied_material`); that single mechanism owns DWM state.

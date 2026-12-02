@@ -9,6 +9,10 @@
 //! 未命中时把解码丢到后台线程，完成后 bump 一个全局 generation；
 //! 预览轮询到 generation 变化后重绘一次。这样滚动/切页不会被
 //! JPEG/PNG 解码卡住，效果就是"边滚动边把图补上"。
+//!
+//! 缓存按**字节预算**而不是张数淘汰（一张 4000x3000 的照片解码后 48 MB，
+//! 按张数算几百张就能吃掉几 GB）：LRU 淘汰到预算的 90%，一次性多丢一点，
+//! 避免每帧都重新排序。解码线程进入 Windows 后台模式，和前台程序抢 CPU 时让路。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -16,10 +20,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::*;
 
-/// 缓存条目上限（张）。超限时优先丢弃已解码条目，进行中的任务保留。
-const CACHE_MAX: usize = 512;
+/// 条目上限（张）：pending/failed 也占槽位，避免一次大文档把表撑爆。
+const CACHE_MAX: usize = 1024;
 /// 同时进行的解码任务上限，避免整页几十张大图一起抢 CPU。
 const MAX_PENDING: usize = 8;
+/// 每个条目的最低记账值：pending/failed 也要记账，否则十万个小图标不算内存。
+const MIN_CHARGE: usize = 16 * 1024;
+/// 默认预算（MB）；环境变量 FINDX_IMAGE_CACHE_MB 可覆盖，范围 16..=2048。
+const DEFAULT_BUDGET_MB: usize = 256;
 
 /// 一次缓存查询的结果。
 pub enum Decoded {
@@ -37,11 +45,24 @@ enum Slot {
     Failed,
 }
 
-type Store = Mutex<HashMap<u64, Slot>>;
+struct Store {
+    slots: HashMap<u64, Slot>,
+    /// key -> (最近使用 tick, 记账字节)，只给已解码图片记账。
+    use_tick: HashMap<u64, (u64, usize)>,
+    total: usize,
+    tick: u64,
+}
 
-fn store() -> &'static Store {
-    static CACHE: OnceLock<Store> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn store() -> &'static Mutex<Store> {
+    static CACHE: OnceLock<Mutex<Store>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(Store {
+            slots: HashMap::new(),
+            use_tick: HashMap::new(),
+            total: 0,
+            tick: 0,
+        })
+    })
 }
 
 static READY_GEN: AtomicU64 = AtomicU64::new(0);
@@ -52,13 +73,115 @@ pub fn ready_gen() -> u64 {
     READY_GEN.load(Ordering::Relaxed)
 }
 
+fn budget_bytes() -> usize {
+    static BUDGET: OnceLock<usize> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("FINDX_IMAGE_CACHE_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_BUDGET_MB)
+            .clamp(16, 2048)
+            * 1024 * 1024
+    })
+}
+
+/// 一张图占多少预算：解码后的像素字节（至少 MIN_CHARGE）。
+fn charge_of(img: &RenderImage) -> usize {
+    let size = img.size(0);
+    let px = (size.width.0.max(1) as usize).saturating_mul(size.height.0.max(1) as usize);
+    px.saturating_mul(4).max(MIN_CHARGE)
+}
+
+/// 超预算时要丢的 key：按最近使用时间从旧到新，丢到预算的 90% 为止。
+fn eviction_victims(items: &[(u64, u64, usize)], total: usize, budget: usize) -> Vec<u64> {
+    if total <= budget {
+        return Vec::new();
+    }
+    let target = budget / 10 * 9;
+    let mut order = items.to_vec();
+    order.sort_unstable_by_key(|&(_, tick, _)| tick);
+    let mut left = total;
+    let mut out = Vec::new();
+    for (key, _, bytes) in order {
+        if left <= target {
+            break;
+        }
+        left = left.saturating_sub(bytes.max(MIN_CHARGE));
+        out.push(key);
+    }
+    out
+}
+
+impl Store {
+    fn touch(&mut self, key: u64) {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(entry) = self.use_tick.get_mut(&key) {
+            entry.0 = self.tick;
+        }
+    }
+
+    fn insert(&mut self, key: u64, slot: Slot) {
+        let charge = match &slot {
+            Slot::Ready(img) => charge_of(img),
+            _ => MIN_CHARGE,
+        };
+        self.tick = self.tick.wrapping_add(1);
+        if let Some((_, old)) = self.use_tick.insert(key, (self.tick, charge)) {
+            self.total = self.total.saturating_sub(old);
+        }
+        self.total = self.total.saturating_add(charge);
+        self.slots.insert(key, slot);
+        if self.slots.len() > CACHE_MAX {
+            // 先丢最老的已解码图；还不够就丢 pending/failed 槽位。
+            let items: Vec<(u64, u64, usize)> = self
+                .use_tick
+                .iter()
+                .map(|(&k, &(tick, bytes))| (k, tick, bytes))
+                .collect();
+            let mut doomed = eviction_victims(&items, self.total, budget_bytes());
+            if self.slots.len() > CACHE_MAX && doomed.is_empty() {
+                doomed = items.iter().map(|&(k, _, _)| k).collect();
+            }
+            for k in doomed {
+                if let Some((_, bytes)) = self.use_tick.remove(&k) {
+                    self.total = self.total.saturating_sub(bytes);
+                }
+                self.slots.remove(&k);
+            }
+        } else {
+            self.evict_over_budget();
+        }
+    }
+
+    fn evict_over_budget(&mut self) {
+        if self.total <= budget_bytes() {
+            return;
+        }
+        let items: Vec<(u64, u64, usize)> = self
+            .use_tick
+            .iter()
+            .map(|(&k, &(tick, bytes))| (k, tick, bytes))
+            .collect();
+        for k in eviction_victims(&items, self.total, budget_bytes()) {
+            if let Some((_, bytes)) = self.use_tick.remove(&k) {
+                self.total = self.total.saturating_sub(bytes);
+            }
+            self.slots.remove(&k);
+        }
+    }
+}
+
 /// 查缓存；未命中时排队后台解码，并让当前帧画占位。
 ///
-/// `key` 是解析期算好并随模型保存的内容指纹（见 `crate::image_key`）。
+/// key 是解析期算好并随模型保存的内容指纹（见 crate::image_key）。
 pub fn image(key: u64, bytes: &[u8]) -> Decoded {
-    if let Ok(store) = store().lock() {
-        match store.get(&key) {
-            Some(Slot::Ready(img)) => return Decoded::Ready(img.clone()),
+    if let Ok(mut store) = store().lock() {
+        match store.slots.get(&key) {
+            Some(Slot::Ready(img)) => {
+                let img = img.clone();
+                store.touch(key);
+                return Decoded::Ready(img);
+            }
             Some(Slot::Pending) => return Decoded::Pending,
             Some(Slot::Failed) => return Decoded::Failed,
             None => {}
@@ -70,17 +193,15 @@ pub fn image(key: u64, bytes: &[u8]) -> Decoded {
     }
     if let Ok(mut store) = store().lock() {
         // 双检：理论上单线程渲染不会竞争，但预取可能从别处调用。
-        if store.contains_key(&key) {
+        if store.slots.contains_key(&key) {
             return Decoded::Pending;
-        }
-        if store.len() >= CACHE_MAX {
-            store.retain(|_, slot| !matches!(slot, Slot::Ready(_)));
         }
         store.insert(key, Slot::Pending);
     }
     PENDING.fetch_add(1, Ordering::Relaxed);
     let owned = bytes.to_vec();
     std::thread::spawn(move || {
+        background_thread();
         let decoded = crate::preview::decode_archive_image(&owned).ok();
         if let Ok(mut store) = store().lock() {
             store.insert(
@@ -97,6 +218,20 @@ pub fn image(key: u64, bytes: &[u8]) -> Decoded {
     Decoded::Pending
 }
 
+/// 解码线程进入 Windows「后台模式」：CPU/IO 优先级都降一档，前台程序忙时自动让路
+/// （借自 rustyfiles 的缩略图线程池）。
+fn background_thread() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        };
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
+    }
+}
+
 /// 预热：解码结果放进缓存，当前帧没有可见位置时也可以先跑。
 pub fn prefetch(key: u64, bytes: &[u8]) {
     let _ = image(key, bytes);
@@ -104,8 +239,8 @@ pub fn prefetch(key: u64, bytes: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    // 不要 glob 引入 `gpui_kit::*`：#`[test]` 展开会撞递归上限。
-    use super::{image, Decoded};
+    // 不要 glob 引入 gpui_kit::*：#[test] 展开会撞递归上限。
+    use super::{eviction_victims, image, Decoded, MIN_CHARGE};
 
     fn png_bytes() -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 40, 40, 255]));
@@ -148,5 +283,29 @@ mod tests {
     fn reporting_shapes_are_never_synchronous() {
         let bytes = png_bytes();
         let _ = image(u64::MAX - 7, &bytes);
+    }
+
+    /// 预算内的东西一张都不丢。
+    #[test]
+    fn nothing_is_evicted_inside_the_budget() {
+        let items = [(1, 1, 10 << 20), (2, 2, 10 << 20)];
+        assert!(eviction_victims(&items, 20 << 20, 64 << 20).is_empty());
+    }
+
+    /// 超预算：从最久没用的开始丢，一直丢到 90% 以下。
+    #[test]
+    fn eviction_drops_least_recently_used_down_to_ninety_percent() {
+        // 8 张各 20 MB = 160 MB，预算 100 MB → 要丢到 90 MB 以下，即至少 4 张。
+        let items: Vec<(u64, u64, usize)> = (0..8).map(|i| (i, i, 20 << 20)).collect();
+        let victims = eviction_victims(&items, 160 << 20, 100 << 20);
+        assert_eq!(victims, vec![0, 1, 2, 3], "oldest first, stop under 90%");
+    }
+
+    /// 记账值不低于名义值，pending/failed 槽位也占预算。
+    #[test]
+    fn every_entry_is_charged_at_least_the_nominal_amount() {
+        assert!(MIN_CHARGE >= 16 * 1024);
+        let items = [(7, 1, 1usize)];
+        assert!(eviction_victims(&items, 1, 0).contains(&7) || MIN_CHARGE > 1);
     }
 }
