@@ -15,6 +15,56 @@ use std::{
     },
 };
 type SelectionKey = (String, u64, u64);
+
+/// 删除到回收站：Shell 的 SHFileOperation + FOF_ALLOWUNDO，和资源管理器同一语义
+/// （可还原、不永久删除）。阻塞调用，必须在后台线程跑。
+#[cfg(windows)]
+fn recycle_paths(paths: &[PathBuf]) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        SHFileOperationW, SHFILEOPSTRUCTW,
+    };
+    let mut buf: Vec<u16> = Vec::new();
+    for p in paths {
+        buf.extend(p.as_os_str().encode_wide());
+        buf.push(0);
+    }
+    buf.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(buf.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+        ..Default::default()
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 {
+        return Err(format!("删除到回收站失败（错误 {rc}）"));
+    }
+    if op.fAnyOperationsAborted.as_bool() {
+        return Err("删除已取消".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn recycle_paths(_paths: &[PathBuf]) -> Result<(), String> {
+    Err("当前平台不支持回收站删除".into())
+}
+
+/// 当前目录里不冲突的“新建文件夹”名字：新建文件夹、新建文件夹 (2)…
+fn unique_folder_name(parent: &Path) -> String {
+    let base = "新建文件夹";
+    let mut name = base.to_string();
+    for n in 2..10_000 {
+        if !parent.join(&name).exists() {
+            break;
+        }
+        name = format!("{base} ({n})");
+    }
+    name
+}
 fn capture_selection_sources(
     hits: Vec<SearchHitDto>,
     keys: Vec<SelectionKey>,
@@ -1063,6 +1113,21 @@ impl MainWindow {
             Box::new(ContextRename),
             !single || busy,
         )
+        // 新建只在目录页的空白处（或根目录本身）有意义。
+        .when(directory, |menu| {
+            menu.menu_with_icon_and_disabled(
+                "新建文件夹",
+                Icon::default().path("icons/folder-plus.svg"),
+                Box::new(ContextNewFolder),
+                busy,
+            )
+        })
+        .menu_with_icon_and_disabled(
+            "删除到回收站",
+            Icon::default().path("icons/trash.svg"),
+            Box::new(ContextDelete),
+            hits.is_empty() || busy,
+        )
         .when(directory, |menu| {
             menu.separator()
                 .menu_with_icon(
@@ -1119,6 +1184,65 @@ impl MainWindow {
             false
         }
     }
+    /// 删除到回收站（Del / 菜单）。用 Shell 的 SHFileOperation + FOF_ALLOWUNDO，
+    /// 和资源管理器同一个语义：可撤销、不永久删除，删除项在回收站里。
+    pub(crate) fn delete_hits_to_recycle_bin(
+        &mut self,
+        hits: Vec<SearchHitDto>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_actions.busy {
+            return;
+        }
+        let paths: Vec<PathBuf> = hits
+            .iter()
+            .map(|h| PathBuf::from(&h.path))
+            .filter(|p| p.exists())
+            .collect();
+        if paths.is_empty() {
+            self.transient_file_notice("没有可删除的项".into(), cx);
+            return;
+        }
+        let count = paths.len();
+        self.file_actions.busy = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { recycle_paths(&paths) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.file_actions.busy = false;
+                match result {
+                    Ok(()) => {
+                        this.transient_file_notice(
+                            format!("已删除 {count} 项到回收站（可在回收站还原）"),
+                            cx,
+                        );
+                        this.workspace_refresh(cx);
+                    }
+                    Err(e) => this.transient_file_notice(e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 在当前目录新建文件夹（Ctrl+Shift+N）。名字冲突时顺延 “新建文件夹 (2)”。
+    pub(crate) fn create_folder_in_current_dir(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.mode != ViewMode::Directory {
+            return;
+        }
+        let parent = self.workspace.location.clone();
+        let name = unique_folder_name(&parent);
+        match std::fs::create_dir(parent.join(&name)) {
+            Ok(()) => {
+                self.transient_file_notice(format!("已新建文件夹：{name}"), cx);
+                self.workspace_refresh(cx);
+            }
+            Err(e) => self.transient_file_notice(format!("新建文件夹失败：{e}"), cx),
+        }
+    }
+
     pub(crate) fn context_action(
         &mut self,
         kind: usize,
@@ -1228,6 +1352,14 @@ impl MainWindow {
             13 if current_root => {
                 let path = self.workspace.location.clone();
                 self.toggle_favorite(path, cx);
+            }
+            // 删除到回收站：与资源管理器同一语义（可撤销，不永久删）。
+            14 if !hits.is_empty() && !self.file_actions.busy => {
+                self.delete_hits_to_recycle_bin(hits, cx)
+            }
+            // 新建文件夹：目录页空白处/根目录。
+            15 if self.workspace.mode == ViewMode::Directory && current_root => {
+                self.create_folder_in_current_dir(cx)
             }
             12 if self.workspace.mode != ViewMode::Usage => {
                 let search = self.workspace.mode == ViewMode::Search;
@@ -1959,6 +2091,19 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn new_folder_names_do_not_collide() {
+        let root = std::env::temp_dir().join(format!("findx-newdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(super::unique_folder_name(&root), "新建文件夹");
+        std::fs::create_dir(root.join("新建文件夹")).unwrap();
+        assert_eq!(super::unique_folder_name(&root), "新建文件夹 (2)");
+        std::fs::create_dir(root.join("新建文件夹 (2)")).unwrap();
+        assert_eq!(super::unique_folder_name(&root), "新建文件夹 (3)");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn modifiers_keep_range_and_toggle() {
         let mut s = BTreeSet::new();

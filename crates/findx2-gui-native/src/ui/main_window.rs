@@ -61,6 +61,8 @@ actions!(
         ContextCut,
         ContextPaste,
         ContextRename,
+        ContextDelete,
+        ContextNewFolder,
         ContextProperties,
         ContextAnalyze,
         ContextScope,
@@ -147,6 +149,8 @@ pub(crate) fn main_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-v", ContextPaste, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-shift-c", ContextCopyPath, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("f2", ContextRename, Some(FILE_SHORTCUT_CONTEXT)),
+        KeyBinding::new("delete", ContextDelete, Some(FILE_SHORTCUT_CONTEXT)),
+        KeyBinding::new("ctrl-shift-n", ContextNewFolder, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("alt-enter", ContextProperties, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-a", ContextSelectAll, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("alt-left", WorkspaceBack, Some(FILE_SHORTCUT_CONTEXT)),
@@ -6813,6 +6817,16 @@ impl Render for MainWindow {
             .on_action(
                 cx.listener(|this, _: &ContextRename, window, cx| {
                     this.context_action(7, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &ContextDelete, window, cx| {
+                    this.context_action(14, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &ContextNewFolder, window, cx| {
+                    this.context_action(15, window, cx)
                 }),
             )
             .on_action(cx.listener(|this, _: &ContextProperties, window, cx| {
