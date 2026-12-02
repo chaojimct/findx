@@ -5974,12 +5974,31 @@ impl MainWindow {
                     };
                     col = col.child(div().text_xs().text_color(tokens.text_tertiary).child(cap));
                 }
+                // 大文本：整段塞进一个 div 会让布局把每一行都排一遍（几万行就卡死）。
+                // 这里按行截断到前 N 行，超出部分明确提示；真正的虚拟滚动
+                // （uniform_list 按行渲染）在下一步接上。
+                const MAX_TEXT_LINES: usize = 4000;
+                let full = self.preview.text.as_deref().unwrap_or("");
+                let mut shown = String::with_capacity(full.len().min(512 * 1024));
+                let mut lines = 0usize;
+                let mut capped = false;
+                for line in full.split_inclusive('\n') {
+                    if lines >= MAX_TEXT_LINES {
+                        capped = true;
+                        break;
+                    }
+                    shown.push_str(line);
+                    lines += 1;
+                }
+                if capped {
+                    shown.push_str(&format!("\n…（仅显示前 {MAX_TEXT_LINES} 行，全文共 {} 行）", full.lines().count()));
+                }
                 col.child(
                     div()
                         .w_full()
                         .text_sm()
                         .text_color(tokens.text_primary)
-                        .child(self.preview.text.clone().unwrap_or_default()),
+                        .child(shown),
                 )
                 .into_any_element()
             }
