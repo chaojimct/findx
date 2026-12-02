@@ -69,6 +69,7 @@ actions!(
         ContextSelectAll,
         ContextAutoFit,
         UndoLast,
+        ToggleQuickLook,
         WorkspaceBack,
         WorkspaceForward,
         WorkspaceUp,
@@ -240,6 +241,8 @@ pub struct MainWindow {
     tray: Option<crate::native_tray::Tray>,
     exit_requested: bool,
     file_actions: FileActions,
+    /// Space 浮层预览（Quick Look）。
+    quicklook: bool,
     search_selection: std::collections::BTreeSet<usize>,
     focus: FocusHandle,
     table_navigation_focus: crate::ui::native_focus::TableNavigationFocus,
@@ -686,6 +689,7 @@ impl MainWindow {
             exit_requested: false,
             table_navigation_focus: Default::default(),
             file_actions: FileActions::default(),
+            quicklook: false,
             search_selection: Default::default(),
             focus: cx.focus_handle(),
             identity_key: None,
@@ -4597,13 +4601,15 @@ impl MainWindow {
         let options = self.pdf_options;
         self.preview_gen = self.preview_gen.wrapping_add(1);
         let generation = self.preview_gen;
-        let visible = self.settings_page.is_none()
+        // 浮层也需要预览数据：加载条件不能只看右侧栏是否展开。
+        let visible = self.quicklook
+            || (self.settings_page.is_none()
             && self.workspace.mode != ViewMode::Usage
             && match self.preview_force {
                 Some(ForceState::Hide) => false,
                 Some(ForceState::Show) => true,
                 None => self.session.read(cx).prefs.preview_open,
-            };
+            });
         if !visible {
             self._preview_task = None;
             self.preview = PreviewState::empty();
@@ -5627,7 +5633,7 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn render_single_preview(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_single_preview(&mut self, overlay: bool, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Self::tokens(cx);
         let wrap = self.session.read(cx).settings.preview_wrap;
         let header = match &self.preview.meta {
@@ -6003,6 +6009,23 @@ impl MainWindow {
                 col.into_any_element()
             }
         };
+
+        // 浮层只要内容 + 一条滚动外壳，不要面板的绝对定位、边框和头部。
+        if overlay {
+            return v_flex()
+                .size_full()
+                .min_h_0()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_y_scrollbar()
+                        .child(body),
+                )
+                .into_any_element();
+        }
 
         let scrollable_body = matches!(
             self.preview.kind,
@@ -6445,6 +6468,7 @@ impl MainWindow {
                     .child(body)
                     .into_any_element()
             })
+            .into_any_element()
     }
 
     fn render_diag(
@@ -6526,6 +6550,42 @@ impl Render for MainWindow {
         }
         // xlsx 命中定位的横向偏移必须在 render 里应用（此时拿到的是上一帧
         // 真实视口宽）；放在创建表格之前，本帧布局即按新偏移绘制。
+        // Space 浮层（Quick Look）：920x640 居中卡片，内容只取预览 body。
+        let quicklook_layer: Option<AnyElement> = if self.quicklook {
+            let tokens = Self::tokens(cx);
+            Some(
+                div()
+                    .id("quicklook-overlay")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui_kit::black().opacity(0.45))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.quicklook = false;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(920.))
+                            .h(px(640.))
+                            .max_w_full()
+                            .max_h_full()
+                            .overflow_hidden()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(tokens.border)
+                            .bg(tokens.bg)
+                            .bg(tokens.surface)
+                            .child(self.render_single_preview(true, cx)),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         self.apply_sheet_scroll_to();
         self.apply_pdf_scroll();
         // Each window converges its own backdrop: a cross-window update
@@ -6686,6 +6746,7 @@ impl Render for MainWindow {
                     FileKeyRoute::Dispatch(key) => {
                         let action: Box<dyn Action> = match key {
                             FileKey::Preview => Box::new(PreviewSelected),
+            FileKey::QuickLook => Box::new(ToggleQuickLook),
                             FileKey::Open => Box::new(OpenSelected),
                             FileKey::Dismiss => Box::new(DismissTransient),
                         };
@@ -6884,8 +6945,26 @@ impl Render for MainWindow {
                 this.preview_active_selection(cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ToggleQuickLook, window, cx| {
+                if this.text_edit_active(window, cx) {
+                    return;
+                }
+                if this.active_workspace_hit().is_none() {
+                    return;
+                }
+                this.quicklook = !this.quicklook;
+                if this.quicklook {
+                    this.preview_active_selection(cx);
+                }
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &DismissTransient, window, cx| {
                 if this.text_edit_active(window, cx) {
+                    return;
+                }
+                if this.quicklook {
+                    this.quicklook = false;
+                    cx.notify();
                     return;
                 }
                 this.search_keyboard.cancel();
@@ -7053,7 +7132,13 @@ impl Render for MainWindow {
                         .min_w_0()
                         .w_full()
                         .overflow_hidden()
-                        .child(self.render_workspace_page(sidebar, preview, window, cx)),
+                        .child(self.render_workspace_page(
+                    sidebar,
+                    // 浮层打开时隐藏右侧预览栏，避免两份同样的内容。
+                    preview && !self.quicklook,
+                    window,
+                    cx,
+                )),
                 )
                 .child(self.render_workspace_operation(cx))
                 .when(self.has_file_activity(), |view| {
@@ -7108,6 +7193,7 @@ impl Render for MainWindow {
                     cx,
                 ))
             })
+            .when_some(quicklook_layer, |view, layer| view.child(layer))
             .when_some(self.onboarding.clone(), |view, page| {
                 view.child(
                     div()

@@ -2049,7 +2049,7 @@ impl MainWindow {
     pub(super) fn render_preview(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let hits = self.selected_file_hits();
         if hits.len() < 2 {
-            return self.render_single_preview(cx).into_any_element();
+            return self.render_single_preview(false, cx);
         }
         let t = Self::tokens(cx);
         v_flex().w(px(self.actual_preview_width)).h_full().flex_shrink_0().p_4().gap_3().bg(t.surface).child(Icon::new(Icon::default().path("icons/files.svg")).size_6()).child(format!("已选择 {} 项",hits.len())).child(div().text_sm().text_color(t.text_secondary).child("多选仅显示摘要，不加载任意一份文档。复制/剪切按选区处理；重命名、打开和属性仅支持单项。")).child(div().text_sm().child(format!("普通文件逻辑大小：{}",search_logic::format_size(hits.iter().filter(|h|!h.is_directory).map(|h|h.size).sum(),false)))).child(div().text_xs().text_color(t.text_secondary).child("全选仅针对当前已加载行；目录大小不在此处递归计算，硬链接逻辑大小不代表可回收空间。")).into_any_element()

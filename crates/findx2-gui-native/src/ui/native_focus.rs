@@ -94,6 +94,7 @@ mod tests {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FileKey {
     Preview,
+    QuickLook,
     Open,
     Dismiss,
 }
@@ -103,7 +104,7 @@ impl FileKey {
             return None;
         }
         match key.key.as_str() {
-            "space" => Some(Self::Preview),
+            "space" => Some(Self::QuickLook),
             "enter" => Some(Self::Open),
             "escape" => Some(Self::Dismiss),
             _ => None,
