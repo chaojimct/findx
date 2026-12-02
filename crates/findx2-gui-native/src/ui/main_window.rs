@@ -6977,7 +6977,12 @@ impl Render for MainWindow {
                     this.preview_active_selection(cx);
                     // 面板关着时上面的调用只做身份核对；这里显式加载。
                     this.request_preview(cx, true);
-                    if let Some(hit) = this.active_workspace_hit() {
+                    let hit = this
+                        .selected_file_hits()
+                        .into_iter()
+                        .next()
+                        .or_else(|| this.active_workspace_hit());
+                    if let Some(hit) = hit {
                         let ext = std::path::Path::new(&hit.path)
                             .extension()
                             .and_then(|e| e.to_str())
