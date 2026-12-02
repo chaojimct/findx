@@ -6749,9 +6749,12 @@ impl MainWindow {
             .on_action(cx.listener(|this, _: &PreviewResetZoom, _, cx| {
                 this.preview_reset_zoom(cx);
             }))
+            // 普通滚轮保留滚动/翻页语义；只有 Ctrl+滚轮才缩放。
             .on_scroll_wheel(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                this.preview_zoom_wheel(event, cx);
-                cx.stop_propagation();
+                if event.modifiers.control {
+                    this.preview_zoom_wheel(event, cx);
+                    cx.stop_propagation();
+                }
             }))
             .on_mouse_down(
                 MouseButton::Left,
@@ -7156,8 +7159,10 @@ impl MainWindow {
                             }))
                             .on_scroll_wheel(cx.listener(
                                 |this, event: &ScrollEvent, _, cx| {
-                                    this.preview_zoom_wheel(event, cx);
-                                    cx.stop_propagation();
+                                    if event.modifiers.control {
+                                        this.preview_zoom_wheel(event, cx);
+                                        cx.stop_propagation();
+                                    }
                                 },
                             ))
                             .on_mouse_down(
