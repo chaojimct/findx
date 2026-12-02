@@ -6554,6 +6554,7 @@ impl Render for MainWindow {
         let quicklook_layer: Option<AnyElement> = if self.quicklook {
             let tokens = Self::tokens(cx);
             Some(
+                deferred(
                 div()
                     .id("quicklook-overlay")
                     .absolute()
@@ -6581,7 +6582,9 @@ impl Render for MainWindow {
                             .bg(tokens.surface)
                             .child(self.render_single_preview(true, cx)),
                     )
-                    .into_any_element(),
+                )
+                .with_priority(gpui_kit::base::POPUP_PRIORITY)
+                .into_any_element(),
             )
         } else {
             None
@@ -6955,6 +6958,8 @@ impl Render for MainWindow {
                 this.quicklook = !this.quicklook;
                 if this.quicklook {
                     this.preview_active_selection(cx);
+                    // 面板关着时上面的调用可能只做身份核对；这里显式按当前选中项加载。
+                    this.request_preview(cx, true);
                 }
                 cx.notify();
             }))
