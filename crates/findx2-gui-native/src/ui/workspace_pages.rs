@@ -2009,8 +2009,6 @@ impl MainWindow {
             .h_full()
             .min_h_0()
             .flex_shrink_0()
-            .border_l_1()
-            .border_color(tokens.border)
             // Readout panel stays opaque even on glass: selected rows,
             // scrollbar and cards inside are solid fills; a translucent base
             // would leave them floating harshly over the backdrop.

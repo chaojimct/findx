@@ -3667,13 +3667,12 @@ impl MainWindow {
             .accessibility_id("preview-width-handle")
             .role(gpui_kit::accesskit::Role::Splitter)
             .aria_label("调整预览宽度")
-            .w(px(2.))
+            .w(px(6.))
             .h_full()
             .flex_shrink_0()
             .cursor_col_resize()
-            .bg(tokens.border_soft)
-            // Keep the generous resize hit target, not a full-height blue stripe.
-            .hover(|s| s.bg(tokens.border_soft.opacity(0.75)))
+            .bg(gpui::transparent_black())
+            .hover(|s| s.bg(tokens.border_soft.opacity(0.35)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, w, cx| {
@@ -3697,12 +3696,12 @@ impl MainWindow {
             .accessibility_id("sidebar-width-handle")
             .role(gpui_kit::accesskit::Role::Splitter)
             .aria_label("调整侧栏宽度")
-            .w(px(2.))
+            .w(px(6.))
             .h_full()
             .flex_shrink_0()
             .cursor_col_resize()
-            .bg(tokens.border_soft)
-            .hover(|s| s.bg(tokens.border_soft.opacity(0.75)))
+            .bg(gpui::transparent_black())
+            .hover(|s| s.bg(tokens.border_soft.opacity(0.35)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, w, cx| {

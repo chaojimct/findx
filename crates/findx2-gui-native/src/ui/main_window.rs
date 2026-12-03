@@ -8478,8 +8478,6 @@ impl MainWindow {
             } else {
                 tokens.surface
             })
-            .border_l_1()
-            .border_color(tokens.border)
             .child(header)
             // 视图条：PDF 页码/缩放 放左边，「系统版式」开关固定右边。
             .when_some(self.render_view_bar(cx), |view, bar| view.child(bar))
