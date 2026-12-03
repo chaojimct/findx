@@ -2119,7 +2119,7 @@ impl MainWindow {
 
     /// type-ahead：当前列表已加载行上的拼音/首字母前缀定位。
     /// 返回 true 表示按键已消费（调用方 stop_propagation）。
-    fn typeahead_input(&mut self, ch: char, cx: &mut Context<Self>) -> bool {
+    fn typeahead_input(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.workspace.mode == ViewMode::Directory && self.workspace.filter_expanded {
             return false;
         }
@@ -2137,10 +2137,10 @@ impl MainWindow {
         }
         let matches = crate::directory_filter::typeahead_matches(rows, &query.text);
         if matches.is_empty() {
-            // Prefix jump has no hit. Do not offer a directory-filter search
-            // chip — that mixed the two features and painted over the list.
+            // No hit for this letter. Consume the key so it cannot land in
+            // a leftover editor, and keep the one-letter buffer.
             self.typeahead_suggest = None;
-            return false;
+            return true;
         }
         self.typeahead_suggest = None;
         let current = if directory {
@@ -2161,12 +2161,14 @@ impl MainWindow {
                 t.set_selected_row(ix, cx);
                 t.scroll_to_row(ix, cx);
             });
+            self.focus_workspace_table(window, cx);
         } else {
             self.set_selected(Some(ix), cx);
             self.table.update(cx, |t, cx| {
                 t.set_selected_row(ix, cx);
                 t.scroll_to_row(ix, cx);
             });
+            self.table.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
         true
@@ -2174,10 +2176,24 @@ impl MainWindow {
 
     /// 文本输入框聚焦时绝不拦截字符/删除键。
     fn typeahead_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.text_edit_active(window, cx) {
+        if self.workspace.mode == ViewMode::Directory && self.workspace.filter_expanded {
             return false;
         }
-        if self.workspace.mode == ViewMode::Directory && self.workspace.filter_expanded {
+        // The collapsed filter Input stays in the tree. A table refresh after
+        // the first jump can leave it focused, so later letters are treated as
+        // typing and type-ahead goes dead until the list is clicked.
+        if self.workspace.mode == ViewMode::Directory
+            && !self.workspace.filter_expanded
+            && self
+                .workspace
+                .filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            self.focus_workspace_table(window, cx);
+        }
+        if self.text_edit_active(window, cx) {
             return false;
         }
         let now = self.typeahead_epoch.elapsed().as_millis() as u64;
@@ -2223,7 +2239,7 @@ impl MainWindow {
                 let plain = !mods.control && !mods.alt && !mods.platform && !mods.function;
                 let mut chars = key.chars();
                 if plain && let (Some(ch), None) = (chars.next(), chars.next()) {
-                    return self.typeahead_input(ch, cx);
+                    return self.typeahead_input(ch, window, cx);
                 }
                 false
             }

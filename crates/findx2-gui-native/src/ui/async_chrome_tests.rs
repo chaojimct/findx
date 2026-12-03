@@ -638,6 +638,16 @@ fn directory_filter_collapses_to_an_icon_and_animates_in_a_clipped_child() {
         "expanded filter must be an address-bar-like 30px field laid out at full size inside the clip");
     assert!(filter.contains("capture_action") && filter.contains("dismiss_directory_filter(window, cx)"),
         "Esc must collapse the directory filter deterministically");
+    let dismiss = include_str!("workspace.rs")
+        .split("fn dismiss_directory_filter")
+        .nth(1)
+        .unwrap()
+        .split("fn fit_active_columns")
+        .next()
+        .unwrap();
+    assert!(dismiss.contains("filter_text.clear()")
+        && dismiss.contains("apply_workspace_rows"),
+        "Esc must clear the query and restore the unfiltered directory listing");
     assert!(filter.matches(".child(field)").count() >= 2,
         "the width-animation branch must also attach the field, not only the settled first paint");
 

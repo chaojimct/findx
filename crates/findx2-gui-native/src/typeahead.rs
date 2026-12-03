@@ -14,7 +14,7 @@ pub struct TypeAhead {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeAheadQuery {
     pub text: String,
-    /// 同一个首字母在缓冲过期后再次按下：跳到下一个候选。
+    /// 同一个首字母再次按下（窗口内或过期后）：跳到下一个候选。
     pub cycle: bool,
 }
 
@@ -42,7 +42,6 @@ impl TypeAhead {
             return None;
         }
         let active = self.is_active_at(now_ms);
-        let expired = self.last_ms.is_none() || now_ms.saturating_sub(self.last_ms.unwrap()) > BUFFER_MS;
         let mut cycle = false;
         if !active {
             // 缓冲已过期：同一个字母重复按下 = 在候选中循环。
@@ -50,11 +49,19 @@ impl TypeAhead {
             self.buffer.clear();
             self.buffer.push(ch);
             self.cursor = 0;
+        } else if !self.buffer.is_empty() && self.buffer.chars().all(|c| c == ch) {
+            // 窗口内再按同一个字母：保持单字母前缀，循环跳到下一个匹配。
+            // 单字母或一串相同字母（首字母跳转）都按循环处理，不追加成 ff/ffff。
+            cycle = true;
+            self.buffer.clear();
+            self.buffer.push(ch);
         } else {
+            // 窗口内换成另一个字母：新的首字母跳转，不追加成前缀（AB）。
+            cycle = false;
+            self.buffer.clear();
             self.buffer.push(ch);
             self.cursor = 0;
         }
-        let _ = expired;
         self.last_ms = Some(now_ms);
         self.prev_char = Some(ch);
         Some(TypeAheadQuery {
@@ -91,9 +98,38 @@ mod tests {
     fn buffer_expires_after_600ms() {
         let mut t = TypeAhead::default();
         assert_eq!(t.input('a', 0).unwrap().text, "a");
-        assert_eq!(t.input('b', 400).unwrap().text, "ab");
+        let second = t.input('b', 400).unwrap();
+        assert_eq!(second.text, "b");
+        assert!(!second.cycle);
         assert_eq!(t.input('c', 1001).unwrap().text, "c");
         assert!(!t.is_active_at(1602));
+    }
+
+    #[test]
+    fn repeated_same_letter_cycles_inside_the_window() {
+        let mut t = TypeAhead::default();
+        let first = t.input('f', 0).unwrap();
+        assert_eq!(first, TypeAheadQuery { text: "f".into(), cycle: false });
+        let second = t.input('f', 80).unwrap();
+        assert_eq!(second, TypeAheadQuery { text: "f".into(), cycle: true });
+        let third = t.input('f', 160).unwrap();
+        assert_eq!(third, TypeAheadQuery { text: "f".into(), cycle: true });
+        // 一串相同字母再按一次，仍然保持单字母前缀并循环。
+        t.buffer = "fffff".into();
+        t.last_ms = Some(200);
+        t.prev_char = Some('f');
+        let after_run = t.input('f', 280).unwrap();
+        assert_eq!(after_run, TypeAheadQuery { text: "f".into(), cycle: true });
+    }
+
+    #[test]
+    fn different_letter_starts_a_new_first_letter_jump() {
+        let mut t = TypeAhead::default();
+        assert_eq!(t.input('a', 0).unwrap().text, "a");
+        let second = t.input('b', 100).unwrap();
+        assert_eq!(second, TypeAheadQuery { text: "b".into(), cycle: false });
+        let third = t.input('c', 200).unwrap();
+        assert_eq!(third, TypeAheadQuery { text: "c".into(), cycle: false });
     }
 
     #[test]
@@ -101,10 +137,9 @@ mod tests {
         let mut t = TypeAhead::default();
         let first = t.input('b', 0).unwrap();
         assert_eq!(first, TypeAheadQuery { text: "b".into(), cycle: false });
-        // 窗口内是正常追加。
+        // 窗口内再按同一字母也是循环，不再追加。
         let second = t.input('b', 300).unwrap();
-        assert_eq!(second.text, "bb");
-        assert!(!second.cycle);
+        assert_eq!(second, TypeAheadQuery { text: "b".into(), cycle: true });
         t.cancel();
         assert_eq!(t.input('b', 5000).unwrap().cycle, false);
         // 过期后同一个首字母 → 循环。
@@ -117,10 +152,9 @@ mod tests {
     fn backspace_edits_and_empties_cancel() {
         let mut t = TypeAhead::default();
         t.input('a', 0);
-        t.input('b', 100);
-        assert_eq!(t.backspace(200).unwrap().text, "a");
-        assert!(t.backspace(300).is_none());
-        assert!(!t.is_active_at(300));
+        t.input('a', 100);
+        assert!(t.backspace(200).is_none());
+        assert!(!t.is_active_at(200));
     }
 
     #[test]

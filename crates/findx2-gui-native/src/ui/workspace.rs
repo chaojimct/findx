@@ -820,8 +820,8 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// Explicit user dismiss (Esc / icon toggle). Clears text so the field
-    /// can actually close, matching the "Esc 收起" expectation.
+    /// Explicit user dismiss (Esc / icon toggle). Clears the query, restores
+    /// the full directory listing, and collapses the field.
     pub(super) fn dismiss_directory_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.workspace.filter_expanded {
             return;
@@ -829,11 +829,26 @@ impl MainWindow {
         self.workspace.filter_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
+        self.workspace.filter_text.clear();
+        self.workspace.filter_cancel.store(true, Ordering::Release);
+        self.workspace.filter_generation = self.workspace.filter_generation.wrapping_add(1);
         self.workspace.filter_expanded = false;
         self.workspace.filter_anim_epoch = self.workspace.filter_anim_epoch.wrapping_add(1);
         self.typeahead.cancel();
         self.typeahead_suggest = None;
-        cx.notify();
+        if self.workspace.mode == ViewMode::Directory && !self.workspace.listing {
+            let focus = self.active_workspace_hit().map(|h| h.path);
+            if self.tag_ui.sidebar_filter.is_some() {
+                self.schedule_directory_filter(focus, cx);
+            } else {
+                let allocated = self.workspace.table.read(cx).delegate().allocated;
+                let rows = self.workspace.all_rows.as_ref().clone();
+                self.apply_workspace_rows(rows, focus, allocated, cx);
+            }
+        } else {
+            cx.notify();
+        }
+        self.focus_workspace_table(window, cx);
     }
 
     pub(super) fn fit_active_columns(&self, available: f32, cx: &mut Context<Self>) {
@@ -2051,6 +2066,14 @@ impl MainWindow {
     pub(super) fn native_window_handle(&self) -> AnyWindowHandle {
         self.workspace.window
     }
+    pub(super) fn focus_workspace_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .table
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    }
+
     pub(super) fn file_navigation_focused(&self, window: &Window, cx: &App) -> bool {
         self.focus.is_focused(window)
             || self.table.read(cx).focus_handle(cx).is_focused(window)
