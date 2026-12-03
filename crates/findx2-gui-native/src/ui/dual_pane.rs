@@ -29,6 +29,7 @@ pub(super) struct DualPane {
     pub selected: Option<usize>,
     pub loading: bool,
     pub status: String,
+    pub active: bool,
     generation: u64,
     cancel: Arc<AtomicBool>,
 }
@@ -134,6 +135,7 @@ impl MainWindow {
         let selected = dual.selected;
         let rows = dual.rows.clone();
         let loading = dual.loading;
+        let active = dual.active;
         let entity = cx.entity();
         let mut list = v_flex().w_full().gap(px(0.));
         for (ix, hit) in rows.iter().take(2000).enumerate() {
@@ -150,7 +152,7 @@ impl MainWindow {
                     .items_center()
                     .gap_2()
                     .px_3()
-                    .py(px(3.))
+                    .py(px(5.))
                     .cursor_pointer()
                     .when(selected == Some(ix), |row| row.bg(tokens.row_selected))
                     .hover(|row| row.bg(tokens.hover))
@@ -158,6 +160,7 @@ impl MainWindow {
                         row_owner.update(cx, |this, cx| {
                             if let Some(dual) = this.dual.as_mut() {
                                 dual.selected = Some(ix);
+                                dual.active = true;
                             }
                             if event.click_count() >= 2
                                 && let Some(next) = double_click_target(&path, is_dir)
@@ -175,7 +178,7 @@ impl MainWindow {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_xs()
+                            .text_sm()
                             .child(name),
                     ),
             );
@@ -196,6 +199,13 @@ impl MainWindow {
             .min_w_0()
             .min_h_0()
             .bg(tokens.bg)
+            .when(!active, |v| v.opacity(0.90))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if let Some(dual) = this.dual.as_mut() {
+                    dual.active = true;
+                    cx.notify();
+                }
+            }))
             .child(
                 h_flex()
                     .w_full()
@@ -208,7 +218,7 @@ impl MainWindow {
                         Icon::default()
                             .path("icons/columns-2.svg")
                             .size_4()
-                            .text_color(tokens.text_secondary),
+                            .text_color(if active { tokens.accent } else { tokens.text_secondary }),
                     )
                     .child(
                         div()
@@ -217,8 +227,8 @@ impl MainWindow {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_xs()
-                            .text_color(tokens.text_secondary)
+                            .text_sm()
+                            .text_color(if active { tokens.text_primary } else { tokens.text_secondary })
                             .child(location.to_string_lossy().into_owned()),
                     )
                     .child(

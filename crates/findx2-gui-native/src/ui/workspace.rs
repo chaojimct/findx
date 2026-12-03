@@ -2231,6 +2231,9 @@ impl MainWindow {
         self.record_single_selection(false, Some(ix));
         self.workspace.selected = Some(ix);
         self.workspace.operation = None;
+        if let Some(dual) = self.dual.as_mut() {
+            dual.active = false;
+        }
         self.preview_active_selection(cx);
     }
     pub(super) fn workspace_move_selection(&mut self, key: ResultNavKey, cx: &mut Context<Self>) {
