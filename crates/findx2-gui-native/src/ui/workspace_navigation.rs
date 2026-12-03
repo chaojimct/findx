@@ -814,6 +814,7 @@ impl MainWindow {
             .w_full()
             .h(px(34.))
             .flex_shrink_0()
+            .pl(px(10.))
             .pr_2()
             .gap_1()
             .bg(tokens.surface)

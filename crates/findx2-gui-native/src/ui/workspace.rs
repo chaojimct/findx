@@ -3688,6 +3688,9 @@ impl MainWindow {
     ) -> impl IntoElement {
         let tokens = Self::tokens(cx);
         let _ = window;
+        // Keep the 1px rule below the 56px preview header so it does not
+        // poke into the filename row. The 6px hit target stays full height.
+        let line_top = 56.;
         // Overlay the hit target on the pane join: a 6px in-flow splitter
         // was transparent and exposed the window material as a third strip
         // between the list and the preview.
@@ -3705,6 +3708,18 @@ impl MainWindow {
             .cursor_col_resize()
             .bg(gpui::transparent_black())
             .hover(|s| s.bg(tokens.border_soft.opacity(0.35)))
+            // 1px accent rule at the pane join, matching the file-list
+            // scrollbar thumb. Painted inside the overlaid 6px hit target
+            // so it does not reintroduce a layout gutter.
+            .child(
+                div()
+                    .absolute()
+                    .top(px(line_top))
+                    .bottom_0()
+                    .left(px(3.))
+                    .w(px(1.))
+                    .bg(tokens.accent),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, w, cx| {
@@ -3723,6 +3738,14 @@ impl MainWindow {
     ) -> impl IntoElement {
         let tokens = Self::tokens(cx);
         let _ = window;
+        // Directory tab bar is 34px; start the rule below it so it does not
+        // poke up between the + button and the first tab. Search mode paints
+        // this handle under the toolbar already, so no extra inset.
+        let line_top = if self.workspace.mode == ViewMode::Directory {
+            34.
+        } else {
+            0.
+        };
         // Same overlay as the preview handle: keep the resize hit area
         // without a 6px layout gap of the parent background.
         div()
@@ -3739,6 +3762,18 @@ impl MainWindow {
             .cursor_col_resize()
             .bg(gpui::transparent_black())
             .hover(|s| s.bg(tokens.border_soft.opacity(0.35)))
+            // 1px accent rule at the pane join, matching the file-list
+            // scrollbar thumb. Painted inside the overlaid 6px hit target
+            // so it does not reintroduce a layout gutter.
+            .child(
+                div()
+                    .absolute()
+                    .top(px(line_top))
+                    .bottom_0()
+                    .left(px(3.))
+                    .w(px(1.))
+                    .bg(tokens.accent),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, w, cx| {
