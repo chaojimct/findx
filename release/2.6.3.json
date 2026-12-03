@@ -1,0 +1,46 @@
+{
+  "version": "2.6.3",
+  "baseline": "2.6.2",
+  "channel": "stable",
+  "publish_ready": true,
+  "windows_gui": "native",
+  "gates": [
+    {
+      "id": "in-window-media-preview",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "directory-chrome-full-width",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "archive-entry-preview",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-check-all-targets",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-tests",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    }
+  ],
+  "engine_binary_baseline": "GUI-only release on top of 2.6.2. No index or extraction changes: content schema stays v5, file index unchanged. The installer still ships GUI, service and CLI together.",
+  "gate_evidence": "release/2.6.3.md",
+  "limitations": [
+    "In-window audio and video use the Windows media stack. A file whose decoder is missing still cannot play inside the preview.",
+    "Video fullscreen covers the monitor that currently holds the FindX window, including the taskbar area, and restores the previous window bounds on exit.",
+    "2.5.20 and 2.6.1 clients still contain the broken updater guard: updating from them must be done by running the setup manually once. 2.6.2 can update in-app."
+  ]
+}
