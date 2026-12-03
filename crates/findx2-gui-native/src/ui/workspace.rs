@@ -302,6 +302,12 @@ pub(super) struct Workspace {
     pub(super) address_menu_token: Option<crate::preview_visibility::MenuToken>,
     address_menu_generation: u64,
     address_menu_cancel: Arc<AtomicBool>,
+    /// Anchored "最近使用" toolbar popup. Same deferred/focus-token lifecycle
+    /// as the address menu, but it lists paths instead of directory children.
+    pub(super) recent_menu: Option<Entity<gpui_kit::component::menu::PopupMenu>>,
+    pub(super) recent_menu_position: Point<Pixels>,
+    recent_menu_subscription: Option<Subscription>,
+    pub(super) recent_menu_token: Option<crate::preview_visibility::MenuToken>,
     usage_facts_open: bool,
     tab_scroll: ScrollHandle,
     address_width: std::rc::Rc<std::cell::Cell<f32>>,
@@ -492,6 +498,10 @@ impl Workspace {
             address_menu_token: None,
             address_menu_generation: 0,
             address_menu_cancel: Arc::new(AtomicBool::new(false)),
+            recent_menu: None,
+            recent_menu_position: point(px(0.), px(0.)),
+            recent_menu_subscription: None,
+            recent_menu_token: None,
             usage_facts_open: false,
             tab_scroll: ScrollHandle::new(),
             address_width: Default::default(),

@@ -71,7 +71,7 @@ impl MainWindow {
  pub(in super::super) fn workspace_native_side(&mut self,button:MouseButton,cx:&mut Context<Self>){if let Some(forward)=native_side_direction(button){self.workspace_side_button(forward,cx);cx.stop_propagation();}}
  pub(in super::super) fn workspace_side_button(&mut self,forward:bool,cx:&mut Context<Self>){
   if !model::side_down(&mut self.workspace.side_buttons,forward){return}
-  if self.file_menu_is_open()||self.workspace.address_menu.is_some()||self.workspace.usage_facts_open{
+  if self.file_menu_is_open()||self.workspace.address_menu.is_some()||self.workspace.recent_menu.is_some()||self.workspace.usage_facts_open{
    self.dismiss_file_menu(cx);self.dismiss_address_menu(cx);self.dismiss_usage_facts();cx.notify();return
   }
   if self.workspace.op_busy{return}self.cancel_path_edit(cx);self.workspace_history(forward,cx);

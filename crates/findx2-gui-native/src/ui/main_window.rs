@@ -9166,7 +9166,7 @@ impl Render for MainWindow {
             let allowed = crate::preview_visibility::surface_allowed(
                 mounted,
                 self.workspace.show_actions || self.file_actions.native_menu.is_open(),
-                self.workspace.address_menu.is_some(),
+                self.workspace.address_menu.is_some() || self.workspace.recent_menu.is_some(),
                 self.file_actions.keyboard_menu.is_some(),
             );
             client.surface.set_suppressed(!allowed);
@@ -9594,7 +9594,7 @@ impl Render for MainWindow {
                     cx.notify();
                     return;
                 }
-                this.workspace.address_menu = None;
+                this.dismiss_address_menu(cx);
                 this.workspace.show_actions = false;
                 this.preview_force = Some(ForceState::Hide);
                 cx.notify();
@@ -9766,6 +9766,17 @@ impl Render for MainWindow {
                                 .w(px(372.)).h(px(340.))
                                 .child(div().h(px(28.)).flex_shrink_0().w_full().px_3().py_1().bg(Self::tokens(cx).surface).border_1().border_color(Self::tokens(cx).border).text_xs().overflow_hidden().whitespace_nowrap().child(header)))
                                 .child(menu)),
+                    )
+                    .with_priority(gpui_kit::base::POPUP_PRIORITY),
+                )
+            })
+            .when_some(self.workspace.recent_menu.clone(), |view, menu| {
+                view.child(
+                    deferred(
+                        anchored()
+                            .position(self.workspace.recent_menu_position)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(menu),
                     )
                     .with_priority(gpui_kit::base::POPUP_PRIORITY),
                 )

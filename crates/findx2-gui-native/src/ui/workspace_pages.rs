@@ -941,6 +941,23 @@ impl MainWindow {
                     ),
             )
             .child(
+                Button::new("recent-locations")
+                    .ghost()
+                    .icon(Icon::default().path("icons/clock.svg"))
+                    .tooltip("最近使用")
+                    .accessibility_label("最近使用")
+                    .w(px(20.))
+                    .h(px(24.))
+                    .px_0()
+                    .flex_shrink_0()
+                    .selected(self.workspace.recent_menu.is_some())
+                    .on_click(cx.listener(
+                        |this, event: &ClickEvent, window, cx| {
+                            this.open_recent_menu(event.position(), window, cx)
+                        },
+                    )),
+            )
+            .child(
                 Button::new("browser-view-toggle")
                     .ghost()
                     .child(
@@ -1557,10 +1574,7 @@ impl MainWindow {
 
     fn render_locations(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Self::tokens(cx);
-        let (fav_paths, recent_paths) = {
-            let prefs = &self.session.read(cx).prefs;
-            (prefs.browser_favorites.clone(), prefs.browser_recent.clone())
-        };
+        let fav_paths = { self.session.read(cx).prefs.browser_favorites.clone() };
         let path_items = |paths: &Vec<String>, icon: &str, label: Option<&'static str>| {
             paths
                 .iter()
@@ -1590,18 +1604,6 @@ impl MainWindow {
             }
             favorites.push(item);
         }
-        let recent = path_items(&recent_paths, "folder-clock", None)
-            .into_iter()
-            .map(|(name, icon, path, _)| {
-                let k = key(&path);
-                let label = if fav_paths.iter().any(|p| key(Path::new(p)) == k) {
-                    "从收藏夹移除"
-                } else {
-                    "加入收藏夹"
-                };
-                (name, icon, path, Some(label))
-            })
-            .collect::<Vec<_>>();
         v_flex()
             .w(px(self.actual_sidebar_width))
             .h_full()
@@ -1618,8 +1620,7 @@ impl MainWindow {
                     .overflow_y_scrollbar()
                     .px_2()
                     .child(self.render_location_group("favorites", "收藏夹", favorites, cx))
-                    .child(self.render_tree_group(cx))
-                    .child(self.render_location_group("recent", "最近使用", recent, cx)),
+                    .child(self.render_tree_group(cx)),
             )
     }
 

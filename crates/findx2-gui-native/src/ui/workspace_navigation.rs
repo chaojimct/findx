@@ -136,6 +136,8 @@ impl MainWindow {
         cx.notify();
     }
     pub(in super::super) fn dismiss_address_menu(&mut self, cx: &mut Context<Self>) {
+        // Only one anchored popup owns focus at a time.
+        self.dismiss_recent_menu(cx);
         self.workspace.address_menu_generation =
             self.workspace.address_menu_generation.wrapping_add(1);
         self.workspace
@@ -149,6 +151,189 @@ impl MainWindow {
             }
             cx.notify();
         }
+    }
+    pub(in super::super) fn dismiss_recent_menu(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.recent_menu.take().is_some() {
+            self.workspace.recent_menu_subscription = None;
+            if let Some(token) = self.workspace.recent_menu_token.take() {
+                self.finish_native_menu_focus(token, cx);
+            }
+            cx.notify();
+        }
+    }
+    fn install_recent_menu(
+        &mut self,
+        menu: Entity<PopupMenu>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let token = self.track_native_menu_focus(menu.read(cx).focus_handle(cx), window, cx);
+        self.workspace.recent_menu_token = Some(token);
+        self.workspace.recent_menu_subscription = Some(cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _, _: &DismissEvent, window, cx| {
+                if this.workspace.recent_menu_token != Some(token) {
+                    return;
+                }
+                this.dismiss_recent_menu(cx);
+                if window.focused(cx).is_none() {
+                    this.focus.focus(window, cx);
+                }
+            },
+        ));
+        self.workspace.recent_menu_position = position;
+        menu.read(cx).focus_handle(cx).focus(window, cx);
+        self.workspace.recent_menu = Some(menu);
+        cx.notify();
+    }
+    fn recent_menu_items(
+        menu: PopupMenu,
+        entries: Vec<(PathBuf, bool)>,
+        owner: WeakEntity<Self>,
+        cx: &App,
+    ) -> PopupMenu {
+        let tokens = Self::tokens(cx);
+        let mut menu = menu
+            .min_w(px(320.))
+            .max_w(px(320.))
+            .max_h(px(480.))
+            // Long histories scroll inside the cap; short ones never paint
+            // a thumb because there is nothing to overflow.
+            .scrollable(true);
+        if entries.is_empty() {
+            return menu.item(PopupMenuItem::label("暂无最近使用记录"));
+        }
+        for (path, directory) in entries {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| display_path(&path));
+            let full = display_path(&path);
+            let shown = full.clone();
+            let target = path.clone();
+            let owner = owner.clone();
+            menu = menu.item(
+                PopupMenuItem::element(move |_, _| {
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .py_1()
+                        .child(
+                            Icon::new(if directory {
+                                IconName::Folder
+                            } else {
+                                IconName::File
+                            })
+                            .size_4()
+                            .flex_shrink_0()
+                            .text_color(tokens.text_secondary),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_sm()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_xs()
+                                        .text_color(tokens.text_tertiary)
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(shown.clone()),
+                                ),
+                        )
+                })
+                .on_click(move |_, _, cx| {
+                    owner
+                        .update(cx, |this, cx| {
+                            this.dismiss_recent_menu(cx);
+                            if directory {
+                                this.workspace_navigate(
+                                    target.clone(),
+                                    ViewMode::Directory,
+                                    None,
+                                    true,
+                                    cx,
+                                );
+                            } else {
+                                // Files are revealed in the shell; the popup
+                                // never opens a file by itself.
+                                this.reveal_sidebar_path(&full, cx);
+                            }
+                        })
+                        .ok();
+                }),
+            );
+        }
+        menu
+    }
+    /// Toolbar history button: recent directories without the sidebar row.
+    pub(in super::super) fn open_recent_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_address_menu(cx);
+        self.dismiss_file_menu(cx);
+        let paths = self
+            .session
+            .read(cx)
+            .prefs
+            .browser_recent
+            .iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+            menu.min_w(px(320.))
+                .max_w(px(320.))
+                .max_h(px(480.))
+                .scrollable(true)
+                .item(PopupMenuItem::label("正在读取最近记录…"))
+        });
+        self.install_recent_menu(menu.clone(), position, window, cx);
+        let owner = cx.weak_entity();
+        cx.spawn(async move |this, cx| {
+            // Directory/file classification touches the filesystem (and may
+            // hit a disconnected share); never do it on the UI thread.
+            let entries = cx
+                .background_spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let directory = path.is_dir();
+                            (path, directory)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.workspace.recent_menu.as_ref() != Some(&menu) {
+                    return;
+                }
+                let _ = this.workspace.window.update(cx, |_, window, cx| {
+                    menu.update(cx, |menu, cx| {
+                        menu.rebuild(window, cx, |menu, _, cx| {
+                            Self::recent_menu_items(menu, entries, owner, cx)
+                        });
+                    });
+                });
+            })
+            .ok();
+        })
+        .detach();
     }
     fn sibling_menu_items(
         menu: PopupMenu,

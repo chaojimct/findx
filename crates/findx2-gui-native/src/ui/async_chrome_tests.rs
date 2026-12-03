@@ -500,9 +500,9 @@ fn usage_toolbar_icon_slots_and_depth_value_are_compact_and_stable() {
     assert!(compact.contains("key(p)==key(&item.2)"),
         "duplicates between built-in and user favorites must be removed");
     assert!(render.contains("self.render_tree_group(cx)"),
-        "the expandable 此电脑 tree must sit between favorites and recent");
-    assert!(render.contains("render_location_group(\"recent\", \"最近使用\""),
-        "recent directories must be preserved");
+        "the expandable 此电脑 tree must follow favorites");
+    assert!(!render.contains("render_location_group(\"recent\""),
+        "最近使用 moved to the directory toolbar popup, not the sidebar");
 
     let active = src
         .split("fn sidebar_active_group")
@@ -604,6 +604,58 @@ fn usage_toolbar_icon_slots_and_depth_value_are_compact_and_stable() {
         "context handler must favorite a selected row or the current blank directory");
     assert!(src.contains("locate_parent(&hits[0].path)"),
         "files must favorite their containing directory, not the file itself");
+}
+
+#[test]
+fn recent_locations_live_in_an_anchored_toolbar_popup() {
+    let pages = include_str!("workspace_pages.rs");
+    let toolbar = pages
+        .split("fn render_directory_toolbar")
+        .nth(1)
+        .unwrap()
+        .split("fn sidebar_active_group")
+        .next()
+        .unwrap();
+    assert!(toolbar.contains("Button::new(\"recent-locations\")"),
+        "the toolbar needs a recent-locations button");
+    assert!(toolbar.contains("icons/clock.svg"),
+        "the button must use the clock/history icon");
+    assert!(
+        toolbar.contains(".w(px(20.))") && toolbar.contains(".h(px(24.))"),
+        "the icon button must stay a 20x24 ghost slot"
+    );
+    assert!(toolbar.contains("open_recent_menu(event.position()"),
+        "clicking the icon must anchor the popup at the click");
+    assert!(!pages.contains("render_location_group(\"recent\""),
+        "the sidebar must no longer render a recent list");
+
+    let nav = include_str!("workspace_navigation.rs");
+    let open = nav
+        .split("fn open_recent_menu")
+        .nth(1)
+        .unwrap()
+        .split("fn sibling_menu_items")
+        .next()
+        .unwrap();
+    assert!(open.contains("min_w(px(320.))")
+        && open.contains("max_w(px(320.))")
+        && open.contains("max_h(px(480.))")
+        && open.contains(".scrollable(true)"),
+        "recent popup is 320 wide, capped at 480, and scrolls");
+    assert!(open.contains("browser_recent"),
+        "the existing prefs data source must feed the popup");
+    assert!(open.contains("background_spawn"),
+        "path classification must stay off the UI thread");
+    assert!(nav.contains("IconName::Folder") && nav.contains("IconName::File"),
+        "recent rows need folder and file icons");
+    assert!(nav.contains("this.workspace_navigate(") && nav.contains("this.reveal_sidebar_path(&full"),
+        "directories navigate and files reveal in the shell");
+
+    let main = include_str!("main_window.rs");
+    assert!(main.contains("self.workspace.recent_menu.clone()"),
+        "the popup must render through the shared layer");
+    assert!(main.contains(".position(self.workspace.recent_menu_position)"),
+        "the popup must anchor at the stored position");
 }
 
 #[test]fn home_completion_keeps_published_scene_scan_until_scene_handoff(){
