@@ -9281,6 +9281,25 @@ impl Render for MainWindow {
             }))
             .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
                 if this.query_key_allowed(window, cx) { this.search_keyboard.cancel(); }
+                // Directory filter: Esc hides the collapsed field only while
+                // it is empty and focused. Text keeps it expanded.
+                if this.workspace.mode == ViewMode::Directory
+                    && this.workspace.filter_expanded
+                    && this.workspace.filter_input.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    let composing = this
+                        .workspace
+                        .filter_input
+                        .update(cx, |i, cx| i.marked_text_range(window, cx).is_some());
+                    if !composing
+                        && this.workspace.filter_input.read(cx).value().is_empty()
+                    {
+                        this.collapse_directory_filter(cx);
+                        this.focus.focus(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 cx.propagate();
             }))
             .capture_action(cx.listener(|this, action: &gpui_kit::component::input::Enter, window, cx| {

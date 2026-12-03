@@ -279,7 +279,14 @@ pub(super) struct Workspace {
     active_tab: usize,
     usage_page: Option<PageContext>,
     search_preview: Option<ForceState>,
-    filter_input: Entity<InputState>,
+    pub(super) filter_input: Entity<InputState>,
+    /// Directory filter starts as a single icon; this is only meaningful in
+    /// directory mode (search mode owns a separate always-visible input).
+    pub(super) filter_expanded: bool,
+    /// Bumped on every expand/collapse so the width animation restarts with
+    /// the new direction. 0 means "settled initial state": no entrance
+    /// animation on first render.
+    filter_anim_epoch: u64,
     pub(super) filter_text: String,
     pub(super) filter_recursive: bool,
     /// Recursive enumeration cache for search-recursive filtering:
@@ -478,6 +485,8 @@ impl Workspace {
             usage_page: None,
             search_preview: None,
             filter_input,
+            filter_expanded: false,
+            filter_anim_epoch: 0,
             filter_text: String::new(),
             filter_recursive: false,
             recursive_rows: None,
@@ -678,6 +687,24 @@ impl MainWindow {
                 }
             },
         ));
+        let filter_focus = filter.read(cx).focus_handle(cx);
+        let watched_focus = filter_focus.clone();
+        self._subscriptions.push(cx.on_focus_out(
+            &filter_focus,
+            window,
+            move |this, _, window, cx| {
+                let filter_focus = watched_focus.clone();
+                cx.defer_in(window, move |this, window, cx| {
+                    if this.workspace.mode == ViewMode::Directory
+                        && this.workspace.filter_expanded
+                        && this.workspace.filter_input.read(cx).value().is_empty()
+                        && !filter_focus.contains_focused(window, cx)
+                    {
+                        this.collapse_directory_filter(cx);
+                    }
+                });
+            },
+        ));
         let target = self.workspace.target.clone();
         self._subscriptions
             .push(cx.subscribe(&target, |this, _, ev: &InputEvent, cx| {
@@ -757,10 +784,27 @@ impl MainWindow {
             }
         }));
     }
-    pub(super) fn focus_directory_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ctrl+F / palette / icon click: expand the collapsed field, then focus
+    /// it. The epoch bump restarts the width animation on a fresh id.
+    pub(super) fn focus_directory_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.mode == ViewMode::Directory && !self.workspace.filter_expanded {
+            self.workspace.filter_expanded = true;
+            self.workspace.filter_anim_epoch = self.workspace.filter_anim_epoch.wrapping_add(1);
+            cx.notify();
+        }
         self.workspace
             .filter_input
             .update(cx, |input, cx| input.focus(window, cx));
+    }
+    /// Collapse only from the empty state; callers own focus restoration when
+    /// they hide a focused input.
+    pub(super) fn collapse_directory_filter(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace.filter_expanded {
+            return;
+        }
+        self.workspace.filter_expanded = false;
+        self.workspace.filter_anim_epoch = self.workspace.filter_anim_epoch.wrapping_add(1);
+        cx.notify();
     }
 
     pub(super) fn fit_active_columns(&self, available: f32, cx: &mut Context<Self>) {
@@ -1227,6 +1271,15 @@ impl MainWindow {
     /// re-navigation (path moves must not replay the enter animation).
     fn set_workspace_mode(&mut self, mode: ViewMode) {
         if self.workspace.mode != mode {
+            // The filter belongs to directory mode. Leave it settled:
+            // an empty field starts collapsed on the next directory visit,
+            // while a live query keeps its expanded state.
+            if self.workspace.mode == ViewMode::Directory
+                && self.workspace.filter_text.is_empty()
+            {
+                self.workspace.filter_expanded = false;
+                self.workspace.filter_anim_epoch = 0;
+            }
             self.workspace.mode = mode;
             self.workspace.page_epoch = self.workspace.page_epoch.wrapping_add(1);
         }

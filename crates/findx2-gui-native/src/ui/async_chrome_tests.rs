@@ -607,6 +607,61 @@ fn usage_toolbar_icon_slots_and_depth_value_are_compact_and_stable() {
 }
 
 #[test]
+fn directory_filter_collapses_to_an_icon_and_animates_in_a_clipped_child() {
+    let pages = include_str!("workspace_pages.rs");
+    let filter = pages
+        .split("fn render_directory_filter")
+        .nth(1)
+        .unwrap()
+        .split("fn render_directory_toolbar")
+        .next()
+        .unwrap();
+    assert!(filter.contains("icons/search.svg"),
+        "collapsed state is a single search icon");
+    assert!(filter.contains("Button::new(\"directory-filter-toggle\")"),
+        "the icon must expand and focus the field");
+    assert!(filter.contains("focus_directory_filter(window, cx)"),
+        "clicking the icon must focus the input after expanding");
+    assert!(filter.contains(".min_w_0()") && filter.contains(".overflow_hidden()"),
+        "the animated width must live in a clipped min_w_0 flex child");
+    assert!(filter.contains("motion::ease_out_cubic")
+        && filter.contains("from_millis(200)"),
+        "width animation must be 200ms ease-out");
+    assert!(!filter.contains("w_full()"),
+        "the filter must not force the toolbar row to relayout");
+
+    let workspace = include_str!("workspace.rs");
+    assert!(workspace.contains("filter_expanded: false"),
+        "directory mode starts collapsed");
+    let focus = workspace
+        .split("fn focus_directory_filter")
+        .nth(1)
+        .unwrap()
+        .split("fn collapse_directory_filter")
+        .next()
+        .unwrap();
+    assert!(focus.contains("filter_expanded = true")
+        && focus.contains("filter_anim_epoch"),
+        "Ctrl+F/palette expansion must restart the width animation");
+    let blur = workspace
+        .split("let watched_focus")
+        .nth(1)
+        .unwrap()
+        .split("let target")
+        .next()
+        .unwrap();
+    assert!(blur.contains(".value().is_empty()")
+        && blur.contains("collapse_directory_filter")
+        && blur.contains("contains_focused"),
+        "focus loss collapses only an empty, truly unfocused field");
+
+    let main = include_str!("main_window.rs");
+    assert!(main.contains("this.collapse_directory_filter(cx)")
+        && main.contains("filter_input.read(cx).value().is_empty()"),
+        "Esc collapses the expanded empty filter and leaves text alone");
+}
+
+#[test]
 fn recent_locations_live_in_an_anchored_toolbar_popup() {
     let pages = include_str!("workspace_pages.rs");
     let toolbar = pages

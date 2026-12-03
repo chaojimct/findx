@@ -895,6 +895,95 @@ impl MainWindow {
         )
     }
 
+    /// Directory filter: a permanent 24px search icon plus a field that
+    /// animates open inside a `min_w_0` clipped child. The width lives on the
+    /// animation element, never on the toolbar row, so flex layout cannot
+    /// feed back into itself mid-animation.
+    fn render_directory_filter(&self, cx: &mut Context<Self>) -> AnyElement {
+        let expanded = self.workspace.filter_expanded;
+        let target = if self.last_content_width < 900. {
+            172.
+        } else {
+            228.
+        };
+        let field = div()
+            .w(px(target))
+            .flex_shrink_0()
+            .child(
+                Input::new(&self.workspace.filter_input)
+                    .cleanable(true)
+                    .focus_bordered(false)
+                    .suffix(
+                        Button::new("browser-filter-recursive")
+                            .ghost()
+                            .child(
+                                Icon::default()
+                                    .path("icons/folder-search.svg")
+                                    .size_4(),
+                            )
+                            .w(px(28.))
+                            .h(px(22.))
+                            .px_0()
+                            .selected(self.workspace.filter_recursive)
+                            .tooltip("递归搜索子文件夹（深度≤10，上限10万项）")
+                            .accessibility_label("递归搜索子文件夹")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = !this.workspace.filter_recursive;
+                                this.set_filter_recursive(next, cx)
+                            })),
+                    ),
+            );
+        let epoch = self.workspace.filter_anim_epoch;
+        let animated: AnyElement = if epoch == 0 {
+            // First paint is settled; only user toggles animate.
+            div()
+                .w(px(if expanded { target } else { 0. }))
+                .min_w_0()
+                .overflow_hidden()
+                .child(field)
+                .into_any_element()
+        } else {
+            div()
+                .w(px(if expanded { target } else { 0. }))
+                .min_w_0()
+                .overflow_hidden()
+                .with_animation(
+                    gpui_kit::ElementId::named_usize(
+                        "directory-filter-width",
+                        epoch as usize,
+                    ),
+                    gpui_kit::Animation::new(std::time::Duration::from_millis(200))
+                        .with_easing(crate::ui::motion::ease_out_cubic),
+                    move |el, delta| {
+                        let progress = if expanded { delta } else { 1.0 - delta };
+                        el.w(px(target * progress))
+                    },
+                )
+                .into_any_element()
+        };
+        h_flex()
+            .flex_shrink_0()
+            .gap_1()
+            .child(
+                Button::new("directory-filter-toggle")
+                    .ghost()
+                    .icon(Icon::default().path("icons/search.svg"))
+                    .tooltip("过滤当前目录（Ctrl+F）")
+                    .accessibility_label("过滤当前目录")
+                    .w(px(24.))
+                    .h(px(24.))
+                    .px_0()
+                    .selected(expanded)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_directory_filter(window, cx)
+                        }),
+                    ),
+            )
+            .child(animated)
+            .into_any_element()
+    }
+
     fn render_directory_toolbar(&self, _preview: bool, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Self::tokens(cx);
         h_flex()
@@ -908,38 +997,7 @@ impl MainWindow {
             .border_color(tokens.border)
             .child(self.navigation_buttons(cx))
             .child(self.render_address(cx))
-            .child(
-                div()
-                    .w(px(if self.last_content_width < 900. {
-                        172.
-                    } else {
-                        228.
-                    }))
-                    .child(
-                        Input::new(&self.workspace.filter_input)
-                            .cleanable(true)
-                            .focus_bordered(false)
-                            .suffix(
-                                Button::new("browser-filter-recursive")
-                                    .ghost()
-                                    .child(
-                                        Icon::default()
-                                            .path("icons/folder-search.svg")
-                                            .size_4(),
-                                    )
-                                    .w(px(28.))
-                                    .h(px(22.))
-                                    .px_0()
-                                    .selected(self.workspace.filter_recursive)
-                                    .tooltip("递归搜索子文件夹（深度≤10，上限10万项）")
-                                    .accessibility_label("递归搜索子文件夹")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let next = !this.workspace.filter_recursive;
-                                        this.set_filter_recursive(next, cx)
-                                    })),
-                            ),
-                    ),
-            )
+            .child(self.render_directory_filter(cx))
             .child(
                 Button::new("recent-locations")
                     .ghost()
