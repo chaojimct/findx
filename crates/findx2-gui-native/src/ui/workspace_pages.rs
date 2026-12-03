@@ -146,23 +146,27 @@ impl MainWindow {
         selected: bool,
         cx: &mut Context<Self>,
     ) -> Button {
-        Button::new(id)
+        // An empty `.label("")` still engages gpui-kit's "icon + label"
+        // layout (gap + a label slot), so a selected icon-only control
+        // paints a large empty highlight to the right of the icon.
+        // Only attach a label when there is visible text.
+        let mut button = Button::new(id)
             .ghost()
-            .label(if label == "⋯" { "" } else { label })
             .icon(match action {
                 0 => IconName::PanelRight,
                 1 => IconName::Settings,
                 2 => IconName::Ellipsis,
                 _ => IconName::FolderOpen,
             })
-            .tooltip(if label == "⋯" {
-                "文件操作"
-            } else {
-                label
-            })
             .selected(selected)
             .h(px(30.))
-            .px_2()
+            .px_2();
+        if !label.is_empty() && label != "⋯" {
+            button = button.label(label).tooltip(label);
+        } else if label == "⋯" {
+            button = button.tooltip("文件操作");
+        }
+        button
             .on_click(cx.listener(move |this, _, window, cx| match action {
                 0 => this.toggle_panel(search_logic::PanelKind::Preview, selected, cx),
                 1 => this.open_settings_page(window, cx),

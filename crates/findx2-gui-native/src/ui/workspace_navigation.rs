@@ -957,6 +957,8 @@ impl MainWindow {
                 self.tool_button("directory-preview", "", 0, preview, cx)
                     .w(px(28.))
                     .px_0()
+                    .flex_shrink_0()
+                    .tooltip("预览")
                     .accessibility_label("预览"),
             )
             .into_any_element()
