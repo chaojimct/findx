@@ -70,6 +70,8 @@ pub struct ArchiveEntryPreview {
     pub preview: PreviewState,
     /// 打开代次：后台结果回来时用于丢弃过期条目。
     pub generation: u64,
+    /// PDF 翻页代次：连续翻页时只接受最后一次请求的页面。
+    pub page_gen: u64,
 }
 
 impl ArchiveEntryPreview {
@@ -88,12 +90,32 @@ impl ArchiveEntryPreview {
             temp_path: None,
             preview,
             generation,
+            page_gen: 0,
         }
     }
 
     /// 后台结果是否仍属于当前条目（用户在结果回来前已切走则拒绝）。
     pub fn accepts(&self, generation: u64, entry_path: &str) -> bool {
         self.generation == generation && self.entry_path == entry_path
+    }
+
+    /// 当前条目是否是可翻页的 PDF：返回 (当前页, 总页数)。
+    pub fn pdf_pages(&self) -> Option<(u32, u32)> {
+        if self.kind != ArchiveEntryKind::Pdf {
+            return None;
+        }
+        self.preview.pdf.map(|pdf| (pdf.page, pdf.count))
+    }
+
+    /// 开始一次翻页请求，返回该请求的代次。
+    pub fn begin_page_request(&mut self) -> u64 {
+        self.page_gen = self.page_gen.wrapping_add(1);
+        self.page_gen
+    }
+
+    /// 翻页结果是否仍属于当前条目、且是最新一次翻页。
+    pub fn accepts_page(&self, page_gen: u64, generation: u64, entry_path: &str) -> bool {
+        self.page_gen == page_gen && self.accepts(generation, entry_path)
     }
 
     pub fn apply(&mut self, content: ArchiveEntryContent) {
@@ -155,6 +177,15 @@ impl ArchiveEntryPreview {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// PDF 页码步进：首/末页夹紧，空文档保持 0。
+pub fn pdf_page_step(page: u32, count: u32, delta: i64) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    let last = count as i64 - 1;
+    (page.min(last as u32) as i64 + delta).clamp(0, last) as u32
 }
 
 /// Esc 应该作用于哪一层（从最内层开始）。
@@ -266,6 +297,48 @@ mod tests {
         entry.discard_temp();
         assert!(entry.temp_path.is_none());
         assert!(!path.exists(), "temp file must be deleted");
+    }
+
+    #[test]
+    fn pdf_page_step_clamps_at_first_and_last_page() {
+        // 首页再向前 / 末页再向后都停在边界。
+        assert_eq!(pdf_page_step(0, 5, -1), 0);
+        assert_eq!(pdf_page_step(4, 5, 1), 4);
+        // 正常步进。
+        assert_eq!(pdf_page_step(2, 5, 1), 3);
+        assert_eq!(pdf_page_step(2, 5, -1), 1);
+        // 单页文档两边都不动。
+        assert_eq!(pdf_page_step(0, 1, -1), 0);
+        assert_eq!(pdf_page_step(0, 1, 1), 0);
+        // 没有页面（解析中/失败）保持 0，且超界页码先夹紧。
+        assert_eq!(pdf_page_step(0, 0, 1), 0);
+        assert_eq!(pdf_page_step(99, 5, 0), 4);
+    }
+
+    #[test]
+    fn pdf_pages_only_exposed_for_pdf_entries() {
+        let mut entry = ArchiveEntryPreview::loading("a/doc.pdf", "doc.pdf", 12);
+        assert!(entry.pdf_pages().is_none());
+        let mut preview = PreviewState::empty();
+        preview.kind = PreviewKind::Image;
+        preview.pdf = Some(PdfMeta {
+            page: 0,
+            count: 4,
+            width: 800.0,
+            height: 1000.0,
+        });
+        let path = unique_temp_file("pdf-pages");
+        entry.apply(ArchiveEntryContent::Document {
+            preview,
+            temp_path: path.clone(),
+        });
+        assert_eq!(entry.pdf_pages(), Some((0, 4)));
+        // 翻页代次单调递增，旧请求不再被接受。
+        let first = entry.begin_page_request();
+        let second = entry.begin_page_request();
+        assert!(entry.accepts_page(second, 12, "a/doc.pdf"));
+        assert!(!entry.accepts_page(first, 12, "a/doc.pdf"));
+        entry.discard_temp();
     }
 
     #[test]

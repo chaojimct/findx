@@ -5554,11 +5554,20 @@ impl MainWindow {
                 true
             }
             C::StepPrev => {
-                self.quicklook_step_media(-1, cx);
+                // 条目 PDF 打开时，← 翻页优先于浮层的文件步进。
+                if self.archive_entry_pdf_active() {
+                    self.archive_entry_pdf_page(-1, cx);
+                } else {
+                    self.quicklook_step_media(-1, cx);
+                }
                 true
             }
             C::StepNext => {
-                self.quicklook_step_media(1, cx);
+                if self.archive_entry_pdf_active() {
+                    self.archive_entry_pdf_page(1, cx);
+                } else {
+                    self.quicklook_step_media(1, cx);
+                }
                 true
             }
             C::ZoomIn => {
@@ -5597,11 +5606,20 @@ impl MainWindow {
                 }
             }
             C::PageUp => {
-                self.preview_scroll_page(-1, cx);
+                // 条目 PDF：PageUp 翻上一页；其他预览保持滚动语义。
+                if self.archive_entry_pdf_active() {
+                    self.archive_entry_pdf_page(-1, cx);
+                } else {
+                    self.preview_scroll_page(-1, cx);
+                }
                 true
             }
             C::PageDown => {
-                self.preview_scroll_page(1, cx);
+                if self.archive_entry_pdf_active() {
+                    self.archive_entry_pdf_page(1, cx);
+                } else {
+                    self.preview_scroll_page(1, cx);
+                }
                 true
             }
         }
@@ -6067,13 +6085,14 @@ impl MainWindow {
         docked: bool,
     ) -> Option<(f32, f32, f32, f32)> {
         let pdf = state.pdf?;
-        // 浮层里的条目 PDF 没有面板的缩放状态：按浮层宽度适配。
+        // 浮层里的条目 PDF 与面板共用 preview_zoom（Ctrl+滚轮 / +/- / 双击），
+        // 但没有面板的 fit_width 选项：基准永远按浮层宽度适配。
         let base = if !docked || self.preview_options.fit_width {
             (self.actual_preview_width - 24.).max(120.)
         } else {
             pdf.width * self.preview_options.zoom
         };
-        let width = (base * if docked { self.preview_zoom } else { 1.0 }).clamp(40., 20000.);
+        let width = (base * self.preview_zoom).clamp(40., 20000.);
         let height = width * pdf.height / pdf.width.max(1.);
         let b = self.preview_view_bounds.get();
         Some((
@@ -6086,7 +6105,10 @@ impl MainWindow {
 
     /// 滚轮缩放：以光标为锚点，光标下的图像内容在缩放前后保持不动。
     fn preview_zoom_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        if self.preview.image.is_none() {
+        // 压缩包条目 PDF 的光栅在条目自己的 PreviewState 里，面板的
+        // preview.image 为空；它同样使用 preview_zoom，不能被这里挡住。
+        let entry_pdf = self.archive_entry_pdf_active();
+        if self.preview.image.is_none() && !entry_pdf {
             return;
         }
         let steps = match event.delta {
@@ -6107,7 +6129,7 @@ impl MainWindow {
         if bw > 1.0 && bh > 1.0 {
             // PDF 页可能比视口高：滚动偏移参与锚点换算，缩放前后光标下的
             // 内容点保持不动（图片的滚动偏移恒为 0）。
-            let (scroll_x, scroll_y) = if self.preview.pdf.is_some() {
+            let (scroll_x, scroll_y) = if self.preview.pdf.is_some() || entry_pdf {
                 let o = self.pdf_scroll.offset();
                 (f32::from(o.x), f32::from(o.y))
             } else {
@@ -6152,7 +6174,11 @@ impl MainWindow {
             self.preview_reset_zoom(cx);
             return;
         }
-        let (iw, ih) = if let Some(pdf) = self.preview.pdf {
+        let entry_pdf = self
+            .archive_entry
+            .as_ref()
+            .and_then(|entry| entry.preview.pdf);
+        let (iw, ih) = if let Some(pdf) = self.preview.pdf.or(entry_pdf) {
             (pdf.width.max(1.0), pdf.height.max(1.0))
         } else {
             (
@@ -6451,9 +6477,10 @@ impl MainWindow {
             entry.name.clone(),
             generation,
         ));
-        // 条目 PDF 复用面板的滚动/平移句柄：从旧文件继承的偏移会让新页
-        // 一开始就滚出视口（看起来像空白卡），打开条目时归零。
+        // 条目 PDF 复用面板的滚动/平移/缩放句柄：从旧文件继承的偏移或
+        // 缩放会让新页一开始就滚出视口（看起来像空白卡），打开条目时归零。
         self.preview_pan = Default::default();
+        self.preview_zoom = 1.0;
         self.pdf_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
         let archive = self.preview.archive_path.clone();
@@ -6486,6 +6513,117 @@ impl MainWindow {
         .detach();
     }
 
+    /// 条目 PDF 是否处于可翻页状态（键位分流用）。
+    fn archive_entry_pdf_active(&self) -> bool {
+        self.archive_entry
+            .as_ref()
+            .is_some_and(|entry| entry.pdf_pages().is_some_and(|(_, count)| count > 0))
+    }
+
+    /// 压缩包条目 PDF 翻页：只重渲染条目自己的临时文件，不碰 preview_file。
+    fn archive_entry_pdf_page(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let Some((page, count)) = self
+            .archive_entry
+            .as_ref()
+            .and_then(|entry| entry.pdf_pages())
+        else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let target = crate::archive_entry::pdf_page_step(page, count, delta);
+        if target == page {
+            return;
+        }
+        let Some((generation, entry_path, temp_path, page_gen)) =
+            self.archive_entry.as_mut().map(|entry| {
+                let page_gen = entry.begin_page_request();
+                (
+                    entry.generation,
+                    entry.entry_path.clone(),
+                    entry.temp_path.clone(),
+                    page_gen,
+                )
+            })
+        else {
+            return;
+        };
+        let Some(temp_path) = temp_path else {
+            return;
+        };
+        // 乐观更新页码，让工具条和「第 X / N 页」立即响应；光栅稍后替换。
+        if let Some(entry) = self.archive_entry.as_mut() {
+            if let Some(pdf) = entry.preview.pdf.as_mut() {
+                pdf.page = target;
+            }
+            entry.preview.image_note =
+                Some(format!("PDF 第 {} / {count} 页", target + 1));
+        }
+        // 翻页后从页面原点开始，绝不让新页沿用上一页的滚动/平移。
+        self.preview_pan = Default::default();
+        self.pdf_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+        let options = crate::preview_worker::PdfOptions {
+            page: target,
+            ..Default::default()
+        };
+        cx.spawn(async move |this, cx| {
+            let path = temp_path.display().to_string();
+            let name = std::path::Path::new(&entry_path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry_path.clone());
+            let (size, mtime) = std::fs::metadata(&temp_path)
+                .map(|meta| {
+                    (
+                        meta.len(),
+                        meta.modified()
+                            .ok()
+                            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|t| t.as_secs())
+                            .unwrap_or(0),
+                    )
+                })
+                .unwrap_or((0, 0));
+            let rendered = crate::preview::load_preview_with_options(
+                0,
+                &name,
+                &path,
+                size,
+                mtime,
+                false,
+                options,
+                false,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                let accepts = this.archive_entry.as_ref().is_some_and(|entry| {
+                    entry.accepts_page(page_gen, generation, &entry_path)
+                });
+                if !accepts {
+                    return;
+                }
+                if let Some(entry) = this.archive_entry.as_mut() {
+                    if rendered.pdf.is_some() {
+                        entry.preview.pdf = rendered.pdf;
+                        entry.preview.image = rendered.image;
+                        entry.preview.image_note = rendered.image_note;
+                        entry.preview.kind = rendered.kind;
+                    } else {
+                        entry.preview.kind = crate::preview::PreviewKind::Error;
+                        entry.preview.message = rendered
+                            .message
+                            .or_else(|| Some("PDF 页面渲染失败".into()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// 浮层中的压缩包条目：标题 + 与右侧面板共用的内容渲染链。
     fn render_archive_entry_overlay(
         &mut self,
@@ -6499,9 +6637,10 @@ impl MainWindow {
         let title = entry.title.clone();
         let entry_path = entry.entry_path.clone();
         let kind = entry.kind;
+        let pdf_pages = entry.pdf_pages();
         let body = self.render_preview_content(&entry.preview, width, false, cx);
         self.archive_entry = Some(entry);
-        v_flex()
+        let mut col = v_flex()
             .w_full()
             .h_full()
             .min_h_0()
@@ -6548,13 +6687,78 @@ impl MainWindow {
                     .text_xs()
                     .text_color(tokens.text_tertiary)
                     .child(entry_path),
+            );
+        if let Some((page, count)) = pdf_pages {
+            col = col.child(self.render_archive_entry_pdf_bar(page, count, cx));
+        }
+        col.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(body),
+        )
+        .into_any_element()
+    }
+
+    /// 压缩包条目 PDF 的页操作条：只操作条目自己的预览状态。
+    fn render_archive_entry_pdf_bar(
+        &self,
+        page: u32,
+        count: u32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let tokens = Self::tokens(cx);
+        let at_first = page == 0;
+        let at_last = page + 1 >= count;
+        h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .px_1()
+            .py_1()
+            .rounded_sm()
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border_soft)
+            .child(
+                Button::new("archive-entry-pdf-prev")
+                    .ghost()
+                    .icon(Icon::default().path("icons/chevron-left.svg"))
+                    .tooltip("上一页（← / PageUp）")
+                    .accessibility_label("上一页")
+                    .w(px(20.))
+                    .h(px(24.))
+                    .px_0()
+                    .disabled(at_first)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.archive_entry_pdf_page(-1, cx);
+                    })),
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(body),
+                    .id("archive-entry-pdf-counter")
+                    .role(gpui_kit::accesskit::Role::Label)
+                    .aria_label(format!("PDF 第 {} / {} 页", page + 1, count))
+                    .px_1()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .child(format!("第 {} / {} 页", page + 1, count)),
+            )
+            .child(
+                Button::new("archive-entry-pdf-next")
+                    .ghost()
+                    .icon(Icon::default().path("icons/chevron-right.svg"))
+                    .tooltip("下一页（→ / PageDown）")
+                    .accessibility_label("下一页")
+                    .w(px(20.))
+                    .h(px(24.))
+                    .px_0()
+                    .disabled(at_last)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.archive_entry_pdf_page(1, cx);
+                    })),
             )
             .into_any_element()
     }
