@@ -5596,6 +5596,15 @@ impl MainWindow {
 
     /// Esc 的逐层退出：条目 → 全屏 → 浮层。返回 true 表示应关闭浮层。
     pub(crate) fn quicklook_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        // 压缩包本身就在主窗口预览区里（侧栏 zip 预览）时，条目预览只是
+        // 浮层里的临时一层：Esc 直接退浮层，不要先"跳回 zip 浮层"。
+        if self.archive_entry.is_some()
+            && matches!(self.preview.kind, crate::preview::PreviewKind::Archive)
+        {
+            self.clear_archive_entry_preview(cx);
+            self.close_quicklook(cx);
+            return true;
+        }
         match crate::archive_entry::escape_action(
             self.quicklook,
             self.quicklook_fullscreen,
