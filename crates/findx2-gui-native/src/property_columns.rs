@@ -153,8 +153,29 @@ fn windows_read(path: &str, id: &str) -> Option<String> {
             GUID::from_u128(0x64440491_4c8b_11d1_8b70_080036b11a03),
             19,
         ),
+        // System.Video.FrameWidth / FrameHeight / Orientation。手机竖屏常把像素横着存，再用角度标出怎么显示。
+        "frame_width" => key(
+            GUID::from_u128(0x64440491_4c8b_11d1_8b70_080036b11a03),
+            3,
+        ),
+        "frame_height" => key(
+            GUID::from_u128(0x64440491_4c8b_11d1_8b70_080036b11a03),
+            4,
+        ),
+        "video_orientation" => key(
+            GUID::from_u128(0x64440491_4c8b_11d1_8b70_080036b11a03),
+            99,
+        ),
         "authors" => key(
             GUID::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9),
+            4,
+        ),
+        "artist" => key(
+            GUID::from_u128(0x56a3372e_ce9c_11d2_9f0e_006097c686f6),
+            2,
+        ),
+        "album" => key(
+            GUID::from_u128(0x56a3372e_ce9c_11d2_9f0e_006097c686f6),
             4,
         ),
         "date_taken" => key(
@@ -231,8 +252,124 @@ fn windows_read(path: &str, id: &str) -> Option<String> {
     result
 }
 
+/// Shell thumbnail / first frame via IShellItemImageFactory. Returns BGRA? No: RGBA
+/// bytes in top-down order, 4 bytes per pixel. None if the shell has no image.
+#[cfg(windows)]
+pub fn read_thumbnail_rgba(path: &str, edge: u32) -> Option<(u32, u32, Vec<u8>)> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::core::{Interface as _, PCWSTR};
+    use windows::Win32::Foundation::{HWND, SIZE};
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO,
+        BITMAPINFOHEADER, DIB_RGB_COLORS, BI_RGB,
+    };
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::{
+        IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
+        SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    };
+
+    struct Com(bool);
+    impl Com {
+        fn new() -> Self {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            Self(hr.is_ok() && hr.0 == 0)
+        }
+    }
+    impl Drop for Com {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _com = Com::new();
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let wide: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let item: IShellItem =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }.ok()?;
+    let factory: IShellItemImageFactory = item.cast().ok()?;
+    let size = SIZE {
+        cx: edge.max(32) as i32,
+        cy: edge.max(32) as i32,
+    };
+    let hbmp = unsafe {
+        factory
+            .GetImage(size, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK)
+            .or_else(|_| factory.GetImage(size, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK))
+    }
+    .ok()?;
+
+    unsafe {
+        let hdc_screen = GetDC(Some(HWND::default()));
+        if hdc_screen.0.is_null() {
+            let _ = DeleteObject(hbmp.into());
+            return None;
+        }
+        let hdc = CreateCompatibleDC(Some(hdc_screen));
+        // Query size with GetDIBits and a header only.
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 0,
+                biHeight: 0,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0 as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ok = GetDIBits(hdc, hbmp, 0, 0, None, &mut info, DIB_RGB_COLORS);
+        let w = info.bmiHeader.biWidth;
+        let h_signed = info.bmiHeader.biHeight;
+        let h = h_signed.unsigned_abs() as i32;
+        if ok == 0 || w <= 0 || h <= 0 {
+            let _ = DeleteDC(hdc);
+            let _ = ReleaseDC(Some(HWND::default()), hdc_screen);
+            let _ = DeleteObject(hbmp.into());
+            return None;
+        }
+        // Request a top-down 32bpp buffer (negative height).
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB.0 as u32;
+        info.bmiHeader.biSizeImage = 0;
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        let ok = GetDIBits(
+            hdc,
+            hbmp,
+            0,
+            h as u32,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(hdc);
+        let _ = ReleaseDC(Some(HWND::default()), hdc_screen);
+        let _ = DeleteObject(hbmp.into());
+        if ok == 0 {
+            return None;
+        }
+        // GetDIBits 32bpp is BGRA; swap to RGBA for the image crate / RenderImage path.
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        Some((w as u32, h as u32, pixels))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_thumbnail_rgba(_path: &str, _edge: u32) -> Option<(u32, u32, Vec<u8>)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]

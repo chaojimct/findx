@@ -31,6 +31,12 @@ pub mod preview_worker;
 
 #[cfg(windows)]
 pub mod office_host;
+#[cfg(windows)]
+pub mod audio_player;
+#[cfg(windows)]
+pub mod video_host;
+
+pub mod id3;
 
 pub mod address_commands;
 pub mod bench;

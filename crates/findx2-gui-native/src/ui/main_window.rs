@@ -350,6 +350,8 @@ pub struct MainWindow {
     preview_drag: Option<(Point<Pixels>, Point<Pixels>)>,
     /// 图片/PDF 视口 bounds（上一帧由 canvas 记录；用于光标锚定缩放）。
     preview_view_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// 侧栏视频里，控制条以上的可用高度。上一帧由 canvas 记下。
+    video_slot_height: std::rc::Rc<std::cell::Cell<f32>>,
     /// 缩放视图焦点（Ctrl+0 只在预览视图内生效）。
     preview_zoom_focus: FocusHandle,
     /// 压缩包虚拟路径（当前浏览的目录，空 = 根）。
@@ -586,6 +588,18 @@ pub struct MainWindow {
     _search_task: Option<Task<()>>,
     _status_task: Option<Task<()>>,
     _preview_task: Option<Task<()>>,
+    /// In-flight 「播放」. Dropped on selection change so a late host cannot attach.
+    _media_play_task: Option<Task<()>>,
+    /// 窗内音频。丢掉这个句柄就会停。WinRT 调用都在播放线程上。
+    #[cfg(windows)]
+    audio: Option<crate::audio_player::AudioHandle>,
+    /// 窗内视频。丢掉这个句柄就会停并拆掉浮层。Media Foundation 在专用线程上。
+    #[cfg(windows)]
+    video: Option<crate::video_host::VideoHandle>,
+    /// 视频要占满当前显示器。Esc、再点「退出」或双击画面退出，播放不停。
+    video_fullscreen: bool,
+    /// 系统全屏已经按上面的状态切过。GPUI 的切换是异步的，同一状态只发一次。
+    video_os_fullscreen: bool,
 }
 
 /// 原生预览宿主处理的文件类型（与 preview.rs 走同一条路：office 文档 + pdf）。
@@ -865,6 +879,7 @@ impl MainWindow {
             preview_pan: Default::default(),
             preview_drag: None,
             preview_view_bounds: Default::default(),
+            video_slot_height: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             preview_zoom_focus: cx.focus_handle(),
             archive_dir: String::new(),
             archive_expanded: std::collections::BTreeSet::new(),
@@ -1027,6 +1042,13 @@ impl MainWindow {
             _search_task: None,
             _status_task: None,
             _preview_task: None,
+            _media_play_task: None,
+            #[cfg(windows)]
+            audio: None,
+            #[cfg(windows)]
+            video: None,
+            video_fullscreen: false,
+            video_os_fullscreen: false,
         };
 
         this.apply_property_columns_to_tables(cx);
@@ -2868,6 +2890,8 @@ impl MainWindow {
         self.preview_cancel.store(true, std::sync::atomic::Ordering::Release);
         self.preview_gen = self.preview_gen.wrapping_add(1);
         self._preview_task = None;
+        self._media_play_task = None;
+        self.stop_in_app_audio();
         #[cfg(windows)]
         if let Some(client) = &self.preview.native { client.surface.set_interactive(false); }
     }
@@ -2911,7 +2935,20 @@ impl MainWindow {
 
     /// 命中上下文文本列是否激活：只要该 tab 处于打开态就渲染区域
     /// （内容未到先显示占位，避免"过一会才冒出来"的跳变）。
+    /// 音视频没有全文，占位会把封面和播放器盖住。
     fn hit_text_active(&self) -> bool {
+        if self
+            .preview
+            .meta
+            .as_ref()
+            .is_some_and(|meta| preview::is_media_path(&meta.path))
+            || self
+                .quicklook_path
+                .as_deref()
+                .is_some_and(preview::is_media_path)
+        {
+            return false;
+        }
         self.preview_snippet_view
     }
 
@@ -2949,6 +2986,8 @@ impl MainWindow {
             .store(true, std::sync::atomic::Ordering::Release);
         self.preview_gen = self.preview_gen.wrapping_add(1);
         self._preview_task = None;
+        self._media_play_task = None;
+        self.stop_in_app_audio();
         self.preview = PreviewState::empty();
     }
 
@@ -4312,7 +4351,11 @@ impl MainWindow {
                     this.preview_snippet = s.html;
                     this.snippet_window = s.window;
                     this.snippet_total = s.total;
-                    if force || !this.preview_snippet_lock {
+                    if (force || !this.preview_snippet_lock)
+                        && !this
+                            .active_workspace_hit()
+                            .is_some_and(|hit| preview::is_media_path(&hit.path))
+                    {
                         this.preview_snippet_view = true;
                     }
                     // 摘要里的 <b> 片段是 service 真正的命中词：用它重算 xlsx 命中，
@@ -6834,6 +6877,317 @@ impl MainWindow {
             .into_any_element()
     }
 
+    fn start_media_playback(&mut self, path: String, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            let ready = self.preview.kind == PreviewKind::Media
+                && self.preview.meta.as_ref().is_some_and(|m| m.path == path)
+                && self
+                    .preview
+                    .media
+                    .as_ref()
+                    .is_some_and(|info| info.can_play && !info.starting);
+            if !ready {
+                return;
+            }
+            if let Some(info) = self.preview.media.as_mut() {
+                info.starting = true;
+                info.note = None;
+            }
+            let generation = self.preview.generation;
+            let cancel = self.preview_cancel.clone();
+            let host_path = path.clone();
+            self._media_play_task = Some(cx.spawn(async move |this, cx| {
+                let started = cx
+                    .background_spawn(async move {
+                        crate::office_host::start_media(&host_path, cancel)
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    let current = this.preview.generation == generation
+                        && this.preview.kind == PreviewKind::Media
+                        && this.preview.meta.as_ref().is_some_and(|m| m.path == path);
+                    match started {
+                        Ok(client) if current => {
+                            this.preview.native = Some(client);
+                            this.preview.kind = PreviewKind::NativeOffice;
+                            if let Some(info) = this.preview.media.as_mut() {
+                                info.starting = false;
+                            }
+                        }
+                        Ok(_stale) => {}
+                        Err(err) => {
+                            if current {
+                                if let Some(info) = this.preview.media.as_mut() {
+                                    info.starting = false;
+                                    info.note = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }));
+            cx.notify();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (path, cx);
+        }
+    }
+
+    fn stop_in_app_audio(&mut self) {
+        self.video_fullscreen = false;
+        #[cfg(windows)]
+        {
+            self.audio = None;
+            self.video = None;
+        }
+    }
+
+    fn set_video_fullscreen(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.video_fullscreen = on;
+        if on {
+            let path = self.preview.meta.as_ref().map(|meta| meta.path.clone());
+            if let Some(path) = path {
+                #[cfg(windows)]
+                {
+                    let playing = self
+                        .video
+                        .as_ref()
+                        .is_some_and(|video| video.same_file(&path) && video.is_usable());
+                    if !playing {
+                        self.start_in_app_video(path, cx);
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = path;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 把窗口切到当前显示器大小。只在期望状态变了的那一帧调一次。
+    fn sync_video_screen(&mut self, window: &mut Window) {
+        if self.video_fullscreen == self.video_os_fullscreen {
+            return;
+        }
+        self.video_os_fullscreen = self.video_fullscreen;
+        window.toggle_fullscreen();
+    }
+
+    #[cfg(windows)]
+    fn toggle_in_app_audio(&mut self, path: String, cx: &mut Context<Self>) {
+        if self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.same_file(&path) && audio.is_usable())
+        {
+            if let Some(audio) = &self.audio {
+                audio.toggle();
+            }
+            if let Some(info) = self.preview.media.as_mut() {
+                info.note = None;
+            }
+            cx.notify();
+            return;
+        }
+        self.start_in_app_audio(path, cx);
+    }
+
+    #[cfg(windows)]
+    fn seek_in_app_audio(&mut self, path: String, ratio: f64, cx: &mut Context<Self>) {
+        if self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.same_file(&path) && audio.is_usable())
+        {
+            if let Some(audio) = &self.audio {
+                audio.seek(ratio);
+            }
+            return;
+        }
+        self.start_in_app_audio(path, cx);
+        if let Some(audio) = &self.audio {
+            audio.seek(ratio);
+        }
+    }
+
+    #[cfg(windows)]
+    fn start_in_app_audio(&mut self, path: String, cx: &mut Context<Self>) {
+        let ready = self.preview.kind == PreviewKind::Media
+            && self.preview.meta.as_ref().is_some_and(|m| m.path == path)
+            && self.preview.media.as_ref().is_some_and(|info| info.in_app);
+        if !ready {
+            return;
+        }
+        self.audio = Some(crate::audio_player::AudioHandle::start(path.clone()));
+        if let Some(info) = self.preview.media.as_mut() {
+            info.starting = true;
+            info.playing = true;
+            info.note = None;
+            info.position_ms = 0;
+        }
+        let generation = self.preview.generation;
+        self._media_play_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let Some(audio) = this.audio.as_ref() else {
+                            return false;
+                        };
+                        if !audio.same_file(&path) {
+                            return false;
+                        }
+                        let current = this.preview.generation == generation
+                            && this.preview.kind == PreviewKind::Media
+                            && this.preview.meta.as_ref().is_some_and(|m| m.path == path);
+                        if !current {
+                            return false;
+                        }
+                        let st = audio.snapshot();
+                        if let Some(info) = this.preview.media.as_mut() {
+                            let starting = !st.ready && st.error.is_none();
+                            let changed = info.playing != st.playing
+                                || info.position_ms != st.position_ms
+                                || info.duration_ms != st.duration_ms
+                                || info.note != st.error
+                                || info.starting != starting;
+                            info.playing = st.playing;
+                            info.position_ms = st.position_ms;
+                            info.duration_ms = st.duration_ms;
+                            info.note = st.error;
+                            info.starting = starting;
+                            if changed {
+                                cx.notify();
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn toggle_in_app_video(&mut self, path: String, cx: &mut Context<Self>) {
+        if self
+            .video
+            .as_ref()
+            .is_some_and(|video| video.same_file(&path) && video.is_usable())
+        {
+            if let Some(video) = &self.video {
+                video.toggle();
+            }
+            if let Some(info) = self.preview.media.as_mut() {
+                info.note = None;
+            }
+            cx.notify();
+            return;
+        }
+        self.start_in_app_video(path, cx);
+    }
+
+    #[cfg(windows)]
+    fn seek_in_app_video(&mut self, path: String, ratio: f64, cx: &mut Context<Self>) {
+        if self
+            .video
+            .as_ref()
+            .is_some_and(|video| video.same_file(&path) && video.is_usable())
+        {
+            if let Some(video) = &self.video {
+                video.seek(ratio);
+            }
+            return;
+        }
+        self.start_in_app_video(path, cx);
+        if let Some(video) = &self.video {
+            video.seek(ratio);
+        }
+    }
+
+    #[cfg(windows)]
+    fn start_in_app_video(&mut self, path: String, cx: &mut Context<Self>) {
+        let ready = self.preview.kind == PreviewKind::Media
+            && self.preview.meta.as_ref().is_some_and(|m| m.path == path)
+            && self.preview.media.as_ref().is_some_and(|info| info.video);
+        if !ready {
+            return;
+        }
+        self.audio = None;
+        self.video = Some(crate::video_host::VideoHandle::start(path.clone()));
+        if let Some(info) = self.preview.media.as_mut() {
+            info.starting = true;
+            info.playing = true;
+            info.note = None;
+            info.position_ms = 0;
+        }
+        let generation = self.preview.generation;
+        self._media_play_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let toggle_fullscreen = this
+                            .video
+                            .as_ref()
+                            .is_some_and(|video| video.take_fullscreen_request());
+                        if toggle_fullscreen {
+                            let on = !this.video_fullscreen;
+                            this.set_video_fullscreen(on, cx);
+                        }
+                        let Some(video) = this.video.as_ref() else {
+                            return false;
+                        };
+                        if !video.same_file(&path) {
+                            return false;
+                        }
+                        let current = this.preview.generation == generation
+                            && this.preview.kind == PreviewKind::Media
+                            && this.preview.meta.as_ref().is_some_and(|m| m.path == path);
+                        if !current {
+                            return false;
+                        }
+                        let st = video.snapshot();
+                        if let Some(info) = this.preview.media.as_mut() {
+                            let starting = !st.ready && st.error.is_none();
+                            let changed = info.playing != st.playing
+                                || info.position_ms != st.position_ms
+                                || info.duration_ms != st.duration_ms
+                                || info.note != st.error
+                                || info.starting != starting;
+                            info.playing = st.playing;
+                            info.position_ms = st.position_ms;
+                            info.duration_ms = st.duration_ms;
+                            info.note = st.error.clone();
+                            info.starting = starting;
+                            if changed {
+                                cx.notify();
+                            }
+                        }
+                        st.error.is_none()
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
     fn request_preview(&mut self, cx: &mut Context<Self>, reset_view: bool) {
         {
             use std::io::Write as _;
@@ -6844,6 +7198,34 @@ impl MainWindow {
                 self.preview_snippet_view,
                 self.office_text_only
             );
+        }
+        // Same media file already on screen: don't cancel the host or rebuild
+        // the card. Any other request_preview used to spawn a new player.
+        let visible = self.quicklook
+            || (self.settings_page.is_none()
+                && self.workspace.mode != ViewMode::Usage
+                && match self.preview_force {
+                    Some(ForceState::Hide) => false,
+                    Some(ForceState::Show) => true,
+                    None => self.session.read(cx).prefs.preview_open,
+                });
+        let next_path = self
+            .quicklook_path
+            .clone()
+            .or_else(|| self.active_workspace_hit().map(|h| h.path.clone()))
+            .or_else(|| self.preview_file.clone());
+        // 同一媒体文件已经在卡片上时会直接返回。先关掉命中上下文，
+        // 否则 Space 打开时设上的 snippet 视图会盖住卡片，停在「正在加载命中上下文…」。
+        if next_path.as_deref().is_some_and(preview::is_media_path) {
+            self.preview_snippet_view = false;
+        }
+        if visible
+            && next_path.as_ref().is_some_and(|path| {
+                matches!(self.preview.kind, PreviewKind::Media | PreviewKind::NativeOffice)
+                    && self.preview.meta.as_ref().is_some_and(|m| &m.path == path)
+            })
+        {
+            return;
         }
         self.preview_cancel
             .store(true, std::sync::atomic::Ordering::Release);
@@ -6863,6 +7245,8 @@ impl MainWindow {
             });
         if !visible {
             self._preview_task = None;
+            self._media_play_task = None;
+            self.stop_in_app_audio();
             self.preview = PreviewState::empty();
             self.preview_snippet.clear();
             self.snippet_list.clear();
@@ -6903,6 +7287,8 @@ impl MainWindow {
             self.snippet_list_loading = false;
             self.preview_snippet_view = false;
             self._preview_task = None;
+            self._media_play_task = None;
+            self.stop_in_app_audio();
             return;
         };
         // 新目标：模型代自增（旧目标的异步解析结果一律作废）。
@@ -6927,6 +7313,25 @@ impl MainWindow {
             self.archive_dir.clear();
             self.archive_expanded.clear();
             self.drop_archive_entry_preview();
+            // 换文件立刻停掉上一个媒体宿主，不等封面读完。
+            self._media_play_task = None;
+            self.stop_in_app_audio();
+            #[cfg(windows)]
+            {
+                self.preview.native = None;
+            }
+            if matches!(self.preview.kind, PreviewKind::Media | PreviewKind::NativeOffice) {
+                self.preview = PreviewState::loading(
+                    generation,
+                    preview::meta_from_hit(
+                        &hit.name,
+                        &hit.path,
+                        hit.size,
+                        hit.mtime,
+                        hit.is_directory,
+                    ),
+                );
+            }
         }
         self.preview_snippet = hit.snippet.clone();
         self.snippet_window = hit.snippet_window;
@@ -7045,6 +7450,15 @@ impl MainWindow {
                 .await;
             this.update(cx, |this, cx| {
                 if !preview::is_current_generation(this.preview_gen, generation, loaded.generation)
+                {
+                    return;
+                }
+                // 同一文件已经在播：迟到的卡片结果不能把宿主换掉。
+                #[cfg(windows)]
+                if this.preview.kind == PreviewKind::NativeOffice
+                    && this.preview.native.is_some()
+                    && this.preview.meta.as_ref().map(|m| m.path.as_str())
+                        == loaded.meta.as_ref().map(|m| m.path.as_str())
                 {
                     return;
                 }
@@ -8058,6 +8472,902 @@ impl MainWindow {
             )            .into_any_element()
     }
 
+    /// 音视频共用的一行控件：圆形播放、时间、进度、打开。
+    fn media_transport(
+        &mut self,
+        seek_id: &'static str,
+        video: bool,
+        path: Option<String>,
+        info: &crate::preview::MediaInfo,
+        tokens: crate::theme::FindxTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let total_label = if info.duration_ms > 0 {
+            preview::format_media_clock(info.duration_ms)
+        } else {
+            info.duration.clone().unwrap_or_else(|| "0:00".into())
+        };
+        let ratio = if info.duration_ms > 0 {
+            (info.position_ms as f32 / info.duration_ms as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let seek_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
+        let seek_paint = seek_bounds.clone();
+        let starting = info.starting;
+        let playing = info.playing;
+        let glyph = if starting {
+            "…"
+        } else if playing {
+            "❚❚"
+        } else {
+            "▶"
+        };
+        let play_path = path.clone();
+        let seek_path = path.clone();
+
+        let mut row = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("{seek_id}-play")))
+                    .flex_shrink_0()
+                    .w(px(32.))
+                    .h(px(32.))
+                    .rounded_full()
+                    .bg(tokens.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(tokens.accent_hover))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(gpui_kit::white())
+                            .when(!playing && !starting, |d| d.pl(px(1.)))
+                            .child(glyph),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if starting {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if let Some(path) = play_path.clone() {
+                                #[cfg(windows)]
+                                {
+                                    if video {
+                                        this.toggle_in_app_video(path, cx);
+                                    } else {
+                                        this.toggle_in_app_audio(path, cx);
+                                    }
+                                }
+                            }
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .child(preview::format_media_clock(info.position_ms)),
+            )
+            .child({
+                let seek_video = video;
+                div()
+                    .id(seek_id)
+                    .relative()
+                    .occlude()
+                    .flex_1()
+                    .min_w(px(48.))
+                    .h(px(18.))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            let bounds = seek_bounds.get();
+                            let width = f32::from(bounds.size.width);
+                            if width > 1.0 {
+                                if let Some(path) = seek_path.clone() {
+                                    let x = f32::from(event.position.x)
+                                        - f32::from(bounds.origin.x);
+                                    let ratio = (x / width).clamp(0.0, 1.0) as f64;
+                                    #[cfg(windows)]
+                                    {
+                                        if seek_video {
+                                            this.seek_in_app_video(path, ratio, cx);
+                                        } else {
+                                            this.seek_in_app_audio(path, ratio, cx);
+                                        }
+                                    }
+                                }
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                seek_paint.set(bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(px(7.))
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(tokens.border)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .bg(tokens.accent)
+                                    .w(gpui_kit::relative(ratio)),
+                            ),
+                    )
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .child(total_label),
+            );
+        if let Some(path) = path {
+            if video {
+                let fullscreen = self.video_fullscreen;
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("{seek_id}-full")))
+                        .flex_shrink_0()
+                        .px_1()
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(tokens.text_tertiary)
+                        .hover(|style| {
+                            style
+                                .bg(tokens.hover)
+                                .text_color(tokens.text_primary)
+                        })
+                        .child(if fullscreen { "退出" } else { "全屏" })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.set_video_fullscreen(!this.video_fullscreen, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+            }
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("{seek_id}-open")))
+                    .flex_shrink_0()
+                    .px_1()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(tokens.text_tertiary)
+                    .hover(|style| {
+                        style
+                            .bg(tokens.hover)
+                            .text_color(tokens.text_primary)
+                    })
+                    .child("打开")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _, _, cx| {
+                            // ShellExecute 必须离开界面线程。在窗口过程里同步调用时，
+                            // 外壳扩展抛出的 C++ 异常会穿过不能展开的窗口过程，进程直接退出。
+                            let path = path.clone();
+                            cx.spawn(async move |this, cx| {
+                                let result = cx
+                                    .background_spawn(async move {
+                                        crate::open_path::open_path(&path)
+                                    })
+                                    .await;
+                                this.update(cx, |this, cx| {
+                                    if let Err(e) = result {
+                                        if let Some(info) = this.preview.media.as_mut() {
+                                            info.note = Some(e);
+                                        }
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                            })
+                            .detach();
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+
+        let mut col = v_flex().w_full().gap_1().child(row);
+        if let Some(note) = info.note.clone() {
+            col = col.child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(tokens.error)
+                    .child(note),
+            );
+        }
+        col.into_any_element()
+    }
+
+    fn audio_card_view(
+        &mut self,
+        state: &PreviewState,
+        info: &crate::preview::MediaInfo,
+        tokens: crate::theme::FindxTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = state.meta.as_ref().map(|m| m.path.clone());
+        let title = info
+            .title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                state.meta.as_ref().and_then(|meta| {
+                    std::path::Path::new(&meta.name)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                })
+            })
+            .unwrap_or_else(|| "音频".into());
+        let subtitle = match (info.artist.clone(), info.album.clone()) {
+            (Some(artist), Some(album)) => Some(format!("{artist} · {album}")),
+            (Some(artist), None) => Some(artist),
+            (None, Some(album)) => Some(album),
+            (None, None) => None,
+        };
+        let mut card = v_flex().w(px(260.)).max_w_full().gap_2().items_center();
+        if let Some(image) = state.image.clone() {
+            let edge = 168.0_f32;
+            let w = state.image_width.max(1) as f32;
+            let h = state.image_height.max(1) as f32;
+            let scale = edge / w.max(h);
+            card = card.child(
+                div()
+                    .w(px((w * scale).max(1.0)))
+                    .h(px((h * scale).max(1.0)))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .bg(tokens.surface_raised)
+                    .child(
+                        img(image)
+                            .w(px((w * scale).max(1.0)))
+                            .h(px((h * scale).max(1.0))),
+                    ),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .w(px(168.))
+                    .h(px(168.))
+                    .rounded_md()
+                    .bg(tokens.surface_raised)
+                    .border_1()
+                    .border_color(tokens.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(px(28.))
+                            .text_color(tokens.text_tertiary)
+                            .child("♪"),
+                    ),
+            );
+        }
+        card = card.child(
+            div()
+                .w_full()
+                .text_center()
+                .text_sm()
+                .text_color(tokens.text_primary)
+                .text_ellipsis()
+                .child(title),
+        );
+        if let Some(subtitle) = subtitle {
+            card = card.child(
+                div()
+                    .w_full()
+                    .text_center()
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .text_ellipsis()
+                    .child(subtitle),
+            );
+        }
+        if let Some(bitrate) = info.bitrate.clone() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_tertiary)
+                    .child(bitrate),
+            );
+        }
+        card = card.child(self.media_transport(
+            "preview-audio-seek",
+            false,
+            path,
+            info,
+            tokens,
+            cx,
+        ));
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .px_4()
+            .py_5()
+            .child(card)
+            .into_any_element()
+    }
+
+    fn render_video_fullscreen(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.video_fullscreen {
+            return None;
+        }
+        let still = self.preview.kind == PreviewKind::Media
+            && self.preview.media.as_ref().is_some_and(|info| info.video);
+        if !still {
+            self.video_fullscreen = false;
+            return None;
+        }
+        // 菜单和全屏层都会铺满窗口。菜单打开时先拿掉这层，否则菜单画在黑底下面。
+        let menu_open = self.workspace.show_actions
+            || self.file_actions.native_menu.is_open()
+            || self.workspace.address_menu.is_some()
+            || self.workspace.recent_menu.is_some()
+            || self.file_actions.keyboard_menu.is_some();
+        if menu_open {
+            #[cfg(windows)]
+            if let Some(video) = &self.video {
+                video.surface().hide();
+            }
+            return None;
+        }
+        let info = self.preview.media.clone().unwrap_or_default();
+        let image = self.preview.image.clone();
+        let path = self.preview.meta.as_ref().map(|meta| meta.path.clone());
+        let tokens = Self::tokens(cx);
+        #[cfg(windows)]
+        let surface = self.video.as_ref().and_then(|video| {
+            path.as_ref()
+                .filter(|p| video.same_file(p))
+                .map(|_| video.surface())
+        });
+        #[cfg(windows)]
+        let show_surface = surface.is_some() && info.note.is_none();
+        #[cfg(windows)]
+        let surface_allowed = crate::preview_visibility::surface_allowed(
+            show_surface,
+            self.workspace.show_actions || self.file_actions.native_menu.is_open(),
+            self.workspace.address_menu.is_some() || self.workspace.recent_menu.is_some(),
+            self.file_actions.keyboard_menu.is_some(),
+        );
+
+        let stage_path = path.clone();
+        let block_stage = info.starting;
+        let playing = info.playing;
+        let mut stage = div()
+            .id("preview-video-fullscreen-stage")
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(rgba(0x000000ff))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    if event.click_count >= 2 {
+                        this.set_video_fullscreen(false, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if block_stage {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if let Some(path) = stage_path.clone() {
+                        #[cfg(windows)]
+                        this.toggle_in_app_video(path, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            );
+        if !playing {
+            if let Some(image) = image {
+                stage = stage.child(img(image).size_full().object_fit(ObjectFit::Contain));
+            }
+            let glyph = if info.starting { "…" } else { "▶" };
+            stage = stage.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .h(px(64.))
+                            .rounded_full()
+                            .bg(rgba(0x00000066))
+                            .border_1()
+                            .border_color(rgba(0xffffff55))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .text_color(gpui_kit::white())
+                                    .when(!info.starting, |d| d.pl(px(2.)))
+                                    .child(glyph),
+                            ),
+                    ),
+            );
+        }
+        #[cfg(windows)]
+        if let Some(surface) = surface {
+            stage = stage.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        if surface_allowed {
+                            surface.place(bounds, window.scale_factor());
+                        } else {
+                            surface.hide();
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+
+        let transport = self.media_transport(
+            "preview-video-fullscreen-seek",
+            true,
+            path,
+            &info,
+            tokens,
+            cx,
+        );
+        let layer = v_flex()
+            .id("video-fullscreen")
+            .absolute()
+            .inset_0()
+            .size_full()
+            .occlude()
+            .bg(rgba(0x000000ff))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(stage)
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .pt_2()
+                    .pb_3()
+                    .bg(tokens.surface)
+                    .child(transport),
+            );
+        Some(
+            deferred(layer)
+                .with_priority(gpui_kit::base::POPUP_PRIORITY)
+                .into_any_element(),
+        )
+    }
+
+    fn video_frame_ratio(state: &PreviewState, info: &crate::preview::MediaInfo) -> f32 {
+        if let Some(text) = info.dimensions.as_deref() {
+            let parts: Vec<f32> = text
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|part| !part.is_empty())
+                .filter_map(|part| part.parse().ok())
+                .take(2)
+                .collect();
+            if parts.len() == 2 && parts[0] > 8.0 && parts[1] > 8.0 {
+                return (parts[1] / parts[0]).clamp(0.35, 2.4);
+            }
+        }
+        if state.image_width > 16 && state.image_height > 16 {
+            let ratio = state.image_height as f32 / state.image_width as f32;
+            if ratio.is_finite() {
+                return ratio.clamp(0.35, 2.4);
+            }
+        }
+        9.0 / 16.0
+    }
+
+    fn video_card_view(
+        &mut self,
+        state: &PreviewState,
+        info: &crate::preview::MediaInfo,
+        tokens: crate::theme::FindxTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = state.meta.as_ref().map(|m| m.path.clone());
+        #[cfg(windows)]
+        let surface = self.video.as_ref().and_then(|video| {
+            path.as_ref()
+                .filter(|p| video.same_file(p))
+                .map(|_| video.surface())
+        });
+        #[cfg(windows)]
+        let show_surface = surface.is_some() && info.note.is_none();
+        #[cfg(windows)]
+        let surface_allowed = crate::preview_visibility::surface_allowed(
+            show_surface,
+            self.workspace.show_actions || self.file_actions.native_menu.is_open(),
+            self.workspace.address_menu.is_some() || self.workspace.recent_menu.is_some(),
+            self.file_actions.keyboard_menu.is_some(),
+        );
+
+        let stage_path = path.clone();
+        let block_stage = info.starting;
+        // 侧栏按画面比例给高度，宽度跟预览区。深色底不拉成整列。
+        // 浮层仍然铺满。
+        let fill_pane = self.quicklook;
+        let mut stage = div()
+            .id("preview-video-stage")
+            .relative()
+            .overflow_hidden()
+            .bg(rgba(0x1b1e24ff))
+            .cursor_pointer()
+            .when(fill_pane, |stage| stage.w_full().flex_1().min_h_0().min_w_0())
+            .when(!fill_pane, |stage| {
+                // 高度不超过控制条上方的空位。竖屏放不下就收窄，操作条始终留在容器里。
+                let ratio = Self::video_frame_ratio(state, info).max(0.35);
+                let max_w = self.actual_preview_width.max(160.0);
+                let measured = self.video_slot_height.get();
+                let max_h = if measured > 64.0 { measured } else { 220.0 };
+                let mut width = max_w;
+                let mut height = width * ratio;
+                if height > max_h {
+                    height = max_h;
+                    width = (height / ratio).clamp(96.0, max_w);
+                }
+                // 最低 96，但不能把舞台再撑出已测到的空位。
+                let floor = 96.0_f32.min(max_h);
+                if height < floor {
+                    height = floor;
+                }
+                stage.w(px(width)).h(px(height)).flex_shrink_0()
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    if event.click_count >= 2 {
+                        this.set_video_fullscreen(true, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if block_stage {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if let Some(path) = stage_path.clone() {
+                        #[cfg(windows)]
+                        this.toggle_in_app_video(path, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            );
+        if let Some(image) = state.image.clone() {
+            stage = stage.child(img(image).size_full().object_fit(ObjectFit::Contain));
+        }
+        if !info.playing {
+            let glyph = if info.starting { "…" } else { "▶" };
+            stage = stage.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(52.))
+                            .h(px(52.))
+                            .rounded_full()
+                            .bg(rgba(0x00000066))
+                            .border_1()
+                            .border_color(rgba(0xffffff55))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(gpui_kit::white())
+                                    .when(!info.starting, |d| d.pl(px(2.)))
+                                    .child(glyph),
+                            ),
+                    ),
+            );
+        }
+        #[cfg(windows)]
+        if let Some(surface) = surface {
+            let fullscreen = self.video_fullscreen;
+            stage = stage.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        // 全屏层自己摆窗口。这里再摆一次会把画面缩回卡片。
+                        if fullscreen {
+                            return;
+                        }
+                        if surface_allowed {
+                            surface.place(bounds, window.scale_factor());
+                        } else {
+                            surface.hide();
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+
+        let transport = self.media_transport(
+            "preview-video-seek",
+            true,
+            path,
+            info,
+            tokens,
+            cx,
+        );
+        let mut meta = String::new();
+        if let Some(dimensions) = info.dimensions.clone() {
+            meta.push_str(&dimensions);
+        }
+        if let Some(bitrate) = info.bitrate.clone() {
+            if !meta.is_empty() {
+                meta.push_str(" · ");
+            }
+            meta.push_str(&bitrate);
+        }
+        let mut column = v_flex().w_full().min_w_0().items_center();
+        if fill_pane {
+            column = column.size_full().min_h_0().child(stage);
+        } else {
+            let slot_cell = self.video_slot_height.clone();
+            let dirty = std::rc::Rc::new(std::cell::Cell::new(false));
+            let dirty_paint = dirty.clone();
+            let owner = cx.entity();
+            column = column
+                .size_full()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .overflow_hidden()
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    let h = bounds.size.height.as_f32();
+                                    if (slot_cell.get() - h).abs() > 1.0 {
+                                        slot_cell.set(h);
+                                        dirty.set(true);
+                                    }
+                                },
+                                move |_, _, _, cx| {
+                                    if dirty_paint.replace(false) {
+                                        let _ = owner.update(cx, |_, cx| cx.notify());
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        // 画面脱离文档流，只能画在操作条上方的空位里，不会把操作条顶出去。
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .overflow_hidden()
+                                .child(stage),
+                        ),
+                );
+        }
+        column = column.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_3()
+                    .pt_2()
+                    .pb_2()
+                    .child(transport),
+            );
+        if !meta.is_empty() {
+            column = column.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(tokens.text_tertiary)
+                    .child(meta),
+            );
+        }
+        column.into_any_element()
+    }
+
+    fn media_card_view(
+        &mut self,
+        state: &PreviewState,
+        tokens: crate::theme::FindxTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let info = state.media.clone().unwrap_or_default();
+        if info.in_app {
+            return self.audio_card_view(state, &info, tokens, cx);
+        }
+        if info.video {
+            return self.video_card_view(state, &info, tokens, cx);
+        }
+        let path = state.meta.as_ref().map(|m| m.path.clone());
+        let mut rows: Vec<(String, String)> = Vec::new();
+        if let Some(v) = info.artist.clone() {
+            rows.push(("艺术家".into(), v));
+        }
+        if let Some(v) = info.album.clone() {
+            rows.push(("专辑".into(), v));
+        }
+        if let Some(v) = info.duration.clone() {
+            rows.push(("时长".into(), v));
+        }
+        if let Some(v) = info.dimensions.clone() {
+            rows.push(("尺寸".into(), v));
+        }
+        if let Some(v) = info.bitrate.clone() {
+            rows.push(("比特率".into(), v));
+        }
+
+        let mut col = v_flex()
+            .w_full()
+            .p_3()
+            .gap_3()
+            .items_start();
+        if let Some(note) = info.note.clone() {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_tertiary)
+                    .child(note),
+            );
+        }
+        if let Some(image) = state.image.clone() {
+            let max_edge = 240.0_f32;
+            let w = state.image_width.max(1) as f32;
+            let h = state.image_height.max(1) as f32;
+            let scale = (max_edge / w.max(h)).min(1.0);
+            col = col.child(
+                div()
+                    .w(px((w * scale).max(1.0)))
+                    .h(px((h * scale).max(1.0)))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .child(
+                        img(image)
+                            .w(px((w * scale).max(1.0)))
+                            .h(px((h * scale).max(1.0))),
+                    ),
+            );
+        }
+        let rows_empty = rows.is_empty();
+        for (label, value) in rows {
+            col = col.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_baseline()
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(tokens.text_tertiary)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(tokens.text_primary)
+                            .text_ellipsis()
+                            .child(value),
+                    ),
+            );
+        }
+        if !info.can_play && rows_empty && state.image.is_none() {
+            col = col.child(
+                div()
+                    .text_sm()
+                    .text_color(tokens.text_secondary)
+                    .child("没有可用的系统预览处理器，也没有封面或媒体属性。"),
+            );
+        }
+        if let Some(path) = path {
+            if info.can_play {
+                let play_path = path.clone();
+                let starting = info.starting;
+                col = col.child(
+                    Button::new("preview-media-play")
+                        .ghost()
+                        .label(if starting { "正在打开…" } else { "播放" })
+                        .disabled(starting)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_media_playback(play_path.clone(), cx);
+                        })),
+                );
+            }
+            col = col.child(
+                Button::new("preview-media-open")
+                    .ghost()
+                    .label("用默认应用打开")
+                    .on_click(cx.listener(move |_this, _, _, cx| {
+                        // ShellExecute 必须离开界面线程。在窗口过程里同步调用时，
+                        // 外壳扩展抛出的 C++ 异常会穿过不能展开的窗口过程，进程直接退出。
+                        let path = path.clone();
+                        cx.spawn(async move |this, cx| {
+                            let result = cx
+                                .background_spawn(async move {
+                                    crate::open_path::open_path(&path)
+                                })
+                                .await;
+                            this.update(cx, |this, cx| {
+                                if let Err(e) = result {
+                                    if let Some(info) = this.preview.media.as_mut() {
+                                        info.note = Some(e);
+                                    }
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    })),
+            );
+        }
+        col.into_any_element()
+    }
+
     /// 预览内容（不含头部/外壳）：从显式 `PreviewState` 渲染。
     /// 右侧面板与 Space 浮层里的压缩包条目共用这条内容链，不读取工作区命中。
     fn render_preview_content(
@@ -8171,6 +9481,7 @@ impl MainWindow {
                     )
                 })
                 .into_any_element(),
+            PreviewKind::Media => self.media_card_view(state, tokens, cx),
             PreviewKind::Unsupported => v_flex()
                 .p_3()
                 .gap_2()
@@ -8969,7 +10280,12 @@ impl MainWindow {
             PreviewKind::Directory
                 | PreviewKind::Unsupported
                 | PreviewKind::Error
-        );
+                | PreviewKind::Media
+        ) && !self
+            .preview
+            .media
+            .as_ref()
+            .is_some_and(|info| info.video);
 
         // xlsx：命中上下文用专用表格布局（固定页签 + 自绘网格 + 双滚动条）。
         // 不能塞进 docx/md 的文本滚动容器：那会把「页签 + h_full 表格 + padding」
@@ -9608,6 +10924,8 @@ impl Render for MainWindow {
         } else {
             None
         };
+        let video_fullscreen_layer = self.render_video_fullscreen(cx);
+        self.sync_video_screen(window);
         self.apply_sheet_scroll_to();
         self.apply_pdf_scroll();
         // Each window converges its own backdrop: a cross-window update
@@ -9778,6 +11096,11 @@ impl Render for MainWindow {
                     if this.text_edit_active(window, cx) {
                         return;
                     }
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.video_fullscreen && event.keystroke.key == "escape" {
+                    this.set_video_fullscreen(false, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -10403,6 +11726,7 @@ impl Render for MainWindow {
             )
             .when_some(shelf_layer, |view, layer| view.child(layer))
             .when_some(quicklook_layer, |view, layer| view.child(layer))
+            .when_some(video_fullscreen_layer, |view, layer| view.child(layer))
             .when_some(self.onboarding.clone(), |view, page| {
                 view.child(
                     div()

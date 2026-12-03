@@ -49,21 +49,24 @@ impl MainWindow {
                         }),
                 )
                 .into_any_element(),
-            ViewMode::Directory => h_flex()
-                .relative()
+            // 标签和地址栏像搜索栏一样横跨整页，左边到侧栏、右边到预览。
+            // 侧栏、列表、预览都从这两条下面开始。
+            ViewMode::Directory => v_flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .items_stretch()
                 .overflow_hidden()
-                .when(sidebar, |view| view.child(self.render_locations(cx)))
+                .child(self.render_directory_tabs(preview, cx))
+                .child(self.render_directory_toolbar(preview, cx))
                 .child(
-                    v_flex()
+                    h_flex()
+                        .relative()
                         .flex_1()
-                        .min_w_0()
                         .min_h_0()
-                        .child(self.render_directory_tabs(preview, cx))
-                        .child(self.render_directory_toolbar(preview, cx))
+                        .w_full()
+                        .items_stretch()
+                        .overflow_hidden()
+                        .when(sidebar, |view| view.child(self.render_locations(cx)))
                         .child(
                             h_flex()
                                 .flex_1()
@@ -86,15 +89,15 @@ impl MainWindow {
                                             .child(self.render_dual_pane(cx)),
                                     )
                                 }),
-                        ),
+                        )
+                        .when(preview, |view| view.child(self.render_preview(cx)))
+                        .when(sidebar, |view| {
+                            view.child(self.render_sidebar_separator(window, cx))
+                        })
+                        .when(preview, |view| {
+                            view.child(self.render_preview_separator(window, cx))
+                        }),
                 )
-                .when(preview, |view| view.child(self.render_preview(cx)))
-                .when(sidebar, |view| {
-                    view.child(self.render_sidebar_separator(window, cx))
-                })
-                .when(preview, |view| {
-                    view.child(self.render_preview_separator(window, cx))
-                })
                 .into_any_element(),
             ViewMode::Usage => v_flex()
                 .flex_1()
@@ -999,6 +1002,7 @@ impl MainWindow {
         h_flex()
             .w_full()
             .h(px(44.))
+            .pl(px(10.))
             .pr_2()
             .gap_2()
             .flex_shrink_0()

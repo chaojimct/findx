@@ -91,8 +91,21 @@ impl Drop for NativeClient {
 }
 
 pub fn start(path: &str, cancel: Cancel) -> Result<NativeClient, String> {
+    start_limited(path, cancel, 32 * 1024 * 1024)
+}
+
+/// Media IPreviewHandlers stream from disk; do not apply the Office 32 MiB cap.
+pub fn start_media(path: &str, cancel: Cancel) -> Result<NativeClient, String> {
+    start_limited(path, cancel, u64::MAX)
+}
+
+pub fn has_preview_handler(path: &Path) -> bool {
+    !candidates(path).is_empty()
+}
+
+fn start_limited(path: &str, cancel: Cancel, max_bytes: u64) -> Result<NativeClient, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if meta.len() > 32 * 1024 * 1024 {
+    if max_bytes < u64::MAX && meta.len() > max_bytes {
         return Err("文档超过 32 MiB 系统预览上限".into());
     }
     let owner = find_owner();
@@ -216,6 +229,12 @@ fn find_owner() -> usize {
     }
     hwnd
 }
+
+/// 主窗口句柄。视频浮层用它当 owner，坐标才能跟着预览区走。
+pub(crate) fn main_hwnd() -> HWND {
+    HWND(find_owner() as *mut std::ffi::c_void)
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -471,7 +490,7 @@ unsafe fn host_setup(args: &[String]) -> Result<(), String> {
                 }
             }
             if visible != shown {
-                let _ = ShowWindow(host, if visible { SW_SHOW } else { SW_HIDE });
+                let _ = ShowWindow(host, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
                 shown = visible;
             }
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(host, p.interactive);

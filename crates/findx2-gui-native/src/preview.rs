@@ -25,6 +25,9 @@ pub enum PreviewClass {
     Text,
     /// Zip/apk/jar/epub/… listing (P1).
     Archive,
+    /// Audio / video. Poster card first; a registered IPreviewHandler starts only
+    /// after the user presses play.
+    Media,
     Binary,
 }
 
@@ -37,6 +40,7 @@ pub enum PreviewKind {
     Text,
     Directory,
     Archive,
+    Media,
     Unsupported,
     Error,
 }
@@ -97,7 +101,33 @@ pub struct PreviewState {
     pub archive: Option<findx2_archive::ArchiveListing>,
     pub archive_path: Option<String>,
     pub archive_selected: Option<usize>,
+    /// Media card (cover + IPropertyStore metadata). Playback is a separate step.
+    pub media: Option<MediaInfo>,
     pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MediaInfo {
+    pub duration: Option<String>,
+    pub dimensions: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub bitrate: Option<String>,
+    pub note: Option<String>,
+    pub title: Option<String>,
+    /// System preview handler, or in-window audio. The card shows 「播放」
+    /// and nothing starts until that click.
+    pub can_play: bool,
+    /// Audio played inside the card. Nothing starts until 「播放」.
+    pub in_app: bool,
+    /// Video played on the in-window surface. Nothing starts until 「播放」.
+    pub video: bool,
+    pub playing: bool,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    /// Host process is being created. The button stays disabled so a second
+    /// click cannot spawn another player.
+    pub starting: bool,
 }
 
 impl PreviewState {
@@ -133,6 +163,7 @@ impl PreviewState {
             archive: None,
             archive_path: None,
             archive_selected: None,
+            media: None,
             message: None,
         }
     }
@@ -164,6 +195,7 @@ impl PreviewState {
             archive: None,
             archive_path: None,
             archive_selected: None,
+            media: None,
             message: Some("正在加载预览…".into()),
         }
     }
@@ -187,7 +219,14 @@ pub fn meta_from_hit(
         size,
         mtime,
         is_directory,
-        kind_label: class_label(classify_path(path, is_directory)),
+        kind_label: {
+            let class = classify_path(path, is_directory);
+            if class == PreviewClass::Media {
+                media_class_label(path)
+            } else {
+                class_label(class)
+            }
+        },
     }
 }
 
@@ -198,6 +237,7 @@ pub fn class_label(class: PreviewClass) -> String {
         PreviewClass::Image => "图片".into(),
         PreviewClass::Text => "文本".into(),
         PreviewClass::Archive => "压缩包".into(),
+        PreviewClass::Media => "媒体".into(),
         PreviewClass::Binary => "文件".into(),
     }
 }
@@ -221,6 +261,8 @@ pub fn classify_path(path: &str, is_directory: bool) -> PreviewClass {
         PreviewClass::Image
     } else if is_text_ext(&ext) {
         PreviewClass::Text
+    } else if is_media_ext(&ext) {
+        PreviewClass::Media
     } else if is_known_binary_ext(&ext) {
         PreviewClass::Binary
     } else {
@@ -230,7 +272,7 @@ pub fn classify_path(path: &str, is_directory: bool) -> PreviewClass {
 }
 
 pub fn needs_content_sniff(ext: &str) -> bool {
-    !(is_image_ext(ext) || is_text_ext(ext) || is_known_binary_ext(ext))
+    !(is_image_ext(ext) || is_text_ext(ext) || is_media_ext(ext) || is_known_binary_ext(ext))
 }
 
 pub fn is_known_binary_ext(ext: &str) -> bool {
@@ -272,6 +314,8 @@ pub fn is_known_binary_ext(ext: &str) -> bool {
             | "m4v"
             | "mpg"
             | "mpeg"
+            | "opus"
+            | "flv"
             | "db"
             | "sqlite"
             | "sqlite3"
@@ -341,6 +385,58 @@ pub fn is_image_ext(ext: &str) -> bool {
         ext,
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff"
     )
+}
+
+pub fn is_audio_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "mp3" | "wav" | "aac" | "m4a" | "wma" | "flac" | "ogg" | "opus"
+    )
+}
+
+pub fn is_video_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "mp4" | "avi" | "wmv" | "m4v" | "mpg" | "mpeg" | "mkv" | "webm" | "mov" | "flv"
+    )
+}
+
+pub fn is_media_ext(ext: &str) -> bool {
+    is_audio_ext(ext) || is_video_ext(ext)
+}
+
+pub fn is_media_path(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    is_media_ext(&ext)
+}
+
+pub fn format_media_clock(ms: u64) -> String {
+    let total = ms / 1000;
+    let s = total % 60;
+    let m = (total / 60) % 60;
+    let h = total / 3600;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+pub fn media_class_label(path: &str) -> String {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if is_audio_ext(&ext) {
+        "音频".into()
+    } else {
+        "视频".into()
+    }
 }
 
 /// 缩放时保持光标下的内容不动，返回新的平移量。
@@ -702,6 +798,7 @@ pub async fn load_preview_with_options(
             Ok(text) => apply_text(&mut state, text),
             Err(err) => apply_error(&mut state, err),
         },
+        PreviewClass::Media => apply_media(&mut state, path, &path_buf),
         PreviewClass::Binary if needs_content_sniff(&ext) => match sniff_regular_file(&path_buf) {
             Ok(true) => match load_text(&path_buf) {
                 Ok(text) => {
@@ -737,6 +834,7 @@ fn apply_error(state: &mut PreviewState, message: String) {
     state.message = Some(message);
     state.image = None;
     state.text = None;
+    state.media = None;
     state.dir_entries.clear();
 }
 
@@ -762,7 +860,136 @@ pub(crate) fn decode_archive_image(bytes: &[u8]) -> Result<Arc<RenderImage>, Str
     Ok(decode_archive_image_sized(bytes)?.0)
 }
 
+fn apply_media(state: &mut PreviewState, path: &str, path_buf: &Path) {
+    if let Ok(actual) = file_len_or_size(path_buf, 0) {
+        if let Some(meta) = state.meta.as_mut() {
+            meta.size = actual;
+            meta.kind_label = media_class_label(path);
+        }
+    }
+
+    // Poster first. Starting the handler here blocks the preview task for up to
+    // 8 seconds and DoPreview begins playback, so arrowing through a folder
+    // would spawn a player per file.
+    apply_media_card(state, path, None);
+    #[cfg(windows)]
+    if let Some(info) = state.media.as_mut() {
+        let ext = Path::new(path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // 音频走窗内 MediaPlayer，视频走窗内 Media Foundation。
+        // 都是选中只出卡片，点「播放」才开始，不依赖系统里常常没有的 IPreviewHandler。
+        info.in_app = is_audio_ext(&ext);
+        info.video = is_video_ext(&ext);
+        info.can_play =
+            info.in_app || info.video || crate::office_host::has_preview_handler(path_buf);
+    }
+}
+
+fn apply_media_card(state: &mut PreviewState, path: &str, handler_error: Option<String>) {
+    let mut info = MediaInfo {
+        duration: nonempty_prop(path, "duration"),
+        dimensions: nonempty_prop(path, "dimensions"),
+        artist: nonempty_prop(path, "artist")
+            .or_else(|| nonempty_prop(path, "authors")),
+        album: nonempty_prop(path, "album"),
+        bitrate: nonempty_prop(path, "bitrate"),
+        note: handler_error,
+        ..Default::default()
+    };
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if is_video_ext(&ext) {
+        if let Some((w, h)) = video_display_size(path) {
+            info.dimensions = Some(format!("{w} × {h}"));
+        }
+    }
+    let mut id3_cover = None;
+    if is_audio_ext(&ext) {
+        let tags = crate::id3::read_path(path);
+        if info.artist.is_none() {
+            info.artist = tags.artist;
+        }
+        if info.album.is_none() {
+            info.album = tags.album;
+        }
+        info.title = tags.title;
+        id3_cover = tags.cover;
+    }
+    if let Some((w, h, rgba)) = crate::property_columns::read_thumbnail_rgba(path, 512) {
+        if let Ok(loaded) = render_image_from_rgba(w, h, rgba) {
+            state.image = Some(loaded);
+            state.image_width = w;
+            state.image_height = h;
+        }
+    }
+    if state.image.is_none() {
+        if let Some(bytes) = id3_cover {
+            if let Ok(loaded) = decode_image_bytes(&bytes, bytes.len() as u64) {
+                state.image_width = loaded.width;
+                state.image_height = loaded.height;
+                state.image = Some(loaded.image);
+            }
+        }
+    }
+    // Drop a completely empty note so the card stays clean when no handler was expected.
+    if info.note.as_ref().is_some_and(|s| s.is_empty()) {
+        info.note = None;
+    }
+    state.kind = PreviewKind::Media;
+    state.media = Some(info);
+    state.message = None;
+}
+
+/// 显示用的视频宽高。横着存的手机视频会带 90/270 度，这里换成看见的方向。
+fn video_display_size(path: &str) -> Option<(u32, u32)> {
+    let width: u32 = nonempty_prop(path, "frame_width")?.trim().parse().ok()?;
+    let height: u32 = nonempty_prop(path, "frame_height")?.trim().parse().ok()?;
+    if width < 16 || height < 16 {
+        return None;
+    }
+    let angle: u32 = nonempty_prop(path, "video_orientation")
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0);
+    if angle == 90 || angle == 270 {
+        Some((height, width))
+    } else {
+        Some((width, height))
+    }
+}
+
+fn nonempty_prop(path: &str, id: &str) -> Option<String> {
+    crate::property_columns::read(path, id).filter(|s| !s.trim().is_empty())
+}
+
+fn render_image_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Arc<RenderImage>, String> {
+    if width == 0 || height == 0 {
+        return Err("无效封面尺寸".into());
+    }
+    let expected = width as usize * height as usize * 4;
+    if rgba.len() != expected {
+        return Err("封面像素长度不匹配".into());
+    }
+    let image = RgbaImage::from_raw(width, height, rgba).ok_or("无法构造封面图像")?;
+    // decode_image_bytes swaps R and B for RenderImage; these bytes are already RGBA
+    // after property_columns::read_thumbnail_rgba. RenderImage / gpui also wants BGRA?
+    // decode_image_bytes does swap 0,2 on RGBA from the image crate to feed RenderImage,
+    // so match that here.
+    let mut bgra = image;
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let frame = image::Frame::new(bgra);
+    Ok(Arc::new(RenderImage::new(vec![frame])))
+}
+
 fn apply_image(state: &mut PreviewState, loaded: LoadedImage) {
+
     if let Some(meta) = state.meta.as_mut() {
         meta.size = loaded.file_len;
     }
@@ -1056,7 +1283,20 @@ mod tests {
         assert_eq!(classify_path("C:\\docs\\a.JPG", false), PreviewClass::Image);
         assert_eq!(classify_path("note.md", false), PreviewClass::Text);
         assert_eq!(classify_path("main.rs", false), PreviewClass::Text);
-        assert_eq!(classify_path("song.mp3", false), PreviewClass::Binary);
+        assert_eq!(classify_path("song.mp3", false), PreviewClass::Media);
+        assert_eq!(classify_path("clip.MP4", false), PreviewClass::Media);
+        assert_eq!(classify_path("track.flac", false), PreviewClass::Media);
+        assert_eq!(media_class_label("song.mp3"), "音频");
+        assert_eq!(media_class_label("clip.mp4"), "视频");
+        assert!(is_video_ext("mp4"));
+        assert!(is_video_ext("mkv"));
+        assert!(!is_video_ext("mp3"));
+        assert!(is_media_path(r"C:\clips\a.WMV"));
+        assert!(!is_media_path(r"C:\src\main.ts"));
+        assert_eq!(format_media_clock(0), "0:00");
+        assert_eq!(format_media_clock(5_000), "0:05");
+        assert_eq!(format_media_clock(65_000), "1:05");
+        assert_eq!(format_media_clock(3_725_000), "1:02:05");
         assert_eq!(classify_path("C:\\folder", true), PreviewClass::Directory);
         assert_eq!(classify_path("", false), PreviewClass::Empty);
     }
