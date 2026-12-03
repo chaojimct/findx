@@ -8895,25 +8895,7 @@ impl Render for MainWindow {
                                 self.actual_preview_width = old;
                                 element
                             })
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(6.))
-                                    .left_0()
-                                    .right_0()
-                                    .flex()
-                                    .justify_center()
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(tokens.bg.opacity(0.72))
-                                            .text_xs()
-                                            .text_color(tokens.text_secondary)
-                                            .child("← → 切换图片 · +/− 缩放 · 0 适应 · F 全屏 · PageUp/PageDown 滚动 · Ctrl+C 复制路径 · Esc/Space 关闭"),
-                                    ),
-                            ),
+
                     )
                 )
                 .with_priority(gpui_kit::base::POPUP_PRIORITY)
