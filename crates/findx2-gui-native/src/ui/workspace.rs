@@ -442,7 +442,7 @@ impl Workspace {
                 .default_value(display_path(&location))
         });
         let filter_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("过滤当前目录…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("在当前目录中搜索"));
         let target =
             cx.new(|cx| InputState::new(window, cx).placeholder("完整目标路径 / 新文件名"));
         let owner = cx.weak_entity();

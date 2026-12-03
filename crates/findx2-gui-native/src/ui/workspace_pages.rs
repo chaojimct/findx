@@ -895,30 +895,42 @@ impl MainWindow {
         )
     }
 
-    /// Directory filter: a permanent 24px search icon plus a field that
-    /// animates open inside a `min_w_0` clipped child. The width lives on the
-    /// animation element, never on the toolbar row, so flex layout cannot
-    /// feed back into itself mid-animation.
+    /// Directory filter: collapsed it is a 24px search icon. Expanded, a
+    /// 30px address-bar-like field is revealed by a 200ms width clip.
+    /// Both the settled and animated clip branches must attach the field;
+    /// a width-only overflow_hidden parent would otherwise lay the text
+    /// slot out at 0 height and paint an empty capsule.
     fn render_directory_filter(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = Self::tokens(cx);
         let expanded = self.workspace.filter_expanded;
         let target = if self.last_content_width < 900. {
-            172.
+            200.
         } else {
-            228.
+            256.
         };
-        let field = div()
+        let field = h_flex()
             .w(px(target))
             .min_w(px(target))
+            .h(px(30.))
             .flex_shrink_0()
+            .items_center()
             .overflow_hidden()
+            .rounded_sm()
+            .border_1()
+            .border_color(tokens.border)
+            .bg(tokens.surface_raised)
+            .px_1()
             .child(
                 div()
-                    .w(px(target))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .child(
                         Input::new(&self.workspace.filter_input)
-                            .w(px(target))
+                            .appearance(false)
                             .cleanable(true)
                             .focus_bordered(false)
+                            .h(px(30.))
                             .suffix(
                                 Button::new("browser-filter-recursive")
                                     .ghost()
@@ -945,15 +957,18 @@ impl MainWindow {
             // First paint is settled; only user toggles animate.
             div()
                 .w(px(if expanded { target } else { 0. }))
-                .min_w_0()
+                .h(px(30.))
+                .flex_shrink_0()
                 .overflow_hidden()
                 .child(field)
                 .into_any_element()
         } else {
             div()
                 .w(px(if expanded { target } else { 0. }))
-                .min_w_0()
+                .h(px(30.))
+                .flex_shrink_0()
                 .overflow_hidden()
+                .child(field)
                 .with_animation(
                     gpui_kit::ElementId::named_usize(
                         "directory-filter-width",
@@ -963,14 +978,16 @@ impl MainWindow {
                         .with_easing(crate::ui::motion::ease_out_cubic),
                     move |el, delta| {
                         let progress = if expanded { delta } else { 1.0 - delta };
-                        el.w(px(target * progress))
+                        el.w(px(target * progress)).h(px(30.))
                     },
                 )
                 .into_any_element()
         };
         h_flex()
             .flex_shrink_0()
+            .items_center()
             .gap_1()
+            .h(px(30.))
             .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
                 if this.workspace.mode == ViewMode::Directory && this.workspace.filter_expanded {
                     this.dismiss_directory_filter(window, cx);
@@ -986,7 +1003,7 @@ impl MainWindow {
                     .w(px(24.))
                     .h(px(24.))
                     .px_0()
-                    .selected(expanded)
+                    .flex_shrink_0()
                     .on_click(
                         cx.listener(|this, _, window, cx| {
                             if this.workspace.filter_expanded

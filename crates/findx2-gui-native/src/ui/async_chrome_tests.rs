@@ -630,10 +630,16 @@ fn directory_filter_collapses_to_an_icon_and_animates_in_a_clipped_child() {
     assert!(!filter.contains("w_full()"),
         "the filter must not force the toolbar row to relayout");
     assert!(filter.contains("Input::new(&self.workspace.filter_input)")
-        && filter.contains(".w(px(target))"),
-        "expanded filter must give the Input an explicit width");
+        && filter.contains(".appearance(false)")
+        && filter.contains(".h(px(30.))")
+        && filter.contains("tokens.surface_raised")
+        && filter.contains(".flex_1()")
+        && filter.contains(".min_w_0()"),
+        "expanded filter must be an address-bar-like 30px field laid out at full size inside the clip");
     assert!(filter.contains("capture_action") && filter.contains("dismiss_directory_filter(window, cx)"),
         "Esc must collapse the directory filter deterministically");
+    assert!(filter.matches(".child(field)").count() >= 2,
+        "the width-animation branch must also attach the field, not only the settled first paint");
 
     let workspace = include_str!("workspace.rs");
     assert!(workspace.contains("filter_expanded: false"),
