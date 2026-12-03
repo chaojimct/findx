@@ -2,6 +2,7 @@
 //! 窗口代码在同一 crate 的 `main` 里组装。
 pub mod cli;
 pub mod image_key;
+pub mod tags;
 pub mod ipc;
 pub mod isolation;
 pub mod keybindings;
