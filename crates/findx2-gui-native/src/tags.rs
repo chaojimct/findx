@@ -27,6 +27,47 @@ impl Default for TagColor {
     }
 }
 
+impl TagColor {
+    /// 8 个预设色，顺序与右键/管理面板的色点一致。
+    pub const ALL: [Self; 8] = [
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Blue,
+        Self::Purple,
+        Self::Cyan,
+        Self::Gray,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Red => "红色",
+            Self::Orange => "橙色",
+            Self::Yellow => "黄色",
+            Self::Green => "绿色",
+            Self::Blue => "蓝色",
+            Self::Purple => "紫色",
+            Self::Cyan => "青色",
+            Self::Gray => "灰色",
+        }
+    }
+
+    /// 0xRRGGBB（界面里再补 alpha）。
+    pub fn rgb(self) -> u32 {
+        match self {
+            Self::Red => 0xd9534f,
+            Self::Orange => 0xe08a3c,
+            Self::Yellow => 0xd6b13a,
+            Self::Green => 0x4f9d5d,
+            Self::Blue => 0x4a7fd0,
+            Self::Purple => 0x8b6bb5,
+            Self::Cyan => 0x3aa6a6,
+            Self::Gray => 0x8a8a8a,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Tag {
     pub id: String,

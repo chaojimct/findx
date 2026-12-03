@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod image_key;
 pub mod tags;
+pub mod tag_ui;
 pub mod ipc;
 pub mod isolation;
 pub mod keybindings;
