@@ -24,16 +24,13 @@ impl MainWindow {
                 .child(self.render_search_toolbar(preview, cx))
                 .child(
                     h_flex()
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .items_stretch()
                         .overflow_hidden()
-                        .when(sidebar, |view| {
-                            view.child(self.render_sidebar(cx)).child(
-                                self.render_sidebar_separator(window, cx),
-                            )
-                        })
+                        .when(sidebar, |view| view.child(self.render_sidebar(cx)))
                         .child(
                             div()
                                 .flex_1()
@@ -41,22 +38,25 @@ impl MainWindow {
                                 .min_h_0()
                                 .child(self.render_workspace_center(window, cx)),
                         )
+                        .when(preview, |view| view.child(self.render_preview(cx)))
+                        // Paint resize handles last so they overlay the joins
+                        // instead of inserting a transparent gutter.
+                        .when(sidebar, |view| {
+                            view.child(self.render_sidebar_separator(window, cx))
+                        })
                         .when(preview, |view| {
                             view.child(self.render_preview_separator(window, cx))
-                                .child(self.render_preview(cx))
                         }),
                 )
                 .into_any_element(),
             ViewMode::Directory => h_flex()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .items_stretch()
                 .overflow_hidden()
-                .when(sidebar, |view| {
-                    view.child(self.render_locations(cx))
-                        .child(self.render_sidebar_separator(window, cx))
-                })
+                .when(sidebar, |view| view.child(self.render_locations(cx)))
                 .child(
                     v_flex()
                         .flex_1()
@@ -88,9 +88,12 @@ impl MainWindow {
                                 }),
                         ),
                 )
+                .when(preview, |view| view.child(self.render_preview(cx)))
+                .when(sidebar, |view| {
+                    view.child(self.render_sidebar_separator(window, cx))
+                })
                 .when(preview, |view| {
                     view.child(self.render_preview_separator(window, cx))
-                        .child(self.render_preview(cx))
                 })
                 .into_any_element(),
             ViewMode::Usage => v_flex()
@@ -1671,8 +1674,6 @@ impl MainWindow {
             .min_h_0()
             .flex_shrink_0()
             .bg(t.surface)
-            .border_r_1()
-            .border_color(t.border)
             .child(
                 v_flex()
                     .id("browser-location-groups")

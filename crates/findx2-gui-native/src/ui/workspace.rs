@@ -3688,14 +3688,20 @@ impl MainWindow {
     ) -> impl IntoElement {
         let tokens = Self::tokens(cx);
         let _ = window;
+        // Overlay the hit target on the pane join: a 6px in-flow splitter
+        // was transparent and exposed the window material as a third strip
+        // between the list and the preview.
         div()
             .id("preview-width-handle")
             .accessibility_id("preview-width-handle")
             .role(gpui_kit::accesskit::Role::Splitter)
             .aria_label("调整预览宽度")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(px((self.actual_preview_width - 3.).max(0.)))
             .w(px(6.))
             .h_full()
-            .flex_shrink_0()
             .cursor_col_resize()
             .bg(gpui::transparent_black())
             .hover(|s| s.bg(tokens.border_soft.opacity(0.35)))
@@ -3717,14 +3723,19 @@ impl MainWindow {
     ) -> impl IntoElement {
         let tokens = Self::tokens(cx);
         let _ = window;
+        // Same overlay as the preview handle: keep the resize hit area
+        // without a 6px layout gap of the parent background.
         div()
             .id("sidebar-width-handle")
             .accessibility_id("sidebar-width-handle")
             .role(gpui_kit::accesskit::Role::Splitter)
             .aria_label("调整侧栏宽度")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px((self.actual_sidebar_width - 3.).max(0.)))
             .w(px(6.))
             .h_full()
-            .flex_shrink_0()
             .cursor_col_resize()
             .bg(gpui::transparent_black())
             .hover(|s| s.bg(tokens.border_soft.opacity(0.35)))

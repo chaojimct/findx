@@ -7326,8 +7326,6 @@ impl MainWindow {
             .min_h_0()
             .flex_shrink_0()
             .bg(tokens.surface)
-            .border_r_1()
-            .border_color(tokens.border)
             .overflow_hidden()
             .child(
                 v_flex()
@@ -9587,9 +9585,8 @@ impl Render for MainWindow {
         self.actual_sidebar_width = wanted_sidebar;
         self.table_viewport_width = content_width
             - if sidebar { rail_width } else { 0. }
-            - if sidebar { 2. } else { 0. }
             - if preview {
-                self.actual_preview_width + 2.
+                self.actual_preview_width
             } else {
                 0.
             };
