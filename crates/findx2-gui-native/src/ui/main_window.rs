@@ -5489,6 +5489,17 @@ impl MainWindow {
                 if is_held {
                     return true;
                 }
+                // Esc 先把压缩包条目预览关掉，再关浮层；否则一键退掉所有。
+                if self.preview.archive_entry_image.is_some()
+                    || self.preview.archive_entry_text.is_some()
+                    || self.preview.archive_entry_note.is_some()
+                {
+                    self.preview.archive_entry_image = None;
+                    self.preview.archive_entry_text = None;
+                    self.preview.archive_entry_note = None;
+                    cx.notify();
+                    return true;
+                }
                 if self.quicklook {
                     self.close_quicklook(cx);
                 } else {
@@ -6482,6 +6493,7 @@ impl MainWindow {
                     if entry2.encrypted {
                         return Err("加密条目，无法读取".to_string());
                     }
+                    eprintln!("[arc] entry={} text={} img={}", entry2.name, findx2_archive::is_text_entry(&entry2.name), findx2_archive::is_image_entry(&entry2.name));
                     if findx2_archive::is_text_entry(&entry2.name) {
                         let data = findx2_archive::read_entry(
                             std::path::Path::new(&archive),
@@ -6511,6 +6523,7 @@ impl MainWindow {
                         &entry2,
                         1 << 20,
                     ) {
+                        eprintln!("[arc] sniff len={} nul={}", data.len(), data.iter().take(4096).any(|&b| b == 0));
                         if !data.iter().take(4096).any(|&b| b == 0) {
                             return Ok((None, Some(findx2_archive::decode_text(&data)), None));
                         }
@@ -9486,6 +9499,7 @@ impl Render for MainWindow {
                     cx.notify();
                     return;
                 }
+                eprintln!("[esc] ql={} entry_img={} entry_txt={} entry_note={}", this.quicklook, this.preview.archive_entry_image.is_some(), this.preview.archive_entry_text.is_some(), this.preview.archive_entry_note.is_some());
                 if this.quicklook {
                     // 全屏浮层先退全屏；再按 Esc 才关闭。
                     if this.quicklook_fullscreen {
