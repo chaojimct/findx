@@ -28,6 +28,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::result_table::{DEFAULT_WIDTHS, MIN_WIDTHS, ResultsTable};
+use crate::archive_entry::{ArchiveEntryContent, ArchiveEntryPreview, QuickLookEscape};
 use crate::preview::{self, PreviewKind, PreviewState};
 use crate::search_logic::{
     self, ForceState, PREVIEW_DEFAULT_WIDTH_PX, ResultNavKey, SIDEBAR_WIDTH_PX, TimeFilter,
@@ -326,8 +327,10 @@ pub struct MainWindow {
     preview_text_key: Option<(usize, usize)>,
     /// 图片/PDF 预览缩放（1.0 = 适配窗口；范围 0.1..=8.0）。
     preview_zoom: f32,
-    /// 压缩包条目解压出的临时文件（走正式预览管线时记录，关闭浮层时清理）。
-    quicklook_temp: Option<String>,
+    /// Space 浮层中的压缩包条目预览（独立于 `preview_file` / 工作区命中）。
+    archive_entry: Option<crate::archive_entry::ArchiveEntryPreview>,
+    /// 压缩包条目预览代次（后台结果回来时丢弃过期条目）。
+    archive_entry_gen: u64,
     /// 当前缩放对应的图片路径：换图时自动回到"长边适配"。
     preview_zoom_path: Option<String>,
     /// 图片/PDF 预览平移（相对适配居中的像素偏移）。
@@ -342,8 +345,6 @@ pub struct MainWindow {
     archive_dir: String,
     /// 已展开的压缩包目录路径。
     archive_expanded: std::collections::BTreeSet<String>,
-    /// 浮层里正在预览的压缩包条目（None = 普通文件浮层）。
-    quicklook_archive: Option<String>,
     /// 文件列表 type-ahead 缓冲（600ms、拼音/首字母前缀）。
     typeahead: crate::typeahead::TypeAhead,
     /// 本地无命中时的建议行：在当前目录中做一次范围搜索。
@@ -832,14 +833,14 @@ impl MainWindow {
             preview_text_key: None,
             preview_zoom: 1.0,
             preview_zoom_path: None,
-            quicklook_temp: None,
+            archive_entry: None,
+            archive_entry_gen: 0,
             preview_pan: Default::default(),
             preview_drag: None,
             preview_view_bounds: Default::default(),
             preview_zoom_focus: cx.focus_handle(),
             archive_dir: String::new(),
             archive_expanded: std::collections::BTreeSet::new(),
-            quicklook_archive: None,
             typeahead: Default::default(),
             typeahead_suggest: None,
             shelf: Default::default(),
@@ -5459,12 +5460,11 @@ impl MainWindow {
             return false;
         };
         if matches!(command, crate::preview::PreviewCommand::Close)
-            && event.keystroke.key == "escape"
+            && event.keystroke.key != "escape"
             && self.quicklook
-            && self.quicklook_fullscreen
         {
-            self.quicklook_fullscreen = false;
-            cx.notify();
+            // Space 关闭整个浮层；条目回退只属于 Esc。
+            self.close_quicklook(cx);
             return true;
         }
         self.apply_preview_command(command, event.is_held, cx)
@@ -5492,22 +5492,10 @@ impl MainWindow {
                 if is_held {
                     return true;
                 }
-                // Esc 先把压缩包条目预览关掉，再关浮层；否则一键退掉所有。
-                if self.preview.archive_entry_image.is_some()
-                    || self.preview.archive_entry_text.is_some()
-                    || self.preview.archive_entry_note.is_some()
-                {
-                    // 条目预览就是浮层本身：Esc 应当整个退回压缩包列表，
-                    // 只清条目状态会留下一张空白浮层。
-                    self.preview.archive_entry_image = None;
-                    self.preview.archive_entry_text = None;
-                    self.preview.archive_entry_note = None;
+                // 逐层退出：先清压缩包条目（回到列表），再退全屏/关浮层。
+                if self.quicklook_escape(cx) {
                     self.close_quicklook(cx);
-                    return true;
-                }
-                if self.quicklook {
-                    self.close_quicklook(cx);
-                } else {
+                } else if !self.quicklook {
                     self.preview_force = Some(ForceState::Hide);
                 }
                 cx.notify();
@@ -5576,23 +5564,58 @@ impl MainWindow {
     }
 
     pub(crate) fn quicklook_title(&self) -> Option<String> {
-        self.preview
-            .meta
+        self.archive_entry
             .as_ref()
-            .map(|meta| meta.name.clone())
-            .or_else(|| self.quicklook_archive.clone())
+            .map(|entry| entry.title.clone())
+            .or_else(|| {
+                self.preview
+                    .meta
+                    .as_ref()
+                    .map(|meta| meta.name.clone())
+            })
+    }
+
+    /// 清掉压缩包条目预览（含解压临时文件），浮层本身保持打开。
+    pub(crate) fn clear_archive_entry_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut entry) = self.archive_entry.take() {
+            entry.discard_temp();
+        }
+        cx.notify();
+    }
+
+    /// 关闭条目预览但不触发重绘（调用方随后自行 notify）。
+    fn drop_archive_entry_preview(&mut self) {
+        if let Some(mut entry) = self.archive_entry.take() {
+            entry.discard_temp();
+        }
+    }
+
+    /// Esc 的逐层退出：条目 → 全屏 → 浮层。返回 true 表示应关闭浮层。
+    pub(crate) fn quicklook_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        match crate::archive_entry::escape_action(
+            self.quicklook,
+            self.quicklook_fullscreen,
+            self.archive_entry.is_some(),
+        ) {
+            QuickLookEscape::ClearArchiveEntry => {
+                self.clear_archive_entry_preview(cx);
+                false
+            }
+            QuickLookEscape::ExitFullscreen => {
+                self.quicklook_fullscreen = false;
+                cx.notify();
+                false
+            }
+            QuickLookEscape::CloseOverlay => true,
+            QuickLookEscape::DismissPreviewPane => false,
+        }
     }
 
     /// 关闭逻辑状态；浮层窗口观察它后自行移除。
     pub(crate) fn close_quicklook(&mut self, cx: &mut Context<Self>) {
         self.quicklook = false;
-        // 压缩包条目临时文件的预览：关闭时清掉，避免污染正常预览。
-        if self.quicklook_temp.take().is_some() {
-            self.preview_file = None;
-            self.preview = crate::preview::PreviewState::empty();
-        }
         self.quicklook_fullscreen = false;
-        self.quicklook_archive = None;
+        self.drop_archive_entry_preview();
         self.quicklook_window = false;
         self.quicklook_shared.open.set(false);
         // 浮层窗口正在关闭自己时不要回调它（实体处于 update 租约中）。
@@ -5606,7 +5629,7 @@ impl MainWindow {
     pub(crate) fn note_quicklook_closed(&mut self, cx: &mut Context<Self>) {
         self.quicklook = false;
         self.quicklook_fullscreen = false;
-        self.quicklook_archive = None;
+        self.drop_archive_entry_preview();
         self.quicklook_window = false;
         self.quicklook_shared.open.set(false);
         cx.notify();
@@ -6032,14 +6055,19 @@ impl MainWindow {
     }
 
     /// PDF 当前页显示尺寸：(视口宽, 视口高, 页宽, 页高)。
-    fn pdf_page_geometry(&self) -> Option<(f32, f32, f32, f32)> {
-        let pdf = self.preview.pdf?;
-        let base = if self.preview_options.fit_width {
+    fn pdf_page_geometry(
+        &self,
+        state: &PreviewState,
+        docked: bool,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let pdf = state.pdf?;
+        // 浮层里的条目 PDF 没有面板的缩放状态：按浮层宽度适配。
+        let base = if !docked || self.preview_options.fit_width {
             (self.actual_preview_width - 24.).max(120.)
         } else {
             pdf.width * self.preview_options.zoom
         };
-        let width = (base * self.preview_zoom).clamp(40., 20000.);
+        let width = (base * if docked { self.preview_zoom } else { 1.0 }).clamp(40., 20000.);
         let height = width * pdf.height / pdf.width.max(1.);
         let b = self.preview_view_bounds.get();
         Some((
@@ -6175,8 +6203,13 @@ impl MainWindow {
     }
 
     /// 压缩包：元数据、面包屑、目录树（文件夹展开/收起，文件点开浮层预览）。
-    fn archive_view(&mut self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
-        let Some(listing) = self.preview.archive.clone() else {
+    fn archive_view(
+        &mut self,
+        state: &PreviewState,
+        tokens: FindxTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(listing) = state.archive.clone() else {
             return div().p_3().child("压缩包内容不可用").into_any_element();
         };
         let mut col = v_flex()
@@ -6226,8 +6259,7 @@ impl MainWindow {
             );
         }
         // 面包屑：压缩包名 / 目录 / 子目录，点击任意一级跳转。
-        let root_label = self
-            .preview
+        let root_label = state
             .meta
             .as_ref()
             .map(|m| m.name.clone())
@@ -6394,197 +6426,131 @@ impl MainWindow {
 
     /// 单击压缩包内文件：打开 Space 浮层并加载该条目（不再占用面板内区域）。
     fn open_archive_entry_overlay(&mut self, entry_path: String, cx: &mut Context<Self>) {
-        let Some(idx) = self.preview.archive.as_ref().and_then(|l| {
+        let Some(entry) = self.preview.archive.as_ref().and_then(|l| {
             l.entries
                 .iter()
-                .position(|e| crate::archive_tree::normalize(&e.path) == entry_path)
+                .find(|e| crate::archive_tree::normalize(&e.path) == entry_path)
+                .cloned()
         }) else {
             return;
         };
         self.quicklook = true;
         self.quicklook_fullscreen = false;
-        self.quicklook_archive = Some(entry_path);
-        self.select_archive_entry(idx, cx);
-    }
-
-    /// 浮层中的压缩包条目：标题 + 条目文本或图片。
-    fn render_archive_entry_overlay(&self, entry: &str, tokens: FindxTokens) -> AnyElement {
-        let mut col = v_flex().w_full().h_full().min_h_0().px_4().py_3().gap_2();
-        col = col.child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(
-                    Icon::new(IconName::File)
-                        .w(px(16.))
-                        .h(px(16.))
-                        .text_color(tokens.text_secondary),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .text_ellipsis()
-                        .child(entry.to_string()),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(tokens.text_tertiary)
-                        .child("Space / Esc 关闭"),
-                ),
-        );
-        if let Some(note) = &self.preview.archive_entry_note {
-            col = col.child(
-                div()
-                    .text_xs()
-                    .text_color(tokens.text_secondary)
-                    .child(note.clone()),
-            );
-        }
-        if let Some(text) = &self.preview.archive_entry_text {
-            col = col.child(
-                div()
-                    .id("archive-entry-text")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scrollbar()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(tokens.border_soft)
-                    .bg(tokens.surface)
-                    .p_2()
-                    .text_xs()
-                    .child(text.clone()),
-            );
-        } else if let Some(image) = &self.preview.archive_entry_image {
-            col = col.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(img(image.clone()).object_fit(ObjectFit::Contain).size_full()),
-            );
-        }
-        col.into_any_element()
-    }
-
-    /// 读取/预览压缩包内选中的条目（文本与图片内嵌；其他类型提取到临时文件）。
-    fn select_archive_entry(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(path) = self.preview.archive_path.clone() else {
-            return;
-        };
-        let Some(entry) = self
-            .preview
-            .archive
-            .as_ref()
-            .and_then(|l| l.entries.get(idx).cloned())
-        else {
-            return;
-        };
-        self.preview.archive_selected = Some(idx);
-        self.preview.archive_entry_text = None;
-        self.preview.archive_entry_image = None;
-        self.preview.archive_entry_note = Some("正在读取条目…".into());
+        // 新条目：先删掉上一条目的临时文件，再建独立的加载状态。
+        self.drop_archive_entry_preview();
+        self.archive_entry_gen = self.archive_entry_gen.wrapping_add(1);
+        let generation = self.archive_entry_gen;
+        self.archive_entry = Some(ArchiveEntryPreview::loading(
+            entry.path.clone(),
+            entry.name.clone(),
+            generation,
+        ));
+        // 条目 PDF 复用面板的滚动/平移句柄：从旧文件继承的偏移会让新页
+        // 一开始就滚出视口（看起来像空白卡），打开条目时归零。
+        self.preview_pan = Default::default();
+        self.pdf_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
+        let archive = self.preview.archive_path.clone();
+        let entry_path = entry.path.clone();
         cx.spawn(async move |this, cx| {
-            let archive = path.clone();
-            let entry2 = entry.clone();
-            let loaded = cx
+            let Some(archive) = archive else {
+                return;
+            };
+            let entry_for_load = entry.clone();
+            let content = cx
                 .background_spawn(async move {
-                    if entry2.is_dir {
-                        return Err("目录".to_string());
-                    }
-                    if entry2.encrypted {
-                        return Err("加密条目，无法读取".to_string());
-                    }
-                    eprintln!("[arc] entry={} text={} img={}", entry2.name, findx2_archive::is_text_entry(&entry2.name), findx2_archive::is_image_entry(&entry2.name));
-                    if findx2_archive::is_text_entry(&entry2.name) {
-                        let data = findx2_archive::read_entry(
-                            std::path::Path::new(&archive),
-                            &entry2,
-                            16 << 20,
-                        )
-                        .map_err(|e| e.to_string())?;
-                        if data.iter().take(2048).any(|&b| b == 0) {
-                            return Err("二进制条目，暂不内嵌预览".into());
-                        }
-                        return Ok((None, Some(findx2_archive::decode_text(&data)), None));
-                    }
-                    if findx2_archive::is_image_entry(&entry2.name) {
-                        let data = findx2_archive::read_entry(
-                            std::path::Path::new(&archive),
-                            &entry2,
-                            24 << 20,
-                        )
-                        .map_err(|e| e.to_string())?;
-                        let img = crate::preview::decode_archive_image(&data)?;
-                        return Ok((Some(img), None, None));
-                    }
-                    // 扩展名不在白名单里的条目（.pem/.crt/.conf…）先按内容嗅探：
-                    // 前 4KB 没有 NUL 就当文本预览，而不是只给一句“已提取到临时文件”。
-                    if let Ok(data) = findx2_archive::read_entry(
-                        std::path::Path::new(&archive),
-                        &entry2,
-                        1 << 20,
-                    ) {
-                        eprintln!("[arc] sniff len={} nul={}", data.len(), data.iter().take(4096).any(|&b| b == 0));
-                        if !data.iter().take(4096).any(|&b| b == 0) {
-                            return Ok((None, Some(findx2_archive::decode_text(&data)), None));
-                        }
-                    }
-                    let dest = std::env::temp_dir()
-                        .join("FindX")
-                        .join("archive-preview")
-                        .join(findx2_archive::temp_file_name(&entry2));
-                    findx2_archive::extract_entry(
-                        std::path::Path::new(&archive),
-                        &entry2,
-                        &dest,
-                        64 << 20,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok((None, None, Some(dest.display().to_string())))
+                    load_archive_entry_content(archive, entry_for_load).await
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.preview.archive_path.as_deref() != Some(path.as_str()) {
+                let accepts = this
+                    .archive_entry
+                    .as_ref()
+                    .is_some_and(|current| current.accepts(generation, &entry_path));
+                if !accepts {
+                    discard_archive_entry_content(content);
                     return;
                 }
-                match loaded {
-                    Ok((image, text, note)) => {
-                        // 文本/图片直接内嵌；其它类型（PDF/Office…）走解压临时文件，
-                        // 但不再显示路径，而是交给正式预览管线渲染。
-                        if image.is_none() && text.is_none() {
-                            if let Some(path) = note.clone().filter(|p| std::path::Path::new(p).is_file()) {
-                                this.preview.archive_entry_image = None;
-                                this.preview.archive_entry_text = None;
-                                this.preview.archive_entry_note = None;
-                                this.quicklook_temp = Some(path.clone());
-                                this.preview_file = Some(path);
-                                this.preview_snippet_view = true;
-                                this.request_preview(cx, true);
-                                cx.notify();
-                                return;
-                            }
-                        }
-                        this.preview.archive_entry_image = image;
-                        this.preview.archive_entry_text = text;
-                        this.preview.archive_entry_note = note;
-                    }
-                    Err(e) => {
-                        this.preview.archive_entry_note = Some(e);
-                    }
+                if let Some(current) = this.archive_entry.as_mut() {
+                    current.apply(content);
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// 浮层中的压缩包条目：标题 + 与右侧面板共用的内容渲染链。
+    fn render_archive_entry_overlay(
+        &mut self,
+        width: f32,
+        tokens: FindxTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(entry) = self.archive_entry.take() else {
+            return div().into_any_element();
+        };
+        let title = entry.title.clone();
+        let entry_path = entry.entry_path.clone();
+        let kind = entry.kind;
+        let body = self.render_preview_content(&entry.preview, width, false, cx);
+        self.archive_entry = Some(entry);
+        v_flex()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::File)
+                            .w(px(16.))
+                            .h(px(16.))
+                            .text_color(tokens.text_secondary),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_ellipsis()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(tokens.text_tertiary)
+                            .child(kind.label()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(tokens.text_tertiary)
+                            .child("Esc 返回列表 · Space 关闭"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_tertiary)
+                    .child(entry_path),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(body),
+            )
+            .into_any_element()
     }
 
     fn request_preview(&mut self, cx: &mut Context<Self>, reset_view: bool) {
@@ -6654,7 +6620,6 @@ impl MainWindow {
             self._preview_task = None;
             return;
         };
-        let archive_entries = hit.archive_entries.clone();
         // 新目标：模型代自增（旧目标的异步解析结果一律作废）。
         self.model_gen = self.model_gen.wrapping_add(1);
         // 换文件时 PDF 页码归零，避免新文件继承上一个文件的当前页。
@@ -6676,7 +6641,7 @@ impl MainWindow {
             // 换压缩包：虚拟路径与展开态从头开始。
             self.archive_dir.clear();
             self.archive_expanded.clear();
-            self.quicklook_archive = None;
+            self.drop_archive_entry_preview();
         }
         self.preview_snippet = hit.snippet.clone();
         self.snippet_window = hit.snippet_window;
@@ -6816,17 +6781,6 @@ impl MainWindow {
                     );
                 }
                 this.preview = loaded;
-                if this.preview.kind == PreviewKind::Archive && !archive_entries.is_empty() {
-                    if let Some(idx) = this.preview.archive.as_ref().and_then(|l| {
-                        l.entries.iter().position(|e| {
-                            archive_entries
-                                .iter()
-                                .any(|p| p.eq_ignore_ascii_case(&e.path))
-                        })
-                    }) {
-                        this.select_archive_entry(idx, cx);
-                    }
-                }
                 // 自渲染 PDF 页：顺手取本页命中框（翻页重载也会经过这里）。
                 // 预取（request 时并行发出）通常已命中：仅当框缺失/过期
                 //（页被钳制、查询已换代）才按实际页补一次，避免重复请求。
@@ -7588,47 +7542,64 @@ impl MainWindow {
             })
     }
     /// PDF 页面视图：光栅页 + 本页命中黄框（命中上下文与独立预览共用）。
-    fn pdf_page_view(&mut self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
-        let Some(pdf) = self.preview.pdf else {
+    fn pdf_page_view(
+        &mut self,
+        state: &PreviewState,
+        docked: bool,
+        tokens: FindxTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(pdf) = state.pdf else {
             return div().into_any_element();
         };
+        let Some(image) = state.image.clone() else {
+            return div()
+                .p_3()
+                .text_sm()
+                .text_color(tokens.text_secondary)
+                .child("PDF 页面不可用")
+                .into_any_element();
+        };
         let (_, _, width, height) = self
-            .pdf_page_geometry()
+            .pdf_page_geometry(state, docked)
             .unwrap_or((1.0, 1.0, pdf.width.max(1.0), pdf.height.max(1.0)));
         let pan = self.preview_pan;
-        let show_hl = self.preview.pdf_hl_page == Some(pdf.page)
-            && self
-                .preview
+        let show_hl = docked
+            && state.pdf_hl_page == Some(pdf.page)
+            && state
                 .pdf_hl_path
                 .as_deref()
-                .zip(self.preview.meta.as_ref().map(|m| m.path.as_str()))
+                .zip(state.meta.as_ref().map(|m| m.path.as_str()))
                 .is_some_and(|(a, b)| a == b);
         let hl = if show_hl {
-            self.preview.pdf_highlights.clone()
+            state.pdf_highlights.clone()
         } else {
             Vec::new()
         };
         // 当前选中的命中在本页的第几个框（用于高亮区分）。
-        let active_box = self
-            .pdf_hit_pages
-            .as_ref()
-            .and_then(|(entry, g, pages)| {
-                if *g != self.search_gen {
-                    return None;
-                }
-                if *entry != self.active_workspace_hit()?.entry_idx {
-                    return None;
-                }
-                if pages.get(self.snippet_window).copied() != Some(pdf.page) {
-                    return None;
-                }
-                let first = pages.iter().position(|&p| p == pdf.page)?;
-                Some(self.snippet_window.saturating_sub(first))
-            });
+        let active_box = if docked {
+            self.pdf_hit_pages
+                .as_ref()
+                .and_then(|(entry, g, pages)| {
+                    if *g != self.search_gen {
+                        return None;
+                    }
+                    if *entry != self.active_workspace_hit()?.entry_idx {
+                        return None;
+                    }
+                    if pages.get(self.snippet_window).copied() != Some(pdf.page) {
+                        return None;
+                    }
+                    let first = pages.iter().position(|&p| p == pdf.page)?;
+                    Some(self.snippet_window.saturating_sub(first))
+                })
+        } else {
+            None
+        };
         let sx = width / pdf.width.max(1.);
         let sy = height / pdf.height.max(1.);
         let mut stack = div().relative().child(
-            img(self.preview.image.clone().unwrap())
+            img(image)
                 .w(px(width))
                 .h(px(height))
                 .object_fit(ObjectFit::Contain),
@@ -7659,7 +7630,17 @@ impl MainWindow {
             stack = stack.child(box_el);
         }
         let mut col = v_flex().p_3().gap_1();
-        if !self.preview.pdf_highlights.is_empty() && show_hl {
+        if !docked {
+            if let Some(note) = &state.image_note {
+                col = col.child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.text_tertiary)
+                        .child(note.clone()),
+                );
+            }
+        }
+        if !state.pdf_highlights.is_empty() && show_hl {
             let total_hits = self.pdf_hit_pages.as_ref().map(|(_, _, p)| p.len()).unwrap_or(0);
             col = col.child(
                 div()
@@ -7671,7 +7652,7 @@ impl MainWindow {
                         total_hits,
                         pdf.page + 1,
                         pdf.count,
-                        self.preview.pdf_highlights.len(),
+                        state.pdf_highlights.len(),
                         if active_box.is_some() {
                             "（当前命中已框出）"
                         } else {
@@ -7791,85 +7772,17 @@ impl MainWindow {
             )            .into_any_element()
     }
 
-    fn render_single_preview(&mut self, overlay: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// 预览内容（不含头部/外壳）：从显式 `PreviewState` 渲染。
+    /// 右侧面板与 Space 浮层里的压缩包条目共用这条内容链，不读取工作区命中。
+    fn render_preview_content(
+        &mut self,
+        state: &PreviewState,
+        width: f32,
+        docked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tokens = Self::tokens(cx);
-        // Space 浮层里的压缩包条目：只画条目内容，不画压缩包列表。
-        if self.quicklook {
-            if let Some(entry) = self.quicklook_archive.clone() {
-                return self.render_archive_entry_overlay(&entry, tokens);
-            }
-        }
-        let wrap = self.session.read(cx).settings.preview_wrap;
-        let header = match &self.preview.meta {
-            Some(meta) => {
-                let can_system = crate::preview_panel::system_supported(&meta.path);
-                let entity = cx.entity();
-                let on = self.system_preview;
-                h_flex()
-                    .h(px(56.))
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(tokens.border)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id("preview-filename")
-                                    .role(gpui_kit::accesskit::Role::Label)
-                                    .aria_label(meta.name.clone())
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_sm()
-                                    .aria_description(meta.path.clone())
-                                    .child(meta.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_xs()
-                                    .text_color(tokens.text_secondary)
-                                    .child(preview::format_meta_line(meta)),
-                            ),
-                    )
-                    // 系统版式入口固定在文件头右侧（只有支持的格式才出现）。
-                    .when(can_system, |h| {
-                        h.child(
-                            Button::new("preview-system-toggle")
-                                .ghost()
-                                .label(if on { "内容视图" } else { "系统版式" })
-                                .selected(on)
-                                .h(px(22.))
-                                .px_2()
-                                .tooltip("系统版式由系统预览处理器渲染；离开即销毁并恢复亚克力")
-                                .on_click(move |_, _, cx| {
-                                    entity.update(cx, |this, cx| {
-                                        this.toggle_system_preview(cx);
-                                    });
-                                }),
-                        )
-                    })
-                    .into_any_element()
-            }
-            None => div().h(px(56.)).flex_shrink_0().into_any_element(),
-        };
-
-        let body: AnyElement = match self.preview.kind {
+        match state.kind {
             PreviewKind::Empty => v_flex()
                 .size_full()
                 .items_center()
@@ -7892,7 +7805,7 @@ impl MainWindow {
             PreviewKind::NativeOffice => {
                 #[cfg(windows)]
                 {
-                    if let Some(client) = &self.preview.native {
+                    if let Some(client) = &state.native {
                         let surface = client.surface.clone();
                         if surface.is_alive() {
                             canvas(
@@ -7924,8 +7837,7 @@ impl MainWindow {
                 .text_sm()
                 .text_color(tokens.text_secondary)
                 .child(
-                    self.preview
-                        .message
+                    state.message
                         .clone()
                         .unwrap_or_else(|| "正在加载预览…".into()),
                 )
@@ -7961,8 +7873,7 @@ impl MainWindow {
                             .text_xs()
                             .text_color(tokens.text_secondary)
                             .child(
-                                self.preview
-                                    .message
+                                state.message
                                     .clone()
                                     .unwrap_or_else(|| "未提供额外诊断".into()),
                             ),
@@ -7974,15 +7885,43 @@ impl MainWindow {
                 .gap_2()
                 .child(
                     div().text_sm().text_color(tokens.text_secondary).child(
-                        self.preview
-                            .message
+                        state.message
                             .clone()
                             .unwrap_or_else(|| "暂不支持此格式的内容预览".into()),
                     ),
                 )
                 .into_any_element(),
-            PreviewKind::Image if self.preview.pdf.is_some() => self.pdf_page_view(tokens, cx),
+            PreviewKind::Image if state.pdf.is_some() => self.pdf_page_view(state, docked, tokens, cx),
             PreviewKind::Image => {
+                // 压缩包条目：内嵌原图直接铺满浮层，不启用面板的缩放/OCR 状态。
+                if !docked {
+                    let mut view = v_flex()
+                        .size_full()
+                        .min_h_0()
+                        .w_full()
+                        .px_3()
+                        .py_3()
+                        .gap_2();
+                    if let Some(note) = &state.image_note {
+                        view = view.child(
+                            div()
+                                .text_xs()
+                                .text_color(tokens.text_tertiary)
+                                .child(note.clone()),
+                        );
+                    }
+                    if let Some(image) = state.image.clone() {
+                        view = view.child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .max_w(px(width.max(1.0)))
+                                .child(img(image).size_full().object_fit(ObjectFit::Contain)),
+                        );
+                    }
+                    return view.into_any_element();
+                }
                 let mut col = v_flex()
                     .w_full()
                     .min_h_0()
@@ -7991,7 +7930,7 @@ impl MainWindow {
                     .pt_2()
                     .pb_3()
                     .gap_2();
-                if let Some(note) = &self.preview.image_note {
+                if let Some(note) = &state.image_note {
                     col = col.child(
                         div()
                             .text_xs()
@@ -8001,16 +7940,16 @@ impl MainWindow {
                 }
                 // 图片操作栏：与 PDF 页操作条同样的 20x24 ghost 图标按钮。
                 col = col.child(self.render_image_toolbar(cx));
-                let show_hl = self.preview.image_hl_gen == Some(self.search_gen)
-                    && self.preview.image_hl_path.as_deref()
-                        == self.preview.meta.as_ref().map(|m| m.path.as_str());
+                let show_hl = state.image_hl_gen == Some(self.search_gen)
+                    && state.image_hl_path.as_deref()
+                        == state.meta.as_ref().map(|m| m.path.as_str());
                 let rects = if show_hl {
-                    self.preview.image_highlights.clone()
+                    state.image_highlights.clone()
                 } else {
                     Vec::new()
                 };
                 // 换图时回到长边适配（100% = contain），不再沿用上一张的缩放。
-                let cur_path = self.preview.meta.as_ref().map(|m| m.path.clone());
+                let cur_path = state.meta.as_ref().map(|m| m.path.clone());
                 if cur_path.is_some() && self.preview_zoom_path != cur_path {
                     self.preview_zoom_path = cur_path;
                     self.preview_zoom = 1.0;
@@ -8034,9 +7973,9 @@ impl MainWindow {
                             .child(note),
                     );
                 }
-                if let Some(image) = self.preview.image.clone() {
-                    let iw = self.preview.image_width.max(1) as f32;
-                    let ih = self.preview.image_height.max(1) as f32;
+                if let Some(image) = state.image.clone() {
+                    let iw = state.image_width.max(1) as f32;
+                    let ih = state.image_height.max(1) as f32;
                     let active = self.snippet_window;
                     let (bw, bh, dw, dh) = self.preview_image_geometry(iw, ih);
                     let pan = self.preview_pan;
@@ -8194,10 +8133,35 @@ impl MainWindow {
                 col.into_any_element()
             }
             PreviewKind::Text => {
+                // 压缩包条目：保持此前的内嵌文本卡（简单滚动框），
+                // 不与面板的虚拟列表共享测量状态。
+                if !docked {
+                    let mut col = v_flex().w_full().h_full().min_h_0().px_3().py_2().gap_2();
+                    if let Some(enc) = &state.text_encoding {
+                        col = col.child(div().text_xs().text_color(tokens.text_tertiary).child(enc.clone()));
+                    }
+                    return col
+                        .child(
+                            div()
+                                .id("archive-entry-text")
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scrollbar()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(tokens.border_soft)
+                                .bg(tokens.surface)
+                                .p_2()
+                                .text_xs()
+                                .child(state.text.clone().unwrap_or_default()),
+                        )
+                        .into_any_element();
+                }
                 // 列表要占满剩余高度；变高虚拟列表只测量可见行，长行按宽度换行。
                 let mut col = v_flex().w_full().h_full().min_h_0().px_3().py_2().gap_2();
-                if let Some(enc) = &self.preview.text_encoding {
-                    let cap = if self.preview.truncated {
+                if let Some(enc) = &state.text_encoding {
+                    let cap = if state.truncated {
                         format!("{enc}，仅显示开头部分")
                     } else {
                         enc.clone()
@@ -8207,7 +8171,7 @@ impl MainWindow {
                 // 按行虚拟滚动：只渲染可见行，大文件不再整篇布局。
                 // 每帧重建几万行会直接把滚动拖垮：按 (指针, 长度) 缓存，
                 // 只有文本变了才重新切行。
-                let src = self.preview.text.as_deref().unwrap_or("");
+                let src = state.text.as_deref().unwrap_or("");
                 let key = (src.as_ptr() as usize, src.len());
                 let lines: std::sync::Arc<Vec<SharedString>> =
                     match &self.preview_text_lines {
@@ -8283,17 +8247,17 @@ impl MainWindow {
                     );
                 col.child(text_host).into_any_element()
             }
-            PreviewKind::Archive => self.archive_view(tokens, cx),
+            PreviewKind::Archive => self.archive_view(state, tokens, cx),
             PreviewKind::Directory => {
                 let mut col = v_flex().w_full().px_2().py_2().gap_1();
-                let cap = if self.preview.truncated {
+                let cap = if state.truncated {
                     format!(
                         "显示前 {} 项（共 {} 项）",
-                        self.preview.dir_entries.len(),
-                        self.preview.dir_total
+                        state.dir_entries.len(),
+                        state.dir_total
                     )
                 } else {
-                    format!("{} 项", self.preview.dir_total)
+                    format!("{} 项", state.dir_total)
                 };
                 col = col.child(
                     div()
@@ -8302,7 +8266,7 @@ impl MainWindow {
                         .text_color(tokens.text_tertiary)
                         .child(cap),
                 );
-                for (i, entry) in self.preview.dir_entries.iter().enumerate() {
+                for (i, entry) in state.dir_entries.iter().enumerate() {
                     let icon = if entry.is_dir {
                         IconName::Folder
                     } else {
@@ -8336,7 +8300,94 @@ impl MainWindow {
                 }
                 col.into_any_element()
             }
+        }
+    }
+
+    fn render_single_preview(&mut self, overlay: bool, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = Self::tokens(cx);
+        // Space 浮层里的压缩包条目：只画条目内容，不画压缩包列表。
+        if self.quicklook && self.archive_entry.is_some() {
+            let width = self.actual_preview_width;
+            return self.render_archive_entry_overlay(width, tokens, cx);
+        }
+        let wrap = self.session.read(cx).settings.preview_wrap;
+        let header = match &self.preview.meta {
+            Some(meta) => {
+                let can_system = crate::preview_panel::system_supported(&meta.path);
+                let entity = cx.entity();
+                let on = self.system_preview;
+                h_flex()
+                    .h(px(56.))
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(tokens.border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("preview-filename")
+                                    .role(gpui_kit::accesskit::Role::Label)
+                                    .aria_label(meta.name.clone())
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_sm()
+                                    .aria_description(meta.path.clone())
+                                    .child(meta.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_xs()
+                                    .text_color(tokens.text_secondary)
+                                    .child(preview::format_meta_line(meta)),
+                            ),
+                    )
+                    // 系统版式入口固定在文件头右侧（只有支持的格式才出现）。
+                    .when(can_system, |h| {
+                        h.child(
+                            Button::new("preview-system-toggle")
+                                .ghost()
+                                .label(if on { "内容视图" } else { "系统版式" })
+                                .selected(on)
+                                .h(px(22.))
+                                .px_2()
+                                .tooltip("系统版式由系统预览处理器渲染；离开即销毁并恢复亚克力")
+                                .on_click(move |_, _, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.toggle_system_preview(cx);
+                                    });
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            }
+            None => div().h(px(56.)).flex_shrink_0().into_any_element(),
         };
+
+        let body: AnyElement = {
+            let width = self.actual_preview_width;
+            let state = std::mem::replace(&mut self.preview, PreviewState::empty());
+            let body = self.render_preview_content(&state, width, true, cx);
+            self.preview = state;
+            body
+        };
+
 
         // 浮层只要内容 + 一条滚动外壳，不要面板的绝对定位、边框和头部。
         if overlay {
@@ -8426,11 +8477,15 @@ impl MainWindow {
                         } else if self.preview.pdf.is_some() {
                             // PDF：命中上下文里也显示真文档页面 + 命中黄框，
                             // 而不是退化成纯文本流。
+                            let state =
+                                std::mem::replace(&mut self.preview, PreviewState::empty());
+                            let view = self.pdf_page_view(&state, true, tokens, cx);
+                            self.preview = state;
                             div()
                                 .flex_1()
                                 .min_h_0()
                                 .min_w_0()
-                                .child(self.pdf_page_view(tokens, cx))
+                                .child(view)
                                 .into_any_element()
                         } else if sheet_preview && self.sheet_book.is_some() {
                             // xlsx：专用表格布局。页签固定，网格自带横/纵滚动条，
@@ -8910,10 +8965,7 @@ impl Render for MainWindow {
                     .justify_center()
                     .bg(gpui_kit::black().opacity(0.45))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        this.quicklook = false;
-                        this.quicklook_fullscreen = false;
-                        this.quicklook_archive = None;
-                        cx.notify();
+                        this.close_quicklook(cx);
                     }))
                     .child(
                         div()
@@ -9447,8 +9499,8 @@ impl Render for MainWindow {
                 this.quicklook = true;
                 this.quicklook_fullscreen = false;
                 {
-                    // 普通文件浮层：清掉上一次压缩包条目的内容。
-                    this.quicklook_archive = None;
+                    // 普通文件浮层：清掉上一次压缩包条目的内容与临时文件。
+                    this.drop_archive_entry_preview();
                     // 浮层和面板一样要「内容视图」：否则 docx/xlsx/pptx 只会给文本摘录。
                     this.preview_snippet_view = true;
                     this.preview_active_selection(cx);
@@ -9509,26 +9561,11 @@ impl Render for MainWindow {
                 if this.text_edit_active(window, cx) {
                     return;
                 }
-                // 先关最内层：压缩包条目预览，再退全屏/关浮层。
-                if this.preview.archive_entry_image.is_some()
-                    || this.preview.archive_entry_text.is_some()
-                    || this.preview.archive_entry_note.is_some()
-                {
-                    this.preview.archive_entry_image = None;
-                    this.preview.archive_entry_text = None;
-                    this.preview.archive_entry_note = None;
-                    cx.notify();
-                    return;
-                }
-                eprintln!("[esc] ql={} entry_img={} entry_txt={} entry_note={}", this.quicklook, this.preview.archive_entry_image.is_some(), this.preview.archive_entry_text.is_some(), this.preview.archive_entry_note.is_some());
-                if this.quicklook {
-                    // 全屏浮层先退全屏；再按 Esc 才关闭。
-                    if this.quicklook_fullscreen {
-                        this.quicklook_fullscreen = false;
-                    } else {
+                // 先关最内层：压缩包条目预览 → 全屏 → 浮层。
+                if this.quicklook || this.archive_entry.is_some() {
+                    if this.quicklook_escape(cx) {
                         this.close_quicklook(cx);
                     }
-                    cx.notify();
                     return;
                 }
                 this.search_keyboard.cancel();
@@ -10362,11 +10399,139 @@ impl MainWindow {
     }
 }
 
+/// 压缩包条目解压到的唯一临时路径（保留扩展名，供预览管线识别格式）。
+fn archive_entry_temp_path(entry: &findx2_archive::ArchiveEntry) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let base = findx2_archive::temp_file_name(entry);
+    std::env::temp_dir()
+        .join("FindX")
+        .join("archive-preview")
+        .join(format!("{}-{seq}-{base}", std::process::id()))
+}
+
+fn discard_archive_entry_content(content: ArchiveEntryContent) {
+    if let ArchiveEntryContent::Document { temp_path, .. } = content {
+        let _ = std::fs::remove_file(temp_path);
+    }
+}
+
+/// 在后台线程读取/解压一个压缩包条目。
+///
+/// 文本与图片直接内嵌；PDF/Office 先解压到临时文件，再走正式预览管线
+/// （load_preview_with_options），但完全不读写工作区命中 / preview_file。
+async fn load_archive_entry_content(
+    archive: String,
+    entry: findx2_archive::ArchiveEntry,
+) -> ArchiveEntryContent {
+    if entry.is_dir {
+        return ArchiveEntryContent::Message {
+            text: "目录条目没有可预览内容".into(),
+            unsupported: true,
+        };
+    }
+    if entry.encrypted {
+        return ArchiveEntryContent::Message {
+            text: "加密条目，无法读取".into(),
+            unsupported: false,
+        };
+    }
+    let archive_path = std::path::Path::new(&archive);
+    if findx2_archive::is_text_entry(&entry.name) {
+        return match findx2_archive::read_entry(archive_path, &entry, 16 << 20) {
+            Ok(data) if !data.iter().take(2048).any(|&b| b == 0) => {
+                ArchiveEntryContent::Text(findx2_archive::decode_text(&data))
+            }
+            Ok(_) => ArchiveEntryContent::Message {
+                text: "二进制条目，暂不内嵌预览".into(),
+                unsupported: true,
+            },
+            Err(error) => ArchiveEntryContent::Message {
+                text: error,
+                unsupported: false,
+            },
+        };
+    }
+    if findx2_archive::is_image_entry(&entry.name) {
+        return match findx2_archive::read_entry(archive_path, &entry, 24 << 20) {
+            Ok(data) => match crate::preview::decode_archive_image_sized(&data) {
+                Ok((image, width, height)) => ArchiveEntryContent::Image {
+                    image,
+                    width,
+                    height,
+                },
+                Err(error) => ArchiveEntryContent::Message {
+                    text: error,
+                    unsupported: false,
+                },
+            },
+            Err(error) => ArchiveEntryContent::Message {
+                text: error,
+                unsupported: false,
+            },
+        };
+    }
+    // 扩展名不在白名单里的条目（.pem/.crt/.conf…）先按内容嗅探：
+    // 前 4KB 没有 NUL 就当文本预览，而不是只给一句“已提取到临时文件”。
+    if let Ok(data) = findx2_archive::read_entry(archive_path, &entry, 1 << 20) {
+        if !data.iter().take(4096).any(|&b| b == 0) {
+            return ArchiveEntryContent::Text(findx2_archive::decode_text(&data));
+        }
+    }
+    let ext = findx2_archive::extension_of(std::path::Path::new(&entry.name));
+    let office = matches!(ext.as_str(), "doc" | "xls" | "ppt");
+    if !crate::document_preview::supported(&ext) && !office {
+        return ArchiveEntryContent::Message {
+            text: "此条目的格式暂不支持预览".into(),
+            unsupported: true,
+        };
+    }
+    let temp_path = archive_entry_temp_path(&entry);
+    if let Err(error) = findx2_archive::extract_entry(archive_path, &entry, &temp_path, 64 << 20) {
+        return ArchiveEntryContent::Message {
+            text: error,
+            unsupported: false,
+        };
+    }
+    let (size, mtime) = std::fs::metadata(&temp_path)
+        .map(|meta| {
+            (
+                meta.len(),
+                meta.modified()
+                    .ok()
+                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|t| t.as_secs())
+                    .unwrap_or(0),
+            )
+        })
+        .unwrap_or((0, 0));
+    let name = std::path::Path::new(&entry.name)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| entry.name.clone());
+    let preview = crate::preview::load_preview_with_options(
+        0,
+        &name,
+        &temp_path.display().to_string(),
+        size,
+        mtime,
+        false,
+        crate::preview_worker::PdfOptions::default(),
+        false,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .await;
+    ArchiveEntryContent::Document { preview, temp_path }
+}
+
 impl Drop for MainWindow {
     fn drop(&mut self) {
         self.cancel_file_background();
         self.preview_cancel
             .store(true, std::sync::atomic::Ordering::Release);
+        // 退出时也清掉压缩包条目解压出的临时文件。
+        self.drop_archive_entry_preview();
     }
 }
 

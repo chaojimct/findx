@@ -171,11 +171,7 @@ pub enum QuickLookEscape {
 }
 
 /// 纯状态机：条目 → 全屏 → 浮层 → 面板，逐层退出。
-pub fn escape_action(
-    quicklook: bool,
-    fullscreen: bool,
-    archive_entry: bool,
-) -> QuickLookEscape {
+pub fn escape_action(quicklook: bool, fullscreen: bool, archive_entry: bool) -> QuickLookEscape {
     if archive_entry {
         QuickLookEscape::ClearArchiveEntry
     } else if quicklook && fullscreen {

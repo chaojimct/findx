@@ -97,9 +97,6 @@ pub struct PreviewState {
     pub archive: Option<findx2_archive::ArchiveListing>,
     pub archive_path: Option<String>,
     pub archive_selected: Option<usize>,
-    pub archive_entry_text: Option<String>,
-    pub archive_entry_image: Option<Arc<RenderImage>>,
-    pub archive_entry_note: Option<String>,
     pub message: Option<String>,
 }
 
@@ -136,9 +133,6 @@ impl PreviewState {
             archive: None,
             archive_path: None,
             archive_selected: None,
-            archive_entry_text: None,
-            archive_entry_image: None,
-            archive_entry_note: None,
             message: None,
         }
     }
@@ -170,9 +164,6 @@ impl PreviewState {
             archive: None,
             archive_path: None,
             archive_selected: None,
-            archive_entry_text: None,
-            archive_entry_image: None,
-            archive_entry_note: None,
             message: Some("正在加载预览…".into()),
         }
     }
@@ -757,14 +748,18 @@ fn apply_archive(state: &mut PreviewState, listing: findx2_archive::ArchiveListi
     state.archive_path = Some(path.to_string());
     state.archive = Some(listing);
     state.archive_selected = None;
-    state.archive_entry_text = None;
-    state.archive_entry_image = None;
-    state.archive_entry_note = None;
     state.message = None;
 }
 
+pub(crate) fn decode_archive_image_sized(
+    bytes: &[u8],
+) -> Result<(Arc<RenderImage>, u32, u32), String> {
+    let loaded = decode_image_bytes(bytes, bytes.len() as u64)?;
+    Ok((loaded.image, loaded.width, loaded.height))
+}
+
 pub(crate) fn decode_archive_image(bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
-    Ok(decode_image_bytes(bytes, bytes.len() as u64)?.image)
+    Ok(decode_archive_image_sized(bytes)?.0)
 }
 
 fn apply_image(state: &mut PreviewState, loaded: LoadedImage) {
