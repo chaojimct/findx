@@ -326,6 +326,8 @@ pub struct MainWindow {
     preview_text_key: Option<(usize, usize)>,
     /// 图片/PDF 预览缩放（1.0 = 适配窗口；范围 0.1..=8.0）。
     preview_zoom: f32,
+    /// 压缩包条目解压出的临时文件（走正式预览管线时记录，关闭浮层时清理）。
+    quicklook_temp: Option<String>,
     /// 当前缩放对应的图片路径：换图时自动回到"长边适配"。
     preview_zoom_path: Option<String>,
     /// 图片/PDF 预览平移（相对适配居中的像素偏移）。
@@ -830,6 +832,7 @@ impl MainWindow {
             preview_text_key: None,
             preview_zoom: 1.0,
             preview_zoom_path: None,
+            quicklook_temp: None,
             preview_pan: Default::default(),
             preview_drag: None,
             preview_view_bounds: Default::default(),
@@ -5583,6 +5586,11 @@ impl MainWindow {
     /// 关闭逻辑状态；浮层窗口观察它后自行移除。
     pub(crate) fn close_quicklook(&mut self, cx: &mut Context<Self>) {
         self.quicklook = false;
+        // 压缩包条目临时文件的预览：关闭时清掉，避免污染正常预览。
+        if self.quicklook_temp.take().is_some() {
+            self.preview_file = None;
+            self.preview = crate::preview::PreviewState::empty();
+        }
         self.quicklook_fullscreen = false;
         self.quicklook_archive = None;
         self.quicklook_window = false;
@@ -6541,11 +6549,7 @@ impl MainWindow {
                         64 << 20,
                     )
                     .map_err(|e| e.to_string())?;
-                    Ok((
-                        None,
-                        None,
-                        Some(format!("已提取到临时文件：{}", dest.display())),
-                    ))
+                    Ok((None, None, Some(dest.display().to_string())))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -6554,6 +6558,21 @@ impl MainWindow {
                 }
                 match loaded {
                     Ok((image, text, note)) => {
+                        // 文本/图片直接内嵌；其它类型（PDF/Office…）走解压临时文件，
+                        // 但不再显示路径，而是交给正式预览管线渲染。
+                        if image.is_none() && text.is_none() {
+                            if let Some(path) = note.clone().filter(|p| std::path::Path::new(p).is_file()) {
+                                this.preview.archive_entry_image = None;
+                                this.preview.archive_entry_text = None;
+                                this.preview.archive_entry_note = None;
+                                this.quicklook_temp = Some(path.clone());
+                                this.preview_file = Some(path);
+                                this.preview_snippet_view = true;
+                                this.request_preview(cx, true);
+                                cx.notify();
+                                return;
+                            }
+                        }
                         this.preview.archive_entry_image = image;
                         this.preview.archive_entry_text = text;
                         this.preview.archive_entry_note = note;
