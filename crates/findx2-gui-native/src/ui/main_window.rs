@@ -2137,14 +2137,9 @@ impl MainWindow {
         }
         let matches = crate::directory_filter::typeahead_matches(rows, &query.text);
         if matches.is_empty() {
-            // 本地没有匹配：连续 3 个字符后给一条「在当前目录中搜索」建议。
-            if let Some(text) =
-                crate::typeahead::suggest_scoped_search(&query.text, directory, 0)
-            {
-                self.typeahead_suggest = Some(text);
-                cx.notify();
-                return true;
-            }
+            // Prefix jump has no hit. Do not offer a directory-filter search
+            // chip — that mixed the two features and painted over the list.
+            self.typeahead_suggest = None;
             return false;
         }
         self.typeahead_suggest = None;
@@ -2188,19 +2183,6 @@ impl MainWindow {
         let now = self.typeahead_epoch.elapsed().as_millis() as u64;
         let active = self.typeahead.is_active_at(now);
         match event.keystroke.key.as_str() {
-            "enter" if self.typeahead_suggest.is_some() => {
-                let text = self.typeahead_suggest.take().unwrap_or_default();
-                self.typeahead.cancel();
-                if !text.is_empty() {
-                    self.begin_scoped_search(self.workspace.location.clone(), window, cx);
-                    self.search.update(cx, |input, cx| {
-                        input.set_value(text, window, cx)
-                    });
-                    self.schedule_search(window, cx);
-                }
-                cx.notify();
-                true
-            }
             "escape" if active || self.typeahead_suggest.is_some() => {
                 self.typeahead.cancel();
                 self.typeahead_suggest = None;

@@ -673,6 +673,18 @@ fn directory_filter_collapses_to_an_icon_and_animates_in_a_clipped_child() {
         "Esc must collapse/dismiss the expanded filter");
     assert!(main.contains("filter_expanded") && main.contains("typeahead_input"),
         "type-ahead must be disabled while directory filter is expanded");
+    assert!(!main.contains("suggest_scoped_search"),
+        "type-ahead must not offer a scoped-search chip");
+    let table = include_str!("workspace_pages.rs")
+        .split("fn render_directory_table")
+        .nth(1)
+        .unwrap()
+        .split("fn set_browser_view")
+        .next()
+        .unwrap();
+    assert!(!table.contains("typeahead-scoped-search")
+        && !table.contains("在当前目录中搜索"),
+        "type-ahead must not paint a directory-filter hint over the file list");
 }
 
 #[test]

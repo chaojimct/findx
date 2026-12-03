@@ -11,13 +11,6 @@ pub struct TypeAhead {
     pub cursor: usize,
 }
 
-/// 本地没有命中时是否给出「在当前目录中搜索」建议：
-/// 只在目录页、连续输入达到 3 个字符后出现。
-pub fn suggest_scoped_search(query: &str, directory: bool, local_matches: usize) -> Option<String> {
-    (directory && local_matches == 0 && query.chars().count() >= 3)
-        .then(|| query.to_string())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeAheadQuery {
     pub text: String,
@@ -128,16 +121,6 @@ mod tests {
         assert_eq!(t.backspace(200).unwrap().text, "a");
         assert!(t.backspace(300).is_none());
         assert!(!t.is_active_at(300));
-    }
-
-    #[test]
-    fn scoped_search_suggestion_needs_three_chars_and_no_local_match() {
-        assert_eq!(suggest_scoped_search("ab", true, 0), None);
-        assert_eq!(suggest_scoped_search("abc", true, 1), None);
-        assert_eq!(suggest_scoped_search("abc", false, 0), None);
-        assert_eq!(suggest_scoped_search("abc", true, 0), Some("abc".into()));
-        assert_eq!(suggest_scoped_search("照片", true, 0), None);
-        assert_eq!(suggest_scoped_search("照片墙", true, 0), Some("照片墙".into()));
     }
 
     #[test]
