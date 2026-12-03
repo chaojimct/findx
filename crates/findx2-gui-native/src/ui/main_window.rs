@@ -10539,6 +10539,100 @@ impl Drop for MainWindow {
 }
 
 #[cfg(test)]
+mod archive_entry_loader_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn unique_path(ext: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "findx-entry-loader-{}-{nanos}.{ext}",
+            std::process::id()
+        ))
+    }
+
+    fn make_zip(entries: &[(&str, &[u8])]) -> PathBuf {
+        let path = unique_path("zip");
+        let file = std::fs::File::create(&path).expect("create zip");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            writer.start_file(*name, options).expect("start entry");
+            writer.write_all(data).expect("write entry");
+        }
+        writer.finish().expect("finish zip");
+        path
+    }
+
+    fn entry(path: &str) -> findx2_archive::ArchiveEntry {
+        findx2_archive::ArchiveEntry {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            size: 0,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn text_entry_is_inline() {
+        let zip_path = make_zip(&[("docs/readme.md", b"# hello\nbody")]);
+        let content = load_archive_entry_content(
+            zip_path.display().to_string(),
+            entry("docs/readme.md"),
+        )
+        .await;
+        match content {
+            ArchiveEntryContent::Text(text) => assert_eq!(text, "# hello\nbody"),
+            _ => panic!("text entry must render inline"),
+        }
+        let _ = std::fs::remove_file(zip_path);
+    }
+
+    #[tokio::test]
+    async fn image_entry_is_inline() {
+        let mut png = Vec::new();
+        let image = image::RgbaImage::from_pixel(2, 3, image::Rgba([200, 10, 20, 255]));
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+        let zip_path = make_zip(&[("pics/pixel.png", png.as_slice())]);
+        let content = load_archive_entry_content(
+            zip_path.display().to_string(),
+            entry("pics/pixel.png"),
+        )
+        .await;
+        match content {
+            ArchiveEntryContent::Image { width, height, .. } => {
+                assert_eq!((width, height), (2, 3));
+            }
+            _ => panic!("image entry must render inline"),
+        }
+        let _ = std::fs::remove_file(zip_path);
+    }
+
+    #[tokio::test]
+    async fn unsupported_entry_never_extracts() {
+        let zip_path = make_zip(&[("bin/blob.bin", &[0u8, 1, 2, 3, 0, 4])]);
+        let content = load_archive_entry_content(
+            zip_path.display().to_string(),
+            entry("bin/blob.bin"),
+        )
+        .await;
+        match content {
+            ArchiveEntryContent::Message { unsupported, .. } => assert!(unsupported),
+            _ => panic!("unknown binary entries must not be extracted"),
+        }
+        let _ = std::fs::remove_file(zip_path);
+    }
+}
+
+#[cfg(test)]
 mod key_binding_tests {
     #[test]
     fn context_and_file_shortcuts_parse_before_startup() {
