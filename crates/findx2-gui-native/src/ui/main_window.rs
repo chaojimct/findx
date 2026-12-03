@@ -2820,9 +2820,13 @@ impl MainWindow {
         if let Some(client) = &self.preview.native { client.surface.set_interactive(false); }
     }
     fn preview_is_current(&self) -> bool {
+        self.preview_state_is_current(&self.preview)
+    }
+
+    fn preview_state_is_current(&self, state: &PreviewState) -> bool {
         self.file_scope_current() && !self.identity_pending
-            && self.preview.generation == self.preview_gen
-            && self.preview.meta.as_ref().is_some_and(|meta| {
+            && state.generation == self.preview_gen
+            && state.meta.as_ref().is_some_and(|meta| {
                 self.active_workspace_hit().map(|h| h.path).or_else(|| self.preview_file.clone())
                     .is_some_and(|path| path == meta.path)
             })
@@ -5300,7 +5304,7 @@ impl MainWindow {
     }
 
     /// 图片预览工具条：与 PDF 页操作条同一套 20x24 ghost 图标按钮。
-    fn render_image_toolbar(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_image_toolbar(&self, state: &PreviewState, cx: &Context<Self>) -> AnyElement {
         let (position, total) = self.image_position().unwrap_or((0, 0));
         let has_list = total > 0;
         h_flex()
@@ -5316,7 +5320,7 @@ impl MainWindow {
                     .h(px(24.))
                     .px_0()
                     .text_xs()
-                    .disabled(!has_list || !self.preview_is_current())
+                    .disabled(!has_list || !self.preview_state_is_current(state))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.quicklook_step_media(-1, cx)
                     })),
@@ -5345,7 +5349,7 @@ impl MainWindow {
                     .h(px(24.))
                     .px_0()
                     .text_xs()
-                    .disabled(!has_list || !self.preview_is_current())
+                    .disabled(!has_list || !self.preview_state_is_current(state))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.quicklook_step_media(1, cx)
                     })),
@@ -7939,7 +7943,7 @@ impl MainWindow {
                     );
                 }
                 // 图片操作栏：与 PDF 页操作条同样的 20x24 ghost 图标按钮。
-                col = col.child(self.render_image_toolbar(cx));
+                col = col.child(self.render_image_toolbar(state, cx));
                 let show_hl = state.image_hl_gen == Some(self.search_gen)
                     && state.image_hl_path.as_deref()
                         == state.meta.as_ref().map(|m| m.path.as_str());
@@ -8387,7 +8391,6 @@ impl MainWindow {
             self.preview = state;
             body
         };
-
 
         // 浮层只要内容 + 一条滚动外壳，不要面板的绝对定位、边框和头部。
         if overlay {
@@ -10473,7 +10476,7 @@ async fn load_archive_entry_content(
         };
     }
     // 扩展名不在白名单里的条目（.pem/.crt/.conf…）先按内容嗅探：
-    // 前 4KB 没有 NUL 就当文本预览，而不是只给一句“已提取到临时文件”。
+    // 前 4KB 没有 NUL 就当文本预览，而不是只提示“临时文件”。
     if let Ok(data) = findx2_archive::read_entry(archive_path, &entry, 1 << 20) {
         if !data.iter().take(4096).any(|&b| b == 0) {
             return ArchiveEntryContent::Text(findx2_archive::decode_text(&data));
