@@ -3800,9 +3800,6 @@ impl MainWindow {
                 .id("search-table-context")
                 .relative()
                 .size_full()
-                .border_l_1()
-                .border_r_1()
-                .border_color(Self::tokens(cx).accent)
                 .child(crate::ui::native_focus::table_frame(
                     DataTable::new(&self.table)
                         .focus_ring(false)
