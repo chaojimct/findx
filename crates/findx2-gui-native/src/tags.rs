@@ -301,6 +301,18 @@ mod tests {
     }
 
     #[test]
+    fn eight_preset_colors_have_distinct_labels_and_rgb() {
+        let mut labels = std::collections::BTreeSet::new();
+        let mut colors = std::collections::BTreeSet::new();
+        for color in TagColor::ALL {
+            labels.insert(color.label());
+            colors.insert(color.rgb());
+        }
+        assert_eq!(labels.len(), 8);
+        assert_eq!(colors.len(), 8);
+    }
+
+    #[test]
     fn create_is_case_insensitive_and_assigns_ids() {
         let mut s = store();
         let a = s.create("合同", TagColor::Red).id.clone();

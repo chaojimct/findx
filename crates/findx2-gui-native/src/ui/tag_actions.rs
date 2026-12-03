@@ -828,7 +828,7 @@ impl MainWindow {
                                     .w(px(22.))
                                     .h(px(22.))
                                     .px_0()
-                                    .icon(Icon::default().path("icons/settings.svg"))
+                                    .icon(Icon::default().path("icons/ellipsis.svg"))
                                     .tooltip("管理标签")
                                     .accessibility_label("管理标签")
                                     .on_click(cx.listener(|this, _, _, cx| {
