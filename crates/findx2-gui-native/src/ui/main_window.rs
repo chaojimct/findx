@@ -316,6 +316,10 @@ pub struct MainWindow {
     self_weak: WeakEntity<MainWindow>,
     /// Space 浮层预览（Quick Look）。
     quicklook: bool,
+    /// 浮层要看的路径（文件夹预览里点开的文件）；关闭浮层后清掉，右侧栏回到当前选中项。
+    quicklook_path: Option<String>,
+    /// 右侧文件夹预览里当前点中的条目（行高亮）；预览目录换了就自然对不上。
+    preview_dir_selected: Option<String>,
     /// Space 浮层是否铺满窗口（库视图之外的全屏看图）。
     quicklook_fullscreen: bool,
     /// 浮层内容区尺寸（普通 920x640，全屏时跟随窗口）。
@@ -840,6 +844,8 @@ impl MainWindow {
             file_actions: FileActions::default(),
             self_weak,
             quicklook: false,
+            quicklook_path: None,
+            preview_dir_selected: None,
             quicklook_fullscreen: false,
             quicklook_view: (920., 640.),
             quicklook_window: false,
@@ -5699,6 +5705,64 @@ impl MainWindow {
         if let Some(popup) = self.quicklook_popup.take() {
             popup.update(cx, |_, cx| cx.notify());
         }
+        if self.quicklook_path.take().is_some() {
+            self.request_preview(cx, true);
+        }
+        cx.notify();
+    }
+
+    /// 把已装载的预览内容推到 Space 浮层（窗口内或独立窗口）。
+    fn present_quicklook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let width = self.quicklook_view.0;
+        let body = self.render_quicklook_body(width, cx);
+        let shared = self.quicklook_shared.clone();
+        shared.body.replace(Some(body));
+        shared.title.replace(self.quicklook_title().unwrap_or_default());
+        shared.open.set(true);
+        shared.fullscreen.set(false);
+        let (material, dark) = self.session.read_with(cx, |s, _| {
+            (s.prefs.window_material, s.effective_theme().is_dark())
+        });
+        shared.material.set(material);
+        shared.dark.set(dark);
+        if self.quicklook_window {
+            if let Some(popup) = self.quicklook_popup.as_ref() {
+                popup.update(cx, |_, cx| cx.notify());
+            }
+            return;
+        }
+        // 独立亚克力窗口在部分机器上会 fail-fast（ucrtbase 0xc0000409），
+        // 默认关闭，设置 FINDX_ACRYLIC_POPUP=1 才启用；否则走窗口内浮层。
+        if std::env::var_os("FINDX_ACRYLIC_POPUP").is_none() {
+            self.quicklook_window = false;
+        } else {
+            let main = cx.entity();
+            match super::quicklook_window::open(
+                main,
+                window.window_handle(),
+                shared,
+                cx,
+            ) {
+                Some((_, popup)) => {
+                    self.quicklook_window = true;
+                    self.quicklook_popup = Some(popup);
+                }
+                None => self.quicklook_window = false,
+            }
+        }
+    }
+
+    /// 单击文件夹预览里的文件：打开现有 Space 浮层看该文件，不改主列表选中项。
+    fn open_quicklook_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path_str = path.to_string_lossy().into_owned();
+        self.quicklook_path = Some(path_str.clone());
+        self.quicklook = true;
+        self.quicklook_fullscreen = false;
+        self.drop_archive_entry_preview();
+        self.preview_snippet_view = true;
+        eprintln!("[ql] open path={path_str}");
+        self.request_preview(cx, true);
+        self.present_quicklook(window, cx);
         cx.notify();
     }
 
@@ -5709,6 +5773,9 @@ impl MainWindow {
         self.drop_archive_entry_preview();
         self.quicklook_window = false;
         self.quicklook_shared.open.set(false);
+        if self.quicklook_path.take().is_some() {
+            self.request_preview(cx, true);
+        }
         cx.notify();
     }
 
@@ -6805,22 +6872,26 @@ impl MainWindow {
             return;
         }
         let local_file = self.preview_file.is_some() || self.workspace.mode != ViewMode::Search;
-        let target = self.active_workspace_hit().or_else(|| {
-            self.preview_file.as_ref().map(|path| SearchHitDto {
-                entry_idx: 0,
-                name: std::path::Path::new(path)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.clone()),
-                path: path.clone(),
-                size: 0,
-                mtime: 0,
-                is_directory: false,
-                name_highlight: Vec::new(),
-                snippet: String::new(), pinyin_hit: false, snippet_window: 0, snippet_total: 0,
-                ..Default::default()
-            })
-        });
+        let path_hit = |path: &String| SearchHitDto {
+            entry_idx: 0,
+            name: std::path::Path::new(path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone()),
+            path: path.clone(),
+            size: 0,
+            mtime: 0,
+            is_directory: false,
+            name_highlight: Vec::new(),
+            snippet: String::new(), pinyin_hit: false, snippet_window: 0, snippet_total: 0,
+            ..Default::default()
+        };
+        let target = self
+            .quicklook_path
+            .as_ref()
+            .map(path_hit)
+            .or_else(|| self.active_workspace_hit())
+            .or_else(|| self.preview_file.as_ref().map(path_hit));
         let Some(hit) = target else {
             self.pdf_count = 0;
             self.pdf_options = Default::default();
@@ -8469,6 +8540,7 @@ impl MainWindow {
             }
             PreviewKind::Archive => self.archive_view(state, tokens, cx),
             PreviewKind::Directory => {
+                let parent = state.meta.as_ref().map(|m| m.path.clone());
                 let mut col = v_flex().w_full().px_2().py_2().gap_1();
                 let cap = if state.truncated {
                     format!(
@@ -8493,30 +8565,61 @@ impl MainWindow {
                         IconName::File
                     };
                     let kind = if entry.is_dir { "文件夹" } else { "文件" };
-                    col = col.child(
-                        h_flex()
-                            .id(("preview-dir", i))
-                            .w_full()
-                            .h(px(24.))
-                            .px_1()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Icon::new(icon)
-                                    .w(px(13.))
-                                    .h(px(13.))
-                                    .text_color(tokens.text_secondary),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .text_sm()
-                                    .text_ellipsis()
-                                    .child(entry.name.clone()),
-                            )
-                            .child(div().text_xs().text_color(tokens.text_tertiary).child(kind)),
-                    );
+                    let is_dir = entry.is_dir;
+                    let name = entry.name.clone();
+                    let parent = parent.clone();
+                    let row_path = parent
+                        .as_ref()
+                        .map(|p| PathBuf::from(p).join(&entry.name));
+                    let selected = row_path
+                        .as_ref()
+                        .zip(self.preview_dir_selected.as_ref())
+                        .is_some_and(|(p, s)| p == PathBuf::from(s).as_path());
+                    let mut row = h_flex()
+                        .id(("preview-dir", i))
+                        .w_full()
+                        .h(px(24.))
+                        .px_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .occlude()
+                        .when(selected, |row| row.bg(tokens.row_selected))
+                        .when(!selected, |row| {
+                            row.hover(|s| s.bg(tokens.row_selected.opacity(0.55)))
+                        })
+                        .child(
+                            Icon::new(icon)
+                                .w(px(13.))
+                                .h(px(13.))
+                                .text_color(tokens.text_secondary),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_sm()
+                                .text_ellipsis()
+                                .child(entry.name.clone()),
+                        )
+                        .child(div().text_xs().text_color(tokens.text_tertiary).child(kind));
+                    if let Some(parent) = parent {
+                        row = row.on_click(cx.listener(move |this, _, window, cx| {
+                            let path = PathBuf::from(&parent).join(&name);
+                            this.preview_dir_selected =
+                                Some(path.to_string_lossy().into_owned());
+                            if is_dir {
+                                if this.quicklook {
+                                    this.close_quicklook(cx);
+                                }
+                                this.workspace_navigate(path, ViewMode::Directory, None, true, cx);
+                            } else {
+                                this.open_quicklook_path(path, window, cx);
+                            }
+                        }));
+                    }
+                    col = col.child(row);
                 }
                 col.into_any_element()
             }
@@ -9964,6 +10067,7 @@ impl Render for MainWindow {
                     this.close_quicklook(cx);
                     return;
                 }
+                this.quicklook_path = None;
                 this.quicklook = true;
                 this.quicklook_fullscreen = false;
                 {

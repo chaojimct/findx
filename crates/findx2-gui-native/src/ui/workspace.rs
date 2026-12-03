@@ -1220,6 +1220,10 @@ impl MainWindow {
     }
     pub(super) fn preview_active_selection(&mut self, cx: &mut Context<Self>) {
         self.refresh_selection_snapshot(cx);
+        // 文件夹预览里点开的文件正在 Space 浮层中：不要被主列表选中项把内容冲掉。
+        if self.quicklook_path.is_some() {
+            return;
+        }
         if self.selected_file_hits().len() > 1 {
             self.pause_preview();
             cx.notify();
