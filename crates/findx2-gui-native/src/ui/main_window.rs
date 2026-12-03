@@ -6504,6 +6504,17 @@ impl MainWindow {
                         let img = crate::preview::decode_archive_image(&data)?;
                         return Ok((Some(img), None, None));
                     }
+                    // 扩展名不在白名单里的条目（.pem/.crt/.conf…）先按内容嗅探：
+                    // 前 4KB 没有 NUL 就当文本预览，而不是只给一句“已提取到临时文件”。
+                    if let Ok(data) = findx2_archive::read_entry(
+                        std::path::Path::new(&archive),
+                        &entry2,
+                        1 << 20,
+                    ) {
+                        if !data.iter().take(4096).any(|&b| b == 0) {
+                            return Ok((None, Some(findx2_archive::decode_text(&data)), None));
+                        }
+                    }
                     let dest = std::env::temp_dir()
                         .join("FindX")
                         .join("archive-preview")
@@ -9462,6 +9473,17 @@ impl Render for MainWindow {
             }))
             .on_action(cx.listener(|this, _: &DismissTransient, window, cx| {
                 if this.text_edit_active(window, cx) {
+                    return;
+                }
+                // 先关最内层：压缩包条目预览，再退全屏/关浮层。
+                if this.preview.archive_entry_image.is_some()
+                    || this.preview.archive_entry_text.is_some()
+                    || this.preview.archive_entry_note.is_some()
+                {
+                    this.preview.archive_entry_image = None;
+                    this.preview.archive_entry_text = None;
+                    this.preview.archive_entry_note = None;
+                    cx.notify();
                     return;
                 }
                 if this.quicklook {
