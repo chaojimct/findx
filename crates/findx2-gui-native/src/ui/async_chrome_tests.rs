@@ -629,6 +629,11 @@ fn directory_filter_collapses_to_an_icon_and_animates_in_a_clipped_child() {
         "width animation must be 200ms ease-out");
     assert!(!filter.contains("w_full()"),
         "the filter must not force the toolbar row to relayout");
+    assert!(filter.contains("Input::new(&self.workspace.filter_input)")
+        && filter.contains(".w(px(target))"),
+        "expanded filter must give the Input an explicit width");
+    assert!(filter.contains("capture_action") && filter.contains("dismiss_directory_filter(window, cx)"),
+        "Esc must collapse the directory filter deterministically");
 
     let workspace = include_str!("workspace.rs");
     assert!(workspace.contains("filter_expanded: false"),
@@ -643,6 +648,8 @@ fn directory_filter_collapses_to_an_icon_and_animates_in_a_clipped_child() {
     assert!(focus.contains("filter_expanded = true")
         && focus.contains("filter_anim_epoch"),
         "Ctrl+F/palette expansion must restart the width animation");
+    assert!(focus.contains("defer_in"),
+        "focus must be deferred until the input is laid out");
     let blur = workspace
         .split("let watched_focus")
         .nth(1)
@@ -656,9 +663,10 @@ fn directory_filter_collapses_to_an_icon_and_animates_in_a_clipped_child() {
         "focus loss collapses only an empty, truly unfocused field");
 
     let main = include_str!("main_window.rs");
-    assert!(main.contains("this.collapse_directory_filter(cx)")
-        && main.contains("filter_input.read(cx).value().is_empty()"),
-        "Esc collapses the expanded empty filter and leaves text alone");
+    assert!(main.contains("dismiss_directory_filter") || main.contains("collapse_directory_filter"),
+        "Esc must collapse/dismiss the expanded filter");
+    assert!(main.contains("filter_expanded") && main.contains("typeahead_input"),
+        "type-ahead must be disabled while directory filter is expanded");
 }
 
 #[test]

@@ -2120,6 +2120,9 @@ impl MainWindow {
     /// type-ahead：当前列表已加载行上的拼音/首字母前缀定位。
     /// 返回 true 表示按键已消费（调用方 stop_propagation）。
     fn typeahead_input(&mut self, ch: char, cx: &mut Context<Self>) -> bool {
+        if self.workspace.mode == ViewMode::Directory && self.workspace.filter_expanded {
+            return false;
+        }
         let now = self.typeahead_epoch.elapsed().as_millis() as u64;
         let Some(query) = self.typeahead.input(ch, now) else {
             return false;
@@ -2177,6 +2180,9 @@ impl MainWindow {
     /// 文本输入框聚焦时绝不拦截字符/删除键。
     fn typeahead_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.text_edit_active(window, cx) {
+            return false;
+        }
+        if self.workspace.mode == ViewMode::Directory && self.workspace.filter_expanded {
             return false;
         }
         let now = self.typeahead_epoch.elapsed().as_millis() as u64;

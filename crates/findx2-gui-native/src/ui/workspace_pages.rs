@@ -908,29 +908,36 @@ impl MainWindow {
         };
         let field = div()
             .w(px(target))
+            .min_w(px(target))
             .flex_shrink_0()
+            .overflow_hidden()
             .child(
-                Input::new(&self.workspace.filter_input)
-                    .cleanable(true)
-                    .focus_bordered(false)
-                    .suffix(
-                        Button::new("browser-filter-recursive")
-                            .ghost()
-                            .child(
-                                Icon::default()
-                                    .path("icons/folder-search.svg")
-                                    .size_4(),
-                            )
-                            .w(px(28.))
-                            .h(px(22.))
-                            .px_0()
-                            .selected(self.workspace.filter_recursive)
-                            .tooltip("递归搜索子文件夹（深度≤10，上限10万项）")
-                            .accessibility_label("递归搜索子文件夹")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = !this.workspace.filter_recursive;
-                                this.set_filter_recursive(next, cx)
-                            })),
+                div()
+                    .w(px(target))
+                    .child(
+                        Input::new(&self.workspace.filter_input)
+                            .w(px(target))
+                            .cleanable(true)
+                            .focus_bordered(false)
+                            .suffix(
+                                Button::new("browser-filter-recursive")
+                                    .ghost()
+                                    .child(
+                                        Icon::default()
+                                            .path("icons/folder-search.svg")
+                                            .size_4(),
+                                    )
+                                    .w(px(28.))
+                                    .h(px(22.))
+                                    .px_0()
+                                    .selected(self.workspace.filter_recursive)
+                                    .tooltip("递归搜索子文件夹（深度≤10，上限10万项）")
+                                    .accessibility_label("递归搜索子文件夹")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let next = !this.workspace.filter_recursive;
+                                        this.set_filter_recursive(next, cx)
+                                    })),
+                            ),
                     ),
             );
         let epoch = self.workspace.filter_anim_epoch;
@@ -964,6 +971,12 @@ impl MainWindow {
         h_flex()
             .flex_shrink_0()
             .gap_1()
+            .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
+                if this.workspace.mode == ViewMode::Directory && this.workspace.filter_expanded {
+                    this.dismiss_directory_filter(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 Button::new("directory-filter-toggle")
                     .ghost()
@@ -976,7 +989,13 @@ impl MainWindow {
                     .selected(expanded)
                     .on_click(
                         cx.listener(|this, _, window, cx| {
-                            this.focus_directory_filter(window, cx)
+                            if this.workspace.filter_expanded
+                                && this.workspace.filter_input.read(cx).value().is_empty()
+                            {
+                                this.dismiss_directory_filter(window, cx);
+                            } else {
+                                this.focus_directory_filter(window, cx);
+                            }
                         }),
                     ),
             )

@@ -792,18 +792,47 @@ impl MainWindow {
             self.workspace.filter_anim_epoch = self.workspace.filter_anim_epoch.wrapping_add(1);
             cx.notify();
         }
-        self.workspace
-            .filter_input
-            .update(cx, |input, cx| input.focus(window, cx));
+        // Defer so the input is laid out before we steal focus; a second
+        // focus on an already-focused input is harmless.
+        cx.defer_in(window, |this, window, cx| {
+            if this.workspace.mode != ViewMode::Directory || !this.workspace.filter_expanded {
+                return;
+            }
+            this.workspace
+                .filter_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
     }
-    /// Collapse only from the empty state; callers own focus restoration when
-    /// they hide a focused input.
+    /// Collapse the directory filter. With text present this only blurs when
+    /// called from an explicit dismiss; empty-text callers get a full collapse.
     pub(super) fn collapse_directory_filter(&mut self, cx: &mut Context<Self>) {
         if !self.workspace.filter_expanded {
             return;
         }
+        let has_text = !self.workspace.filter_input.read(cx).value().is_empty();
+        if has_text {
+            return;
+        }
         self.workspace.filter_expanded = false;
         self.workspace.filter_anim_epoch = self.workspace.filter_anim_epoch.wrapping_add(1);
+        self.typeahead.cancel();
+        self.typeahead_suggest = None;
+        cx.notify();
+    }
+
+    /// Explicit user dismiss (Esc / icon toggle). Clears text so the field
+    /// can actually close, matching the "Esc 收起" expectation.
+    pub(super) fn dismiss_directory_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.workspace.filter_expanded {
+            return;
+        }
+        self.workspace.filter_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.workspace.filter_expanded = false;
+        self.workspace.filter_anim_epoch = self.workspace.filter_anim_epoch.wrapping_add(1);
+        self.typeahead.cancel();
+        self.typeahead_suggest = None;
         cx.notify();
     }
 
