@@ -6638,7 +6638,13 @@ impl MainWindow {
         let entry_path = entry.entry_path.clone();
         let kind = entry.kind;
         let pdf_pages = entry.pdf_pages();
-        let body = self.render_preview_content(&entry.preview, width, false, cx);
+        let body = self.render_preview_content(
+            &entry.preview,
+            entry.layout.as_ref(),
+            width,
+            false,
+            cx,
+        );
         self.archive_entry = Some(entry);
         let mut col = v_flex()
             .w_full()
@@ -7990,11 +7996,16 @@ impl MainWindow {
     fn render_preview_content(
         &mut self,
         state: &PreviewState,
+        layout: Option<&crate::archive_entry::ArchiveEntryLayout>,
         width: f32,
         docked: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = Self::tokens(cx);
+        // 压缩包里的 Office 条目：真实版式优先于文字摘录。
+        if let Some(layout) = layout {
+            return self.render_archive_entry_layout(layout, width, tokens, cx);
+        }
         match state.kind {
             PreviewKind::Empty => v_flex()
                 .size_full()
@@ -8516,6 +8527,213 @@ impl MainWindow {
         }
     }
 
+    /// 压缩包 Office 条目：复用面板的块模型（docx 块 / pptx 页 / xlsx 网格），
+    /// 但使用条目自己的滚动句柄，不触碰右侧面板的文档/命中状态。
+    fn render_archive_entry_layout(
+        &mut self,
+        layout: &crate::archive_entry::ArchiveEntryLayout,
+        width: f32,
+        tokens: FindxTokens,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::archive_entry::ArchiveEntryLayout as L;
+        match layout {
+            L::Docx { doc, list } => {
+                if list.item_count() != doc.blocks.len() {
+                    list.reset_with_uniform_height(
+                        doc.blocks.len(),
+                        px(doc.avg_block_height()),
+                    );
+                }
+                let doc = doc.clone();
+                let list_tokens = tokens.clone();
+                let list_el = gpui_kit::list(list.clone(), move |ix, _w, _cx| {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .child(crate::ui::rich_view::render_docx_block(
+                            doc.as_ref(),
+                            ix,
+                            &[],
+                            &list_tokens,
+                        ))
+                        .into_any_element()
+                })
+                .size_full()
+                .min_h_0();
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .left(px(12.))
+                            .bottom(px(0.))
+                            .right(px(14.))
+                            .child(list_el),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .right(px(0.))
+                            .bottom(px(0.))
+                            .w(px(12.))
+                            .child(
+                                Scrollbar::vertical(list)
+                                    .viewport_from_layout()
+                                    .mode(ScrollbarMode::Always)
+                                    .styles(|styles| {
+                                        styles
+                                            .track(|style| style.bg(tokens.border_soft))
+                                            .thumb(|style| style.bg(tokens.text_tertiary))
+                                            .thumb_hover(|style| {
+                                                style.bg(tokens.text_secondary)
+                                            })
+                                            .thumb_active(|style| style.bg(tokens.accent))
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            L::Deck { deck, scroll } => {
+                let visible = std::rc::Rc::new(crate::ui::pptx_layout::visible_slides(deck));
+                let count = visible.len();
+                if count == 0 {
+                    return div()
+                        .p_3()
+                        .text_sm()
+                        .text_color(tokens.text_tertiary)
+                        .child("幻灯片为空")
+                        .into_any_element();
+                }
+                let deck = deck.clone();
+                let slide_tokens = tokens.clone();
+                let slide_w = (width - 24.).max(120.);
+                let list = gpui_kit::uniform_list(
+                    "archive-entry-pptx-slides",
+                    count,
+                    move |range, _w, _cx| {
+                        range
+                            .map(|pos| {
+                                let idx = visible.get(pos).copied().unwrap_or(0);
+                                crate::ui::pptx_layout::render_slide(
+                                    &deck,
+                                    idx,
+                                    &[],
+                                    &slide_tokens,
+                                    slide_w,
+                                    crate::ui::pptx_layout::RenderQuality::Full,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                )
+                .track_scroll(scroll)
+                .size_full()
+                .min_h_0();
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .left(px(0.))
+                            .bottom(px(0.))
+                            .right(px(14.))
+                            .child(list),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .right(px(0.))
+                            .bottom(px(0.))
+                            .w(px(12.))
+                            .child(
+                                Scrollbar::vertical(scroll)
+                                    .viewport_from_layout()
+                                    .mode(ScrollbarMode::Always)
+                                    .styles(|styles| {
+                                        styles
+                                            .track(|style| style.bg(tokens.border_soft))
+                                            .thumb(|style| style.bg(tokens.text_tertiary))
+                                            .thumb_hover(|style| {
+                                                style.bg(tokens.text_secondary)
+                                            })
+                                            .thumb_active(|style| style.bg(tokens.accent))
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            L::Sheet {
+                book,
+                scroll,
+                hscroll,
+            } => {
+                let Some(sheet) = book.sheets.get(book.focus_sheet) else {
+                    return div()
+                        .p_3()
+                        .text_sm()
+                        .text_color(tokens.text_tertiary)
+                        .child("工作簿没有可显示的工作表")
+                        .into_any_element();
+                };
+                let rows = sheet.rows.len();
+                let mut note = if book.sheets.len() > 1 {
+                    format!(
+                        "工作表 {} / {}：{}",
+                        book.focus_sheet + 1,
+                        book.sheets.len(),
+                        sheet.name
+                    )
+                } else {
+                    format!("工作表：{}", sheet.name)
+                };
+                if rows < sheet.total_rows {
+                    note.push_str(&format!(
+                        " · 仅显示前 {rows} 行（共 {} 行）",
+                        sheet.total_rows
+                    ));
+                }
+                let grid = crate::ui::rich_view::render_sheet(
+                    book,
+                    &tokens,
+                    None,
+                    scroll,
+                    hscroll,
+                    &[],
+                    None,
+                    320.0,
+                    None,
+                );
+                v_flex()
+                    .w_full()
+                    .h_full()
+                    .min_h_0()
+                    .gap_1()
+                    .px_2()
+                    .pt_1()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(tokens.text_tertiary)
+                            .child(note),
+                    )
+                    .child(div().flex_1().min_h_0().w_full().child(grid))
+                    .into_any_element()
+            }
+        }
+    }
+
     fn render_single_preview(&mut self, overlay: bool, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Self::tokens(cx);
         // Space 浮层里的压缩包条目：只画条目内容，不画压缩包列表。
@@ -8625,7 +8843,7 @@ impl MainWindow {
         let body: AnyElement = {
             let width = self.actual_preview_width;
             let state = std::mem::replace(&mut self.preview, PreviewState::empty());
-            let body = self.render_preview_content(&state, width, true, cx);
+            let body = self.render_preview_content(&state, None, width, true, cx);
             self.preview = state;
             body
         };
@@ -10684,7 +10902,9 @@ fn archive_entry_temp_path(entry: &findx2_archive::ArchiveEntry) -> PathBuf {
 }
 
 fn discard_archive_entry_content(content: ArchiveEntryContent) {
-    if let ArchiveEntryContent::Document { temp_path, .. } = content {
+    if let ArchiveEntryContent::Document { temp_path, .. }
+    | ArchiveEntryContent::OfficeLayout { temp_path, .. } = content
+    {
         let _ = std::fs::remove_file(temp_path);
     }
 }
@@ -10782,7 +11002,7 @@ async fn load_archive_entry_content(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| entry.name.clone());
-    let preview = crate::preview::load_preview_with_options(
+    let mut preview = crate::preview::load_preview_with_options(
         0,
         &name,
         &temp_path.display().to_string(),
@@ -10794,7 +11014,59 @@ async fn load_archive_entry_content(
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     )
     .await;
-    ArchiveEntryContent::Document { preview, temp_path }
+    // Office 条目：临时文件已经带正确扩展名，直接复用面板的纯 Rust 块解析，
+    // 在后台线程解析出真实版式；失败/过大时保留上面的文字摘录作为后备。
+    let temp_display = temp_path.display().to_string();
+    let layout = match crate::archive_entry::office_layout_kind(&entry.name) {
+        Some(crate::archive_entry::ArchiveEntryLayoutKind::Docx) => {
+            let parsed = if ext == "doc" {
+                crate::docx_blocks::parse_legacy_doc(&temp_display)
+            } else {
+                crate::docx_blocks::parse(&temp_display)
+            };
+            parsed
+                .ok()
+                .map(|doc| crate::archive_entry::OfficeLayoutData::Docx(std::sync::Arc::new(doc)))
+        }
+        Some(crate::archive_entry::ArchiveEntryLayoutKind::Deck) => {
+            let parsed = if ext == "ppt" {
+                crate::pptx_blocks::parse_ppt(&temp_display)
+            } else {
+                crate::pptx_blocks::parse(&temp_display)
+            };
+            parsed
+                .ok()
+                .map(|deck| crate::archive_entry::OfficeLayoutData::Deck(std::sync::Arc::new(deck)))
+        }
+        Some(crate::archive_entry::ArchiveEntryLayoutKind::Sheet) => {
+            // 只做首屏快速解析（每页前若干行）；完整表格动辄十几秒，
+            // 压缩包浮层里不值得，失败时回落到文字摘录并标注。
+            let parsed = if ext == "xls" {
+                crate::xlsx_blocks::parse_xls(&temp_display)
+            } else {
+                crate::xlsx_blocks::parse_fast(&temp_display)
+            };
+            parsed
+                .ok()
+                .map(|book| crate::archive_entry::OfficeLayoutData::Sheet(std::sync::Arc::new(book)))
+        }
+        None => None,
+    };
+    match layout {
+        Some(layout) => ArchiveEntryContent::OfficeLayout {
+            preview,
+            temp_path,
+            layout,
+        },
+        None => {
+            if crate::archive_entry::office_layout_kind(&entry.name).is_some() {
+                // 版式解析不可用：文字摘录仍可读，但明确说明不是版式预览。
+                preview.text_encoding =
+                    Some("版式解析不可用，已按文本摘录显示（不保留完整排版）".into());
+            }
+            ArchiveEntryContent::Document { preview, temp_path }
+        }
+    }
 }
 
 impl Drop for MainWindow {

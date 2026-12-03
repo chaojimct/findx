@@ -17,6 +17,8 @@ pub enum ArchiveEntryKind {
     Text,
     Image,
     Pdf,
+    /// Office 条目：已解析出真实版式（docx 块 / pptx 页 / xlsx 网格）。
+    OfficeLayout,
     /// PDF 以外的文档管线结果（docx/xlsx/pptx/rtf 等，通常为文本摘录）。
     Document,
     Unsupported,
@@ -30,11 +32,59 @@ impl ArchiveEntryKind {
             Self::Text => "文本",
             Self::Image => "图片",
             Self::Pdf => "PDF",
+            Self::OfficeLayout => "文档版式",
             Self::Document => "文档",
             Self::Unsupported => "暂不支持",
             Self::Error => "无法预览",
         }
     }
+}
+
+/// Office 条目可以走哪条真实版式管线。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveEntryLayoutKind {
+    Docx,
+    Deck,
+    Sheet,
+}
+
+/// 按条目名判断是否属于 Office 版式管线（与右侧面板一致）。
+pub fn office_layout_kind(name: &str) -> Option<ArchiveEntryLayoutKind> {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "docx" | "doc" => Some(ArchiveEntryLayoutKind::Docx),
+        "pptx" | "ppt" => Some(ArchiveEntryLayoutKind::Deck),
+        "xlsx" | "xlsm" | "xls" => Some(ArchiveEntryLayoutKind::Sheet),
+        _ => None,
+    }
+}
+
+/// 后台线程解析出的 Office 版式数据（只含可跨线程的块模型）。
+pub enum OfficeLayoutData {
+    Docx(Arc<crate::docx_blocks::DocxDoc>),
+    Deck(Arc<crate::pptx_blocks::Deck>),
+    Sheet(Arc<crate::xlsx_blocks::Workbook>),
+}
+
+/// 条目自己的版式渲染状态：块模型 + 独立滚动句柄，绝不与右侧面板共用。
+pub enum ArchiveEntryLayout {
+    Docx {
+        doc: Arc<crate::docx_blocks::DocxDoc>,
+        list: gpui_kit::ListState,
+    },
+    Deck {
+        deck: Arc<crate::pptx_blocks::Deck>,
+        scroll: gpui_kit::UniformListScrollHandle,
+    },
+    Sheet {
+        book: Arc<crate::xlsx_blocks::Workbook>,
+        scroll: gpui_kit::UniformListScrollHandle,
+        hscroll: gpui_kit::ScrollHandle,
+    },
 }
 
 /// 后台读取/解压条目后交给 UI 线程的内容。
@@ -49,6 +99,12 @@ pub enum ArchiveEntryContent {
     Document {
         preview: PreviewState,
         temp_path: PathBuf,
+    },
+    /// Office 条目：正式预览管线（文字摘录，作为后备）+ 真实版式块模型。
+    OfficeLayout {
+        preview: PreviewState,
+        temp_path: PathBuf,
+        layout: OfficeLayoutData,
     },
     /// 没有可渲染内容（加密、二进制、读取失败等）。
     Message {
@@ -68,6 +124,8 @@ pub struct ArchiveEntryPreview {
     pub temp_path: Option<PathBuf>,
     /// 内容渲染状态；条目预览与右侧面板共用同一条渲染链。
     pub preview: PreviewState,
+    /// Office 条目的真实版式（docx/pptx/xlsx）；None 时走文本/图片渲染。
+    pub layout: Option<ArchiveEntryLayout>,
     /// 打开代次：后台结果回来时用于丢弃过期条目。
     pub generation: u64,
     /// PDF 翻页代次：连续翻页时只接受最后一次请求的页面。
@@ -89,6 +147,7 @@ impl ArchiveEntryPreview {
             kind: ArchiveEntryKind::Loading,
             temp_path: None,
             preview,
+            layout: None,
             generation,
             page_gen: 0,
         }
@@ -118,7 +177,13 @@ impl ArchiveEntryPreview {
         self.page_gen == page_gen && self.accepts(generation, entry_path)
     }
 
+    /// 是否应该走真实版式渲染（而不是文本/图片回退）。
+    pub fn uses_layout(&self) -> bool {
+        matches!(self.kind, ArchiveEntryKind::OfficeLayout) && self.layout.is_some()
+    }
+
     pub fn apply(&mut self, content: ArchiveEntryContent) {
+        self.layout = None;
         match content {
             ArchiveEntryContent::Text(text) => {
                 let mut preview = PreviewState::empty();
@@ -152,6 +217,39 @@ impl ArchiveEntryPreview {
                 };
                 self.temp_path = Some(temp_path);
                 self.preview = preview;
+            }
+            ArchiveEntryContent::OfficeLayout {
+                preview,
+                temp_path,
+                layout,
+            } => {
+                self.kind = ArchiveEntryKind::OfficeLayout;
+                self.temp_path = Some(temp_path);
+                self.preview = preview;
+                self.layout = Some(match layout {
+                    OfficeLayoutData::Docx(doc) => {
+                        let hint = doc.avg_block_height();
+                        let mut list = gpui_kit::ListState::new(
+                            0,
+                            gpui_kit::ListAlignment::Top,
+                            gpui_kit::px(hint),
+                        );
+                        list.reset_with_uniform_height(
+                            doc.blocks.len(),
+                            gpui_kit::px(hint),
+                        );
+                        ArchiveEntryLayout::Docx { doc, list }
+                    }
+                    OfficeLayoutData::Deck(deck) => ArchiveEntryLayout::Deck {
+                        deck,
+                        scroll: gpui_kit::UniformListScrollHandle::new(),
+                    },
+                    OfficeLayoutData::Sheet(book) => ArchiveEntryLayout::Sheet {
+                        book,
+                        scroll: gpui_kit::UniformListScrollHandle::new(),
+                        hscroll: gpui_kit::ScrollHandle::new(),
+                    },
+                });
             }
             ArchiveEntryContent::Message { text, unsupported } => {
                 let mut preview = PreviewState::empty();
@@ -313,6 +411,45 @@ mod tests {
         // 没有页面（解析中/失败）保持 0，且超界页码先夹紧。
         assert_eq!(pdf_page_step(0, 0, 1), 0);
         assert_eq!(pdf_page_step(99, 5, 0), 4);
+    }
+
+    #[test]
+    fn office_extension_classification_matches_layout_kind() {
+        assert_eq!(
+            office_layout_kind("docs/report.docx"),
+            Some(ArchiveEntryLayoutKind::Docx)
+        );
+        assert_eq!(
+            office_layout_kind("slides/talk.PPTX"),
+            Some(ArchiveEntryLayoutKind::Deck)
+        );
+        assert_eq!(
+            office_layout_kind("book.xlsx"),
+            Some(ArchiveEntryLayoutKind::Sheet)
+        );
+        assert_eq!(office_layout_kind("notes.md"), None);
+    }
+
+    #[test]
+    fn docx_entry_routes_to_layout_instead_of_text() {
+        let mut entry = ArchiveEntryPreview::loading("docs/report.docx", "report.docx", 11);
+        let path = unique_temp_file("docx");
+        let mut preview = PreviewState::empty();
+        preview.kind = PreviewKind::Text;
+        preview.text = Some("后备文本".into());
+        entry.apply(ArchiveEntryContent::OfficeLayout {
+            preview,
+            temp_path: path.clone(),
+            layout: OfficeLayoutData::Docx(std::sync::Arc::new(
+                crate::docx_blocks::DocxDoc::default(),
+            )),
+        });
+        assert_eq!(entry.kind, ArchiveEntryKind::OfficeLayout);
+        assert!(entry.uses_layout(), "docx must render through the layout path");
+        assert!(entry.layout.is_some());
+        assert_ne!(entry.kind, ArchiveEntryKind::Text);
+        entry.discard_temp();
+        assert!(!path.exists(), "temp file must be deleted");
     }
 
     #[test]
