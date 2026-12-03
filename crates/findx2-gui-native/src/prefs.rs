@@ -5,6 +5,41 @@ pub use crate::isolation::settings_path;
 use crate::settings_logic::{FindxGuiSettings, UiThemePref};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrowserRecentEntry {
+    pub path: String,
+    #[serde(default)]
+    pub last_visit: i64,
+}
+
+fn de_browser_recent<'de, D>(deserializer: D) -> Result<Vec<BrowserRecentEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            serde_json::Value::String(path) => out.push(BrowserRecentEntry { path, last_visit: 0 }),
+            serde_json::Value::Object(mut obj) => {
+                let path = obj.remove("path").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+                let last_visit = obj.remove("last_visit").and_then(|v| v.as_i64()).unwrap_or(0);
+                if !path.is_empty() {
+                    out.push(BrowserRecentEntry { path, last_visit });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+impl BrowserRecentEntry {
+    pub fn new(path: String, last_visit: i64) -> Self {
+        Self { path, last_visit }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BrowserViewMode {
     #[default]
@@ -29,8 +64,8 @@ pub struct LocalPrefs {
     pub usage_preferred_depth: usize,
     #[serde(default)]
     pub browser_favorites: Vec<String>,
-    #[serde(default)]
-    pub browser_recent: Vec<String>,
+    #[serde(default, deserialize_with = "de_browser_recent")]
+    pub browser_recent: Vec<BrowserRecentEntry>,
     #[serde(default)]
     pub browser_show_hidden: bool,
     #[serde(default)]
@@ -291,6 +326,27 @@ mod storage_tests {
 }
 
 #[cfg(test)]mod usage_depth_preference_tests{#[test]fn default_is_three_and_manual_two_roundtrips_without_available_depth(){let p=super::LocalPrefs::default();assert_eq!(p.usage_preferred_depth,3);let mut p=p;p.usage_preferred_depth=2;let q:super::LocalPrefs=serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();assert_eq!(q.usage_preferred_depth,2);let q:super::LocalPrefs=serde_json::from_str("{}").unwrap();assert_eq!(q.usage_preferred_depth,3);}}
+
+#[cfg(test)]
+mod browser_recent_tests {
+    use super::{BrowserRecentEntry, LocalPrefs};
+
+    #[test]
+    fn browser_recent_deserializes_legacy_strings() {
+        let p: LocalPrefs = serde_json::from_str(r#"{"browserRecent":["C:\\a","D:\\b"]}"#).unwrap();
+        assert_eq!(p.browser_recent.len(), 2, "got {:?}", p.browser_recent);
+        assert_eq!(p.browser_recent[0].path, "C:\\a");
+        assert_eq!(p.browser_recent[0].last_visit, 0);
+    }
+
+    #[test]
+    fn browser_recent_roundtrips_objects() {
+        let mut p = LocalPrefs::default();
+        p.browser_recent = vec![BrowserRecentEntry::new("C:\\x".into(), 123)];
+        let q: LocalPrefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(q.browser_recent, p.browser_recent);
+    }
+}
 
 /// Runs before platform/window creation, never in drawing/input callbacks.
 pub fn migrate_legacy()->Result<(),String>{

@@ -1159,7 +1159,7 @@ impl MainWindow {
             .prefs
             .browser_recent
             .iter()
-            .any(|p| key(Path::new(p)) == current)
+            .any(|p| key(Path::new(&p.path)) == current)
         {
             Some("recent")
         } else {

@@ -711,7 +711,7 @@ fn recent_locations_live_in_an_anchored_toolbar_popup() {
         "path classification must stay off the UI thread");
     assert!(nav.contains("IconName::Folder") && nav.contains("IconName::File"),
         "recent rows need folder and file icons");
-    assert!(nav.contains("this.workspace_navigate(") && nav.contains("this.reveal_sidebar_path(&full"),
+    assert!(nav.contains("this.workspace_navigate(") && nav.contains("this.reveal_sidebar_path("),
         "directories navigate and files reveal in the shell");
 
     let main = include_str!("main_window.rs");

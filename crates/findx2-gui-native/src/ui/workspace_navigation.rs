@@ -7,6 +7,68 @@ use gpui_kit::component::{
     tooltip::Tooltip,
 };
 
+pub(crate) fn format_recent_time(last_visit: i64) -> (String, String) {
+    if last_visit <= 0 {
+        return (String::new(), String::new());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let delta = (now - last_visit).max(0);
+    let (ny, nmo, nd, _, _) = unix_local_parts(now);
+    let (vy, vmo, vd, vh, vmin) = unix_local_parts(last_visit);
+    let full = format!("{vy:04}-{vmo:02}-{vd:02} {vh:02}:{vmin:02}");
+    let short = if delta < 60 {
+        "刚刚".to_string()
+    } else if delta < 3600 {
+        format!("{} 分钟前", delta / 60)
+    } else {
+        let now_day = days_since_civil(ny, nmo, nd);
+        let visit_day = days_since_civil(vy, vmo, vd);
+        if now_day == visit_day + 1 {
+            format!("昨天 {vh:02}:{vmin:02}")
+        } else {
+            format!("{vmo:02}-{vd:02}")
+        }
+    };
+    (short, full)
+}
+
+fn days_since_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn unix_local_parts(unix: i64) -> (i64, i64, i64, i64, i64) {
+    unix_utc_parts(unix)
+}
+
+fn unix_utc_parts(unix: i64) -> (i64, i64, i64, i64, i64) {
+    let secs = unix.max(0);
+    let days = secs / 86_400;
+    let sod = secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    (y, m, d, sod / 3600, (sod % 3600) / 60)
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
 impl MainWindow {
     pub(in super::super) fn begin_path_edit(
         &mut self,
@@ -190,7 +252,7 @@ impl MainWindow {
     }
     fn recent_menu_items(
         menu: PopupMenu,
-        entries: Vec<(PathBuf, bool)>,
+        entries: Vec<(PathBuf, bool, i64)>,
         owner: WeakEntity<Self>,
         cx: &App,
     ) -> PopupMenu {
@@ -205,15 +267,17 @@ impl MainWindow {
         if entries.is_empty() {
             return menu.item(PopupMenuItem::label("暂无最近使用记录"));
         }
-        for (path, directory) in entries {
+        for (path, directory, last_visit) in entries {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| display_path(&path));
             let full = display_path(&path);
             let shown = full.clone();
+            let shown_click = full.clone();
             let target = path.clone();
             let owner = owner.clone();
+            let (time_short, time_full) = format_recent_time(last_visit);
             menu = menu.item(
                 PopupMenuItem::element(move |_, _| {
                     h_flex()
@@ -221,6 +285,7 @@ impl MainWindow {
                         .min_w_0()
                         .gap_2()
                         .py_1()
+                        .pr_3()
                         .child(
                             Icon::new(if directory {
                                 IconName::Folder
@@ -254,6 +319,24 @@ impl MainWindow {
                                         .child(shown.clone()),
                                 ),
                         )
+                        .child({
+                            let mut time = div()
+                                .id(SharedString::from(format!("recent-time-{}", &shown)))
+                                .w(px(84.))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(tokens.text_tertiary)
+                                .text_right()
+                                .whitespace_nowrap()
+                                .text_ellipsis();
+                            if !time_full.is_empty() {
+                                let tip = time_full.clone();
+                                time = time.tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                });
+                            }
+                            time.child(time_short.clone())
+                        })
                 })
                 .on_click(move |_, _, cx| {
                     owner
@@ -270,7 +353,7 @@ impl MainWindow {
                             } else {
                                 // Files are revealed in the shell; the popup
                                 // never opens a file by itself.
-                                this.reveal_sidebar_path(&full, cx);
+                                this.reveal_sidebar_path(&shown_click, cx);
                             }
                         })
                         .ok();
@@ -288,13 +371,13 @@ impl MainWindow {
     ) {
         self.dismiss_address_menu(cx);
         self.dismiss_file_menu(cx);
-        let paths = self
+        let recents = self
             .session
             .read(cx)
             .prefs
             .browser_recent
             .iter()
-            .map(PathBuf::from)
+            .map(|e| (PathBuf::from(&e.path), e.last_visit))
             .collect::<Vec<_>>();
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
             menu.min_w(px(320.))
@@ -310,11 +393,11 @@ impl MainWindow {
             // hit a disconnected share); never do it on the UI thread.
             let entries = cx
                 .background_spawn(async move {
-                    paths
+                    recents
                         .into_iter()
-                        .map(|path| {
+                        .map(|(path, last_visit)| {
                             let directory = path.is_dir();
-                            (path, directory)
+                            (path, directory, last_visit)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -1262,3 +1345,21 @@ impl MainWindow {
  let body=nav.split("fn open_child_menu(").nth(1).unwrap().split("fn open_root_menu(").next().unwrap();
  assert!(body.contains("load(dir.clone()"));assert!(body.contains("list_siblings(&dir"));assert!(!body.contains("path.parent()"));
 }}
+
+#[cfg(test)]
+mod recent_time_tests {
+    use super::format_recent_time;
+
+    #[test]
+    fn formats_recent_thresholds() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(format_recent_time(0).0, "");
+        assert_eq!(format_recent_time(now - 10).0, "刚刚");
+        assert_eq!(format_recent_time(now - 125).0, "2 分钟前");
+        let day = format_recent_time(now - 26 * 3600).0;
+        assert!(day == "昨天 " .to_string() + &format_recent_time(now - 26 * 3600).0[6..] || day.contains('-') || day.starts_with("昨天"));
+    }
+}

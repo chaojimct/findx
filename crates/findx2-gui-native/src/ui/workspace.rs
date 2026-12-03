@@ -4030,17 +4030,26 @@ mod interaction_contract_tests {
 impl MainWindow {
     fn remember_directory(&mut self, cx: &mut Context<Self>) {
         let path = display_path(&self.workspace.location);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
         self.session.update(cx, |s, cx| {
-            // Already listed: leave order alone so the row under the cursor
-            // never jumps on click. Only genuinely new directories go first.
-            if s.prefs
+            if let Some(pos) = s
+                .prefs
                 .browser_recent
                 .iter()
-                .any(|p| key(Path::new(p)) == key(Path::new(&path)))
+                .position(|p| key(Path::new(&p.path)) == key(Path::new(&path)))
             {
-                return;
+                let mut entry = s.prefs.browser_recent.remove(pos);
+                entry.last_visit = now;
+                s.prefs.browser_recent.insert(0, entry);
+            } else {
+                s.prefs.browser_recent.insert(
+                    0,
+                    crate::prefs::BrowserRecentEntry::new(path, now),
+                );
             }
-            s.prefs.browser_recent.insert(0, path);
             s.prefs.browser_recent.truncate(12);
             crate::session::persist_prefs(s.prefs.clone(), cx);
         });
