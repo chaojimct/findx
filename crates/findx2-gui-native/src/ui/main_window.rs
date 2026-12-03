@@ -5494,10 +5494,12 @@ impl MainWindow {
                     || self.preview.archive_entry_text.is_some()
                     || self.preview.archive_entry_note.is_some()
                 {
+                    // 条目预览就是浮层本身：Esc 应当整个退回压缩包列表，
+                    // 只清条目状态会留下一张空白浮层。
                     self.preview.archive_entry_image = None;
                     self.preview.archive_entry_text = None;
                     self.preview.archive_entry_note = None;
-                    cx.notify();
+                    self.close_quicklook(cx);
                     return true;
                 }
                 if self.quicklook {
