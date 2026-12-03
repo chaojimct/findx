@@ -157,6 +157,7 @@ pub struct TagUi {
     pub path_keys: HashMap<String, String>,
     pub sidebar_filter: Option<String>,
     pending: HashSet<String>,
+    dirty: bool,
 }
 
 impl TagUi {
@@ -181,6 +182,31 @@ impl TagUi {
         self.path_keys.insert(normalized, key.to_string());
     }
 
+    /// Capture succeeded later than an initial path-fallback assignment: move
+    /// the tags to the stable identity key so rename/move keeps them.
+    pub fn promote_path_assignment(&mut self, path: &str, key: &str) -> bool {
+        let normalized = tags::path_key(Path::new(path));
+        let moved = key != normalized
+            && self
+                .store
+                .files
+                .remove(&normalized)
+                .map(|ids| {
+                    self.store.files.entry(key.to_string()).or_insert(ids);
+                })
+                .is_some();
+        self.remember(path, key);
+        if moved {
+            self.dirty = true;
+        }
+        moved
+    }
+
+    /// The caller owns persistence: true when a promotion changed the store.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
     pub fn mark_pending(&mut self, path: &str) -> bool {
         let normalized = tags::path_key(Path::new(path));
         if self.path_keys.contains_key(&normalized) || self.pending.contains(&normalized) {
@@ -199,7 +225,7 @@ impl TagUi {
         let key = crate::file_identity::capture(Path::new(path))
             .map(|stamp| stamp_key(&stamp))
             .unwrap_or_else(|_| normalized.clone());
-        self.remember(path, &key);
+        self.promote_path_assignment(path, &key);
         key
     }
 
@@ -392,6 +418,21 @@ mod tests {
     }
 
     #[test]
+    fn later_identity_capture_promotes_a_path_fallback_assignment() {
+        let mut ui = TagUi::default();
+        let id = ui.store.create("T", TagColor::Gray).id.clone();
+        let path = "C:\\work\\a.txt";
+        let fallback = tags::path_key(Path::new(path));
+        ui.store.toggle(&fallback, &id);
+        assert!(ui.promote_path_assignment(path, "5|55"));
+        assert!(ui.store.tags_for(&fallback).is_empty());
+        assert_eq!(ui.store.tags_for("5|55").len(), 1);
+        assert_eq!(ui.row_tags(path)[0].name, "T");
+        // Remembering the same identity twice is not a second move.
+        assert!(!ui.promote_path_assignment(path, "5|55"));
+    }
+
+    #[test]
     fn rekey_moves_assignments_and_undo_can_move_them_back() {
         let mut ui = TagUi::default();
         let id = ui.store.create("T", TagColor::Gray).id.clone();
@@ -405,6 +446,34 @@ mod tests {
         assert!(ui.rekey_keys(&to, &from));
         assert_eq!(ui.store.tags_for(&from).len(), 1);
         assert!(ui.store.tags_for(&to).is_empty());
+    }
+
+    #[test]
+    fn filesystem_rename_keeps_the_tag_through_frn_and_undo_restores_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "findx-tag-rekey-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("before.txt");
+        let to = dir.join("after.txt");
+        std::fs::write(&from, b"tagged").unwrap();
+        let mut ui = TagUi::default();
+        let id = ui.store.create("T", TagColor::Red).id.clone();
+        let key = ui.resolve_path_key(&from.to_string_lossy());
+        ui.store.toggle(&key, &id);
+        std::fs::rename(&from, &to).unwrap();
+        assert!(ui.rekey_paths(&from, &to));
+        assert_eq!(ui.row_tags(&to.to_string_lossy()).len(), 1);
+        // Undo: rename back and rekey in reverse.
+        std::fs::rename(&to, &from).unwrap();
+        assert!(ui.rekey_paths(&to, &from));
+        assert_eq!(ui.row_tags(&from.to_string_lossy()).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

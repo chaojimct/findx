@@ -969,7 +969,7 @@ impl MainWindow {
         &mut self,
         menu: PopupMenu,
         blank: bool,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> PopupMenu {
         use crate::interaction_logic::{FileMenuContext, file_menu_context};
@@ -1121,6 +1121,7 @@ impl MainWindow {
             }
             None => ("收藏此目录", IconName::Star),
         };
+        let menu = self.tag_context_submenu(menu, window, cx);
         menu.menu_with_icon_and_disabled(
             "打开",
             IconName::ExternalLink,
@@ -1186,30 +1187,6 @@ impl MainWindow {
             "添加到暂存架",
             Icon::default().path("icons/shelving-unit.svg"),
             Box::new(ContextShelfAdd),
-            hits.is_empty() || busy,
-        )
-        .menu_with_icon_and_disabled(
-            "颜色标签：红色",
-            Icon::default().path("icons/circle.svg"),
-            Box::new(ContextTagColor { value: 0 }),
-            hits.is_empty() || busy,
-        )
-        .menu_with_icon_and_disabled(
-            "颜色标签：绿色",
-            Icon::default().path("icons/circle.svg"),
-            Box::new(ContextTagColor { value: 3 }),
-            hits.is_empty() || busy,
-        )
-        .menu_with_icon_and_disabled(
-            "颜色标签：蓝色",
-            Icon::default().path("icons/circle.svg"),
-            Box::new(ContextTagColor { value: 4 }),
-            hits.is_empty() || busy,
-        )
-        .menu_with_icon_and_disabled(
-            "清除颜色标签",
-            Icon::default().path("icons/circle-slash.svg"),
-            Box::new(ContextTagColor { value: 255 }),
             hits.is_empty() || busy,
         )
         .menu_with_icon_and_disabled(
@@ -1297,11 +1274,23 @@ impl MainWindow {
         }
     }
 
-    pub(super) fn record_rename_undo(&mut self, from: PathBuf, to: PathBuf) {
+    pub(super) fn record_rename_undo(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.rekey_tags_on_change(&from, &to, cx);
         self.push_undo(UndoEntry::Rename { from, to });
     }
 
-    pub(super) fn record_move_undo(&mut self, from: PathBuf, to: PathBuf) {
+    pub(super) fn record_move_undo(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.rekey_tags_on_change(&from, &to, cx);
         self.push_undo(UndoEntry::Move { from, to });
     }
 
@@ -1314,6 +1303,12 @@ impl MainWindow {
         let Some(entry) = self.file_actions.undo.pop() else {
             self.transient_file_notice("没有可撤销的操作".into(), cx);
             return;
+        };
+        let rekey_reverse = match &entry {
+            UndoEntry::Rename { from, to } | UndoEntry::Move { from, to } => {
+                Some((to.clone(), from.clone()))
+            }
+            _ => None,
         };
         let (result, what) = match &entry {
             UndoEntry::Rename { from, to } | UndoEntry::Move { from, to } => {
@@ -1338,6 +1333,9 @@ impl MainWindow {
         };
         match result {
             Ok(()) => {
+                if let Some((from, to)) = rekey_reverse {
+                    self.rekey_tags_on_change(&from, &to, cx);
+                }
                 self.transient_file_notice(format!("已撤销：{what}"), cx);
                 self.workspace_refresh(cx);
             }

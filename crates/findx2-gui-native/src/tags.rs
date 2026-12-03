@@ -250,7 +250,8 @@ impl TagStore {
 
     pub fn matches(&self, key: &str, include: &[String], exclude: &[String]) -> bool {
         let Some(ids) = self.files.get(key) else {
-            return include.is_empty() && exclude.is_empty();
+            // 没有标签的文件满足「排除某些标签」，但不满足任何包含条件。
+            return include.is_empty();
         };
         include.iter().all(|id| ids.iter().any(|x| x == id))
             && !exclude.iter().any(|id| ids.iter().any(|x| x == id))
@@ -355,6 +356,9 @@ mod tests {
         assert!(s.matches("k", &inc, &exc));
         s.toggle("k", &b);
         assert!(!s.matches("k", &inc, &exc));
+        // 排除条件对没有标签的文件也成立。
+        assert!(s.matches("untagged", &[], &exc));
+        assert!(!s.matches("untagged", &inc, &[]));
     }
 
     #[test]

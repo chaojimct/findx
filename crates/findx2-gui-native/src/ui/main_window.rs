@@ -11,6 +11,8 @@ use file_actions::FileActions;
 mod file_context;
 #[path = "search_session.rs"]
 mod search_session;
+#[path = "tag_actions.rs"]
+mod tag_actions;
 use search_session::SearchSnapshot;
 #[path = "workspace.rs"]
 mod workspace;
@@ -115,13 +117,6 @@ pub struct TogglePropertyColumn {
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = findx_native, no_json)]
 pub struct ClearPropertyColumns;
-
-/// 给选中项设置颜色标签；255 = 清除。
-#[derive(Clone, PartialEq, Action)]
-#[action(namespace = findx_native, no_json)]
-pub struct ContextTagColor {
-    pub value: u8,
-}
 
 // Sidebar context-menu actions carry their own path. That removes the need for
 // an `on_mouse_down(Right)` handler on every row, which made GPUI apply the
@@ -288,6 +283,16 @@ struct ListGroup {
 const LIST_ROW_H: f32 = 20.0;
 
 /// 批量重命名对话框的输入与实时预览（纯 plan 在 `batch_rename` 模块）。
+/// 标签新建/重命名浮层：名字输入 + 8 色选择，锚定在触发菜单附近。
+struct TagEditor {
+    edit_id: Option<String>,
+    /// 新建时套用到这些身份键（右键选中的文件）；管理面板新建时为空。
+    targets: Vec<String>,
+    position: Point<Pixels>,
+    color: crate::tags::TagColor,
+    error: Option<String>,
+}
+
 struct BulkRenameDialog {
     find: Entity<InputState>,
     replace: Entity<InputState>,
@@ -307,6 +312,8 @@ pub struct MainWindow {
     tray: Option<crate::native_tray::Tray>,
     exit_requested: bool,
     file_actions: FileActions,
+    /// 供菜单项在只拿到 &mut App 时回到 MainWindow。
+    self_weak: WeakEntity<MainWindow>,
     /// Space 浮层预览（Quick Look）。
     quicklook: bool,
     /// Space 浮层是否铺满窗口（库视图之外的全屏看图）。
@@ -406,6 +413,12 @@ pub struct MainWindow {
     global_search: Option<SearchSnapshot>,
     type_filter: TypeFilter,
     time_filter: TimeFilter,
+    /// 标签系统：存储、路径→身份键缓存与侧栏过滤。
+    tag_ui: crate::tag_ui::TagUi,
+    tag_store_path: PathBuf,
+    tag_name_input: Entity<InputState>,
+    tag_editor: Option<TagEditor>,
+    tag_manager_open: bool,
     path_prefix: String,
     size_min: String,
     size_max: String,
@@ -418,6 +431,8 @@ pub struct MainWindow {
     content_mode_glide_gen: u64,
     /// 当前占位符对应的实际模式（全文本可用性变化时在 render 里校正）。
     shown_placeholder_mode: ContentDefaultMode,
+    /// 服务端返回的全部已加载命中（标签过滤前）。
+    hits_all: Vec<SearchHitDto>,
     hits: Vec<SearchHitDto>,
     selected: Option<usize>,
     match_total: u32,
@@ -766,6 +781,7 @@ impl MainWindow {
                 ResultsTable {
                     hits: Vec::new(),
                     cut: Default::default(),
+                    tags: Default::default(),
                     widths,
                     more: false,
                     content_suffix: SharedString::default(),
@@ -812,12 +828,17 @@ impl MainWindow {
         workspace.browser_view = session.read(cx).prefs.browser_view_mode;
         workspace.filter_recursive = session.read(cx).prefs.browser_recursive;
         let command_palette_query = cx.new(|cx| InputState::new(window, cx));
+        let self_weak = cx.weak_entity();
+        let tag_store_path = crate::tags::store_path();
+        let tag_ui = crate::tag_ui::TagUi::load(&tag_store_path);
+        let tag_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("标签名称"));
         let mut this = Self {
             #[cfg(windows)]
             tray: None,
             exit_requested: false,
             table_navigation_focus: Default::default(),
             file_actions: FileActions::default(),
+            self_weak,
             quicklook: false,
             quicklook_fullscreen: false,
             quicklook_view: (920., 640.),
@@ -885,6 +906,11 @@ impl MainWindow {
             global_search: None,
             type_filter: TypeFilter::All,
             time_filter: TimeFilter::All,
+            tag_ui,
+            tag_store_path,
+            tag_name_input: tag_name_input.clone(),
+            tag_editor: None,
+            tag_manager_open: false,
             path_prefix: String::new(),
             size_min: String::new(),
             size_max: String::new(),
@@ -892,6 +918,7 @@ impl MainWindow {
             content_mode_glide_px: crate::settings_logic::content_mode_left(initial_content_mode),
             content_mode_glide_gen: 0,
             shown_placeholder_mode: initial_placeholder_mode,
+            hits_all: Vec::new(),
             hits: Vec::new(),
             selected: None,
             match_total: 0,
@@ -1051,6 +1078,13 @@ impl MainWindow {
                 _ => {}
             }
         }));
+        let tag_name = tag_name_input.clone();
+        this._subscriptions
+            .push(cx.subscribe(&tag_name, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_tag_editor(cx);
+                }
+            }));
         let session_for_appearance = session.clone();
         this._subscriptions
             .push(window.observe_window_appearance(move |window, cx| {
@@ -1498,6 +1532,7 @@ impl MainWindow {
         let query = self.effective_query(cx);
         if query.trim().is_empty() {
             self.record_reset("查询变空");
+            self.hits_all.clear();
             self.hits.clear();
             self.match_total = 0;
             self.search_selection.clear();
@@ -1608,7 +1643,7 @@ impl MainWindow {
                 match result {
                     Ok(out) => {
                         pending_key = this.search_keyboard.publish(generation);
-                        this.hits = out
+                        this.hits_all = out
                             .hits
                             .into_iter()
                             .map(|mut hit| {
@@ -1616,6 +1651,7 @@ impl MainWindow {
                                 hit
                             })
                             .collect();
+                        this.apply_search_tag_filter(cx);
                         this.refresh_list_cache(cx);
                         this.match_total = out.total;
                         let shown = this.hits.len();
@@ -1638,6 +1674,7 @@ impl MainWindow {
                         // stderr 是定位 connect/超时/通道三类错误的唯一现场）。
                         eprintln!("[findx-gui] search failed gen={} rid={} err={}", generation, this.search_request_id, err.as_str());
                         this.search_keyboard.invalidate();
+                        this.hits_all.clear();
                         this.hits.clear();
                         this.match_total = 0;
                         this.record_reset("查询失败");
@@ -1706,6 +1743,7 @@ impl MainWindow {
 
     fn sync_table(&mut self, reset: bool, cx: &mut Context<Self>) {
         let hits = self.hits.clone();
+        let tag_rows = self.tag_row_map(self.hits.iter().map(|h| h.path.as_str()));
         let more = hits.len() < self.match_total as usize && !self.page_loading && !self.page_error;
         // 全文/混合模式名称列头加低调后缀（搜索框模式键的列表侧呼应）。
         let content_suffix: SharedString = {
@@ -1722,6 +1760,7 @@ impl MainWindow {
         };
         self.table.update(cx, |table, cx| {
             table.delegate_mut().hits = hits;
+            table.delegate_mut().tags = tag_rows;
             table.delegate_mut().more = more;
             table.delegate_mut().content_suffix = content_suffix;
             if reset {
@@ -1731,20 +1770,22 @@ impl MainWindow {
             }
             cx.notify();
         });
+        let paths: Vec<String> = self.hits.iter().map(|h| h.path.clone()).collect();
+        self.resolve_tag_keys(paths, cx);
     }
 
     pub(super) fn load_next_page(&mut self, cx: &mut Context<Self>) {
         if self.loading
             || self.page_loading
             || self.page_error
-            || self.hits.len() >= self.match_total as usize
+            || self.hits_all.len() >= self.match_total as usize
         {
             return;
         }
         self.page_loading = true;
         self.sync_table(false, cx);
         let generation = self.search_gen;
-        let offset = self.hits.len();
+        let offset = self.hits_all.len();
         let query = self.current_query(cx);
         let (endpoint, pinyin, pinyin_initials, pinyin_full, mix_limit, content_state, ipc) =
             self.session.read_with(cx, |s, _| {
@@ -1781,7 +1822,7 @@ impl MainWindow {
         self._page_task = Some(cx.spawn(async move |this, cx| {
             let result = rx.await.unwrap_or_else(|_| Err("IPC 通道已关闭".into()));
             let _ = this.update(cx, |this, cx| {
-                if this.search_gen != generation || this.hits.len() != offset {
+                if this.search_gen != generation || this.hits_all.len() != offset {
                     return;
                 }
                 // P0-1：翻页回包同样过期/取消丢弃（不置 page_error，避免误报）。
@@ -1798,18 +1839,19 @@ impl MainWindow {
                 match result {
                     Ok(out) => {
                         if out.hits.is_empty() {
-                            this.match_total = this.hits.len() as u32;
+                            this.match_total = this.hits_all.len() as u32;
                         } else {
-                            this.hits.extend(out.hits.into_iter().map(|mut hit| {
+                            this.hits_all.extend(out.hits.into_iter().map(|mut hit| {
                                 hit.path = workspace::display_path(std::path::Path::new(&hit.path));
                                 hit
                             }));
                             this.match_total = out.total;
+                            this.apply_search_tag_filter(cx);
                         }
                         this.search_status = format!(
                             "匹配 {} 条，已加载 {} 条{slow_hint}",
                             this.match_total,
-                            this.hits.len()
+                            this.hits_all.len()
                         )
                         .into();
                     }
@@ -2752,7 +2794,7 @@ impl MainWindow {
                 match result {
                     Ok(()) => {
                         for (from, to) in undo {
-                            this.record_rename_undo(from, to);
+                            this.record_rename_undo(from, to, cx);
                         }
                         this.transient_file_notice(format!("已重命名 {count} 项"), cx);
                         this.workspace.scan_stale = true;
@@ -5685,61 +5727,6 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// 当前颜色标签表（归一化路径 -> 序号）。
-    pub(crate) fn file_tag_map(&self, cx: &App) -> std::collections::BTreeMap<String, u8> {
-        self.session.read(cx).prefs.browser_file_tags.clone()
-    }
-
-    fn apply_tags_to_tables(&mut self, cx: &mut Context<Self>) {
-        let tags = self.file_tag_map(cx);
-        let mut tables = vec![self.workspace.table.clone()];
-        for page in self.workspace.tabs.iter() {
-            tables.push(page.table.clone());
-        }
-        for table in tables {
-            table.update(cx, |t, cx| {
-                t.delegate_mut().tags = tags.clone();
-                t.refresh(cx);
-            });
-        }
-    }
-
-    pub(crate) fn set_selected_tag(&mut self, value: u8, cx: &mut Context<Self>) {
-        let hits = self.selected_file_hits();
-        if hits.is_empty() {
-            self.transient_file_notice("请先选择文件".into(), cx);
-            return;
-        }
-        let keys: Vec<String> = hits
-            .iter()
-            .map(|h| crate::color_tags::tag_key(&h.path))
-            .collect();
-        let label = crate::color_tags::ColorTag::from_index(value)
-            .map(|t| t.label())
-            .unwrap_or("默认");
-        let count = keys.len();
-        self.session.update(cx, |session, cx| {
-            for key in keys {
-                if value == 255 {
-                    session.prefs.browser_file_tags.remove(&key);
-                } else {
-                    session.prefs.browser_file_tags.insert(key, value);
-                }
-            }
-            crate::session::persist_prefs(session.prefs.clone(), cx);
-        });
-        self.apply_tags_to_tables(cx);
-        self.transient_file_notice(
-            if value == 255 {
-                format!("已清除 {count} 项的颜色标签")
-            } else {
-                format!("已标记 {count} 项为{label}")
-            },
-            cx,
-        );
-        cx.notify();
-    }
-
     /// 选中项加入暂存架（跨目录收集，最后一起复制/移动/删除）。
     pub(crate) fn shelf_add_selected(&mut self, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = self
@@ -7118,6 +7105,8 @@ impl MainWindow {
                 )
             }));
 
+        let tag_section = self.render_tag_sidebar_section(cx);
+
         v_flex()
             .w(px(self.actual_sidebar_width))
             .min_h_0()
@@ -7136,7 +7125,8 @@ impl MainWindow {
                     .pb_2()
                     .overflow_y_scrollbar()
                     .child(type_section)
-                    .child(time_section),
+                    .child(time_section)
+                    .child(tag_section),
             )
     }
 
@@ -8327,6 +8317,7 @@ impl MainWindow {
         let header = match &self.preview.meta {
             Some(meta) => {
                 let can_system = crate::preview_panel::system_supported(&meta.path);
+                let preview_tags = self.tag_ui.row_tags(&meta.path);
                 let entity = cx.entity();
                 let on = self.system_preview;
                 h_flex()
@@ -8369,7 +8360,35 @@ impl MainWindow {
                                     .text_xs()
                                     .text_color(tokens.text_secondary)
                                     .child(preview::format_meta_line(meta)),
-                            ),
+                            )
+                            .when(!preview_tags.is_empty(), |v| {
+                                v.child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .overflow_hidden()
+                                        .children(preview_tags.iter().map(|tag| {
+                                            h_flex()
+                                                .gap_1()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .w(px(6.))
+                                                        .h(px(6.))
+                                                        .rounded_full()
+                                                        .bg(rgba((tag.color.rgb() << 8) | 0xff)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(tokens.text_tertiary)
+                                                        .child(tag.name.clone()),
+                                                )
+                                        })),
+                                )
+                            }),
                     )
                     // 系统版式入口固定在文件头右侧（只有支持的格式才出现）。
                     .when(can_system, |h| {
@@ -9440,9 +9459,6 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &ContextShelfAdd, _, cx| {
                 this.shelf_add_selected(cx);
             }))
-            .on_action(cx.listener(|this, action: &ContextTagColor, _, cx| {
-                this.set_selected_tag(action.value, cx);
-            }))
             .on_action(cx.listener(|this, _: &OpenOrganizer, window, cx| {
                 this.open_organizer(window, cx);
             }))
@@ -9819,6 +9835,12 @@ impl Render for MainWindow {
                     )
                     .with_priority(gpui_kit::base::POPUP_PRIORITY),
                 )
+            })
+            .when(self.tag_manager_open, |view| {
+                view.child(self.render_tag_manager(cx))
+            })
+            .when(self.tag_editor.is_some(), |view| {
+                view.child(self.render_tag_editor(cx))
             })
             .when(self.file_actions.confirm_target.is_some(), |view| {
                 view.child(self.render_paste_confirmation(cx))

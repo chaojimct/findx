@@ -1439,7 +1439,10 @@ impl MainWindow {
             allocated
         };
         self.workspace.all_rows = Arc::new(rows);
-        if self.workspace.mode == ViewMode::Directory && !self.workspace.filter_text.is_empty() {
+        if self.workspace.mode == ViewMode::Directory
+            && (!self.workspace.filter_text.is_empty()
+                || self.tag_ui.sidebar_filter.is_some())
+        {
             self.schedule_directory_filter(focus, cx);
             return;
         }
@@ -1465,6 +1468,10 @@ impl MainWindow {
         let cancel = self.workspace.filter_cancel.clone();
         let scope = key(&self.workspace.location);
         let query = self.workspace.filter_text.clone();
+        let name_query = crate::tag_ui::strip_tag_tokens(&query);
+        let tag_filter = self.tag_ui.active_filter(&query);
+        let tag_path_keys = self.tag_ui.path_keys.clone();
+        let tag_store = self.tag_ui.store.clone();
         // Search-recursive: a non-empty query searches the whole subtree.
         // The subtree is enumerated once per location and cached; an empty
         // query always shows the flat single level.
@@ -1482,7 +1489,16 @@ impl MainWindow {
                 .map(|(_, _, rows)| rows.clone());
             if let Some(source) = cached {
                 Self::spawn_filter_rows(
-                    source, query, focus, scope, generation, cancel, cx,
+                    source,
+                    name_query,
+                    tag_filter,
+                    tag_path_keys,
+                    tag_store,
+                    focus,
+                    scope,
+                    generation,
+                    cancel,
+                    cx,
                 );
                 return;
             }
@@ -1517,7 +1533,16 @@ impl MainWindow {
                     this.workspace.recursive_rows =
                         Some((scope.clone(), hidden, source.clone()));
                     Self::spawn_filter_rows(
-                        source, query, focus, scope, generation, cancel, cx,
+                        source,
+                        crate::tag_ui::strip_tag_tokens(&query),
+                        this.tag_ui.active_filter(&query),
+                        this.tag_ui.path_keys.clone(),
+                        this.tag_ui.store.clone(),
+                        focus,
+                        scope,
+                        generation,
+                        cancel,
+                        cx,
                     );
                 })
                 .ok();
@@ -1526,12 +1551,27 @@ impl MainWindow {
             return;
         }
         let source = self.workspace.all_rows.clone();
-        Self::spawn_filter_rows(source, query, focus, scope, generation, cancel, cx);
+        Self::spawn_filter_rows(
+            source,
+            name_query,
+            tag_filter,
+            tag_path_keys,
+            tag_store,
+            focus,
+            scope,
+            generation,
+            cancel,
+            cx,
+        );
     }
     /// Debounced background filter shared by the flat and recursive paths.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_filter_rows(
         source: Arc<Vec<SearchHitDto>>,
         query: String,
+        tag_filter: crate::tag_ui::TagFilter,
+        tag_path_keys: std::collections::HashMap<String, String>,
+        tag_store: crate::tags::TagStore,
         focus: Option<String>,
         scope: String,
         generation: u64,
@@ -1549,7 +1589,12 @@ impl MainWindow {
             let work_cancel = cancel.clone();
             let rows = cx
                 .background_spawn(async move {
-                    crate::directory_filter::filter_rows(&work, &query, &work_cancel)
+                    let rows = crate::directory_filter::filter_rows(&work, &query, &work_cancel)?;
+                    Some(if tag_filter.is_active() {
+                        crate::tag_ui::filter_rows(&rows, &tag_path_keys, &tag_filter, &tag_store)
+                    } else {
+                        rows
+                    })
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -1602,10 +1647,11 @@ impl MainWindow {
         self.workspace.pending_hit = None;
         let rows = self.workspace.rows.clone();
         let selected = self.workspace.selected;
+        let tags = self.tag_row_map(self.workspace.rows.iter().map(|h| h.path.as_str()));
         self.workspace.table.update(cx, |t, cx| {
             t.delegate_mut().hits = rows;
             t.delegate_mut().cut = self.cut_paths();
-            t.delegate_mut().tags = self.file_tag_map(cx);
+            t.delegate_mut().tags = tags;
             t.delegate_mut().allocated = allocated;
             t.refresh(cx);
             if let Some(ix) = selected {
@@ -1621,6 +1667,8 @@ impl MainWindow {
         if self.workspace.mode == ViewMode::Directory {
             self.schedule_property_read(cx);
         }
+        let paths: Vec<String> = self.workspace.rows.iter().map(|h| h.path.clone()).collect();
+        self.resolve_tag_keys(paths, cx);
         cx.notify();
     }
     // Only the published scene may interpret pointer/inspector indices. Request
@@ -1784,6 +1832,8 @@ impl MainWindow {
                 });
         }
         if key(&self.workspace.location) != key(&path) {
+            // 标签过滤只属于当前目录；换目录即清除，避免「明明有文件却空列表」。
+            self.tag_ui.sidebar_filter = None;
             self.workspace.usage_loaded_depth=1;
 
             self.workspace.usage_depth_pending=false;
@@ -3234,10 +3284,10 @@ impl MainWindow {
                     Ok(()) => {
                         match action {
                             FileAction::Rename => {
-                                this.record_rename_undo(undo_from, undo_to)
+                                this.record_rename_undo(undo_from, undo_to, cx)
                             }
                             FileAction::Move => {
-                                this.record_move_undo(undo_from, undo_to)
+                                this.record_move_undo(undo_from, undo_to, cx)
                             }
                             FileAction::Copy => this.record_copy_undo(undo_to),
                         }

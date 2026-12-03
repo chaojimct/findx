@@ -202,9 +202,9 @@ impl MainWindow {
                 this.organizer = None;
                 for (from, to, rename) in &result {
                     if *rename {
-                        this.record_rename_undo(from.clone(), to.clone());
+                        this.record_rename_undo(from.clone(), to.clone(), cx);
                     } else {
-                        this.record_move_undo(from.clone(), to.clone());
+                        this.record_move_undo(from.clone(), to.clone(), cx);
                     }
                 }
                 this.transient_file_notice(

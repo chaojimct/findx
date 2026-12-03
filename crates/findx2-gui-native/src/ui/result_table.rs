@@ -14,6 +14,8 @@ pub(super) struct ResultsTable {
     pub hits: Vec<SearchHitDto>,
     /// 剪切板中的路径（规范化 key）：行淡化提示"将移动"。
     pub cut: std::collections::HashSet<String>,
+    /// 归一化路径 -> 标签（只存有标签的行）。
+    pub tags: std::collections::BTreeMap<String, Vec<crate::tag_ui::RowTag>>,
     pub widths: [f32; 4],
     pub more: bool,
     /// 全文/混合模式时名称列头的后缀标记（`·全文` / `·混合`），低调区分。
@@ -48,6 +50,12 @@ impl TableDelegate for ResultsTable {
                 self.cut
                     .contains(&crate::file_transfer::path_key(std::path::Path::new(&h.path)))
             });
+        let first_tag = self
+            .hits
+            .get(row)
+            .and_then(|h| self.tags.get(&crate::color_tags::tag_key(&h.path)))
+            .and_then(|tags| tags.first())
+            .cloned();
         div()
             .id(("row", row))
             // 剪切板来源行淡化（粘贴/Ctrl+C 后集合更新即恢复）。
@@ -56,6 +64,10 @@ impl TableDelegate for ResultsTable {
             .border_b_1()
             .border_color(tokens.border_soft)
             .when(selected, |v| v.bg(tokens.row_selected))
+            // 第一个标签给整行低饱和底色；选中态保持主题色优先。
+            .when_some(first_tag.filter(|_| !selected), |v, tag| {
+                v.bg(rgba((tag.color.rgb() << 8) | 0x26))
+            })
             .on_mouse_down(MouseButton::Left, move |event, _, cx| {
                 let _ = press_owner.update(cx, |view, cx| {
                     if !crate::ui::async_publication::painted_event_current(painted_scope, view.row_paint_scope(true)) {
@@ -157,6 +169,13 @@ impl TableDelegate for ResultsTable {
         let tokens = *cx.global::<crate::theme::FindxTokens>();
         if col == 0 {
             let full_path = hit.path.clone();
+            let path_tags = self
+                .tags
+                .get(&crate::color_tags::tag_key(&hit.path))
+                .cloned()
+                .unwrap_or_default();
+            let tooltip = crate::tag_ui::tooltip_text(&full_path, &path_tags);
+            let first_tag = path_tags.first().cloned();
             let menu_open = self
                 .owner
                 .read_with(cx, |view, _| view.file_menu_is_open())
@@ -165,7 +184,7 @@ impl TableDelegate for ResultsTable {
                 .id(("search-name-cell", row))
                 .when(!menu_open, |view| {
                     view.tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(full_path.clone())
+                        gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
                             .build(window, cx)
                     })
                 })
@@ -180,6 +199,17 @@ impl TableDelegate for ResultsTable {
                     hit.is_directory,
                     tokens,
                 ))
+                .when_some(first_tag, |cell, tag| {
+                    cell.child(
+                        div()
+                            .ml_1()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgba((tag.color.rgb() << 8) | 0xff)),
+                    )
+                })
                 .child(
                     div()
                         .ml_2()

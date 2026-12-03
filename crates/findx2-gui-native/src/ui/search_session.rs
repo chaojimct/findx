@@ -153,6 +153,7 @@ impl MainWindow {
                 ResultsTable {
                     hits: vec![],
                     cut: Default::default(),
+                    tags: Default::default(),
                     widths,
                     more: false,
                     content_suffix: SharedString::default(),
