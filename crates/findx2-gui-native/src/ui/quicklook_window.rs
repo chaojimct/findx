@@ -199,8 +199,11 @@ impl Render for QuickLookWindow {
                     // Esc 逐层退出（条目 → 全屏 → 浮层）；Space 直接关浮层。
                     if event.keystroke.key == "escape" {
                         let main = this.main.clone();
-                        let should_close = main.update(cx, |main, cx| main.quicklook_escape(cx));
-                        if should_close {
+                        let mut escape_closes = false;
+                        main.update(cx, |main, cx| {
+                            escape_closes = main.quicklook_escape(cx);
+                        });
+                        if escape_closes {
                             this.close(window, cx);
                         } else {
                             // 条目/全屏状态可能已变，内容由 MainWindow 下一帧重建。
