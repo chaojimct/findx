@@ -1165,6 +1165,48 @@ pub(crate) fn snippets_for(
         .collect()
 }
 
+/// 搜索装配用：按页内 entry_idx 批量取内容徽标（宏/加密/不完整）。
+/// 找不到或缺索引的 entry 缺席；cap 取页大小即可。
+pub(crate) fn flags_for(
+    engine: &SearchEngine,
+    entry_indices: &[u32],
+    cap: usize,
+) -> HashMap<u32, findx2_content::ContentDocFlags> {
+    let cidx = match hub().lock().ok().and_then(|g| g.index.clone()) {
+        Some(c) => c,
+        None => return HashMap::new(),
+    };
+    let (keys, mut rev): (Vec<u64>, HashMap<u64, u32>) = {
+        let g = engine.index_store();
+        let mut keys = Vec::with_capacity(entry_indices.len().min(cap.max(1)));
+        let mut rev = HashMap::new();
+        for &idx in entry_indices {
+            let frn = match g.frns.get(idx as usize).copied() {
+                Some(f) => f,
+                None => continue,
+            };
+            for (slot, vol) in g.volumes.iter().enumerate() {
+                if g.frn_to_entry.get_scoped(frn, slot as u32) == Some(idx) {
+                    let key = findx2_content::doc_key(&volume_key_for(&vol.volume_id, slot), frn);
+                    keys.push(key);
+                    rev.insert(key, idx);
+                    break;
+                }
+            }
+            if keys.len() >= cap.max(1) {
+                break;
+            }
+        }
+        (keys, rev)
+    };
+    cidx
+        .flags_for_keys(&keys, cap)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, flags)| rev.remove(&k).map(|idx| (idx, flags)))
+        .collect()
+}
+
 /// 全窗口摘要（AnyTXT 式编号命中列表用）：单 entry 全窗一次回读。
 /// 返回 `(Vec<(实际窗口号, html)>, 全文匹配点总数)`；`cap` 截断返回个数。
 pub(crate) fn snippets_all_for(
@@ -1982,6 +2024,16 @@ fn apply_job(
                 return Ok(false);
             }
             let t = findx2_content::extract_text(p).map_err(|_| ())?;
+            // 增量入库同样灌标签（与全量规划同一口径），否则改过的文件会丢标签。
+            let doc_tags = {
+                let g = engine.index_store();
+                let serial = g
+                    .volumes
+                    .get(slot as usize)
+                    .map(|v| v.volume_serial)
+                    .unwrap_or(0);
+                findx2_content::doc_tag_names(serial, &vol_key, job.frn, &path)
+            };
             let meta = findx2_content::DocMeta {
                 frn: job.frn,
                 volume_id: vol_key,
@@ -1989,6 +2041,7 @@ fn apply_job(
                 mtime,
                 size,
                 meta: t.meta.clone(),
+                tags: doc_tags,
             };
             index.index_doc(&meta, &t.text).map_err(|_| ())?;
             // 辅库同写：拼音文本由原文派生（与回填同一算法），失败不影响主库。
@@ -2101,6 +2154,7 @@ mod merged_search_tests {
                     mtime: 0,
                     size: body.len() as u64,
                     meta: Default::default(),
+                    tags: Vec::new(),
                 },
                 body,
             )

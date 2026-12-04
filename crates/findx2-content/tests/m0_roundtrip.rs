@@ -37,6 +37,7 @@ fn m0_roundtrip_zh_en_with_snippet() {
                 mtime: 0,
                 size: e.raw_bytes,
                 meta: e.meta.clone(),
+                tags: Vec::new(),
             },
             &e.text,
         )
@@ -66,6 +67,7 @@ fn m0_roundtrip_zh_en_with_snippet() {
             mtime: 1,
             size: e.raw_bytes,
             meta: e.meta.clone(),
+            tags: Vec::new(),
         },
         &e.text,
     )

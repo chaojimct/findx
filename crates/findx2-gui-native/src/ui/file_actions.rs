@@ -16,33 +16,61 @@ use std::{
 };
 type SelectionKey = (String, u64, u64);
 
-/// 删除到回收站：Shell 的 SHFileOperation + FOF_ALLOWUNDO，和资源管理器同一语义
-/// （可还原、不永久删除）。阻塞调用，必须在后台线程跑。
+/// 删除到回收站：走 IFileOperation（现代 Shell COM），带 FOF_ALLOWUNDO /
+/// FOFX_ADDUNDORECORD / FOFX_RECYCLEONDELETE，进入资源管理器统一撤销栈
+/// （Explorer Ctrl+Z 可还原）。阻塞调用，必须在后台线程跑。
 #[cfg(windows)]
 fn recycle_paths(paths: &[PathBuf]) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-        SHFileOperationW, SHFILEOPSTRUCTW,
+        FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
+        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE,
     };
-    let mut buf: Vec<u16> = Vec::new();
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // S_OK(0)=本函数初始化；S_FALSE(1)=线程已初始化。仅前者需要 CoUninitialize。
+    if hr.is_err() {
+        return Err(format!("初始化 COM 失败：{hr:?}"));
+    }
+    let _com = ComGuard(hr.is_ok() && hr.0 == 0);
+
+    let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
+        .map_err(|e| format!("创建 IFileOperation 失败：{e}"))?;
+    let flags = FOF_ALLOWUNDO
+        | FOFX_ADDUNDORECORD
+        | FOFX_RECYCLEONDELETE
+        | FOF_NOCONFIRMATION
+        | FOF_NOERRORUI
+        | FOF_SILENT;
+    unsafe { op.SetOperationFlags(flags) }.map_err(|e| format!("设置删除标志失败：{e}"))?;
+
     for p in paths {
-        buf.extend(p.as_os_str().encode_wide());
-        buf.push(0);
+        let path = p.to_string_lossy();
+        let path = path.strip_prefix(r"\\?\\").unwrap_or(path.as_ref());
+        let wide: Vec<u16> = std::ffi::OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
+            .map_err(|e| format!("解析路径失败（{}）：{e}", p.display()))?;
+        unsafe { op.DeleteItem(&item, None) }
+            .map_err(|e| format!("排队删除失败（{}）：{e}", p.display()))?;
     }
-    buf.push(0);
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(buf.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
-        ..Default::default()
-    };
-    let rc = unsafe { SHFileOperationW(&mut op) };
-    if rc != 0 {
-        return Err(format!("删除到回收站失败（错误 {rc}）"));
-    }
-    if op.fAnyOperationsAborted.as_bool() {
+
+    unsafe { op.PerformOperations() }.map_err(|e| format!("删除到回收站失败：{e}"))?;
+    let aborted = unsafe { op.GetAnyOperationsAborted() }.unwrap_or_default();
+    if aborted.as_bool() {
         return Err("删除已取消".into());
     }
     Ok(())
@@ -1344,7 +1372,7 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// 删除到回收站（Del / 菜单）。用 Shell 的 SHFileOperation + FOF_ALLOWUNDO，
+    /// 删除到回收站（Del / 菜单）。用 Shell 的 IFileOperation + FOF_ALLOWUNDO，
     /// 和资源管理器同一个语义：可撤销、不永久删除，删除项在回收站里。
     pub(crate) fn delete_hits_to_recycle_bin(
         &mut self,

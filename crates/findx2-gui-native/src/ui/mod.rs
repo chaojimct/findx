@@ -4,6 +4,7 @@ mod browser_table;
 pub(crate) mod motion;
 pub(super) mod chrome;
 mod file_icon;
+pub(crate) mod shell_thumb;
 pub mod main_window;
 pub mod quicklook_window;
 pub mod pptx_layout;

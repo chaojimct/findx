@@ -67,6 +67,7 @@ fn content_fast_path_end_to_end() {
                     mtime: 0,
                     size: t.raw_bytes,
                     meta: t.meta.clone(),
+                    tags: Vec::new(),
                 },
                 &t.text,
             )

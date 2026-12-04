@@ -380,21 +380,48 @@ fn render_obj(
                     .bg(tokens.surface_raised)
                     .into_any_element();
             }
-            // 图片在后台线程解码；未解码完成时先画同尺寸占位，版式不跳。
-            let img_data = match crate::ui::async_image::image(*key, data) {
+            // 图片在后台线程解码，并应用 srcRect 裁剪 + xfrm 旋转/翻转。
+            // EMF/WMF：解码路径会尝试 Windows 栅格化；失败则下面画明确占位。
+            let xform = crate::ui::async_image::ImageXform {
+                crop: *crop,
+                rot_deg: *rot,
+                flip_h: *flip_h,
+                flip_v: *flip_v,
+            };
+            let img_data = match crate::ui::async_image::image_with_xform(*key, data, xform) {
                 crate::ui::async_image::Decoded::Ready(img) => img,
-                crate::ui::async_image::Decoded::Pending
-                | crate::ui::async_image::Decoded::Failed => {
+                crate::ui::async_image::Decoded::Pending => {
                     return base
                         .border_1()
                         .border_color(tokens.border_soft)
                         .bg(tokens.surface_raised)
                         .into_any_element();
                 }
+                crate::ui::async_image::Decoded::Failed => {
+                    let label = if crate::ui::async_image::is_metafile_bytes(data) {
+                        "EMF/WMF 矢量图暂不支持预览"
+                    } else {
+                        "图片无法显示"
+                    };
+                    return base
+                        .border_1()
+                        .border_color(tokens.border_soft)
+                        .bg(tokens.surface_raised)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(tokens.text_tertiary)
+                                .child(label),
+                        )
+                        .into_any_element();
+                }
             };
-            // P0：裁剪/旋转先只做模型保留；显示用 Fill，至少版式位置正确。
-            let _ = (crop, rot, flip_h, flip_v);
-            base.child(img(img_data).w(px(w)).h(px(h)).object_fit(ObjectFit::Fill))
+            base.overflow_hidden()
+                .child(img(img_data).w(px(w)).h(px(h)).object_fit(ObjectFit::Fill))
                 .into_any_element()
         }
         SlideObject::Table { table, .. } => {

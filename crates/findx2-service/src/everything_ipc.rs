@@ -511,6 +511,7 @@ fn do_search(
     pq.limit = max_total.min(8192) as u32;
     pq.sort_by = sort_field;
     pq.sort_desc = sort_desc;
+    pq.sort_explicit = true;
     // 与命名管道 search_ipc、GUI 默认一致：Everything 协议不传拼音开关，第三方（IbEverythingExt 等）
     // 发来的简拼如 mctjl 需走 lita 拼音路径；查询串里 `;en` / `;np` 仍可通过 ParsedQuery 关闭拼音。
     let opt = SearchOptions {

@@ -25,6 +25,7 @@ fn main() {
             path: p.clone(),
             mtime: 0,
             size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+            tags: Vec::new(),
         })
         .collect();
     let dir = tempfile::tempdir().unwrap();

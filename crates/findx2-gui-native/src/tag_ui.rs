@@ -162,10 +162,18 @@ pub struct TagUi {
 
 impl TagUi {
     pub fn load(path: &Path) -> Self {
-        Self {
-            store: tags::load_from(path),
+        let mut store = tags::load_from(path);
+        let seeded = tags::ensure_default_tags(&mut store);
+        let mut ui = Self {
+            store,
             ..Self::default()
+        };
+        if seeded {
+            ui.dirty = true;
+            let _ = ui.save(path);
+            ui.dirty = false;
         }
+        ui
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -263,6 +271,40 @@ impl TagUi {
 
     pub fn active_filter(&self, query: &str) -> TagFilter {
         TagFilter::combined(&self.store, self.sidebar_filter.as_deref(), query)
+    }
+
+    /// 标签 → 平铺列表用的 SearchHitDto（按磁盘 meta；缺失文件跳过）。
+    pub fn flat_hits_for_tag(&self, tag_id: &str) -> Vec<findx2_ipc::SearchHitDto> {
+        let mut rows = Vec::new();
+        for path in self.store.paths_for_tag(tag_id, &self.path_keys) {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            rows.push(findx2_ipc::SearchHitDto {
+                entry_idx: rows.len() as u32,
+                name,
+                path: path.to_string_lossy().into_owned(),
+                size: meta.len(),
+                mtime: meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|t| t.as_secs())
+                    .unwrap_or(0),
+                is_directory: meta.is_dir(),
+                ..Default::default()
+            });
+        }
+        rows.sort_by(|a, b| {
+            b.is_directory
+                .cmp(&a.is_directory)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        rows
     }
 
     pub fn sidebar_counts(&self) -> BTreeMap<String, usize> {

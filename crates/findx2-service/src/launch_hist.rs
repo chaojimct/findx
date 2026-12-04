@@ -150,6 +150,24 @@ pub fn record_open(path: &str) {
     h.save();
 }
 
+/// 当前全部启动历史分数（归一化路径 → 分数，0 分不返回）。搜索排序用。
+pub fn path_scores() -> HashMap<String, u64> {
+    let Ok(g) = hub().lock() else {
+        return HashMap::new();
+    };
+    let Some(h) = g.as_ref() else {
+        return HashMap::new();
+    };
+    let now = now_unix();
+    h.entries
+        .iter()
+        .filter_map(|(k, r)| {
+            let s = score_for(Some(*r), now);
+            (s > 0).then(|| (k.clone(), s))
+        })
+        .collect()
+}
+
 /// 查询某路径记录（诊断/将来打分用）。
 pub fn lookup(path: &str) -> Option<LaunchRec> {
     hub().lock().ok()?.as_ref()?.get(path)

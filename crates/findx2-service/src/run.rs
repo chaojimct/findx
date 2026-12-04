@@ -893,6 +893,8 @@ fn usn_watch_loop(
             })?;
         // 内容增量跟随：apply 成功后把事件转 job（热路径只做轻量提取）。
         crate::content_index::notify_applied(volume_letter, pending);
+        // 压缩包条目增量跟随（与 content 同热路径）。
+        crate::archive_index::notify_applied(volume_letter, pending);
         // `.gitignore` 变化：去抖后重新编译策略，只做现有条目的增删。
         crate::policy_watch::notify_applied(engine.clone(), pending);
         pending.clear();

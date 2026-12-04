@@ -379,10 +379,12 @@ impl TableDelegate for BrowserTable {
                 .h_full()
                 .min_w_0()
                 .overflow_hidden()
-                .child(super::file_icon::file_icon(
+                .child(super::shell_thumb::icon_or_fallback(
+                    &hit.path,
                     &hit.name,
                     hit.is_directory,
                     tokens,
+                    16.,
                 ))
                 .when_some(first_tag, |cell, tag| {
                     cell.child(

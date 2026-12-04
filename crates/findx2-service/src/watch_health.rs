@@ -61,6 +61,8 @@ impl NamespaceGate {
             Ok(()) => {
                 // 内容增量跟随（apply 成功后，热路径只做轻量提取）。
                 crate::content_index::notify_applied(volume, events);
+                // 压缩包条目增量跟随（与 content 同热路径，非压缩包 apply_one 内过滤）。
+                crate::archive_index::notify_applied(volume, events);
                 set_watch_error(volume as char, engine.has_pending_namespace(volume).then(||
                     format!("missing-parent namespace events pending; durable cursor pinned for restart replay; {}", engine.pending_namespace_diagnostics(volume))));
                 Ok(())

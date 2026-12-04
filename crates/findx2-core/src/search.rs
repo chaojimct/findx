@@ -21,9 +21,11 @@ use crate::meta_overlay::MetaOverlay;
 use crate::query::{ParsedQuery, SortField};
 use crate::{Error, Result};
 
-/// 元数据未就绪时，按大小/时间的排序退化为按文件名（占位 0 无意义）。
+/// 元数据未就绪时：默认/隐式的 size/time 排序退化为 Name（占位 0 无意义）。
+/// 用户显式 `sort:size` / `sort:modified` 等仍按已回填 meta 排（未知当 0），
+/// 否则「实时更新中」阶段点列头会看起来完全没排序。
 fn effective_sort_field(store: &IndexStore, q: &ParsedQuery) -> SortField {
-    if store.metadata_ready {
+    if store.metadata_ready || q.sort_explicit {
         q.sort_by
     } else {
         match q.sort_by {
@@ -31,6 +33,79 @@ fn effective_sort_field(store: &IndexStore, q: &ParsedQuery) -> SortField {
             other => other,
         }
     }
+}
+
+/// 启动历史路径归一化：与 service `launch_hist` 的键口径一致（小写、反斜杠）。
+pub fn normalize_launch_path(path: &str) -> String {
+    path.replace('/', "\\").to_lowercase()
+}
+
+/// 启动历史分数表指纹（与内容无关的顺序无关哈希）：分数表一变，分页缓存即失效。
+pub fn launch_fingerprint(scores: &std::collections::HashMap<String, u64>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut acc: u64 = (scores.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for (k, v) in scores {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut h);
+        v.hash(&mut h);
+        acc ^= h.finish().rotate_left(23);
+    }
+    acc
+}
+
+/// 文件名字节的小写 FNV-1a：只用来给启动历史候选分桶，碰撞由完整路径校验兜底。
+fn launch_name_hash(name: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// 在命中集里找出有启动历史分数的条目（按分数降序、同分按名字升序）。
+/// 先按文件名哈希分桶，只对同名候选拼完整路径校验，避免给全部命中拼路径。
+fn launch_boosted(
+    store: &IndexStore,
+    hits: &[u32],
+    scores: &std::collections::HashMap<String, u64>,
+) -> Vec<u32> {
+    let mut buckets: std::collections::HashMap<u64, Vec<u32>> =
+        std::collections::HashMap::with_capacity(hits.len().min(65_536));
+    for &idx in hits {
+        let e = &store.entries[idx as usize];
+        buckets
+            .entry(launch_name_hash(store.name_bytes(e)))
+            .or_default()
+            .push(idx);
+    }
+    let mut boosted: Vec<(u32, u64)> = Vec::new();
+    for (path, &score) in scores {
+        if score == 0 {
+            continue;
+        }
+        let file_name = path.rsplit('\\').next().unwrap_or(path.as_str());
+        // 归一化键已小写；哈希口径与分桶一致（逐字节小写）。
+        let hash = launch_name_hash(file_name.as_bytes());
+        let Some(candidates) = buckets.get(&hash) else {
+            continue;
+        };
+        for &idx in candidates {
+            if let Ok(full) = store.entry_display_path(idx as usize) {
+                if normalize_launch_path(&full) == *path {
+                    boosted.push((idx, score));
+                }
+            }
+        }
+    }
+    boosted.sort_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| {
+            let na = store.name_bytes(&store.entries[a.0 as usize]);
+            let nb = store.name_bytes(&store.entries[b.0 as usize]);
+            na.cmp(nb)
+        })
+    });
+    boosted.into_iter().map(|(idx, _)| idx).collect()
 }
 
 // 关键引擎选择（参考 IbEverythingExt 的实测对比）：
@@ -78,6 +153,9 @@ pub struct SearchOptions {
     /// 内容倒排（由 findx2-content 实现，core 保持 tantivy-free；None = 走旧慢路径）。
     /// `Debug/Clone` 手动实现（见文件尾），避免要求 trait 对象实现它们。
     pub content: Option<std::sync::Arc<dyn ContentSearch>>,
+    /// 启动历史分数（归一化完整路径 → 分数，口径见 service `launch_hist::score_for`）。
+    /// 只在默认 Name 排序（未显式 `sort:`、未降序）时把打开过的命中提到前面；None = 不参与排序。
+    pub launch_path_scores: Option<std::sync::Arc<std::collections::HashMap<String, u64>>>,
 }
 
 /// 内容倒排查询接口：给定 tantivy 查询串，返回命中的 `(volume_id, frn)`。
@@ -111,6 +189,7 @@ impl std::fmt::Debug for SearchOptions {
             .field("allow_pinyin", &self.allow_pinyin)
             .field("pinyin_match_mode", &self.pinyin_match_mode)
             .field("content", &self.content.is_some())
+            .field("launch_path_scores", &self.launch_path_scores.is_some())
             .finish()
     }
 }
@@ -270,6 +349,7 @@ fn session_struct_compat(base: &ParsedQuery, new_q: &ParsedQuery) -> bool {
         q.name_terms.clear();
         q.sort_by = SortField::Name;
         q.sort_desc = false;
+        q.sort_explicit = false;
         q.limit = 0;
     }
     a == b
@@ -379,6 +459,8 @@ struct CachedTop {
     allow_pinyin: bool,
     pinyin_mode: PinyinMatchMode,
     revision: u64,
+    /// 启动历史分数表指纹；分数变化时旧 top 顺序作废。
+    launch_fingerprint: u64,
     /// 已按查询排序的前 K 个 idx（K = min(总数, max(请求页尾, PAGE_CACHE_TOP))）。
     top: Vec<u32>,
     total: u32,
@@ -841,6 +923,11 @@ impl SearchEngine {
         let lock_wait = lock_started.elapsed();
         let cpu_started = std::time::Instant::now();
         let rev_now = self.revision.load(Ordering::Relaxed);
+        let launch_fp = opt
+            .launch_path_scores
+            .as_deref()
+            .map(launch_fingerprint)
+            .unwrap_or(0);
         // 1) 缓存命中？要求缓存的已排序深度覆盖本页页尾（只读 clone，不占锁做构建）。
         let cached: Option<CachedTop> = {
             let g = self.page_cache.lock();
@@ -850,6 +937,7 @@ impl SearchEngine {
                         && c.allow_pinyin == opt.allow_pinyin
                         && c.pinyin_mode == opt.pinyin_match_mode
                         && c.revision == rev_now
+                        && c.launch_fingerprint == launch_fp
                         && c.top.len() >= want_end.min(c.total as usize) =>
                 {
                     Some(c.clone())
@@ -869,7 +957,7 @@ impl SearchEngine {
                 // 无排序），再尝试 top 复用（旧 top 按 needle 过滤，覆盖本页即免 sort）；
                 // 任一条件不满足回退全量 + 重排。parent: 查询不进会话。
                 let pin_empty = pin_res_ref.is_empty();
-                let sess_hit = if q.parent_path.is_none() {
+                let sess_hit = if q.parent_path.is_none() && opt.launch_path_scores.is_none() {
                     self.session_restrict(session, query_text, q, opt, rev_now, pin_empty)
                 } else {
                     None
@@ -930,11 +1018,11 @@ impl SearchEngine {
                             top_try
                         } else {
                             let k = want_end.max(PAGE_CACHE_TOP).min(filtered.len());
-                            Self::sort_top_k(&store, &filtered, q, k)
+                            Self::sort_top_k(&store, &self.metadata_overlay, &filtered, q, k, opt.launch_path_scores.as_deref())
                         }
                     } else {
                         let k = want_end.max(PAGE_CACHE_TOP).min(filtered.len());
-                        Self::sort_top_k(&store, &filtered, q, k)
+                        Self::sort_top_k(&store, &self.metadata_overlay, &filtered, q, k, opt.launch_path_scores.as_deref())
                     };
                     // P0-2：续写后刷新会话基（收窄集 + 新 top，下一次继续复用）。
                     self.session_store(
@@ -945,12 +1033,15 @@ impl SearchEngine {
                 } else {
                     let total = unordered.len() as u32;
                     let k = want_end.max(PAGE_CACHE_TOP).min(unordered.len());
-                    let top = Self::sort_top_k(&store, &unordered, q, k);
+                    let top = Self::sort_top_k(&store, &self.metadata_overlay, &unordered, q, k, opt.launch_path_scores.as_deref());
                     // P0-2：miss 全量扫描后刷新会话基（续写链越走集合越小）。
-                    self.session_store(
-                        session, query_text, q, opt, tag, pin_empty,
-                        unordered.clone(), top.clone(), total,
-                    );
+                    // 带启动历史时不写会话基：加权顺序只属于本次查询，不能污染后续无加权复用。
+                    if opt.launch_path_scores.is_none() {
+                        self.session_store(
+                            session, query_text, q, opt, tag, pin_empty,
+                            unordered.clone(), top.clone(), total,
+                        );
+                    }
                     (top, total)
                 };
                 drop(unordered);
@@ -959,6 +1050,7 @@ impl SearchEngine {
                     allow_pinyin: opt.allow_pinyin,
                     pinyin_mode: opt.pinyin_match_mode,
                     revision: tag,
+                    launch_fingerprint: launch_fp,
                     top: top.clone(),
                     total,
                 };
@@ -1475,7 +1567,8 @@ impl SearchEngine {
         let _dbg_fin = std::env::var("FINDX2_DEBUG_SEARCH").is_ok();
         let _t_sort = std::time::Instant::now();
         let _hits_total = hits.len();
-        let ordered: Vec<u32> = Self::sort_top_k(store, hits, q, limit);
+        let ordered: Vec<u32> =
+            Self::sort_top_k(store, overlay, hits, q, limit, opt.launch_path_scores.as_deref());
         let _sort_us = _t_sort.elapsed().as_micros();
         let (out, stats) =
             Self::build_hit_page(store, &ordered, q, opt, overlay, pin_res, _dbg_fin)?;
@@ -1498,7 +1591,14 @@ impl SearchEngine {
     /// top-k 选择 + 排序：命中集远大于 k 时先 select_nth 定位分位点（O(H)），
     /// 截断后再排前 k（O(k log k)），避免 O(H log H) 全量排序。
     /// `search()` 传 k=limit；`search_paged()` 传 k=offset+limit，切页由调用方做。
-    fn sort_top_k(store: &IndexStore, hits: &[u32], q: &ParsedQuery, k: usize) -> Vec<u32> {
+    fn sort_top_k(
+        store: &IndexStore,
+        overlay: &MetaOverlay,
+        hits: &[u32],
+        q: &ParsedQuery,
+        k: usize,
+        launch: Option<&std::collections::HashMap<String, u64>>,
+    ) -> Vec<u32> {
         if k == 0 || hits.is_empty() {
             return vec![];
         }
@@ -1513,8 +1613,8 @@ impl SearchEngine {
                     let mut out = v.to_vec();
                     let desc = q.sort_desc;
                     let cmp = |a: &u32, b: &u32| -> std::cmp::Ordering {
-                        let sa = if store.entries[*a as usize].metadata_unverified() { 0 } else { store.entries[*a as usize].size };
-                        let sb = if store.entries[*b as usize].metadata_unverified() { 0 } else { store.entries[*b as usize].size };
+                        let sa = entry_meta_for_filter(overlay, store, *a).0;
+                        let sb = entry_meta_for_filter(overlay, store, *b).0;
                         if desc {
                             sb.cmp(&sa)
                         } else {
@@ -1533,8 +1633,8 @@ impl SearchEngine {
                     let mut out = v.to_vec();
                     let desc = q.sort_desc;
                     let cmp = |a: &u32, b: &u32| -> std::cmp::Ordering {
-                        let sa = if store.entries[*a as usize].metadata_unverified() { 0 } else { store.entries[*a as usize].mtime };
-                        let sb = if store.entries[*b as usize].metadata_unverified() { 0 } else { store.entries[*b as usize].mtime };
+                        let sa = entry_meta_for_filter(overlay, store, *a).1;
+                        let sb = entry_meta_for_filter(overlay, store, *b).1;
                         if desc {
                             sb.cmp(&sa)
                         } else {
@@ -1553,8 +1653,8 @@ impl SearchEngine {
                     let mut out = v.to_vec();
                     let desc = q.sort_desc;
                     let cmp = |a: &u32, b: &u32| -> std::cmp::Ordering {
-                        let sa = if store.entries[*a as usize].metadata_unverified() { 0 } else { store.entries[*a as usize].ctime };
-                        let sb = if store.entries[*b as usize].metadata_unverified() { 0 } else { store.entries[*b as usize].ctime };
+                        let sa = entry_meta_for_filter(overlay, store, *a).2;
+                        let sb = entry_meta_for_filter(overlay, store, *b).2;
                         if desc {
                             sb.cmp(&sa)
                         } else {
@@ -1573,6 +1673,34 @@ impl SearchEngine {
                 if v.is_empty() {
                     vec![]
                 } else {
+                    // 启动历史加权（默认排序专用）：打开过的文件按分数排在最前，
+                    // 其余仍按文件名升序补齐 top-k。显式 sort: 或降序时不介入。
+                    if !q.sort_desc && !q.sort_explicit {
+                        if let Some(scores) = launch.filter(|s| !s.is_empty()) {
+                            let boosted = launch_boosted(store, v, scores);
+                            if !boosted.is_empty() {
+                                if boosted.len() >= k {
+                                    return boosted[..k].to_vec();
+                                }
+                                let boosted_set: std::collections::HashSet<u32> =
+                                    boosted.iter().copied().collect();
+                                let mut rest: Vec<u32> = v
+                                    .iter()
+                                    .copied()
+                                    .filter(|idx| !boosted_set.contains(idx))
+                                    .collect();
+                                let cmp = |a: &u32, b: &u32| -> std::cmp::Ordering {
+                                    let na = store.name_bytes(&store.entries[*a as usize]);
+                                    let nb = store.name_bytes(&store.entries[*b as usize]);
+                                    na.cmp(nb)
+                                };
+                                select_top_k_then_sort(&mut rest, k - boosted.len(), cmp);
+                                let mut out = boosted;
+                                out.extend(rest);
+                                return out;
+                            }
+                        }
+                    }
                     let mut out = v.to_vec();
                     let desc = q.sort_desc;
                     let cmp = |a: &u32, b: &u32| -> std::cmp::Ordering {
@@ -4604,5 +4732,59 @@ mod dir_table_cache_tests {
         assert_eq!(t3.buf, fresh.buf);
     }
 }
+#[cfg(test)]
+mod launch_rank_tests {
+    use super::*;
+    use crate::index::IndexBuilder;
+    use crate::platform::RawEntry;
+
+    fn raw(id: u64, parent: u64, name: &str, dir: bool) -> RawEntry {
+        RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name: name.into(),
+            size: 1,
+            mtime: 1,
+            ctime: 1,
+            attrs: if dir { 0x10 } else { 0 },
+            is_dir: dir,
+        }
+    }
+
+    #[test]
+    fn launch_history_boosts_opened_file_in_default_sort_only() {
+        let store = IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(
+                vec![
+                    raw(10, 100, "aaa-report.txt", false),
+                    raw(11, 100, "zzz-report.txt", false),
+                ],
+                vec![raw(100, 0, "root", true)],
+                true,
+            )
+            .unwrap();
+        let engine = SearchEngine::new(store);
+        let q = crate::QueryParser::parse("report").unwrap();
+        let base = engine.search(&q, &SearchOptions::default()).unwrap().0;
+        assert_eq!(base[0].name, "aaa-report.txt");
+        let zpath = base.iter().find(|h| h.name == "zzz-report.txt").unwrap().path.clone();
+        let mut scores = std::collections::HashMap::new();
+        scores.insert(normalize_launch_path(&zpath), 100u64);
+        let opt = SearchOptions {
+            launch_path_scores: Some(std::sync::Arc::new(scores)),
+            ..Default::default()
+        };
+        let boosted = engine.search(&q, &opt).unwrap().0;
+        assert_eq!(boosted[0].name, "zzz-report.txt");
+        assert_eq!(boosted[1].name, "aaa-report.txt");
+        // 显式 sort:name 时不加权，仍按名字升序。
+        let q2 = crate::QueryParser::parse("report sort:name").unwrap();
+        assert!(q2.sort_explicit);
+        let explicit = engine.search(&q2, &opt).unwrap().0;
+        assert_eq!(explicit[0].name, "aaa-report.txt");
+    }
+}
+
 
 

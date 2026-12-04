@@ -5,30 +5,41 @@
 //! opt-in and built in the background from the file index, in a fresh
 //! generation directory pointed to by `<index>.archive.json` (no rename over a
 //! memory-mapped index).
+//!
+//! USN 增量：`notify_applied` → 有界 channel → 后台 `apply_one`（对照 content_index）。
+//! `Building` 时事件进 stash，全量代目录建成后再应用，避免窗口期丢失。
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use findx2_core::SearchEngine;
+use findx2_core::{volume_key_for, ChangeEvent, SearchEngine};
 use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, Occur, Query, TermQuery};
 use tantivy::schema::{
-    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
+    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, INDEXED, STORED,
+    STRING,
 };
 use tantivy::tokenizer::{LowerCaser, NgramTokenizer, TextAnalyzer};
 use tantivy::{doc, Index, IndexReader, IndexWriter, TantivyDocument, Term};
 
-use findx2_archive::{is_archive_name, list, MAX_ARCHIVE_BYTES, MAX_ENTRIES};
+use findx2_archive::{is_archive_name, list, ArchiveListing, MAX_ARCHIVE_BYTES, MAX_ENTRIES};
 
-const SCHEMA_VERSION: u32 = 1;
+/// v2：新增 INDEXED `key`（volume+frn），支撑 USN 增量 delete/upsert。
+const SCHEMA_VERSION: u32 = 2;
 const BUILD_BATCH: usize = 1024;
 const NGRAM_TOKENIZER: &str = "archive_ngram";
+/// 构建期间暂存增量上限；超了计数丢弃（构建完是全量快照，丢的只是重复 upsert）。
+const STASH_CAP: usize = 100_000;
 
 #[derive(Clone, Copy)]
 struct Fields {
+    /// upsert/delete 键：同一 FRN 在不同卷下必须不同。
+    key: Field,
     ngram: Field,
     path: Field,
     name: Field,
@@ -41,6 +52,14 @@ struct Fields {
     format: Field,
 }
 
+/// upsert/delete 键：同一 FRN 在不同卷下必须不同（对照 content doc_key）。
+fn doc_key(volume_id: &str, frn: u64) -> u64 {
+    let mut h = DefaultHasher::new();
+    volume_id.hash(&mut h);
+    frn.hash(&mut h);
+    h.finish()
+}
+
 fn build_schema() -> (Schema, Fields) {
     let mut sb = Schema::builder();
     let ngram_opts = TextOptions::default().set_indexing_options(
@@ -49,6 +68,7 @@ fn build_schema() -> (Schema, Fields) {
             .set_index_option(IndexRecordOption::WithFreqs),
     );
     let fields = Fields {
+        key: sb.add_u64_field("key", INDEXED | STORED),
         ngram: sb.add_text_field("ngram", ngram_opts),
         path: sb.add_text_field("path", STORED),
         name: sb.add_text_field("name", STORED),
@@ -76,6 +96,7 @@ fn fields_of(schema: &Schema) -> Result<Fields, String> {
             .map_err(|_| format!("归档 schema 缺少字段 {n}"))
     };
     Ok(Fields {
+        key: f("key")?,
         ngram: f("ngram")?,
         path: f("path")?,
         name: f("name")?,
@@ -89,9 +110,48 @@ fn fields_of(schema: &Schema) -> Result<Fields, String> {
     })
 }
 
+/// 把一次 list 结果写入 writer（全量构建与 USN upsert 共用）。
+fn write_listing_docs(
+    writer: &IndexWriter,
+    fields: Fields,
+    volume: &str,
+    frn: u64,
+    listing: &ArchiveListing,
+) -> Result<u64, String> {
+    let key = doc_key(volume, frn);
+    let mut n = 0u64;
+    for e in &listing.entries {
+        if e.path.is_empty() {
+            continue;
+        }
+        let ngram = format!("{} {}", e.path.to_lowercase(), e.name.to_lowercase());
+        writer
+            .add_document(doc!(
+                fields.key => key,
+                fields.ngram => ngram,
+                fields.path => e.path.clone(),
+                fields.name => e.name.clone(),
+                fields.volume => volume.to_string(),
+                fields.frn => frn,
+                fields.size => e.size,
+                fields.mtime => e.mtime,
+                fields.is_dir => if e.is_dir { 1u64 } else { 0u64 },
+                fields.encrypted => if e.encrypted { 1u64 } else { 0u64 },
+                fields.format => listing.format.clone(),
+            ))
+            .map_err(|e| format!("写入归档条目失败: {e}"))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 struct ArchiveIndex {
+    #[allow(dead_code)]
+    index: Index,
     reader: IndexReader,
     fields: Fields,
+    /// 增量 upsert/delete 用；全量构建写的是新代目录，不走这里。
+    writer: Mutex<Option<IndexWriter>>,
 }
 
 impl ArchiveIndex {
@@ -102,7 +162,60 @@ impl ArchiveIndex {
         let reader = index
             .reader()
             .map_err(|e| format!("归档 reader 失败: {e}"))?;
-        Ok(Self { reader, fields })
+        let writer = index
+            .writer_with_num_threads(1, 32 << 20)
+            .map_err(|e| format!("归档增量 writer 失败: {e}"))?;
+        Ok(Self {
+            index,
+            reader,
+            fields,
+            writer: Mutex::new(Some(writer)),
+        })
+    }
+
+    /// 按 (volume, frn) 删掉该压缩包下全部条目 doc（对照 content delete_by_frn）。
+    fn delete_by_frn(&self, volume: &str, frn: u64) -> Result<(), String> {
+        let g = self
+            .writer
+            .lock()
+            .map_err(|_| "归档 writer 锁中毒".to_string())?;
+        let Some(w) = g.as_ref() else {
+            return Err("归档 writer 未打开（构建中）".into());
+        };
+        w.delete_term(Term::from_field_u64(
+            self.fields.key,
+            doc_key(volume, frn),
+        ));
+        Ok(())
+    }
+
+    fn add_listing(&self, volume: &str, frn: u64, listing: &ArchiveListing) -> Result<u64, String> {
+        let g = self
+            .writer
+            .lock()
+            .map_err(|_| "归档 writer 锁中毒".to_string())?;
+        let Some(w) = g.as_ref() else {
+            return Err("归档 writer 未打开（构建中）".into());
+        };
+        write_listing_docs(w, self.fields, volume, frn, listing)
+    }
+
+    fn commit(&self) -> Result<(), String> {
+        {
+            let mut g = self
+                .writer
+                .lock()
+                .map_err(|_| "归档 writer 锁中毒".to_string())?;
+            let Some(w) = g.as_mut() else {
+                return Err("归档 writer 未打开（构建中）".into());
+            };
+            w.commit()
+                .map_err(|e| format!("提交归档增量失败: {e}"))?;
+        }
+        self.reader
+            .reload()
+            .map_err(|e| format!("归档 reader reload 失败: {e}"))?;
+        Ok(())
     }
 
     /// Entry names/paths whose lowercased text contains every query term.
@@ -267,6 +380,18 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy)]
+enum JobKind {
+    Upsert,
+    Delete,
+}
+
+struct Job {
+    volume: u8,
+    frn: u64,
+    kind: JobKind,
+}
+
 struct BuildState {
     epoch: u64,
     cancel: Arc<AtomicBool>,
@@ -278,7 +403,7 @@ struct BuildState {
 struct Manager {
     index_bin: PathBuf,
     engine: Option<Arc<SearchEngine>>,
-    index: Option<ArchiveIndex>,
+    index: Option<Arc<ArchiveIndex>>,
     enabled: bool,
     state: State,
     docs: u64,
@@ -288,6 +413,12 @@ struct Manager {
     error: Option<String>,
     build: Option<Arc<BuildState>>,
     build_epoch: u64,
+    /// Building 窗口期暂存的 USN job。
+    stash: Vec<Job>,
+    stash_dropped: u64,
+    dropped_batches: u64,
+    tx: Option<std::sync::mpsc::SyncSender<Vec<Job>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Manager {
@@ -305,6 +436,11 @@ impl Manager {
             error: None,
             build: None,
             build_epoch: 0,
+            stash: Vec::new(),
+            stash_dropped: 0,
+            dropped_batches: 0,
+            tx: None,
+            worker: None,
         }
     }
 }
@@ -313,6 +449,29 @@ static HUB: OnceLock<Mutex<Manager>> = OnceLock::new();
 
 fn hub() -> &'static Mutex<Manager> {
     HUB.get_or_init(|| Mutex::new(Manager::new()))
+}
+
+fn stop_incremental_locked(m: &mut Manager) {
+    m.tx.take();
+    if let Some(h) = m.worker.take() {
+        let _ = h.join();
+    }
+}
+
+fn start_incremental_locked(
+    m: &mut Manager,
+    engine: Arc<SearchEngine>,
+    index: Arc<ArchiveIndex>,
+) {
+    if m.tx.is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Job>>(256);
+    m.tx = Some(tx);
+    m.worker = std::thread::Builder::new()
+        .name("findx2-archive-index".into())
+        .spawn(move || worker_loop(engine, index, rx))
+        .ok();
 }
 
 fn root_dir(index_bin: &Path) -> PathBuf {
@@ -359,7 +518,7 @@ pub fn init(index_bin: &Path, engine: Arc<SearchEngine>) {
     let root = root_dir(index_bin);
     let current = root.join(&cfg.current);
     let index = if cfg.enabled && !cfg.current.is_empty() && current.is_dir() {
-        ArchiveIndex::open(&current).ok()
+        ArchiveIndex::open(&current).ok().map(Arc::new)
     } else {
         None
     };
@@ -373,14 +532,16 @@ pub fn init(index_bin: &Path, engine: Arc<SearchEngine>) {
         }
     }
     let mut m = hub().lock().unwrap_or_else(|e| e.into_inner());
+    stop_incremental_locked(&mut m);
     m.index_bin = index_bin.to_path_buf();
-    m.engine = Some(engine);
+    m.engine = Some(engine.clone());
     m.enabled = cfg.enabled;
     m.index = index;
     m.docs = cfg.docs;
     m.archives = cfg.archives;
     m.failed = cfg.failed;
     m.build = None;
+    m.stash.clear();
     if !cfg.enabled {
         m.state = State::Off;
         m.detail = String::new();
@@ -399,6 +560,10 @@ pub fn init(index_bin: &Path, engine: Arc<SearchEngine>) {
             let mut cfg = cfg;
             cfg.file_build_id = current_build_id;
             write_config(index_bin, &cfg);
+        }
+        // Ready：挂上增量跟随。
+        if let Some(idx) = m.index.clone() {
+            start_incremental_locked(&mut m, engine, idx);
         }
     } else if m.index.is_some() && cfg.version == SCHEMA_VERSION {
         m.state = State::Stale;
@@ -423,6 +588,8 @@ pub fn on_index_rebuilt(reason: &str) {
     if m.index_bin.as_os_str().is_empty() || !m.enabled {
         return;
     }
+    stop_incremental_locked(&mut m);
+    m.stash.clear();
     m.build_epoch = m.build_epoch.wrapping_add(1);
     if let Some(b) = m.build.take() {
         b.cancel.store(true, Ordering::Release);
@@ -447,6 +614,68 @@ pub fn on_policy_changed() {
     on_index_rebuilt("排除规则已变更");
 }
 
+/// watch 热路径调。Ready 时只做事件→job 的轻量提取（不碰 store、不 list）；
+/// Building 暂存 stash（构建完应用）；其他状态丢弃。
+pub(crate) fn notify_applied(volume: u8, events: &[ChangeEvent]) {
+    let jobs: Vec<Job> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            ChangeEvent::Create { entry } if !entry.is_dir => Some(Job {
+                volume,
+                frn: entry.file_id,
+                kind: JobKind::Upsert,
+            }),
+            ChangeEvent::CreatePending { file_id, is_dir, .. } if !is_dir => Some(Job {
+                volume,
+                frn: *file_id,
+                kind: JobKind::Upsert,
+            }),
+            ChangeEvent::Delete { file_id } => Some(Job {
+                volume,
+                frn: *file_id,
+                kind: JobKind::Delete,
+            }),
+            ChangeEvent::Rename { file_id, .. } => Some(Job {
+                volume,
+                frn: *file_id,
+                kind: JobKind::Upsert,
+            }),
+            ChangeEvent::DataOrMeta { file_id, .. } => Some(Job {
+                volume,
+                frn: *file_id,
+                kind: JobKind::Upsert,
+            }),
+            _ => None,
+        })
+        .collect();
+    if jobs.is_empty() {
+        return;
+    }
+    let mut g = match hub().lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if g.state == State::Building {
+        if g.stash.len() + jobs.len() <= STASH_CAP {
+            g.stash.extend(jobs);
+        } else {
+            g.stash_dropped += jobs.len() as u64;
+            tracing::warn!(
+                "压缩包构建中增量暂存溢出，丢弃 {}（构建完是全量快照，可自愈）",
+                jobs.len()
+            );
+        }
+        return;
+    }
+    let Some(tx) = g.tx.as_ref() else {
+        return;
+    };
+    if tx.try_send(jobs).is_err() {
+        g.dropped_batches += 1;
+        tracing::warn!("压缩包索引 channel 满：丢弃一批增量（搜索优先；重建可自愈）");
+    }
+}
+
 pub fn set_enabled(enabled: bool) -> Result<String, String> {
     {
         let mut m = hub().lock().map_err(|_| "归档管理器锁中毒".to_string())?;
@@ -459,6 +688,8 @@ pub fn set_enabled(enabled: bool) -> Result<String, String> {
         cfg.enabled = enabled;
         write_config(&m.index_bin, &cfg);
         if !enabled {
+            stop_incremental_locked(&mut m);
+            m.stash.clear();
             if let Some(b) = m.build.take() {
                 b.cancel.store(true, Ordering::Release);
             }
@@ -468,6 +699,10 @@ pub fn set_enabled(enabled: bool) -> Result<String, String> {
             return Ok("已关闭压缩包条目索引".into());
         }
         if m.index.is_some() && m.state == State::Ready {
+            // 已 Ready 但可能尚未挂 worker（极少）：补挂。
+            if let (Some(engine), Some(idx)) = (m.engine.clone(), m.index.clone()) {
+                start_incremental_locked(&mut m, engine, idx);
+            }
             return Ok("压缩包条目索引已启用".into());
         }
     };
@@ -485,6 +720,9 @@ pub fn start_build(_rebuild: bool) -> Result<String, String> {
             return Err("压缩包条目索引正在构建".into());
         }
         let engine = m.engine.clone().ok_or("文件名索引尚未加载")?;
+        // 构建期间停增量 worker（新代目录另写；旧 writer 仍会与 stash 窗口冲突）。
+        stop_incremental_locked(&mut m);
+        m.stash.clear();
         m.build_epoch = m.build_epoch.wrapping_add(1);
         let epoch = m.build_epoch;
         let build = Arc::new(BuildState {
@@ -518,47 +756,65 @@ pub fn start_build(_rebuild: bool) -> Result<String, String> {
                 run_build(&index_bin, &engine, &build)
             }))
             .unwrap_or_else(|_| Err("归档构建线程崩溃".to_string()));
-            let mut m = hub().lock().unwrap_or_else(|e| e.into_inner());
-            if m.build_epoch != build.epoch {
-                // 已被新的构建/索引重建取代：丢弃旧结果，避免覆盖新状态。
-                return;
-            }
-            m.build = None;
-            match result {
-                Ok((dir, docs, archives, failed)) => match ArchiveIndex::open(&dir) {
-                    Ok(idx) => {
-                        m.index = Some(idx);
-                        m.docs = docs;
-                        m.archives = archives;
-                        m.failed = failed;
-                        m.state = State::Ready;
-                        m.detail = format!("{docs} 个条目");
-                        m.error = None;
-                        let mut cfg = read_config(&m.index_bin);
-                        cfg.version = SCHEMA_VERSION;
-                        cfg.enabled = true;
-                        cfg.current = dir
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        cfg.docs = docs;
-                        cfg.archives = archives;
-                        cfg.failed = failed;
-                        cfg.file_build_id = findx2_core::build_id::id_of(&m.index_bin);
-                        cfg.built_unix = now_unix();
-                        write_config(&m.index_bin, &cfg);
-                        tracing::info!("压缩包条目索引完成：{docs} 条，{}", dir.display());
-                    }
+            let (stash, index_for_stash) = {
+                let mut m = hub().lock().unwrap_or_else(|e| e.into_inner());
+                if m.build_epoch != build.epoch {
+                    // 已被新的构建/索引重建取代：丢弃旧结果，避免覆盖新状态。
+                    return;
+                }
+                m.build = None;
+                match result {
+                    Ok((dir, docs, archives, failed)) => match ArchiveIndex::open(&dir) {
+                        Ok(idx) => {
+                            let idx = Arc::new(idx);
+                            m.index = Some(idx.clone());
+                            m.docs = docs;
+                            m.archives = archives;
+                            m.failed = failed;
+                            m.state = State::Ready;
+                            m.detail = format!("{docs} 个条目");
+                            m.error = None;
+                            let mut cfg = read_config(&m.index_bin);
+                            cfg.version = SCHEMA_VERSION;
+                            cfg.enabled = true;
+                            cfg.current = dir
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            cfg.docs = docs;
+                            cfg.archives = archives;
+                            cfg.failed = failed;
+                            cfg.file_build_id = findx2_core::build_id::id_of(&m.index_bin);
+                            cfg.built_unix = now_unix();
+                            write_config(&m.index_bin, &cfg);
+                            tracing::info!("压缩包条目索引完成：{docs} 条，{}", dir.display());
+                            start_incremental_locked(&mut m, engine.clone(), idx.clone());
+                            (std::mem::take(&mut m.stash), Some(idx))
+                        }
+                        Err(e) => {
+                            m.state = State::Failed;
+                            m.error = Some(e.clone());
+                            m.detail = format!("索引已建但打开失败：{e}");
+                            (Vec::new(), None)
+                        }
+                    },
                     Err(e) => {
                         m.state = State::Failed;
-                        m.error = Some(e.clone());
-                        m.detail = format!("索引已建但打开失败：{e}");
+                        m.detail = e.clone();
+                        m.error = Some(e);
+                        (Vec::new(), None)
                     }
-                },
-                Err(e) => {
-                    m.state = State::Failed;
-                    m.detail = e.clone();
-                    m.error = Some(e);
+                }
+            };
+            // 构建窗口期的增量：按 FRN 重新 resolve 后应用。
+            if let Some(idx) = index_for_stash {
+                if !stash.is_empty() {
+                    let n = stash.len();
+                    for job in &stash {
+                        let _ = apply_one(&engine, &idx, job);
+                    }
+                    let _ = idx.commit();
+                    tracing::info!("压缩包索引构建完成，应用构建窗口增量 {n} 条");
                 }
             }
         })
@@ -656,28 +912,9 @@ fn run_build(
                     continue;
                 }
             };
-            for e in &listing.entries {
-                if e.path.is_empty() {
-                    continue;
-                }
-                let ngram = format!("{} {}", e.path.to_lowercase(), e.name.to_lowercase());
-                writer
-                    .add_document(doc!(
-                        fields.ngram => ngram,
-                        fields.path => e.path.clone(),
-                        fields.name => e.name.clone(),
-                        fields.volume => volume.clone(),
-                        fields.frn => frn,
-                        fields.size => e.size,
-                        fields.mtime => e.mtime,
-                        fields.is_dir => if e.is_dir { 1u64 } else { 0u64 },
-                        fields.encrypted => if e.encrypted { 1u64 } else { 0u64 },
-                        fields.format => listing.format.clone(),
-                    ))
-                    .map_err(|e| format!("写入归档条目失败: {e}"))?;
-                docs += 1;
-                since_commit += 1;
-            }
+            let n = write_listing_docs(&writer, fields, &volume, frn, &listing)?;
+            docs += n;
+            since_commit += n;
             build.entries.store(docs, Ordering::Relaxed);
             if since_commit >= 10_000 {
                 writer
@@ -698,6 +935,144 @@ fn run_build(
         build.archives.load(Ordering::Relaxed),
         build.failed.load(Ordering::Relaxed),
     ))
+}
+
+fn worker_loop(
+    engine: Arc<SearchEngine>,
+    index: Arc<ArchiveIndex>,
+    rx: std::sync::mpsc::Receiver<Vec<Job>>,
+) {
+    let mut since_commit = 0u64;
+    let mut last_commit = Instant::now();
+    let mut upserts = 0u64;
+    let mut deletes = 0u64;
+    let mut failed = 0u64;
+    loop {
+        // 5 秒一批：忙时吞吐，闲时及时可见。
+        let mut batch: Vec<Job> = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(j) => j,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Vec::new(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        while let Ok(mut more) = rx.try_recv() {
+            batch.append(&mut more);
+            if batch.len() >= 5000 {
+                break;
+            }
+        }
+        for job in &batch {
+            match apply_one(&engine, &index, job) {
+                Ok(true) => {
+                    since_commit += 1;
+                    match job.kind {
+                        JobKind::Upsert => upserts += 1,
+                        JobKind::Delete => deletes += 1,
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => failed += 1,
+            }
+        }
+        if since_commit >= 500
+            || (since_commit > 0 && last_commit.elapsed() >= Duration::from_secs(30))
+        {
+            if index.commit().is_ok() {
+                tracing::debug!(
+                    "压缩包增量提交：upserts={upserts} deletes={deletes} failed={failed}"
+                );
+                since_commit = 0;
+                last_commit = Instant::now();
+            }
+        }
+    }
+    if since_commit > 0 {
+        let _ = index.commit();
+    }
+}
+
+/// Delete/Upsert 前先按 (volume, frn) 删旧 doc；Upsert 时 is_archive_name + list + 写入。
+fn apply_one(engine: &Arc<SearchEngine>, index: &Arc<ArchiveIndex>, job: &Job) -> Result<bool, ()> {
+    let (vol_key, path, size, name) = {
+        let g = engine.index_store();
+        let mut hit: Option<(String, String, u64, String)> = None;
+        for (i, v) in g.volumes.iter().enumerate() {
+            if v.volume_letter != job.volume && job.volume != 0 {
+                continue;
+            }
+            let idx = match g.frn_to_entry.get_scoped(job.frn, i as u32) {
+                Some(idx) => idx as usize,
+                None => continue,
+            };
+            let e = match g.entries.get(idx) {
+                Some(e) => e,
+                None => continue,
+            };
+            if e.is_dir_entry() || e.is_deleted() {
+                // 目录/墓碑：Delete 事件走删除；Upsert 遇到说明条目已变，直接跳过。
+                if matches!(job.kind, JobKind::Delete) {
+                    hit = Some((
+                        volume_key_for(&v.volume_id, i),
+                        String::new(),
+                        0,
+                        String::new(),
+                    ));
+                    break;
+                }
+                continue;
+            }
+            let p = g.entry_display_path(idx).map_err(|_| ())?;
+            let n = g.name_str(e).unwrap_or("").to_string();
+            hit = Some((volume_key_for(&v.volume_id, i), p, e.size, n));
+            break;
+        }
+        if hit.is_none() {
+            for (i, v) in g.volumes.iter().enumerate() {
+                let idx = match g.frn_to_entry.get_scoped(job.frn, i as u32) {
+                    Some(idx) => idx as usize,
+                    None => continue,
+                };
+                let e = match g.entries.get(idx) {
+                    Some(e) => e,
+                    None => continue,
+                };
+                if e.is_dir_entry() || e.is_deleted() {
+                    continue;
+                }
+                let p = g.entry_display_path(idx).map_err(|_| ())?;
+                let n = g.name_str(e).unwrap_or("").to_string();
+                hit = Some((volume_key_for(&v.volume_id, i), p, e.size, n));
+                break;
+            }
+        }
+        hit.ok_or(())?
+    };
+
+    // Delete / Upsert 前都先清旧 doc，避免改名/换格式后残留条目。
+    let _ = index.delete_by_frn(&vol_key, job.frn);
+
+    match job.kind {
+        JobKind::Delete => Ok(true),
+        JobKind::Upsert => {
+            if path.is_empty() || !is_archive_name(&name) {
+                return Ok(false);
+            }
+            if size == 0 || size > MAX_ARCHIVE_BYTES {
+                return Ok(false);
+            }
+            let excluded = {
+                let g = engine.index_store();
+                g.matcher
+                    .as_ref()
+                    .is_some_and(|m| m.is_excluded(&path, findx2_policy::Scope::Archive))
+            };
+            if excluded {
+                return Ok(false);
+            }
+            let listing = list(Path::new(&path), MAX_ENTRIES).map_err(|_| ())?;
+            let n = index.add_listing(&vol_key, job.frn, &listing).map_err(|_| ())?;
+            Ok(n > 0 || listing.entries.is_empty())
+        }
+    }
 }
 
 #[derive(Clone)]

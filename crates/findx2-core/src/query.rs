@@ -63,6 +63,8 @@ pub struct ParsedQuery {
     pub len_max: Option<u32>,
     pub sort_by: SortField,
     pub sort_desc: bool,
+    /// 是否由查询文本里的 `sort:` 显式指定（启动历史加权只对默认排序生效）。
+    pub sort_explicit: bool,
     /// 子串必须 **不** 出现
     pub not_substring: Option<String>,
     /// `regex:` 走字节正则
@@ -135,6 +137,7 @@ impl Default for ParsedQuery {
             len_max: None,
             sort_by: SortField::default(),
             sort_desc: false,
+            sort_explicit: false,
             not_substring: None,
             regex_pattern: None,
             glob_pattern: None,
@@ -174,6 +177,9 @@ impl QueryParser {
         for s in it {
             main.or_branches.push(Self::parse_single(&s)?);
         }
+        // sort:/case: 等挂在任一 OR 分支时，提升到主查询——混合模式
+        // `a | content:a sort:size` 否则主支仍默认 Name，并集排序形同虚设。
+        hoist_global_modifiers(&mut main);
         Ok(main)
     }
 
@@ -528,7 +534,34 @@ fn parse_len(q: &mut ParsedQuery, val: &str) -> std::result::Result<(), Error> {
     Ok(())
 }
 
+/// 把分支上的全局修饰提升到主查询（主查询已显式指定则不动）。
+fn hoist_global_modifiers(q: &mut ParsedQuery) {
+    if !q.sort_explicit {
+        if let Some(br) = q.or_branches.iter().find(|b| b.sort_explicit) {
+            q.sort_by = br.sort_by;
+            q.sort_desc = br.sort_desc;
+            q.sort_explicit = true;
+        }
+    }
+    // case/exact/or/glob：任一分支显式关掉通配或打开大小写时，并集统一口径。
+    for br in &q.or_branches {
+        if br.case_sensitive {
+            q.case_sensitive = true;
+        }
+        if br.exact {
+            q.exact = true;
+        }
+        if br.or_mode {
+            q.or_mode = true;
+        }
+        if !br.glob_enabled {
+            q.glob_enabled = false;
+        }
+    }
+}
+
 fn parse_sort(q: &mut ParsedQuery, val: &str) -> std::result::Result<(), Error> {
+    q.sort_explicit = true;
     let parts: Vec<&str> = val.split(':').collect();
     let field = parts
         .first()
@@ -1189,6 +1222,20 @@ mod tests {
         assert_eq!(q.name_terms, vec!["山东"]);
         assert!(!q.glob_enabled);
         assert!(q.content_substring.is_none());
+    }
+
+    #[test]
+    fn mix_or_trailing_sort_hoists_to_main() {
+        // 混合模式旧写法：sort 挂在右支；并集排序必须看到它。
+        let q = QueryParser::parse("mp4 | content:mp4 sort:size:desc").unwrap();
+        assert!(q.sort_explicit);
+        assert_eq!(q.sort_by, SortField::Size);
+        assert!(q.sort_desc);
+        // 前置写法同样成立。
+        let q2 = QueryParser::parse("sort:size:desc mp4 | content:mp4").unwrap();
+        assert!(q2.sort_explicit);
+        assert_eq!(q2.sort_by, SortField::Size);
+        assert!(q2.sort_desc);
     }
 
     #[test]

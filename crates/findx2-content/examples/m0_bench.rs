@@ -73,6 +73,7 @@ fn main() {
                         mtime: 0,
                         size: t.raw_bytes,
                         meta: t.meta.clone(),
+                        tags: Vec::new(),
                     },
                     &t.text,
                 ) {

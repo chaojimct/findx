@@ -2,13 +2,28 @@
 use super::main_window::MainWindow;
 use crate::search_logic::{format_size_known, format_time, highlight_segments};
 use findx2_ipc::SearchHitDto;
-use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
+use gpui_kit::component::{Icon, IconName, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
 
 pub(super) const DEFAULT_WIDTHS: [f32; 4] = [280., 360., 90., 164.];
 pub(super) const MIN_WIDTHS: [f32; 4] = [160., 160., 72., 150.];
+
+fn content_badge(label: &'static str, tokens: crate::theme::FindxTokens) -> Div {
+    div()
+        .ml_1()
+        .flex_shrink_0()
+        .px_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.border_soft)
+        .text_xs()
+        .text_color(tokens.text_secondary)
+        .child(label)
+}
 
 pub(super) struct ResultsTable {
     pub hits: Vec<SearchHitDto>,
@@ -115,6 +130,77 @@ impl TableDelegate for ResultsTable {
     fn rows_count(&self, _: &App) -> usize {
         self.hits.len()
     }
+    /// 点列头循环：升序 → 降序 → 默认；由引擎按 `sort:` 重排全量命中。
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>
+    ) -> impl IntoElement {
+        let owner = self.owner.clone();
+        let (active, descending) = owner
+            .read_with(cx, |view, _| {
+                view.search_sort_spec()
+                    .map(|(c, d)| (c == col_ix, d))
+                    .unwrap_or((false, false))
+            })
+            .unwrap_or((false, false));
+        let label: SharedString = match col_ix {
+            0 if !self.content_suffix.is_empty() => {
+                format!("名称{}", self.content_suffix).into()
+            }
+            0 => "名称".into(),
+            1 => "路径".into(),
+            2 => "大小".into(),
+            _ => "修改时间".into(),
+        };
+        let tokens = *cx.global::<crate::theme::FindxTokens>();
+        h_flex()
+            .id(("th-search-sort", col_ix))
+            .w_full()
+            .items_center()
+            .gap_1()
+            .when(col_ix == 2, |v| v.justify_end())
+            .cursor_pointer()
+            .when(active && col_ix == 2, |v| {
+                v.child(
+                    Icon::new(if descending {
+                        IconName::ArrowDown
+                    } else {
+                        IconName::ArrowUp
+                    })
+                    .size_3()
+                    .text_color(tokens.accent),
+                )
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(tokens.text_secondary)
+                    .child(label),
+            )
+            .when(active && col_ix != 2, |v| {
+                v.child(
+                    Icon::new(if descending {
+                        IconName::ArrowDown
+                    } else {
+                        IconName::ArrowUp
+                    })
+                    .size_3()
+                    .text_color(tokens.accent),
+                )
+            })
+            .on_click(move |_, _, cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    let next = match view.search_sort_spec() {
+                        Some((c, false)) if c == col_ix => ColumnSort::Descending,
+                        Some((c, true)) if c == col_ix => ColumnSort::Default,
+                        _ => ColumnSort::Ascending,
+                    };
+                    view.apply_search_sort(col_ix, next, cx);
+                });
+            })
+    }
     fn column(&self, ix: usize, _: &App) -> Column {
         let (key, label): (&str, SharedString) = match ix {
             // 全文/混合模式名称列头加低调后缀（搜索框模式键的列表侧呼应）。
@@ -194,10 +280,12 @@ impl TableDelegate for ResultsTable {
                 .h_full()
                 .min_w_0()
                 .overflow_hidden()
-                .child(super::file_icon::file_icon(
+                .child(super::shell_thumb::icon_or_fallback(
+                    &hit.path,
                     &hit.name,
                     hit.is_directory,
                     tokens,
+                    16.,
                 ))
                 .when_some(first_tag, |cell, tag| {
                     cell.child(
@@ -262,6 +350,16 @@ impl TableDelegate for ResultsTable {
                             .text_color(tokens.text_secondary)
                             .child(format!("包内 {} 项", hit.archive_matches)),
                     )
+                })
+                // 内容事实徽标（content 索引 FAST 列）。
+                .when(hit.has_macros, |view| {
+                    view.child(content_badge("宏", tokens))
+                })
+                .when(hit.encrypted, |view| {
+                    view.child(content_badge("加密", tokens))
+                })
+                .when(hit.partial, |view| {
+                    view.child(content_badge("不完整", tokens))
                 })
                 .into_any_element();
         }

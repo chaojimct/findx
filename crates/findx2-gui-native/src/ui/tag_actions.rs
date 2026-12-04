@@ -3,7 +3,7 @@ use super::*;
 use crate::tag_ui::{self, RowTag, TagFilter};
 use crate::tags::TagColor;
 use crate::ui::browser_table::BrowserTable;
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -275,8 +275,16 @@ impl MainWindow {
             color,
             error: None,
         });
+        // 同步 focus 一次；右键菜单关掉当帧还可能抢焦点，再 defer 一次兜住。
         self.tag_name_input
             .update(cx, |input, cx| input.focus(window, cx));
+        cx.defer_in(window, |this, window, cx| {
+            if this.tag_editor.is_none() {
+                return;
+            }
+            this.tag_name_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
         cx.notify();
     }
 
@@ -718,6 +726,50 @@ impl MainWindow {
             )
             .into_any_element()
     }
+    /// 侧栏标签「在新标签页中打开」：新建目录标签，平铺该标签下全部文件/文件夹。
+    pub(crate) fn open_tag_flat_tab(
+        &mut self,
+        tag_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tag) = self.tag_ui.store.tag(&tag_id).cloned() else {
+            self.workspace.status = "标签不存在".into();
+            cx.notify();
+            return;
+        };
+        if self.settings_page.is_some() || self.workspace.tabs.len() >= 12 {
+            self.workspace.status = "最多同时打开 12 个目录标签".into();
+            cx.notify();
+            return;
+        }
+        self.new_directory_tab(window, cx);
+        // 虚拟路径只为页签标题：file_name = 标签名。
+        self.workspace.location = PathBuf::from(format!("标签：{}", tag.name));
+        self.workspace.tag_flat_id = Some(tag_id.clone());
+        self.update_location_input(cx);
+        self.reload_tag_flat_tab(&tag_id, cx);
+    }
+
+    pub(crate) fn reload_tag_flat_tab(&mut self, tag_id: &str, cx: &mut Context<Self>) {
+        let name = self
+            .tag_ui
+            .store
+            .tag(tag_id)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| tag_id.to_string());
+        let rows = self.tag_ui.flat_hits_for_tag(tag_id);
+        let n = rows.len();
+        self.workspace.listing = false;
+        self.workspace.tag_flat_id = Some(tag_id.to_string());
+        self.workspace.location = PathBuf::from(format!("标签：{name}"));
+        self.update_location_input(cx);
+        self.workspace.status = format!("标签「{name}」· {n} 项（平铺）");
+        self.set_workspace_rows(rows, None, false, cx);
+        self.publish_tag_rows(cx);
+        cx.notify();
+    }
+
     pub(super) fn render_tag_sidebar_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Self::tokens(cx);
         let tags = self.tag_ui.store.tags().to_vec();
@@ -729,67 +781,97 @@ impl MainWindow {
             let id = tag.id.clone();
             let on = selected.as_deref() == Some(id.as_str());
             let count = counts.get(&tag.id).copied().unwrap_or(0);
+            let focus = self.focus.clone();
+            let menu_id = SharedString::from(tag.id.clone());
+            let menu_id_rename = menu_id.clone();
+            let menu_id_delete = menu_id.clone();
             list = list.child(
-                Button::new(SharedString::from(format!("sidebar-tag-{}", tag.id)))
-                    .ghost()
+                div()
                     .w_full()
-                    .h(px(28.))
-                    .px_0()
-                    .accessibility_label(tag.name.clone())
-                    .selected(on)
+                    .context_menu(move |menu, _, _| {
+                        menu.menu(
+                            "在新标签页中打开",
+                            Box::new(SidebarOpenTagTab {
+                                tag_id: menu_id.clone(),
+                            }),
+                        )
+                        .menu(
+                            "重命名…",
+                            Box::new(SidebarRenameTag {
+                                tag_id: menu_id_rename.clone(),
+                            }),
+                        )
+                        .separator()
+                        .menu(
+                            "删除标签",
+                            Box::new(SidebarDeleteTag {
+                                tag_id: menu_id_delete.clone(),
+                            }),
+                        )
+                        .action_context(focus.clone())
+                    })
                     .child(
-                        h_flex()
-                            .w(px(row_width))
+                        Button::new(SharedString::from(format!("sidebar-tag-{}", tag.id)))
+                            .ghost()
+                            .w_full()
                             .h(px(28.))
-                            .px_1()
-                            .gap_2()
-                            .items_center()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(on, |this| this.bg(tokens.row_selected))
-                            .when(!on, |this| {
-                                this.hover(|s| s.bg(tokens.row_selected.opacity(0.55)))
-                            })
+                            .px_0()
+                            .accessibility_label(tag.name.clone())
+                            .selected(on)
                             .child(
-                                div()
-                                    .w(px(3.))
-                                    .h(px(12.))
-                                    .rounded_sm()
-                                    .when(on, |this| this.bg(tokens.accent))
-                                    .when(!on, |this| this.bg(hsla(0., 0., 0., 0.))),
-                            )
-                            .child(
-                                div()
-                                    .w(px(9.))
-                                    .h(px(9.))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(rgba((tag.color.rgb() << 8) | 0xff)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .text_ellipsis()
-                                    .text_color(if on {
-                                        tokens.accent
-                                    } else {
-                                        tokens.text_primary
+                                h_flex()
+                                    .w(px(row_width))
+                                    .h(px(28.))
+                                    .px_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .when(on, |this| this.bg(tokens.row_selected))
+                                    .when(!on, |this| {
+                                        this.hover(|s| s.bg(tokens.row_selected.opacity(0.55)))
                                     })
-                                    .child(tag.name.clone()),
+                                    .child(
+                                        div()
+                                            .w(px(3.))
+                                            .h(px(12.))
+                                            .rounded_sm()
+                                            .when(on, |this| this.bg(tokens.accent))
+                                            .when(!on, |this| this.bg(hsla(0., 0., 0., 0.))),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(9.))
+                                            .h(px(9.))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(rgba((tag.color.rgb() << 8) | 0xff)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .text_ellipsis()
+                                            .text_color(if on {
+                                                tokens.accent
+                                            } else {
+                                                tokens.text_primary
+                                            })
+                                            .child(tag.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(tokens.text_tertiary)
+                                            .child(count.to_string()),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(tokens.text_tertiary)
-                                    .child(count.to_string()),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_sidebar_tag(id.clone(), cx)
-                    })),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_sidebar_tag(id.clone(), cx)
+                            })),
+                    ),
             );
         }
         if tags.is_empty() {

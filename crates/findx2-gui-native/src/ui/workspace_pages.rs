@@ -1676,6 +1676,8 @@ impl MainWindow {
             }
             favorites.push(item);
         }
+        // 标签段挂在收藏夹/此电脑下面：文件页与搜索页同一套侧栏标签入口。
+        let tag_section = self.render_tag_sidebar_section(cx);
         v_flex()
             .w(px(self.actual_sidebar_width))
             .h_full()
@@ -1690,7 +1692,8 @@ impl MainWindow {
                     .overflow_y_scrollbar()
                     .px_2()
                     .child(self.render_location_group("favorites", "收藏夹", favorites, cx))
-                    .child(self.render_tree_group(cx)),
+                    .child(self.render_tree_group(cx))
+                    .child(tag_section),
             )
     }
 

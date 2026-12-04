@@ -4,8 +4,9 @@
 //! 零外部进程：不启动 Word，不转 PDF，不转图——纯 Rust 解析，进程内自绘。
 //!
 //! 还原度边界（实测口径）：标题/段落/粗体/斜体/下划线/字号/颜色/对齐/缩进/
-//! 段前后距/表格/列表/内嵌图片（inline + anchored，块级顺序）✓；
-//! 分页、浮动图绝对定位、文本框、复杂样式继承 ✗。
+//! 段前后距/表格/列表/内嵌图片（inline + anchored）✓；
+//! 浮动图区分 anchor/inline，并按 EMU 偏移做绝对位置近似 ✓；
+//! 分页、文本绕排、文本框、复杂样式继承 ✗。
 
 use rdocx::Document;
 use std::io::Read as _;
@@ -82,8 +83,11 @@ pub struct ImageBlock {
     pub height_px: u32,
     /// 替代文字（Word `descr`），用于占位提示 / 图注。
     pub alt: Option<String>,
-    /// 是否浮动锚定（`wp:anchor`）；v1 仍按块级顺序渲染，不还原绝对定位。
+    /// 是否浮动锚定（`wp:anchor`）；与 inline 分流渲染。
     pub anchor: bool,
+    /// 浮动图绝对偏移近似（96 DPI px，相对页/栏的 positionH/V）。
+    /// None = 无可用偏移（仍按 anchor 视觉区分）。
+    pub offset_px: Option<(i32, i32)>,
 }
 
 /// 单张图片字节上限（24 MiB，与图片预览同一口径）：超过直接跳过。
@@ -140,6 +144,7 @@ fn make_image_block(
     height_px: Option<u32>,
     alt: Option<String>,
     anchor: bool,
+    offset_px: Option<(i32, i32)>,
     budget: &mut ImageBudget,
 ) -> Option<ImageBlock> {
     let bytes = bytes?;
@@ -157,6 +162,14 @@ fn make_image_block(
     // 超过 50 MP：不解码，渲染侧画占位。
     let over_budget = (width_px as u64) * (height_px as u64) > MAX_IMAGE_PIXELS
         || intrinsic.is_some_and(|(w, h)| (w as u64) * (h as u64) > MAX_IMAGE_PIXELS);
+    // EMF/WMF：保留字节（Windows 上可栅格化）；若无 alt 则写明格式，方便占位文案。
+    let alt = match alt {
+        Some(a) => Some(a),
+        None if crate::ui::async_image::is_metafile_bytes(&bytes) => {
+            Some("EMF/WMF 矢量图".into())
+        }
+        None => None,
+    };
     let data: Arc<[u8]> = if over_budget {
         Arc::from(Vec::new())
     } else {
@@ -170,6 +183,7 @@ fn make_image_block(
         height_px,
         alt,
         anchor,
+        offset_px,
     })
 }
 
@@ -472,16 +486,18 @@ fn append_extra_sections(doc: &mut DocxDoc, path: &str) {
 
 /// 解析 docx。失败返回 Err（调用方降级文字摘录）。
 pub fn parse(path: &str) -> Result<DocxDoc, String> {
+    let offsets = scan_anchor_offsets_from_path(path);
     let doc = Document::open(path).map_err(|e| format!("docx 解析失败: {e}"))?;
-    let mut out = parse_document(&doc)?;
+    let mut out = parse_document(&doc, &offsets)?;
     append_extra_sections(&mut out, path);
     Ok(out)
 }
 
 /// 从字节解析 docx（供老 .doc 转 docx 后复用同一套块模型）。
 pub fn parse_bytes(raw: &[u8]) -> Result<DocxDoc, String> {
+    let offsets = scan_anchor_offsets_from_bytes(raw);
     let doc = Document::from_bytes(raw).map_err(|e| format!("docx 解析失败: {e}"))?;
-    parse_document(&doc)
+    parse_document(&doc, &offsets)
 }
 
 /// 老式 .doc（Word 97-2003）：rwml 纯 Rust 解析 → 直接把 `DocModel` 映射成
@@ -674,17 +690,119 @@ fn convert_rwml_table(t: &rwml::Table) -> TableBlock {
 /// rwml 图片块 → `ImageBlock`。rwml 已给出字节/固有尺寸/替代文字；
 /// 字节缺失（仅占位节点）或超预算时返回 None。
 fn rwml_image_block(img: &rwml::Image, budget: &mut ImageBudget) -> Option<ImageBlock> {
+    let offset_px = img.floating_offset_emu.map(|(x, y)| (emu_to_px_i(x), emu_to_px_i(y)));
+    // 有浮动偏移就按 anchor 处理，与 docx wp:anchor 对齐。
+    let anchor = offset_px.is_some();
     make_image_block(
         img.bytes.clone(),
         img.width_px,
         img.height_px,
         img.alt.clone(),
-        false,
+        anchor,
+        offset_px,
         budget,
     )
 }
 
-fn parse_document(doc: &Document) -> Result<DocxDoc, String> {
+/// EMU → 有符号 px（浮动偏移可负）。
+fn emu_to_px_i(emu: i64) -> i32 {
+    (emu as f32 / EMU_PER_PX).round() as i32
+}
+
+/// 从 docx 路径扫 `wp:anchor` 的 positionH/V 偏移（rId → px）。
+fn scan_anchor_offsets_from_path(path: &str) -> std::collections::HashMap<String, (i32, i32)> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(mut part) = zip.by_name("word/document.xml") else {
+        return std::collections::HashMap::new();
+    };
+    let mut xml = String::new();
+    if part.read_to_string(&mut xml).is_err() {
+        return std::collections::HashMap::new();
+    }
+    scan_anchor_offsets_xml(&xml)
+}
+
+/// 从 docx 字节扫浮动图偏移。
+fn scan_anchor_offsets_from_bytes(raw: &[u8]) -> std::collections::HashMap<String, (i32, i32)> {
+    let cursor = std::io::Cursor::new(raw);
+    let Ok(mut zip) = zip::ZipArchive::new(cursor) else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(mut part) = zip.by_name("word/document.xml") else {
+        return std::collections::HashMap::new();
+    };
+    let mut xml = String::new();
+    if part.read_to_string(&mut xml).is_err() {
+        return std::collections::HashMap::new();
+    }
+    scan_anchor_offsets_xml(&xml)
+}
+
+/// 轻量扫 `wp:anchor`：取 `r:embed` 与 positionH/V 的 `wp:posOffset`（EMU→px）。
+///
+/// 不依赖 rdocx 的私有 CT_Anchor；只为预览做绝对偏移近似。
+fn scan_anchor_offsets_xml(xml: &str) -> std::collections::HashMap<String, (i32, i32)> {
+    // 按 `wp:anchor` 切片，再在切片里捞 embed + 两个 posOffset。
+    // 一夜 MVP：不建完整 DOM；同一切片里先出现的是 positionH，后出现的是 positionV。
+    let mut out = std::collections::HashMap::new();
+    let lower = xml; // 保留原大小写，标签匹配用 contains
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("<wp:anchor") {
+        let start = search_from + rel;
+        let Some(end_rel) = lower[start..].find("</wp:anchor>") else {
+            break;
+        };
+        let end = start + end_rel + "</wp:anchor>".len();
+        let slice = &lower[start..end];
+        search_from = end;
+
+        let embed = slice
+            .split("r:embed=\"")
+            .nth(1)
+            .or_else(|| slice.split("r:embed='").nth(1))
+            .and_then(|s| {
+                let quote = if slice.contains("r:embed=\"") {
+                    '"'
+                } else {
+                    '\\'
+                };
+                let _ = quote;
+                s.split(['"', '\'']).next().map(str::to_string)
+            });
+        let Some(embed) = embed.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+
+        let mut offsets = Vec::new();
+        let mut rest = slice;
+        while let Some(idx) = rest.find("<wp:posOffset>") {
+            let after = &rest[idx + "<wp:posOffset>".len()..];
+            if let Some(end_i) = after.find('<') {
+                if let Ok(v) = after[..end_i].trim().parse::<i64>() {
+                    offsets.push(v);
+                }
+            }
+            rest = after;
+            if offsets.len() >= 2 {
+                break;
+            }
+        }
+        let x = offsets.first().copied().unwrap_or(0);
+        let y = offsets.get(1).copied().unwrap_or(0);
+        out.insert(embed, (emu_to_px_i(x), emu_to_px_i(y)));
+    }
+    out
+}
+
+fn parse_document(
+    doc: &Document,
+    anchor_offsets: &std::collections::HashMap<String, (i32, i32)>,
+) -> Result<DocxDoc, String> {
     let mut out = DocxDoc::default();
     let mut plain = String::new();
     // 列表编号计数：不同 numId 各自一套；遇见正文段落清空（编号重新开始）。
@@ -703,6 +821,7 @@ fn parse_document(doc: &Document) -> Result<DocxDoc, String> {
                     &mut last_num,
                     &mut images,
                     &mut budget,
+                    anchor_offsets,
                 );
                 // 纯图片段落：文本为空也要保留图片块。
                 if !para.is_empty() {
@@ -716,7 +835,7 @@ fn parse_document(doc: &Document) -> Result<DocxDoc, String> {
             rdocx::BodyItemRef::Table(t) => {
                 last_num = None;
                 list_counters.clear();
-                let (table, images) = convert_table(doc, &t, &mut budget);
+                let (table, images) = convert_table(doc, &t, &mut budget, anchor_offsets);
                 if !table.rows.is_empty() {
                     out.block_starts.push(plain.len());
                     for row in &table.rows {
@@ -747,6 +866,7 @@ fn convert_paragraph(
     last_num: &mut Option<u32>,
     images: &mut Vec<ImageBlock>,
     budget: &mut ImageBudget,
+    anchor_offsets: &std::collections::HashMap<String, (i32, i32)>,
 ) -> StyledParagraph {
     let ppr = doc.effective_paragraph_properties(p);
     let mut para = StyledParagraph {
@@ -846,12 +966,18 @@ fn convert_paragraph(
                     let Some(bytes) = doc.image_data(rel_id) else {
                         continue;
                     };
+                    let offset_px = if d.is_anchor() {
+                        anchor_offsets.get(rel_id).copied()
+                    } else {
+                        None
+                    };
                     let img = make_image_block(
                         Some(bytes),
                         d.width().map(|l| emu_to_px(l.to_emu())),
                         d.height().map(|l| emu_to_px(l.to_emu())),
                         d.description().map(str::to_string),
                         d.is_anchor(),
+                        offset_px,
                         budget,
                     );
                     if let Some(img) = img {
@@ -910,6 +1036,7 @@ fn convert_table(
     doc: &Document,
     t: &rdocx::TableRef<'_>,
     budget: &mut ImageBudget,
+    anchor_offsets: &std::collections::HashMap<String, (i32, i32)>,
 ) -> (TableBlock, Vec<ImageBlock>) {
     let rows_n = t.row_count();
     let grid_cols = t.column_count().max(1);
@@ -941,6 +1068,7 @@ fn convert_table(
                         &mut cell_last_num,
                         &mut images,
                         budget,
+                        anchor_offsets,
                     );
                     if !para.is_empty() {
                         paragraphs.push(para);
@@ -1718,6 +1846,7 @@ mod tests {
             height_px: 10,
             alt: None,
             anchor: false,
+            offset_px: None,
         };
         let mut d = DocxDoc::default();
         d.plain = "aaa\n".into();
@@ -1770,7 +1899,7 @@ mod tests {
         let png = tiny_png(1, 1);
         let mut made = 0;
         for _ in 0..(MAX_IMAGES_PER_DOC + 5) {
-            if make_image_block(Some(png.clone()), None, None, None, false, &mut budget).is_some() {
+            if make_image_block(Some(png.clone()), None, None, None, false, None, &mut budget).is_some() {
                 made += 1;
             }
         }

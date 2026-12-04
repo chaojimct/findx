@@ -147,6 +147,22 @@ pub struct SidebarToggleExpand {
     pub path: SharedString,
 }
 
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = findx_native, no_json)]
+pub struct SidebarOpenTagTab {
+    pub tag_id: SharedString,
+}
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = findx_native, no_json)]
+pub struct SidebarRenameTag {
+    pub tag_id: SharedString,
+}
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = findx_native, no_json)]
+pub struct SidebarDeleteTag {
+    pub tag_id: SharedString,
+}
+
 const FILE_SHORTCUT_CONTEXT: &str = "FindXMain && !Input";
 
 // Match the same ancestor depth as GPUI's keymap. `eval` only examines the
@@ -342,6 +358,9 @@ pub struct MainWindow {
     archive_entry: Option<crate::archive_entry::ArchiveEntryPreview>,
     /// 压缩包条目预览代次（后台结果回来时丢弃过期条目）。
     archive_entry_gen: u64,
+    /// Esc 清条目后是否保留浮层。
+    /// true = Space 已打开压缩包列表，Esc 回列表；false = 侧栏点开条目，Esc 直接关浮层。
+    archive_entry_esc_to_list: bool,
     /// 当前缩放对应的图片路径：换图时自动回到"长边适配"。
     preview_zoom_path: Option<String>,
     /// 图片/PDF 预览平移（相对适配居中的像素偏移）。
@@ -562,6 +581,8 @@ pub struct MainWindow {
     pdf_scroll_to: Option<usize>,
     /// 搜索选项：区分大小写（Aa）。标题搜索精确生效；全文搜索后置过滤。
     search_match_case: bool,
+    /// 搜索结果表头排序：(列, 降序)。None = 引擎默认（含启动历史加权）。
+    search_sort_spec: Option<(usize, bool)>,
     /// 搜索选项：全匹配（ab）。整串连续出现才算命中。
     search_exact: bool,
     /// 搜索选项：通配符（*）。开 = `*`/`?` 生效；关 = 按字面。
@@ -876,6 +897,7 @@ impl MainWindow {
             preview_zoom_path: None,
             archive_entry: None,
             archive_entry_gen: 0,
+            archive_entry_esc_to_list: false,
             preview_pan: Default::default(),
             preview_drag: None,
             preview_view_bounds: Default::default(),
@@ -1028,6 +1050,7 @@ impl MainWindow {
             pdf_scroll: gpui_kit::ScrollHandle::new(),
             pdf_scroll_to: None,
             search_match_case: false,
+            search_sort_spec: None,
             search_exact: false,
             search_wildcard: false,
             search_or: false,
@@ -1155,18 +1178,28 @@ impl MainWindow {
         });
         // Background PPTX image decodes bump a generation; repaint the
         // preview when new images are ready instead of blocking the scroll.
+        // Shell 结果行缩略图共用同一轮询：generation 变化时刷新表格。
         cx.spawn(async move |this, cx| {
-            let mut seen = crate::ui::async_image::ready_gen();
+            let mut seen_img = crate::ui::async_image::ready_gen();
+            let mut seen_thumb = super::shell_thumb::ready_gen();
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                let now = crate::ui::async_image::ready_gen();
-                if now != seen {
-                    seen = now;
+                let now_img = crate::ui::async_image::ready_gen();
+                let now_thumb = super::shell_thumb::ready_gen();
+                if now_img != seen_img || now_thumb != seen_thumb {
+                    let img_changed = now_img != seen_img;
+                    let thumb_changed = now_thumb != seen_thumb;
+                    seen_img = now_img;
+                    seen_thumb = now_thumb;
                     let _ = this.update(cx, |this, cx| {
-                        // 只重绘真正含内嵌图片的预览，其它类型不受影响。
-                        if this.deck.is_some() || this.docx_doc.is_some() {
+                        if img_changed && (this.deck.is_some() || this.docx_doc.is_some()) {
+                            cx.notify();
+                        }
+                        if thumb_changed {
+                            this.table.update(cx, |t, cx| t.refresh(cx));
+                            this.workspace.table.update(cx, |t, cx| t.refresh(cx));
                             cx.notify();
                         }
                     });
@@ -1536,24 +1569,74 @@ impl MainWindow {
     }
 
     /// 把搜索选项拼进查询串（只用于发请求；输入框显示不变）。
-    /// `case:1` 大小写、`exact:1` 全匹配（优先）、`or:1` 分词任一、`glob:0` 关通配。
+    /// 修饰符必须前置：混合模式是 `raw | content:raw`，后缀会被挂到 OR 右支，
+    /// 主查询的 sort/case 仍是默认，表头看起来点了却毫无效果。
     fn effective_query(&self, cx: &mut Context<Self>) -> String {
         let mut q = self.current_query(cx);
         if q.trim().is_empty() {
             return q;
         }
+        // 表头排序覆盖查询串里手写的 sort:，避免叠双重。
+        if self.search_sort_spec.is_some() {
+            q = crate::search_logic::strip_sort_tokens(&q);
+        }
+        let mut prefix = String::new();
         if self.search_match_case {
-            q.push_str(" case:1");
+            prefix.push_str("case:1 ");
         }
         if self.search_exact {
-            q.push_str(" exact:1");
+            prefix.push_str("exact:1 ");
         } else if self.search_or {
-            q.push_str(" or:1");
+            prefix.push_str("or:1 ");
         }
         if !self.search_wildcard {
-            q.push_str(" glob:0");
+            prefix.push_str("glob:0 ");
         }
-        q
+        if let Some((col, desc)) = self.search_sort_spec {
+            if let Some(token) = crate::search_logic::search_sort_token(col, desc) {
+                prefix.push_str(token);
+                prefix.push(' ');
+            }
+        }
+        if prefix.is_empty() {
+            q
+        } else {
+            format!("{prefix}{q}")
+        }
+    }
+
+    /// 搜索结果表头当前排序（供 ResultsTable 画箭头）。
+    pub(in crate::ui) fn search_sort_spec(&self) -> Option<(usize, bool)> {
+        self.search_sort_spec
+    }
+
+    /// 搜索页点列头：升序 → 降序 → 默认；立刻重发查询（不走输入防抖）。
+    /// 排序交给引擎 `sort:`（search_paged/sort_top_k），GUI 只注入修饰符。
+    pub(crate) fn apply_search_sort(
+        &mut self,
+        col: usize,
+        sort: gpui_kit::component::table::ColumnSort,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.mode != ViewMode::Search {
+            return;
+        }
+        if crate::search_logic::search_sort_token(col, false).is_none()
+            && !matches!(sort, gpui_kit::component::table::ColumnSort::Default)
+        {
+            return;
+        }
+        self.search_sort_spec = match sort {
+            gpui_kit::component::table::ColumnSort::Ascending => Some((col, false)),
+            gpui_kit::component::table::ColumnSort::Descending => Some((col, true)),
+            gpui_kit::component::table::ColumnSort::Default => None,
+        };
+        if self.current_query(cx).trim().is_empty() {
+            self.sync_table(false, cx);
+            cx.notify();
+            return;
+        }
+        self.run_search(cx);
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
@@ -1679,6 +1762,7 @@ impl MainWindow {
                                 hit
                             })
                             .collect();
+
                         this.apply_search_tag_filter(cx);
                         this.refresh_list_cache(cx);
                         this.match_total = out.total;
@@ -1814,7 +1898,8 @@ impl MainWindow {
         self.sync_table(false, cx);
         let generation = self.search_gen;
         let offset = self.hits_all.len();
-        let query = self.current_query(cx);
+        // 翻页必须与首屏同一套 effective_query（含表头 sort: / case: 等）。
+        let query = self.effective_query(cx);
         let (endpoint, pinyin, pinyin_initials, pinyin_full, mix_limit, content_state, ipc) =
             self.session.read_with(cx, |s, _| {
                 (
@@ -1874,6 +1959,7 @@ impl MainWindow {
                                 hit
                             }));
                             this.match_total = out.total;
+
                             this.apply_search_tag_filter(cx);
                         }
                         this.search_status = format!(
@@ -3093,7 +3179,9 @@ impl MainWindow {
     fn rebuild_text_view(&mut self) {
         let mut lines: Vec<(usize, usize)> = Vec::new();
         let mut start = 0usize;
-        let mut width = self.actual_preview_width;
+        // 内容宽度只按真实行宽累计；不要用面板宽度做下限，否则短文本也会
+        // 比视口宽几个像素，硬逼出横向滚动条。
+        let mut width = 0.0f32;
         let mut units = 0usize;
         for (i, ch) in self.full_text.char_indices() {
             if ch == '\n' {
@@ -3151,7 +3239,7 @@ impl MainWindow {
                 }
                 out.push(
                     div()
-                        .w(px(content_w))
+                        .w(px(content_w.max(1.0)))
                         .h(px(18.0))
                         .flex_shrink_0()
                         .whitespace_nowrap()
@@ -3176,33 +3264,45 @@ impl MainWindow {
             }
             out
         };
+        // 只有真比面板宽才开横向滚动；短文本走满宽换行，彻底去掉假横条。
+        let panel_w = (self.actual_preview_width - 40.0).max(120.0);
+        let needs_hscroll = content_w > panel_w + 1.0;
+        let line_w = if needs_hscroll {
+            content_w.max(1.0)
+        } else {
+            panel_w
+        };
         let list = gpui_kit::uniform_list("hit-text-lines", line_count, processor)
             .track_scroll(&self.text_scroll)
-            .w(px(content_w))
+            .w_full()
             .flex_1()
             .min_h_0();
-        div()
-            .relative()
-            .w_full()
-            .h_full()
-            .min_h_0()
-            .min_w_0()
-            .child(
-                div()
-                    .id("hit-text-hscroll")
-                    .size_full()
-                    .track_scroll(&self.text_hscroll)
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .child(
-                        v_flex()
-                            .w(px(content_w))
-                            .h_full()
-                            .min_h_0()
-                            .child(list),
-                    ),
-            )
-            .child(
+        let body = if needs_hscroll {
+            div()
+                .id("hit-text-hscroll")
+                .size_full()
+                .track_scroll(&self.text_hscroll)
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .child(
+                    v_flex()
+                        .w(px(line_w))
+                        .h_full()
+                        .min_h_0()
+                        .child(list),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .size_full()
+                .min_h_0()
+                .min_w_0()
+                .child(list)
+                .into_any_element()
+        };
+        let mut root = div().relative().w_full().h_full().min_h_0().min_w_0().child(body);
+        if needs_hscroll {
+            root = root.child(
                 div()
                     .absolute()
                     .left(px(0.))
@@ -3212,7 +3312,7 @@ impl MainWindow {
                     .child(
                         Scrollbar::horizontal(&self.text_hscroll)
                             .viewport_from_layout()
-                            .mode(ScrollbarMode::Always)
+                            .mode(ScrollbarMode::Scrolling)
                             .styles(|styles| {
                                 styles
                                     .track(|style| style.bg(tokens.border_soft))
@@ -3221,28 +3321,29 @@ impl MainWindow {
                                     .thumb_active(|style| style.bg(tokens.accent))
                             }),
                     ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(0.))
-                    .right(px(0.))
-                    .bottom(px(14.))
-                    .w(px(14.))
-                    .child(
-                        Scrollbar::vertical(&self.text_scroll)
-                            .viewport_from_layout()
-                            .mode(ScrollbarMode::Always)
-                            .styles(|styles| {
-                                styles
-                                    .track(|style| style.bg(tokens.border_soft))
-                                    .thumb(|style| style.bg(tokens.text_tertiary))
-                                    .thumb_hover(|style| style.bg(tokens.text_secondary))
-                                    .thumb_active(|style| style.bg(tokens.accent))
-                            }),
-                    ),
-            )
-            .into_any_element()
+            );
+        }
+        root.child(
+            div()
+                .absolute()
+                .top(px(0.))
+                .right(px(0.))
+                .bottom(px(if needs_hscroll { 14. } else { 0. }))
+                .w(px(14.))
+                .child(
+                    Scrollbar::vertical(&self.text_scroll)
+                        .viewport_from_layout()
+                        .mode(ScrollbarMode::Always)
+                        .styles(|styles| {
+                            styles
+                                .track(|style| style.bg(tokens.border_soft))
+                                .thumb(|style| style.bg(tokens.text_tertiary))
+                                .thumb_hover(|style| style.bg(tokens.text_secondary))
+                                .thumb_active(|style| style.bg(tokens.accent))
+                        }),
+                ),
+        )
+        .into_any_element()
     }
 
     /// 当前文档的命中总数（列表 / 翻页 / 边界判断同一口径）。
@@ -3444,6 +3545,26 @@ impl MainWindow {
                         cx.notify();
                     })),
             )
+    }
+
+    /// 给长无空格串（URL / base64）插入零宽断点，whitespace_normal 才能换行。
+    /// 优先在 URL 分隔符后断开；没有分隔符则每 24 个字断一次。
+    fn soft_break_for_wrap(text: &str) -> String {
+        let mut out = String::with_capacity(text.len() + text.len() / 16);
+        let mut run = 0usize;
+        for ch in text.chars() {
+            out.push(ch);
+            if ch.is_whitespace() {
+                run = 0;
+                continue;
+            }
+            run += 1;
+            if matches!(ch, '/' | '?' | '&' | '=' | '-' | '_' | '.' | '#' | '%') || run >= 24 {
+                out.push('\u{200B}');
+                run = 0;
+            }
+        }
+        out
     }
 
     /// 纯文本块切分：按行聚合，每块约 512B（超长行再按 512B 切）。
@@ -5697,6 +5818,7 @@ impl MainWindow {
         if let Some(mut entry) = self.archive_entry.take() {
             entry.discard_temp();
         }
+        // 保留 esc_to_list 由 quicklook_escape 自行清；其它入口关闭时一并复位。
         cx.notify();
     }
 
@@ -5705,28 +5827,26 @@ impl MainWindow {
         if let Some(mut entry) = self.archive_entry.take() {
             entry.discard_temp();
         }
+        self.archive_entry_esc_to_list = false;
     }
 
     /// Esc 的逐层退出：条目 → 全屏 → 浮层。返回 true 表示应关闭浮层。
     pub(crate) fn quicklook_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        // 压缩包本身就在主窗口预览区里（侧栏 zip 预览）时，条目预览只是
-        // 浮层里的临时一层：Esc 直接退浮层，不要先"跳回 zip 浮层"。
-        if self.archive_entry.is_some()
-            && matches!(self.preview.kind, crate::preview::PreviewKind::Archive)
-        {
+        // 侧栏压缩包点开的条目：浮层只为这一条服务，Esc 直接关浮层。
+        // Space 已打开压缩包列表后再点条目：Esc 先回列表，再 Esc 才关浮层。
+        if self.archive_entry.is_some() {
+            let keep_overlay = self.archive_entry_esc_to_list;
             self.clear_archive_entry_preview(cx);
-            self.close_quicklook(cx);
-            return true;
+            self.archive_entry_esc_to_list = false;
+            // keep → 留在压缩包列表浮层；否则返回 true 由调用方 close_quicklook。
+            return !keep_overlay;
         }
         match crate::archive_entry::escape_action(
             self.quicklook,
             self.quicklook_fullscreen,
-            self.archive_entry.is_some(),
+            false,
         ) {
-            QuickLookEscape::ClearArchiveEntry => {
-                self.clear_archive_entry_preview(cx);
-                false
-            }
+            QuickLookEscape::ClearArchiveEntry => false, // 无条目时不应走到
             QuickLookEscape::ExitFullscreen => {
                 self.quicklook_fullscreen = false;
                 cx.notify();
@@ -6164,11 +6284,20 @@ impl MainWindow {
 
     /// 图片预览几何：视口尺寸，以及「适配 × 缩放」后的显示尺寸。
     fn preview_image_geometry(&self, iw: f32, ih: f32) -> (f32, f32, f32, f32) {
-        // 不能用 preview_view_bounds 算 fit：那个 canvas 就在图片自己里面，
-        // 尺寸由图片决定，等于拿图片的尺寸去算图片该多大（死循环，永远不变）。
-        // 用面板宽度推导视口，浮层用固定可用高度。
-        let bw = (self.actual_preview_width - 24.0).max(160.0);
-        let bh = if self.quicklook {
+        // 优先用上一帧 canvas 实测视口（absolute inset_0 盖在 size_full 容器上，
+        // 与图片显示尺寸解耦，不是死循环）。首帧尚未测到时再回退估算。
+        // 适配策略：完整显示（contain）——按较短边比例缩放，正方形也能铺满可用区。
+        let measured = self.preview_view_bounds.get();
+        let mw = f32::from(measured.size.width);
+        let mh = f32::from(measured.size.height);
+        let bw = if mw > 8.0 {
+            mw
+        } else {
+            (self.actual_preview_width - 24.0).max(160.0)
+        };
+        let bh = if mh > 8.0 {
+            mh
+        } else if self.quicklook {
             (self.quicklook_view.1 - 120.0).max(240.0)
         } else {
             (bw * 0.78).max(360.0)
@@ -6574,10 +6703,13 @@ impl MainWindow {
         }) else {
             return;
         };
+        // 新条目：先删掉上一条目的临时文件（会复位 esc_to_list），再建独立加载状态。
+        self.drop_archive_entry_preview();
+        // 浮层已开（Space 看压缩包）→ Esc 回列表；侧栏点开 → Esc 直接关浮层。
+        // 必须在 drop 之后赋值，否则会被 drop_archive_entry_preview 清成 false。
+        self.archive_entry_esc_to_list = self.quicklook;
         self.quicklook = true;
         self.quicklook_fullscreen = false;
-        // 新条目：先删掉上一条目的临时文件，再建独立的加载状态。
-        self.drop_archive_entry_preview();
         self.archive_entry_gen = self.archive_entry_gen.wrapping_add(1);
         let generation = self.archive_entry_gen;
         self.archive_entry = Some(ArchiveEntryPreview::loading(
@@ -6793,7 +6925,11 @@ impl MainWindow {
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(tokens.text_tertiary)
-                            .child("Esc 返回列表 · Space 关闭"),
+                            .child(if self.archive_entry_esc_to_list {
+                                "Esc 返回列表 · Space 关闭"
+                            } else {
+                                "Esc 关闭 · Space 关闭"
+                            }),
                     ),
             )
             .child(
@@ -6810,6 +6946,8 @@ impl MainWindow {
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .flex()
+                .flex_col()
                 .child(body),
         )
         .into_any_element()
@@ -9495,35 +9633,7 @@ impl MainWindow {
                 .into_any_element(),
             PreviewKind::Image if state.pdf.is_some() => self.pdf_page_view(state, docked, tokens, cx),
             PreviewKind::Image => {
-                // 压缩包条目：内嵌原图直接铺满浮层，不启用面板的缩放/OCR 状态。
-                if !docked {
-                    let mut view = v_flex()
-                        .size_full()
-                        .min_h_0()
-                        .w_full()
-                        .px_3()
-                        .py_3()
-                        .gap_2();
-                    if let Some(note) = &state.image_note {
-                        view = view.child(
-                            div()
-                                .text_xs()
-                                .text_color(tokens.text_tertiary)
-                                .child(note.clone()),
-                        );
-                    }
-                    if let Some(image) = state.image.clone() {
-                        view = view.child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .max_w(px(width.max(1.0)))
-                                .child(img(image).size_full().object_fit(ObjectFit::Contain)),
-                        );
-                    }
-                    return view.into_any_element();
-                }
+                // 压缩包内/外侧共用同一套图片预览：工具条、contain 适配、缩放平移。
                 let mut col = v_flex()
                     .w_full()
                     .min_h_0()
@@ -9735,10 +9845,18 @@ impl MainWindow {
                 col.into_any_element()
             }
             PreviewKind::Text => {
-                // 压缩包条目：保持此前的内嵌文本卡（简单滚动框），
-                // 不与面板的虚拟列表共享测量状态。
+                // 压缩包条目：内嵌文本卡（简单滚动框），与面板虚拟列表隔离。
+                // 不用 overflow_y_scrollbar（Scrollable 会让内容按固有宽度撑开，
+                // 短 txt / 长 URL 容易冒出假横条）；外层 clip，内层只竖滚并强制换行。
                 if !docked {
-                    let mut col = v_flex().w_full().h_full().min_h_0().px_3().py_2().gap_2();
+                    let mut col = v_flex()
+                        .w_full()
+                        .h_full()
+                        .min_h_0()
+                        .min_w_0()
+                        .px_3()
+                        .py_2()
+                        .gap_2();
                     if let Some(enc) = &state.text_encoding {
                         col = col.child(div().text_xs().text_color(tokens.text_tertiary).child(enc.clone()));
                     }
@@ -9749,14 +9867,27 @@ impl MainWindow {
                                 .flex_1()
                                 .min_h_0()
                                 .w_full()
-                                .overflow_y_scrollbar()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .rounded_sm()
                                 .border_1()
                                 .border_color(tokens.border_soft)
                                 .bg(tokens.surface)
-                                .p_2()
-                                .text_xs()
-                                .child(state.text.clone().unwrap_or_default()),
+                                .child(
+                                    div()
+                                        .id("archive-entry-text-body")
+                                        .size_full()
+                                        .min_w_0()
+                                        .overflow_y_scroll()
+                                        .overflow_x_hidden()
+                                        .restrict_scroll_to_axis()
+                                        .p_2()
+                                        .text_xs()
+                                        .whitespace_normal()
+                                        .child(Self::soft_break_for_wrap(
+                                            state.text.as_deref().unwrap_or(""),
+                                        )),
+                                ),
                         )
                         .into_any_element();
                 }
@@ -9799,13 +9930,14 @@ impl MainWindow {
                 }
                 let text_tokens = tokens.clone();
                 let list = gpui_kit::list(self.preview_text_list.clone(), move |ix, _w, _cx| {
+                    let raw = lines.get(ix).map(|s| s.as_ref()).unwrap_or("");
                     div()
                         .w_full()
                         .min_w_0()
                         .whitespace_normal()
                         .text_sm()
                         .text_color(text_tokens.text_primary)
-                        .child(lines.get(ix).cloned().unwrap_or_default())
+                        .child(Self::soft_break_for_wrap(raw))
                         .into_any_element()
                 })
                 .size_full()
@@ -9948,6 +10080,64 @@ impl MainWindow {
     ) -> AnyElement {
         use crate::archive_entry::ArchiveEntryLayout as L;
         match layout {
+            L::Markdown { doc, list } => {
+                if list.item_count() != doc.blocks.len() {
+                    list.reset_with_uniform_height(doc.blocks.len(), px(28.0));
+                }
+                let doc = doc.clone();
+                let list_tokens = tokens.clone();
+                let list_el = gpui_kit::list(list.clone(), move |ix, _w, _cx| {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .child(crate::ui::rich_view::render_md_block(
+                            doc.as_ref(),
+                            ix,
+                            &[],
+                            &list_tokens,
+                        ))
+                        .into_any_element()
+                })
+                .size_full()
+                .min_h_0();
+                div()
+                    .relative()
+                    .size_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .left(px(12.))
+                            .bottom(px(0.))
+                            .right(px(14.))
+                            .child(list_el),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .right(px(0.))
+                            .bottom(px(0.))
+                            .w(px(12.))
+                            .child(
+                                Scrollbar::vertical(list)
+                                    .viewport_from_layout()
+                                    .mode(ScrollbarMode::Always)
+                                    .styles(|styles| {
+                                        styles
+                                            .track(|style| style.bg(tokens.border_soft))
+                                            .thumb(|style| style.bg(tokens.text_tertiary))
+                                            .thumb_hover(|style| {
+                                                style.bg(tokens.text_secondary)
+                                            })
+                                            .thumb_active(|style| style.bg(tokens.accent))
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
             L::Docx { doc, list } => {
                 if list.item_count() != doc.blocks.len() {
                     list.reset_with_uniform_height(
@@ -9973,7 +10163,7 @@ impl MainWindow {
                 .min_h_0();
                 div()
                     .relative()
-                    .flex_1()
+                    .size_full()
                     .min_h_0()
                     .min_w_0()
                     .child(
@@ -10047,7 +10237,7 @@ impl MainWindow {
                 .min_h_0();
                 div()
                     .relative()
-                    .flex_1()
+                    .size_full()
                     .min_h_0()
                     .min_w_0()
                     .child(
@@ -10258,19 +10448,41 @@ impl MainWindow {
             body
         };
 
-        // 浮层只要内容 + 一条滚动外壳，不要面板的绝对定位、边框和头部。
+        // 浮层只要内容，不要面板的绝对定位、边框和头部。
+        // 文本/图片/PDF/表格自带滚动；外层再套 overflow_y_scrollbar（Scrollable）
+        // 会凭空冒出横向条（短 txt / 长 URL 尤其明显）。
         if overlay {
+            let needs_outer_scroll = matches!(
+                self.preview.kind,
+                PreviewKind::Directory
+                    | PreviewKind::Unsupported
+                    | PreviewKind::Error
+                    | PreviewKind::Empty
+                    | PreviewKind::Loading
+                    | PreviewKind::Media
+            );
             return v_flex()
                 .size_full()
                 .min_h_0()
                 .min_w_0()
                 .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        .overflow_y_scrollbar()
-                        .child(body),
+                    if needs_outer_scroll {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_y_scrollbar()
+                            .child(body)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(body)
+                            .into_any_element()
+                    },
                 )
                 .into_any_element();
         }
@@ -10492,14 +10704,17 @@ impl MainWindow {
                             .id("hit-text-scroll")
                             .w_full()
                             .h_full()
+                            .min_w_0()
                             .track_scroll(&self.hit_scroll)
                             // 必须用原生 overflow_y_scroll：gpui-component 的
                             // overflow_y_scrollbar() 返回 Scrollable，它在 render 里
                             // 自建 scroll_handle，会完全忽略 track_scroll 的句柄
                             // （这是此前 set_offset/scroll_to_item 全部无效的根因）。
                             .overflow_y_scroll()
-                            // 长代码行（不可断词）允许横向滚动。
-                            .overflow_x_scroll()
+                            // 换行开：禁横滚，避免短 txt / 长 URL 假横条；
+                            // 换行关：才允许长代码行横向滚动。
+                            .when(wrap, |d| d.overflow_x_hidden().restrict_scroll_to_axis())
+                            .when(!wrap, |d| d.overflow_x_scroll())
                             .px_3()
                             .py_2()
                             .text_sm()
@@ -10565,13 +10780,41 @@ impl MainWindow {
                                             .collect();
                                         if seg.trim().is_empty() {
                                             els.push(div().h(px(6.)).into_any_element());
+                                        } else if wrap {
+                                            // 换行：长 URL 插入零宽断点；有高亮时不插断点以免区间错位。
+                                            let display = if rel.is_empty() {
+                                                Self::soft_break_for_wrap(seg)
+                                            } else {
+                                                seg.to_string()
+                                            };
+                                            els.push(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .whitespace_normal()
+                                                    .child(
+                                                        StyledText::new(display).with_highlights(
+                                                            rel.into_iter().map(|range| {
+                                                                (
+                                                                    range,
+                                                                    HighlightStyle {
+                                                                        color: Some(tokens.hit_fg),
+                                                                        background_color: Some(
+                                                                            tokens.hit_bg,
+                                                                        ),
+                                                                        ..Default::default()
+                                                                    },
+                                                                )
+                                                            }),
+                                                        ),
+                                                    )
+                                                    .into_any_element(),
+                                            );
                                         } else {
                                             els.push(
                                                 div()
-                                                    .when(wrap, |d| d.w_full())
-                                                    .when(!wrap, |d| {
-                                                        d.w(px(content_w)).whitespace_nowrap()
-                                                    })
+                                                    .w(px(content_w))
+                                                    .whitespace_nowrap()
                                                     .child(
                                                         StyledText::new(seg.to_string())
                                                             .with_highlights(rel.into_iter().map(
@@ -10619,7 +10862,8 @@ impl MainWindow {
                                     div().absolute().inset_0().child(
                                         Scrollbar::horizontal(&self.hit_scroll)
                                             .viewport_from_layout()
-                                            .mode(ScrollbarMode::Always)
+                                            // 短文本不常驻横条；真有溢出才出现。
+                                            .mode(ScrollbarMode::Scrolling)
                                             .styles(|styles| {
                                                 styles
                                                     .track(|style| style.bg(tokens.border_soft))
@@ -11068,6 +11312,17 @@ impl Render for MainWindow {
             // handlers and discard is_held. Scoped NoAction also bypasses the
             // SDK table Escape Cancel; native controls/inputs still win.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.tag_editor.is_some() {
+                    if event.keystroke.key == "escape" {
+                        this.close_tag_editor(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    // 字母/编辑键交给 Input；勿被 type-ahead / 文件快捷键截走。
+                    if this.text_edit_active(window, cx) {
+                        return;
+                    }
+                }
                 if this.organizer.is_some() {
                     if event.keystroke.key == "escape" {
                         this.organizer = None;
@@ -11270,6 +11525,22 @@ impl Render for MainWindow {
             }))
             .on_action(cx.listener(|this, action: &SidebarToggleExpand, _, cx| {
                 this.toggle_tree_node(PathBuf::from(action.path.to_string()), cx);
+            }))
+            .on_action(cx.listener(|this, action: &SidebarOpenTagTab, window, cx| {
+                this.open_tag_flat_tab(action.tag_id.to_string(), window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &SidebarRenameTag, window, cx| {
+                let position = window.mouse_position();
+                this.open_tag_editor(
+                    Some(action.tag_id.to_string()),
+                    Vec::new(),
+                    position,
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, action: &SidebarDeleteTag, _, cx| {
+                this.delete_tag_from_manager(&action.tag_id, cx);
             }))
             .on_action(cx.listener(|this, _: &ContextToggleFavorite, window, cx| {
                 this.context_action(13, window, cx)
@@ -12356,7 +12627,53 @@ async fn load_archive_entry_content(
     if findx2_archive::is_text_entry(&entry.name) {
         return match findx2_archive::read_entry(archive_path, &entry, 16 << 20) {
             Ok(data) if !data.iter().take(2048).any(|&b| b == 0) => {
-                ArchiveEntryContent::Text(findx2_archive::decode_text(&data))
+                let text = findx2_archive::decode_text(&data);
+                // md / csv 与右侧面板同一条富文本/表格管线，不落回纯文本。
+                if crate::archive_entry::is_markdown_entry(&entry.name) {
+                    ArchiveEntryContent::Markdown(std::sync::Arc::new(
+                        crate::markdown_blocks::parse(&text),
+                    ))
+                } else if crate::archive_entry::is_csv_entry(&entry.name) {
+                    let delim = if crate::archive_entry::entry_ext(&entry.name) == "tsv" {
+                        '\t'
+                    } else {
+                        crate::csv_table::sniff_delimiter(&text)
+                    };
+                    let (mut records, truncated) = crate::csv_table::parse_records(
+                        &text,
+                        delim,
+                        crate::csv_table::MAX_ROWS + 1,
+                    );
+                    let data_truncated =
+                        truncated || records.len() > crate::csv_table::MAX_ROWS;
+                    let headers = if records.is_empty() {
+                        Vec::new()
+                    } else {
+                        records.remove(0)
+                    };
+                    if records.len() > crate::csv_table::MAX_ROWS {
+                        records.truncate(crate::csv_table::MAX_ROWS);
+                    }
+                    let table = crate::csv_table::CsvTable {
+                        delimiter: delim,
+                        headers,
+                        rows: records,
+                        truncated: data_truncated,
+                        encoding: "压缩包内 CSV/TSV".into(),
+                    };
+                    let mut preview = crate::preview::PreviewState::empty();
+                    preview.kind = crate::preview::PreviewKind::Text;
+                    preview.text = Some(text);
+                    preview.text_encoding = Some(table.label());
+                    ArchiveEntryContent::EmbeddedLayout {
+                        preview,
+                        layout: crate::archive_entry::OfficeLayoutData::Sheet(
+                            std::sync::Arc::new(table.into_workbook()),
+                        ),
+                    }
+                } else {
+                    ArchiveEntryContent::Text(text)
+                }
             }
             Ok(_) => ArchiveEntryContent::Message {
                 text: "二进制条目，暂不内嵌预览".into(),
@@ -12542,15 +12859,33 @@ mod archive_entry_loader_tests {
 
     #[tokio::test]
     async fn text_entry_is_inline() {
-        let zip_path = make_zip(&[("docs/readme.md", b"# hello\nbody")]);
+        let zip_path = make_zip(&[("docs/note.txt", b"hello\nbody")]);
+        let content = load_archive_entry_content(
+            zip_path.display().to_string(),
+            entry("docs/note.txt"),
+        )
+        .await;
+        match content {
+            ArchiveEntryContent::Text(text) => assert_eq!(text, "hello\nbody"),
+            _ => panic!("text entry must render inline"),
+        }
+        let _ = std::fs::remove_file(zip_path);
+    }
+
+    #[tokio::test]
+    async fn markdown_entry_parses_blocks() {
+        let zip_path = make_zip(&[("docs/readme.md", b"# hello\n\nbody")]);
         let content = load_archive_entry_content(
             zip_path.display().to_string(),
             entry("docs/readme.md"),
         )
         .await;
         match content {
-            ArchiveEntryContent::Text(text) => assert_eq!(text, "# hello\nbody"),
-            _ => panic!("text entry must render inline"),
+            ArchiveEntryContent::Markdown(doc) => {
+                assert!(!doc.blocks.is_empty(), "md blocks must not be empty");
+                assert!(doc.plain.contains("hello"));
+            }
+            _ => panic!("md entry must parse to Markdown"),
         }
         let _ = std::fs::remove_file(zip_path);
     }

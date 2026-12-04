@@ -49,6 +49,93 @@ pub struct PlanItem {
     pub path: String,
     pub mtime: u64,
     pub size: u64,
+    /// 标签名（规划时从 tags.json 灌入；无标签为空）。
+    pub tags: Vec<String>,
+}
+
+/// tags.json 标签名查询：键 → 标签名（缓存按文件 mtime 失效）。
+/// 权威数据在 GUI 侧 `%APPDATA%\FindX\tags.json`；读不到时返回空，不阻断构建。
+fn doc_tags_snapshot() -> std::sync::Arc<std::collections::HashMap<String, Vec<String>>> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<(Option<std::time::SystemTime>, std::sync::Arc<std::collections::HashMap<String, Vec<String>>>)>> =
+        OnceLock::new();
+    let path = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("FindX")
+        .join("tags.json");
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let cache = CACHE.get_or_init(|| Mutex::new((None, std::sync::Arc::new(Default::default()))));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 == mtime && mtime.is_some() {
+        return guard.1.clone();
+    }
+    let mut by_key: std::collections::HashMap<String, Vec<String>> = Default::default();
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let mut names: std::collections::HashMap<String, String> = Default::default();
+            if let Some(tags) = value.get("tags").and_then(|v| v.as_array()) {
+                for tag in tags {
+                    if let (Some(id), Some(name)) = (
+                        tag.get("id").and_then(|v| v.as_str()),
+                        tag.get("name").and_then(|v| v.as_str()),
+                    ) {
+                        names.insert(id.to_string(), name.to_string());
+                    }
+                }
+            }
+            if let Some(files) = value.get("files").and_then(|v| v.as_object()) {
+                for (key, ids) in files {
+                    let resolved: Vec<String> = ids
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|id| id.as_str())
+                                .filter_map(|id| names.get(id).cloned())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !resolved.is_empty() {
+                        by_key.insert(key.clone(), resolved);
+                    }
+                }
+            }
+        }
+    }
+    guard.0 = mtime;
+    guard.1 = std::sync::Arc::new(by_key);
+    guard.1.clone()
+}
+
+/// 按 FRN 键（卷序列号 / 卷键两种口径）与路径兜底键查一个文档的标签名。
+pub fn doc_tag_names(volume_serial: u32, volume_key: &str, frn: u64, path: &str) -> Vec<String> {
+    let map = doc_tags_snapshot();
+    lookup_doc_tags(&map, volume_serial, volume_key, frn, path)
+}
+
+fn lookup_doc_tags(
+    map: &std::collections::HashMap<String, Vec<String>>,
+    volume_serial: u32,
+    volume_key: &str,
+    frn: u64,
+    path: &str,
+) -> Vec<String> {
+    let keys = [
+        format!("{volume_serial}|{frn}"),
+        format!("{volume_key}|{frn}"),
+        format!("path|{}", path.replace('\\', "/").to_lowercase()),
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for key in &keys {
+        if let Some(names) = map.get(key) {
+            for name in names {
+                if !out.iter().any(|n| n == name) {
+                    out.push(name.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 构建资源配置：按机器自动分档，环境变量可覆盖。
@@ -269,6 +356,7 @@ pub fn plan_range_from_store(
     st: &mut BuildStats,
     policy: &findx2_core::policy::CompiledPolicy,
 ) -> Vec<PlanItem> {
+    let tag_map = doc_tags_snapshot();
     let mut out = Vec::new();
     // 栈中小写缓冲：449 万条目 × 零堆分配（超长名才走堆，万分之一都不到）。
     let mut lower_buf = [0u8; 256];
@@ -317,12 +405,19 @@ pub fn plan_range_from_store(
             continue;
         }
         let frn = store.frns.get(idx).copied().unwrap_or(0);
+        let volume_serial = store
+            .volumes
+            .get(slot)
+            .map(|v| v.volume_serial)
+            .unwrap_or(0);
+        let tags = lookup_doc_tags(&tag_map, volume_serial, &vols[slot].1, frn, &p);
         out.push(PlanItem {
             frn,
             volume_key: vols[slot].1.clone(),
             path: p,
             mtime: e.mtime as u64,
             size: e.size,
+            tags,
         });
     }
     out
@@ -430,6 +525,7 @@ pub fn build_from_plan(
                                             mtime: item.mtime,
                                             size: item.size,
                                             meta: t.meta.clone(),
+                                            tags: item.tags.clone(),
                                         },
                                         t.text,
                                         t.raw_bytes,

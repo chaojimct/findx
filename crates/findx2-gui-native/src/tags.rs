@@ -209,6 +209,29 @@ impl TagStore {
             .collect()
     }
 
+    /// 把标签下的存储键还原成可打开路径（path|… 直接拆；FRN 键靠 path_keys 反查）。
+    pub fn paths_for_tag(
+        &self,
+        id: &str,
+        path_keys: &std::collections::HashMap<String, String>,
+    ) -> Vec<std::path::PathBuf> {
+        let mut reverse = std::collections::HashMap::new();
+        for (path, key) in path_keys {
+            reverse.insert(key.as_str(), path.as_str());
+        }
+        let mut out = Vec::new();
+        for key in self.files_with_tag(id) {
+            if let Some(rest) = key.strip_prefix("path|") {
+                out.push(std::path::PathBuf::from(rest.replace('/', "\\")));
+            } else if let Some(path) = reverse.get(key) {
+                out.push(std::path::PathBuf::from(*path));
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     pub fn counts(&self) -> BTreeMap<String, usize> {
         let mut out = BTreeMap::new();
         for t in &self.tags {
@@ -274,6 +297,19 @@ pub fn load_from(path: &Path) -> TagStore {
         .unwrap_or_default()
 }
 
+/// 首次空库种 4 个常用标签（侧栏「标签」段一眼可见）。已有用户数据时不动。
+/// 返回是否新写入了默认项（调用方应落盘）。
+pub fn ensure_default_tags(store: &mut TagStore) -> bool {
+    if !store.tags.is_empty() {
+        return false;
+    }
+    store.create("重要", TagColor::Red);
+    store.create("工作", TagColor::Blue);
+    store.create("待办", TagColor::Orange);
+    store.create("个人", TagColor::Green);
+    true
+}
+
 /// 原子写：写 .tmp → 备份旧文件为 .bak → rename。
 pub fn save_to(path: &Path, store: &TagStore) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -298,6 +334,15 @@ mod tests {
 
     fn store() -> TagStore {
         TagStore::default()
+    }
+
+    #[test]
+    fn ensure_default_tags_only_fills_empty_store() {
+        let mut empty = TagStore::default();
+        assert!(ensure_default_tags(&mut empty));
+        assert_eq!(empty.tags.len(), 4);
+        assert!(!ensure_default_tags(&mut empty));
+        assert_eq!(empty.tags.len(), 4);
     }
 
     #[test]

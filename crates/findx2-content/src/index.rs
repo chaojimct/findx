@@ -27,7 +27,8 @@ use crate::{Error, Result};
 /// 改字段必须 bump 并全量重建。
 /// v4：分词器位置语义改为「词序号」（jieba 词 + ordinal position），
 /// 让 PhraseQuery 真正生效（v3 的 bigram 实验作废）。改分词器/位置必须 bump。
-pub const SCHEMA_VERSION: u32 = 5;
+/// v6：新增 `tags` 字段（标签名整词索引），支持 `tag:` / `-tag:` 过滤；标签权威数据仍是 tags.json。
+pub const SCHEMA_VERSION: u32 = 6;
 pub const TOKENIZER_JIEBA: &str = "jieba_findx";
 
 /// 预览/摘要用的「命中词」：只取 `content:"…"` 里的空格分隔词。
@@ -308,6 +309,7 @@ pub struct ContentFields {
     pub title: Field,
     pub author: Field,
     pub company: Field,
+    pub tags: Field,
     pub has_comments: Field,
     pub has_revisions: Field,
     pub has_hidden_text: Field,
@@ -323,6 +325,11 @@ pub fn doc_key(volume_id: &str, frn: u64) -> u64 {
     volume_id.hash(&mut h);
     frn.hash(&mut h);
     h.finish()
+}
+
+/// 标签名归一化：索引与查询两侧共用（去空白 + 小写，与 GUI 标签同名判定一致）。
+pub fn tag_term_value(name: &str) -> String {
+    name.trim().to_lowercase()
 }
 
 pub(crate) fn build_schema() -> (Schema, ContentFields) {
@@ -352,6 +359,15 @@ pub(crate) fn build_schema() -> (Schema, ContentFields) {
     let author = sb.add_text_field("author", text_opts());
     let company = sb.add_text_field("company", text_opts());
     let partial_reasons = sb.add_text_field("partial_reasons", STORED);
+    // 标签名整词索引：raw 分词保证一个标签名 = 一个 term，tag: 查询走 TermQuery 精确命中。
+    let tags = sb.add_text_field(
+        "tags",
+        TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer("raw")
+                .set_index_option(IndexRecordOption::Basic),
+        ),
+    );
     let has_macros = sb.add_u64_field("has_macros", INDEXED | FAST);
     let has_external_links = sb.add_u64_field("has_external_links", INDEXED | FAST);
     let signed = sb.add_u64_field("signed", INDEXED | FAST);
@@ -386,6 +402,7 @@ pub(crate) fn build_schema() -> (Schema, ContentFields) {
             title,
             author,
             company,
+            tags,
             has_comments,
             has_revisions,
             has_hidden_text,
@@ -406,6 +423,8 @@ pub struct DocMeta {
     pub size: u64,
     /// Facts/properties/hidden-content/OCR metadata from the extractor.
     pub meta: crate::extract::ExtractMeta,
+    /// 标签名（来自 tags.json，构建规划阶段灌入；空 = 无标签）。
+    pub tags: Vec<String>,
 }
 
 pub struct ContentHit {
@@ -413,6 +432,14 @@ pub struct ContentHit {
     pub frn: u64,
     pub score: f32,
     pub snippet: String,
+}
+
+/// 结果行徽标：从 FAST 列读出，不强制 STORED / schema bump。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContentDocFlags {
+    pub has_macros: bool,
+    pub encrypted: bool,
+    pub partial: bool,
 }
 
 pub struct ContentIndex {
@@ -519,7 +546,7 @@ impl ContentIndex {
             doc_key(&meta.volume_id, meta.frn),
         ));
         let m = &meta.meta;
-        w.add_document(doc!(
+        let mut document = doc!(
             self.fields.key => doc_key(&meta.volume_id, meta.frn),
             self.fields.frn => meta.frn,
             self.fields.volume => meta.volume_id.clone(),
@@ -544,7 +571,14 @@ impl ContentIndex {
             self.fields.has_headers => u64::from(m.flags.has_headers),
             self.fields.has_ocr => u64::from(m.ocr_images > 0),
             self.fields.ocr_images => m.ocr_images as u64,
-        ))?;
+        );
+        for tag in &meta.tags {
+            let value = tag_term_value(tag);
+            if !value.is_empty() {
+                document.add_text(self.fields.tags, &value);
+            }
+        }
+        w.add_document(document)?;
         Ok(())
     }
 
@@ -653,12 +687,35 @@ impl ContentIndex {
 
     /// Split metadata filters out of the free-text query. Unknown `key:value`
     /// tokens stay in the text so literal searches still work.
-    fn split_filters(&self, query_text: &str) -> (String, Vec<tantivy::Term>) {
+    fn split_filters(
+        &self,
+        query_text: &str,
+    ) -> (String, Vec<(tantivy::query::Occur, tantivy::Term)>) {
+        use tantivy::query::Occur;
         let mut text = Vec::new();
         let mut filters = Vec::new();
         for token in query_text.split_whitespace() {
-            if let Some(term) = self.meta_term(token) {
-                filters.push(term);
+            // tag:名称 / -tag:名称：标签整词过滤（标签名不含空格）。
+            let (neg, rest) = match token.strip_prefix('-') {
+                Some(r) => (true, r),
+                None => (false, token),
+            };
+            // 用 get 切片：非 ASCII token（中文词）不能按字节硬切，会落在字符中间。
+            let tag_name = rest
+                .get(..4)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("tag:"))
+                .map(|_| tag_term_value(&rest[4..]));
+            if let Some(name) = tag_name.filter(|n| !n.is_empty()) {
+                filters.push((
+                    if neg { Occur::MustNot } else { Occur::Must },
+                    tantivy::Term::from_field_text(self.fields.tags, &name),
+                ));
+            } else if !neg {
+                if let Some(term) = self.meta_term(token) {
+                    filters.push((Occur::Must, term));
+                } else {
+                    text.push(token);
+                }
             } else {
                 text.push(token);
             }
@@ -742,11 +799,15 @@ impl ContentIndex {
         if let Some(q) = body_query {
             clauses.push((Occur::Must, q));
         }
-        for term in filters {
+        for (occur, term) in filters {
             clauses.push((
-                Occur::Must,
+                occur,
                 Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
             ));
+        }
+        // 只有排除条件（-tag:…）时补一个全集正条件，否则 tantivy 纯 MustNot 查不出结果。
+        if clauses.iter().all(|(o, _)| *o == Occur::MustNot) && !clauses.is_empty() {
+            clauses.insert(0, (Occur::Must, Box::new(tantivy::query::AllQuery)));
         }
         if clauses.is_empty() {
             return Ok(Vec::new());
@@ -1041,6 +1102,62 @@ impl ContentIndex {
         Ok(out)
     }
 
+    /// 按 key 批量读内容徽标（宏 / 加密 / 不完整）。
+    /// 走 FAST 列，免 STORED、免 schema bump；找不到的 key 缺席。
+    pub fn flags_for_keys(
+        &self,
+        keys: &[u64],
+        cap: usize,
+    ) -> Result<std::collections::HashMap<u64, ContentDocFlags>> {
+        use std::collections::HashMap;
+        let mut out = HashMap::new();
+        if keys.is_empty() || cap == 0 {
+            return Ok(out);
+        }
+        self.reader.reload()?;
+        let searcher = self.reader.searcher();
+        for key in keys.iter().take(cap) {
+            let tq = tantivy::query::TermQuery::new(
+                Term::from_field_u64(self.fields.key, *key),
+                IndexRecordOption::Basic,
+            );
+            let top = searcher.search(&tq, &TopDocs::with_limit(1).order_by_score())?;
+            let Some((_, addr)) = top.first() else {
+                continue;
+            };
+            let reader = searcher.segment_reader(addr.segment_ord);
+            let ff = reader.fast_fields();
+            let macros = ff
+                .u64("has_macros")
+                .ok()
+                .and_then(|c| c.first(addr.doc_id))
+                .unwrap_or(0)
+                != 0;
+            let encrypted = ff
+                .u64("encrypted")
+                .ok()
+                .and_then(|c| c.first(addr.doc_id))
+                .unwrap_or(0)
+                != 0;
+            let partial = ff
+                .u64("partial")
+                .ok()
+                .and_then(|c| c.first(addr.doc_id))
+                .unwrap_or(0)
+                != 0;
+            if macros || encrypted || partial {
+                out.insert(
+                    *key,
+                    ContentDocFlags {
+                        has_macros: macros,
+                        encrypted,
+                        partial,
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
     /// 按 key 取全部匹配窗口（AnyTXT 式编号列表用）：一次回读，逐窗渲染。
     /// 返回 `(Vec<(实际窗口号, html)>, 全文匹配点总数)`；`cap` 截断返回个数。
     pub fn all_windows_for_key(
@@ -1359,6 +1476,7 @@ mod tests {
             mtime: 0,
             size: 0,
             meta: Default::default(),
+            tags: Vec::new(),
         };
         idx.index_doc(&meta(1), "我与青松——马春天采访文稿").unwrap();
         idx.index_doc(&meta(2), "马加入春天").unwrap();
@@ -1429,6 +1547,7 @@ mod tests {
             mtime: 0,
             size: 0,
             meta: Default::default(),
+            tags: Vec::new(),
         };
         meta.meta.facts.macros = true;
         meta.meta.facts.encrypted = false;
@@ -1450,6 +1569,40 @@ mod tests {
 
         let none = idx.search_ids("has:macros 不存在", 10).unwrap();
         assert!(none.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tag_filters_match_whole_tag_names() {
+        let dir = std::env::temp_dir().join(format!("findx2-content-tags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let idx = open_or_create(&dir).unwrap();
+        let meta = |frn: u64, tags: &[&str]| DocMeta {
+            frn,
+            volume_id: "v".into(),
+            path: format!("f{frn}.txt"),
+            mtime: 0,
+            size: 0,
+            meta: Default::default(),
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+        };
+        idx.index_doc(&meta(1, &["合同", "2026"]), "季度报告 青松").unwrap();
+        idx.index_doc(&meta(2, &["合同归档"]), "季度报告 青松").unwrap();
+        idx.index_doc(&meta(3, &[]), "季度报告 青松").unwrap();
+        idx.commit().unwrap();
+        // 整词命中：tag:合同 只命中标签恰为「合同」的，不命中「合同归档」。
+        let hit = idx.search_ids("tag:合同", 10).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].1, 1);
+        // 与正文组合。
+        let both = idx.search_ids("tag:合同 青松", 10).unwrap();
+        assert_eq!(both.len(), 1);
+        // 排除：-tag:合同 后剩两篇。
+        let excluded = idx.search_ids("青松 -tag:合同", 10).unwrap();
+        assert_eq!(excluded.len(), 2);
+        // 纯排除也能查。
+        let only_neg = idx.search_ids("-tag:合同", 10).unwrap();
+        assert_eq!(only_neg.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

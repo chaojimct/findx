@@ -17,6 +17,8 @@ pub enum ArchiveEntryKind {
     Text,
     Image,
     Pdf,
+    /// Markdown 条目：已解析为块模型（标题/段落/列表/表格）。
+    Markdown,
     /// Office 条目：已解析出真实版式（docx 块 / pptx 页 / xlsx 网格）。
     OfficeLayout,
     /// PDF 以外的文档管线结果（docx/xlsx/pptx/rtf 等，通常为文本摘录）。
@@ -32,10 +34,12 @@ impl ArchiveEntryKind {
             Self::Text => "文本",
             Self::Image => "图片",
             Self::Pdf => "PDF",
+            Self::Markdown => "Markdown",
             Self::OfficeLayout => "文档版式",
             Self::Document => "文档",
             Self::Unsupported => "暂不支持",
             Self::Error => "无法预览",
+
         }
     }
 }
@@ -63,6 +67,25 @@ pub fn office_layout_kind(name: &str) -> Option<ArchiveEntryLayoutKind> {
     }
 }
 
+/// 条目扩展名（小写，无点）。
+pub fn entry_ext(name: &str) -> String {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// 是否应按 Markdown 块模型渲染（与右侧面板一致）。
+pub fn is_markdown_entry(name: &str) -> bool {
+    matches!(entry_ext(name).as_str(), "md" | "markdown")
+}
+
+/// 是否应按 CSV/TSV 表格渲染（与右侧面板一致）。
+pub fn is_csv_entry(name: &str) -> bool {
+    matches!(entry_ext(name).as_str(), "csv" | "tsv")
+}
+
 /// 后台线程解析出的 Office 版式数据（只含可跨线程的块模型）。
 pub enum OfficeLayoutData {
     Docx(Arc<crate::docx_blocks::DocxDoc>),
@@ -72,6 +95,10 @@ pub enum OfficeLayoutData {
 
 /// 条目自己的版式渲染状态：块模型 + 独立滚动句柄，绝不与右侧面板共用。
 pub enum ArchiveEntryLayout {
+    Markdown {
+        doc: Arc<crate::markdown_blocks::MdDoc>,
+        list: gpui_kit::ListState,
+    },
     Docx {
         doc: Arc<crate::docx_blocks::DocxDoc>,
         list: gpui_kit::ListState,
@@ -90,6 +117,8 @@ pub enum ArchiveEntryLayout {
 /// 后台读取/解压条目后交给 UI 线程的内容。
 pub enum ArchiveEntryContent {
     Text(String),
+    /// Markdown 文本已解析为块模型（无需临时文件）。
+    Markdown(Arc<crate::markdown_blocks::MdDoc>),
     Image {
         image: Arc<RenderImage>,
         width: u32,
@@ -104,6 +133,11 @@ pub enum ArchiveEntryContent {
     OfficeLayout {
         preview: PreviewState,
         temp_path: PathBuf,
+        layout: OfficeLayoutData,
+    },
+    /// 内存态版式（CSV/TSV 等）：无需临时文件。
+    EmbeddedLayout {
+        preview: PreviewState,
         layout: OfficeLayoutData,
     },
     /// 没有可渲染内容（加密、二进制、读取失败等）。
@@ -179,7 +213,10 @@ impl ArchiveEntryPreview {
 
     /// 是否应该走真实版式渲染（而不是文本/图片回退）。
     pub fn uses_layout(&self) -> bool {
-        matches!(self.kind, ArchiveEntryKind::OfficeLayout) && self.layout.is_some()
+        matches!(
+            self.kind,
+            ArchiveEntryKind::OfficeLayout | ArchiveEntryKind::Markdown
+        ) && self.layout.is_some()
     }
 
     pub fn apply(&mut self, content: ArchiveEntryContent) {
@@ -192,6 +229,22 @@ impl ArchiveEntryPreview {
                 preview.text_encoding = Some("压缩包内文本条目".into());
                 self.kind = ArchiveEntryKind::Text;
                 self.preview = preview;
+            }
+            ArchiveEntryContent::Markdown(doc) => {
+                let mut preview = PreviewState::empty();
+                preview.kind = PreviewKind::Text;
+                preview.text = Some(doc.plain.clone());
+                preview.text_encoding = Some("压缩包内 Markdown".into());
+                let hint = 28.0;
+                let mut list = gpui_kit::ListState::new(
+                    0,
+                    gpui_kit::ListAlignment::Top,
+                    gpui_kit::px(hint),
+                );
+                list.reset_with_uniform_height(doc.blocks.len(), gpui_kit::px(hint));
+                self.kind = ArchiveEntryKind::Markdown;
+                self.preview = preview;
+                self.layout = Some(ArchiveEntryLayout::Markdown { doc, list });
             }
             ArchiveEntryContent::Image {
                 image,
@@ -225,6 +278,35 @@ impl ArchiveEntryPreview {
             } => {
                 self.kind = ArchiveEntryKind::OfficeLayout;
                 self.temp_path = Some(temp_path);
+                self.preview = preview;
+                self.layout = Some(match layout {
+                    OfficeLayoutData::Docx(doc) => {
+                        let hint = doc.avg_block_height();
+                        let mut list = gpui_kit::ListState::new(
+                            0,
+                            gpui_kit::ListAlignment::Top,
+                            gpui_kit::px(hint),
+                        );
+                        list.reset_with_uniform_height(
+                            doc.blocks.len(),
+                            gpui_kit::px(hint),
+                        );
+                        ArchiveEntryLayout::Docx { doc, list }
+                    }
+                    OfficeLayoutData::Deck(deck) => ArchiveEntryLayout::Deck {
+                        deck,
+                        scroll: gpui_kit::UniformListScrollHandle::new(),
+                    },
+                    OfficeLayoutData::Sheet(book) => ArchiveEntryLayout::Sheet {
+                        book,
+                        scroll: gpui_kit::UniformListScrollHandle::new(),
+                        hscroll: gpui_kit::ScrollHandle::new(),
+                    },
+                });
+            }
+            ArchiveEntryContent::EmbeddedLayout { preview, layout } => {
+                self.kind = ArchiveEntryKind::OfficeLayout;
+                self.temp_path = None;
                 self.preview = preview;
                 self.layout = Some(match layout {
                     OfficeLayoutData::Docx(doc) => {
@@ -332,6 +414,8 @@ mod tests {
 
     #[test]
     fn escape_walks_entry_then_overlay() {
+        // Space 浮层里的条目：先清条目（由 MainWindow 的 esc_to_list 分支处理），
+        // 纯状态机仍把 archive_entry=true 映射为 ClearArchiveEntry。
         assert_eq!(
             escape_action(true, false, true),
             QuickLookEscape::ClearArchiveEntry
@@ -371,6 +455,24 @@ mod tests {
         assert_eq!(entry.preview.kind, PreviewKind::Text);
         assert_eq!(entry.preview.text.as_deref(), Some("# hi"));
         assert!(entry.temp_path.is_none());
+    }
+
+    #[test]
+    fn markdown_entry_routes_to_layout() {
+        let mut entry = ArchiveEntryPreview::loading("a/readme.md", "readme.md", 1);
+        let doc = crate::markdown_blocks::parse("# hi
+
+para");
+        entry.apply(ArchiveEntryContent::Markdown(std::sync::Arc::new(doc)));
+        assert_eq!(entry.kind, ArchiveEntryKind::Markdown);
+        assert!(entry.uses_layout(), "md must render through the layout path");
+        assert!(matches!(
+            entry.layout,
+            Some(ArchiveEntryLayout::Markdown { .. })
+        ));
+        assert!(is_markdown_entry("docs/README.MD"));
+        assert!(is_csv_entry("data/table.CSV"));
+        assert!(!is_markdown_entry("notes.txt"));
     }
 
     #[test]

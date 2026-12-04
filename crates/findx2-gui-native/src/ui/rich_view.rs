@@ -6,7 +6,8 @@
 //! - 命中高亮：调用方给 `plain` 的字节区间，这里按块映射到段内偏移。
 //! - 表格：行×列网格，边框 + 单元格内段落。
 //!
-//! 不支持：per-run 字号（GPUI HighlightStyle 无 font_size）、分页、浮动图。
+//! 不支持：per-run 字号（GPUI HighlightStyle 无 font_size）、分页。
+//! 浮动图：按 anchor + offset_px 做近似偏移（非完整 Word 环绕排版）。
 
 use std::ops::Range;
 
@@ -102,6 +103,7 @@ fn image_pending(w: f32, h: f32, tokens: &FindxTokens) -> AnyElement {
 }
 
 /// 渲染 docx 内嵌图片：按版面尺寸（正文宽内等比收敛），带图注（替代文字）。
+/// 浮动锚定图用 offset_px 做近似左右/上下偏移，并加左边框区分 inline。
 fn render_docx_image(block: &crate::docx_blocks::ImageBlock, tokens: &FindxTokens) -> AnyElement {
     // data 为空 = 解析侧判超像素预算，直接占位，不做解码。
     if block.data.is_empty() {
@@ -141,18 +143,37 @@ fn render_docx_image(block: &crate::docx_blocks::ImageBlock, tokens: &FindxToken
             return image_placeholder(block.alt.as_deref(), tokens);
         }
     }
-    if let Some(alt) = block
-        .alt
-        .as_deref()
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
-    {
+    let caption = match (
+        block.alt.as_deref().map(str::trim).filter(|a| !a.is_empty()),
+        block.anchor,
+    ) {
+        (Some(alt), true) => Some(format!("浮动 · {alt}")),
+        (Some(alt), false) => Some(alt.to_string()),
+        (None, true) => Some("浮动图".into()),
+        (None, false) => None,
+    };
+    if let Some(caption) = caption {
         body = body.child(
             div()
                 .text_xs()
                 .text_color(tokens.text_tertiary)
-                .child(alt.to_string()),
+                .child(caption),
         );
+    }
+    // 浮动图：用 margin 近似 positionH/V（夹紧到合理范围，避免飞出视口）。
+    if block.anchor {
+        let (dx, dy) = block.offset_px.unwrap_or((0, 0));
+        let ml = (dx as f32 / 4.0).clamp(0.0, 240.0);
+        let mt = (dy as f32 / 4.0).clamp(0.0, 160.0);
+        return div()
+            .w_full()
+            .ml(px(ml))
+            .mt(px(mt))
+            .pl(px(8.))
+            .border_l_2()
+            .border_color(tokens.border)
+            .child(body)
+            .into_any_element();
     }
     body.into_any_element()
 }

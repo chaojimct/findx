@@ -967,7 +967,7 @@ fn nonempty_prop(path: &str, id: &str) -> Option<String> {
     crate::property_columns::read(path, id).filter(|s| !s.trim().is_empty())
 }
 
-fn render_image_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Arc<RenderImage>, String> {
+pub(crate) fn render_image_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Arc<RenderImage>, String> {
     if width == 0 || height == 0 {
         return Err("无效封面尺寸".into());
     }

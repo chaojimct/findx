@@ -507,6 +507,15 @@ pub struct SearchHitDto {
     /// 拼音辅库命中标记（GUI 可显示“拼”徽标；老客户端忽略）。
     #[serde(default)]
     pub pinyin_hit: bool,
+    /// 文档含宏（content 索引 facts；老客户端忽略）。
+    #[serde(default)]
+    pub has_macros: bool,
+    /// 文档加密 / 权限管理（content 索引 facts；老客户端忽略）。
+    #[serde(default)]
+    pub encrypted: bool,
+    /// 抽取不完整（altChunk / 嵌入对象等；老客户端忽略）。
+    #[serde(default)]
+    pub partial: bool,
     /// 摘要对应窗口是全文第几个匹配点（0 起；上一个/下一个翻页用）。
     #[serde(default)]
     pub snippet_window: usize,

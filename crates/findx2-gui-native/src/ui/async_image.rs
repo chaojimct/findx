@@ -39,6 +39,59 @@ pub enum Decoded {
     Failed,
 }
 
+/// PPTX/DrawingML 贴图变换：srcRect 裁剪 + xfrm 旋转/翻转。
+///
+/// 单位：`crop` 为 0..1 归一化（l/t/r/b）；`rot_deg` 为度（顺时针）。
+/// 恒等变换时走普通 `image()`，不另开缓存槽。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ImageXform {
+    pub crop: [f32; 4],
+    pub rot_deg: f32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+}
+
+impl ImageXform {
+    /// 无需像素变换时返回 true（可直接用原图缓存）。
+    pub fn is_identity(self) -> bool {
+        let [l, t, r, b] = self.crop;
+        !self.flip_h
+            && !self.flip_v
+            && normalize_rot_deg(self.rot_deg).abs() < 0.5
+            && l + t + r + b < 1e-4
+    }
+
+    /// 把变换参数混进内容指纹，避免不同裁剪/旋转撞到同一缓存槽。
+    pub fn mix_key(self, base: u64) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        base.hash(&mut h);
+        for v in self.crop {
+            ((v * 100_000.0).round() as i32).hash(&mut h);
+        }
+        ((normalize_rot_deg(self.rot_deg) * 100.0).round() as i32).hash(&mut h);
+        self.flip_h.hash(&mut h);
+        self.flip_v.hash(&mut h);
+        h.finish()
+    }
+}
+
+fn normalize_rot_deg(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let mut r = v % 360.0;
+    if r < 0.0 {
+        r += 360.0;
+    }
+    // 归一到 (-180, 180]，方便判断恒等与贴四向。
+    if r > 180.0 {
+        r - 360.0
+    } else {
+        r
+    }
+}
+
 enum Slot {
     Pending,
     Ready(Arc<RenderImage>),
@@ -175,6 +228,16 @@ impl Store {
 ///
 /// key 是解析期算好并随模型保存的内容指纹（见 crate::image_key）。
 pub fn image(key: u64, bytes: &[u8]) -> Decoded {
+    image_with_xform(key, bytes, ImageXform::default())
+}
+
+/// 同 [`image`]，但在解码后应用裁剪/旋转/翻转（PPTX Picture 用）。
+pub fn image_with_xform(key: u64, bytes: &[u8], xform: ImageXform) -> Decoded {
+    let key = if xform.is_identity() {
+        key
+    } else {
+        xform.mix_key(key)
+    };
     if let Ok(mut store) = store().lock() {
         match store.slots.get(&key) {
             Some(Slot::Ready(img)) => {
@@ -202,7 +265,7 @@ pub fn image(key: u64, bytes: &[u8]) -> Decoded {
     let owned = bytes.to_vec();
     std::thread::spawn(move || {
         background_thread();
-        let decoded = crate::preview::decode_archive_image(&owned).ok();
+        let decoded = decode_with_xform(&owned, xform);
         if let Ok(mut store) = store().lock() {
             store.insert(
                 key,
@@ -216,6 +279,215 @@ pub fn image(key: u64, bytes: &[u8]) -> Decoded {
         READY_GEN.fetch_add(1, Ordering::Relaxed);
     });
     Decoded::Pending
+}
+
+/// 解码 + 可选变换。恒等变换走现有 archive 解码路径。
+fn decode_with_xform(bytes: &[u8], xform: ImageXform) -> Option<Arc<RenderImage>> {
+    // EMF/WMF：先尝试 Windows 栅格化；成功后按普通 PNG 走变换。
+    let owned_png;
+    let bytes = if is_metafile_bytes(bytes) {
+        owned_png = convert_metafile_to_png(bytes)?;
+        owned_png.as_slice()
+    } else {
+        bytes
+    };
+    if xform.is_identity() {
+        return crate::preview::decode_archive_image(bytes).ok();
+    }
+    decode_dynamic_to_render(bytes, xform)
+}
+
+fn decode_dynamic_to_render(bytes: &[u8], xform: ImageXform) -> Option<Arc<RenderImage>> {
+    use image::GenericImageView as _;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut img = reader.decode().ok()?;
+    img = apply_image_xform(img, xform);
+    let (width, height) = img.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut rgba = img.into_rgba8();
+    // 与 preview::decode_image_bytes 一致：RenderImage 要 BGRA。
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let frame = image::Frame::new(rgba);
+    Some(Arc::new(RenderImage::new(vec![frame])))
+}
+
+fn apply_image_xform(mut img: image::DynamicImage, xform: ImageXform) -> image::DynamicImage {
+    use image::GenericImageView as _;
+    let (w, h) = img.dimensions();
+    let [l, t, r, b] = xform.crop;
+    if l + t + r + b > 1e-4 && w > 1 && h > 1 {
+        let x0 = ((l.clamp(0.0, 1.0) * w as f32).round() as u32).min(w.saturating_sub(1));
+        let y0 = ((t.clamp(0.0, 1.0) * h as f32).round() as u32).min(h.saturating_sub(1));
+        let x1 = w
+            .saturating_sub((r.clamp(0.0, 1.0) * w as f32).round() as u32)
+            .max(x0 + 1);
+        let y1 = h
+            .saturating_sub((b.clamp(0.0, 1.0) * h as f32).round() as u32)
+            .max(y0 + 1);
+        img = img.crop_imm(x0, y0, x1 - x0, y1 - y0);
+    }
+    if xform.flip_h {
+        img = img.fliph();
+    }
+    if xform.flip_v {
+        img = img.flipv();
+    }
+    // 贴最近 90°：细角度过夜 MVP 先量化，避免引入额外依赖。
+    let rot = normalize_rot_deg(xform.rot_deg);
+    let quarter = ((rot / 90.0).round() as i32).rem_euclid(4);
+    match quarter {
+        1 => img = img.rotate90(),
+        2 => img = img.rotate180(),
+        3 => img = img.rotate270(),
+        _ => {}
+    }
+    img
+}
+
+/// EMF/WMF 魔数粗检（预览占位 / 可选转 PNG 用）。
+pub fn is_metafile_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    // Placeable WMF
+    if bytes.starts_with(&[0xD7, 0xCD, 0xC6, 0x9A]) {
+        return true;
+    }
+    // 标准 WMF（memory metafile）
+    if bytes.starts_with(&[0x01, 0x00, 0x09, 0x00]) || bytes.starts_with(&[0x02, 0x00, 0x09, 0x00])
+    {
+        return true;
+    }
+    // EMF：record type 1 + " EMF" 签名在偏移 40
+    if bytes.starts_with(&[0x01, 0x00, 0x00, 0x00])
+        && bytes.len() >= 44
+        && &bytes[40..44] == b" EMF"
+    {
+        return true;
+    }
+    false
+}
+
+/// Windows 上把 EMF 栅格化成 PNG；其它平台 / 失败返回 None。
+fn convert_metafile_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        windows_emf_to_png(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_emf_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::mem::MaybeUninit;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+        DeleteDC, DeleteEnhMetaFile, DeleteObject, DIB_RGB_COLORS, ENHMETAHEADER, GetDIBits,
+        GetEnhMetaFileHeader, PlayEnhMetaFile, SelectObject, SetEnhMetaFileBits, HDC,
+    };
+
+    unsafe {
+        let hemf = SetEnhMetaFileBits(bytes);
+        if hemf.is_invalid() {
+            return None;
+        }
+
+        let mut hdr = MaybeUninit::<ENHMETAHEADER>::zeroed();
+        let hdr_size = std::mem::size_of::<ENHMETAHEADER>() as u32;
+        if GetEnhMetaFileHeader(hemf, hdr_size, Some(hdr.as_mut_ptr())) == 0 {
+            let _ = DeleteEnhMetaFile(Some(hemf));
+            return None;
+        }
+        let hdr = hdr.assume_init();
+        let src = hdr.rclFrame;
+        // rclFrame 单位是 0.01 mm → 约 96 DPI 像素。
+        let width_mm = ((src.right - src.left) as f32).abs() / 100.0;
+        let height_mm = ((src.bottom - src.top) as f32).abs() / 100.0;
+        let mut width = ((width_mm / 25.4) * 96.0).round().max(1.0) as i32;
+        let mut height = ((height_mm / 25.4) * 96.0).round().max(1.0) as i32;
+        const MAX_EDGE: i32 = 2048;
+        if width > MAX_EDGE || height > MAX_EDGE {
+            let scale = MAX_EDGE as f32 / width.max(height) as f32;
+            width = ((width as f32) * scale).round().max(1.0) as i32;
+            height = ((height as f32) * scale).round().max(1.0) as i32;
+        }
+
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            let _ = DeleteEnhMetaFile(Some(hemf));
+            return None;
+        }
+        let hbmp = CreateCompatibleBitmap(hdc, width, height);
+        if hbmp.is_invalid() {
+            let _ = DeleteDC(hdc);
+            let _ = DeleteEnhMetaFile(Some(hemf));
+            return None;
+        }
+        let old = SelectObject(hdc, hbmp.into());
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        let played = PlayEnhMetaFile(hdc, hemf, &rect).as_bool();
+        let _ = SelectObject(hdc, old);
+        if !played {
+            let _ = DeleteObject(hbmp.into());
+            let _ = DeleteDC(hdc);
+            let _ = DeleteEnhMetaFile(Some(hemf));
+            return None;
+        }
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0 as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bgra = vec![0u8; (width * height * 4) as usize];
+        let got = GetDIBits(
+            hdc,
+            hbmp,
+            0,
+            height as u32,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteObject(hbmp.into());
+        let _ = DeleteDC(hdc);
+        let _ = DeleteEnhMetaFile(Some(hemf));
+        if got == 0 {
+            return None;
+        }
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let rgba = image::RgbaImage::from_raw(width as u32, height as u32, bgra)?;
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .ok()?;
+        Some(out)
+    }
 }
 
 /// 解码线程进入 Windows「后台模式」：CPU/IO 优先级都降一档，前台程序忙时自动让路

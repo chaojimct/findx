@@ -154,6 +154,8 @@ pub(super) struct PageContext {
     filter_recursive: bool,
     needs_load: bool,
     preview_force: Option<ForceState>,
+    /// 侧栏标签「新标签页平铺」：Some(tag_id) 时本页是虚拟平铺，不走真实目录读取。
+    pub(super) tag_flat_id: Option<String>,
 }
 
 /// Directory list ordering: folders always group first (Explorer-style),
@@ -347,6 +349,8 @@ pub(super) struct Workspace {
     rows_epoch: Option<(u64, u64)>,
     list_cancel: Arc<AtomicBool>,
     pub(super) listing: bool,
+    /// 侧栏标签「新标签页平铺」镜像：与当前活动 PageContext.tag_flat_id 同步。
+    pub(super) tag_flat_id: Option<String>,
     /// Cancel token for the background indexed-size fill of the browser.
     pub(super) size_fill_cancel: Arc<AtomicBool>,
     /// Hover/selection prefetch: an LRU of warmed paths plus the single
@@ -539,6 +543,7 @@ impl Workspace {
             prefetch_done: std::collections::VecDeque::new(),
             prefetch_cancel: Arc::new(AtomicBool::new(false)),
             listing: false,
+            tag_flat_id: None,
             window: window.window_handle(),
             usage_depth: 3,
             usage_depth_pending: false,
@@ -644,6 +649,7 @@ impl Workspace {
             filter: self.filter_text.clone(),
             filter_recursive: self.filter_recursive,
             needs_load,
+            tag_flat_id: self.tag_flat_id.clone(),
             preview_force,
         }
     }
@@ -978,6 +984,7 @@ impl MainWindow {
         self.workspace.listing = false;
         self.workspace.rows_epoch = (!state.needs_load).then_some((self.workspace.list_generation, self.workspace.filter_generation));
         self.preview_force = state.preview_force;
+        self.workspace.tag_flat_id = state.tag_flat_id;
         self.update_location_input(cx);
         let input = self.workspace.filter_input.clone();
         let _ = self.workspace.window.update(cx, move |_, window, cx| {
@@ -1036,7 +1043,7 @@ impl MainWindow {
         self.workspace_navigate(path, ViewMode::Directory, None, true, cx);
     }
 
-    fn new_directory_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn new_directory_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_path_edit(cx);
         self.dismiss_address_menu(cx);
         self.dismiss_file_menu(cx);
@@ -1085,6 +1092,8 @@ impl MainWindow {
         state.filter.clear();
         state.filter_recursive = self.session.read(cx).prefs.browser_recursive;
         state.history = History::default();
+        state.tag_flat_id = None;
+        self.workspace.tag_flat_id = None;
         self.workspace.tabs.push(state);
         self.select_directory_tab(self.workspace.tabs.len() - 1, cx);
     }
@@ -1391,7 +1400,7 @@ impl MainWindow {
         self.preview_active_selection(cx);
         cx.notify();
     }
-    fn update_location_input(&self, cx: &mut Context<Self>) {
+    pub(super) fn update_location_input(&self, cx: &mut Context<Self>) {
         let input = self.workspace.path.clone();
         let text = if is_home_path(&self.workspace.location) {
             HOME_LABEL.into()
@@ -1821,6 +1830,10 @@ impl MainWindow {
                 }
             }
         }
+        // 进入真实目录/占用时退出标签平铺虚拟页。
+        if mode != ViewMode::Directory || !path.to_string_lossy().starts_with("标签：") {
+            self.workspace.tag_flat_id = None;
+        }
         self.workspace.usage_pending_history=None;self.workspace.usage_pending_direction=0;
         self.workspace.filter_cancel.store(true, Ordering::Release);
         self.workspace.filter_generation = self.workspace.filter_generation.wrapping_add(1);
@@ -1965,6 +1978,11 @@ impl MainWindow {
             self.prefetch_related(cx);
             return;
         }
+        // tag_flat short-circuit：虚拟平铺页不走真实 read_dir。
+        if let Some(tag_id) = self.workspace.tag_flat_id.clone() {
+            self.reload_tag_flat_tab(&tag_id, cx);
+            return;
+        }
         self.workspace.listing = true;
         self.workspace.status = "读取目录中，搜索可用".into();
         // Keep the complete published table/preview until the matching response.
@@ -2101,16 +2119,24 @@ impl MainWindow {
         ) {
             return true;
         }
+        // 标签新建/重命名浮层的输入必须算进「正在编辑」，否则 capture_key_down
+        // 里的 type-ahead 会把字母吞掉，表现为「新建标签打不上字」。
         for input in [
             self.search.clone(),
             self.workspace.path.clone(),
             self.workspace.filter_input.clone(),
+            self.tag_name_input.clone(),
+            self.command_palette_query.clone(),
         ] {
             let focused = input.read(cx).focus_handle(cx).is_focused(window);
             let composing = input.update(cx, |i, cx| i.marked_text_range(window, cx).is_some());
             if crate::interaction_logic::file_commands_blocked(focused, composing, false) {
                 return true;
             }
+        }
+        // 浮层已打开时即便焦点短暂漂移，也先别让列表快捷键/首字母跳转抢键。
+        if self.tag_editor.is_some() || self.command_palette_open {
+            return true;
         }
         false
     }
@@ -2163,6 +2189,8 @@ impl MainWindow {
             } else {
                 self.start_workspace_scan(true, cx);
             }
+        } else if let Some(tag_id) = self.workspace.tag_flat_id.clone() {
+            self.reload_tag_flat_tab(&tag_id, cx);
         } else {
             let p = self.workspace.location.clone();
             let focus = self.active_workspace_hit().map(|h| h.path);

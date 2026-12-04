@@ -798,6 +798,64 @@ pub fn highlight_segments<'a>(name: &'a str, ranges: &[[u32; 2]]) -> Vec<(&'a st
     out
 }
 
+/// 去掉查询里已有的 `sort:` 词，避免与表头排序叠双重。
+pub fn strip_sort_tokens(q: &str) -> String {
+    q.split_whitespace()
+        .filter(|t| !t.to_ascii_lowercase().starts_with("sort:"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 搜索结果列 → 注入的 `sort:` 词。`None` = 默认顺序（不注入）。
+pub fn search_sort_token(col: usize, descending: bool) -> Option<&'static str> {
+    Some(match (col, descending) {
+        (0, false) => "sort:name",
+        (0, true) => "sort:name:desc",
+        (1, false) => "sort:path",
+        (1, true) => "sort:path:desc",
+        (2, false) => "sort:size",
+        (2, true) => "sort:size:desc",
+        (3, false) => "sort:modified",
+        (3, true) => "sort:modified:desc",
+        _ => return None,
+    })
+}
+
+/// 表头排序时单次最多取回条数（与 core PAGE_CACHE_TOP 对齐）。
+/// 只排首屏 200 条会把更大的文件留在未加载页，看起来像「丢结果」。
+pub const SORT_FETCH_CAP: usize = 8192;
+
+/// 按表头列对已返回的命中重排（与界面显示的 size/mtime/name/path 同口径）。
+/// 生产服务对 sort:size:desc 等写法排序不可靠时，以此兜住「看见的顺序」。
+pub fn sort_search_hits(hits: &mut [findx2_ipc::SearchHitDto], col: usize, descending: bool) {
+    if hits.len() < 2 {
+        return;
+    }
+    hits.sort_by(|a, b| {
+        let ord = match col {
+            0 => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            1 => a.path.to_ascii_lowercase().cmp(&b.path.to_ascii_lowercase()),
+            2 => a.size.cmp(&b.size),
+            3 => a.mtime.cmp(&b.mtime),
+            _ => std::cmp::Ordering::Equal,
+        };
+        if descending {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+}
+
+/// 按展示路径去重（保留先出现的）。翻页 + 本地重排时服务端 offset 序不稳会叠出重复行。
+pub fn dedupe_search_hits_by_path(hits: &mut Vec<findx2_ipc::SearchHitDto>) {
+    let mut seen = std::collections::HashSet::with_capacity(hits.len());
+    hits.retain(|h| {
+        let key = h.path.replace('/', "\\").to_ascii_lowercase();
+        seen.insert(key)
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,6 +991,54 @@ mod tests {
     }
 
     #[test]
+    fn strip_sort_tokens_removes_sort_words() {
+        assert_eq!(strip_sort_tokens("foo sort:size:desc bar"), "foo bar");
+        assert_eq!(strip_sort_tokens("sort:name"), "");
+        assert_eq!(strip_sort_tokens("report case:1"), "report case:1");
+    }
+
+    #[test]
+    fn search_sort_token_maps_columns() {
+        assert_eq!(search_sort_token(2, true), Some("sort:size:desc"));
+        assert_eq!(search_sort_token(3, false), Some("sort:modified"));
+        assert_eq!(search_sort_token(9, false), None);
+    }
+
+    #[test]
+    fn sort_search_hits_size_desc_is_monotonic() {
+        let mk = |name: &str, size: u64| findx2_ipc::SearchHitDto {
+            name: name.into(),
+            path: format!("/{name}"),
+            size,
+            ..Default::default()
+        };
+        let mut hits = vec![mk("a", 100), mk("b", 300), mk("c", 200)];
+        sort_search_hits(&mut hits, 2, true);
+        assert_eq!(hits.iter().map(|h| h.size).collect::<Vec<_>>(), vec![300, 200, 100]);
+        sort_search_hits(&mut hits, 2, false);
+        assert_eq!(hits.iter().map(|h| h.size).collect::<Vec<_>>(), vec![100, 200, 300]);
+    }
+
+        #[test]
+    fn dedupe_search_hits_keeps_first_path() {
+        let mk = |path: &str, size: u64| findx2_ipc::SearchHitDto {
+            name: path.into(),
+            path: path.into(),
+            size,
+            ..Default::default()
+        };
+        let mut hits = vec![
+            mk("C:/a/x.mp4", 1),
+            mk("C:\\a\\x.mp4", 2),
+            mk("C:/b/y.mp4", 3),
+        ];
+        dedupe_search_hits_by_path(&mut hits);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].size, 1);
+        assert_eq!(hits[1].path, "C:/b/y.mp4");
+    }
+
+#[test]
     fn format_time_accepts_unix_seconds_in_2020s() {
         // 2026-01-15 00:00:00 UTC
         let unix = 1_768_435_200u64;

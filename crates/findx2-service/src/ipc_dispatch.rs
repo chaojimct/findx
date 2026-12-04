@@ -260,12 +260,20 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             Some(eng),
         ) => {
             let flag = register_search(request_id);
+            // 压缩包条目命中排在全部文件命中之后：先取 [0, offset+limit) 的文件命中前缀，
+            // 再由 merge_archive_page 按合并序列切出当前页（limit=0 时保持旧的第一页行为）。
+            let fetch_limit = if limit == 0 {
+                limit
+            } else {
+                offset.saturating_add(limit)
+            };
+            let fetch_offset = if limit == 0 { offset } else { 0 };
             let outcome = search_ipc(
                 &eng,
                 &query,
                 pinyin,
-                limit,
-                offset,
+                fetch_limit,
+                fetch_offset,
                 pinyin_initials,
                 pinyin_full,
                 request_id,
@@ -275,11 +283,8 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             unregister_search(request_id);
             match outcome {
                 Ok((hits, total, elapsed_ms)) => {
-                    let (hits, total) = if offset == 0 {
-                        append_archive_hits(&eng, &query, hits, total)
-                    } else {
-                        (hits, total)
-                    };
+                    let (hits, total) =
+                        merge_archive_page(&eng, &query, hits, total, offset, limit);
                     IpcResponse::SearchResult {
                         hits,
                         total,
@@ -791,6 +796,15 @@ pub(crate) fn search_ipc(
             &SearchOptions {
                 allow_pinyin: pinyin,
                 content: crate::content_index::content_opt_with(pinyin_initials, pinyin_full),
+                // 启动历史加权：默认排序时把打开过的文件提到前面（core 侧判定口径）。
+                launch_path_scores: {
+                    let scores = crate::launch_hist::path_scores();
+                    if scores.is_empty() {
+                        None
+                    } else {
+                        Some(std::sync::Arc::new(scores))
+                    }
+                },
                 ..Default::default()
             },
             offset,
@@ -883,6 +897,20 @@ pub(crate) fn search_ipc(
                     dto.snippet = html.clone();
                     dto.snippet_window = *window_used;
                     dto.snippet_total = *total as u32;
+                }
+            }
+        }
+    }
+    // 内容徽标：对当页全部 hits 查 FAST 列（文件名命中也显示宏/加密/不完整）。
+    {
+        let idxs: Vec<u32> = hits.iter().map(|h| h.entry_idx).collect();
+        let flags = crate::content_index::flags_for(&engine, &idxs, idxs.len().max(1));
+        if !flags.is_empty() {
+            for (h, dto) in hits.iter().zip(dtos.iter_mut()) {
+                if let Some(f) = flags.get(&h.entry_idx) {
+                    dto.has_macros = f.has_macros;
+                    dto.encrypted = f.encrypted;
+                    dto.partial = f.partial;
                 }
             }
         }
@@ -1138,20 +1166,43 @@ mod upgrade_negotiation_tests {
     }
 }
 
-/// Append outer-archive hits whose entries match a plain name query. The outer
-/// file stays the result; inner paths are attached for the preview/badge.
-fn append_archive_hits(
+/// 把压缩包条目命中并进分页结果。外层文件仍是结果本体，条目路径挂在命中上供预览/徽标。
+///
+/// `prefix_hits` 是文件命中从 0 到本页页尾的前缀（调用方按 offset+limit 取）。
+/// 合并序列 = 文件命中（原序）+ 仅条目命中（按组顺序接在末尾），再按 offset/limit 切页，
+/// 因此后面的页也能取到仅条目命中，而不是只并进第一页（见 archive_page::merged_page）。
+/// 外层文件名本身已字面命中查询词的，认定它已在文件命中全集里：本页前缀里就给它挂条目数，
+/// 不在前缀里就不重复追加，避免深翻页时同一外层文件出现两次。
+fn merge_archive_page(
     engine: &findx2_core::SearchEngine,
     query: &str,
-    mut hits: Vec<findx2_ipc::SearchHitDto>,
-    mut total: u32,
+    mut prefix_hits: Vec<findx2_ipc::SearchHitDto>,
+    file_total: u32,
+    offset: usize,
+    limit: usize,
 ) -> (Vec<findx2_ipc::SearchHitDto>, u32) {
-    let groups = crate::archive_index::search(query, 20);
-    if groups.is_empty() {
-        return (hits, total);
+    if limit == 0 && offset != 0 {
+        return (prefix_hits, file_total);
     }
+    let want_groups = offset.saturating_add(limit).max(20).min(500);
+    let groups = crate::archive_index::search(query, want_groups);
+    if groups.is_empty() {
+        if limit == 0 {
+            return (prefix_hits, file_total);
+        }
+        let page = prefix_hits.into_iter().skip(offset).take(limit).collect();
+        return (page, file_total);
+    }
+    // 与 archive_index::search 同口径的查询词（忽略 field 谓词），判断外层文件名是否已字面命中。
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .filter(|t| !t.contains(':'))
+        .map(|t| t.trim_matches('"').to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
     let g = engine.index_store();
     let volumes = findx2_content::build_vols(&g);
+    let mut archive_only: Vec<findx2_ipc::SearchHitDto> = Vec::new();
     for group in groups {
         let Some(slot) = volumes.iter().position(|(_, key)| key == &group.volume) else {
             continue;
@@ -1180,13 +1231,18 @@ fn append_archive_hits(
             .map(|m| m.path.clone())
             .collect();
         let count = group.total;
-        if let Some(h) = hits.iter_mut().find(|h| h.entry_idx == idx) {
+        if let Some(h) = prefix_hits.iter_mut().find(|h| h.entry_idx == idx) {
             h.archive_matches = count;
             h.archive_entries = entries;
             continue;
         }
+        // 外层文件名已字面命中：它在文件命中全集里（可能在本页之后），不重复追加。
+        let name_lc = name.to_lowercase();
+        if !terms.is_empty() && terms.iter().all(|t| name_lc.contains(t)) {
+            continue;
+        }
         let snippet = format!("压缩包内 {} 项：{}", count, entries.join("、"));
-        hits.push(findx2_ipc::SearchHitDto {
+        archive_only.push(findx2_ipc::SearchHitDto {
             entry_idx: idx,
             name,
             path,
@@ -1202,7 +1258,29 @@ fn append_archive_hits(
             archive_entries: entries,
             ..Default::default()
         });
-        total = total.saturating_add(1);
     }
-    (hits, total)
+    if limit == 0 {
+        // limit 未指定（老客户端）：保持第一页 enrich + 追加的旧行为。
+        let added = archive_only.len() as u32;
+        prefix_hits.extend(archive_only);
+        return (prefix_hits, file_total.saturating_add(added));
+    }
+    let file_ids: Vec<u64> = prefix_hits.iter().map(|h| u64::from(h.entry_idx)).collect();
+    let archive_ids: Vec<u64> = archive_only.iter().map(|h| u64::from(h.entry_idx)).collect();
+    let total = if file_ids.len() >= file_total as usize {
+        crate::archive_page::merged_total(&file_ids, &archive_ids) as u32
+    } else {
+        file_total.saturating_add(archive_ids.len() as u32)
+    };
+    let page_ids = crate::archive_page::merged_page(&file_ids, &archive_ids, offset, limit);
+    let mut by_id: std::collections::HashMap<u32, findx2_ipc::SearchHitDto> = prefix_hits
+        .into_iter()
+        .chain(archive_only)
+        .map(|h| (h.entry_idx, h))
+        .collect();
+    let page = page_ids
+        .iter()
+        .filter_map(|id| by_id.remove(&(*id as u32)))
+        .collect();
+    (page, total)
 }

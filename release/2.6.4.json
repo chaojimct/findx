@@ -1,0 +1,58 @@
+{
+  "version": "2.6.4",
+  "baseline": "2.6.3",
+  "channel": "stable",
+  "publish_ready": true,
+  "windows_gui": "native",
+  "gates": [
+    {
+      "id": "tag-flat-tab-and-schema-v6",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "result-row-thumbs-and-badges",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "search-header-sort",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "archive-incremental-and-entry-preview",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "recycle-ifileoperation-undo",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-check-all-targets",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-tests",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    }
+  ],
+  "engine_binary_baseline": "Content schema bumped to v6 (tags field). File index unchanged. Installer still ships GUI, service and CLI together.",
+  "gate_evidence": "release/2.6.4.md",
+  "limitations": [
+    "Content schema v6 requires a manual full-text rebuild; the old v5 index is marked stale.",
+    "Shell thumbnails depend on Windows Explorer thumbnail providers; some formats fall back to Lucide icons.",
+    "2.5.20 and 2.6.1 clients still contain the broken updater guard: updating from them must be done by running the setup manually once. 2.6.2+ can update in-app."
+  ]
+}
