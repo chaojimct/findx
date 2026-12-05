@@ -104,6 +104,15 @@ pub struct ParsedQuery {
     pub content_substring: Option<String>,
     /// `utf8content:`
     pub utf8content_substring: Option<String>,
+    /// `tag:合同` / `tag:合同;工作`：命中「挂有**任一**指定标签」的条目（OR 语义）。
+    /// 空 = 不按标签过滤。标签名大小写不敏感。
+    ///
+    /// 标签数据本身不在索引里（索引是只读的），由调用方通过
+    /// `SearchOptions::tag_lookup` 注入「条目身份 → 标签名」的解析器；
+    /// 未注入时带 `tag:` 的查询会报错而不是静默返回空（见搜索层）。
+    pub tag_include: Vec<String>,
+    /// `-tag:合同`：排除挂有任一指定标签的条目。
+    pub tag_exclude: Vec<String>,
 }
 
 impl Default for ParsedQuery {
@@ -159,6 +168,8 @@ impl Default for ParsedQuery {
             dupe_kind: None,
             content_substring: None,
             utf8content_substring: None,
+            tag_include: Vec::new(),
+            tag_exclude: Vec::new(),
         }
     }
 }
@@ -212,6 +223,29 @@ impl QueryParser {
                         continue;
                     }
                 }
+            }
+
+            // `-tag:合同` 排除标签。**必须在 try_parse_func 之前**：否则 `-tag:临时`
+            // 会先被当成 `key:value`（key = "-tag"）并报「未知修饰符」。
+            // 只对 `tag:` 生效；`-foo` 仍按普通文件名片段处理（Everything 语义）。
+            if let Some(inner) = rest
+                .strip_prefix("-tag:")
+                .or_else(|| rest.strip_prefix("-TAG:"))
+            {
+                let (val, remain) = take_func_val_and_remain(inner);
+                let names: Vec<String> = val
+                    .split(';')
+                    .map(|x| x.trim().to_ascii_lowercase())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                if names.is_empty() {
+                    return Err(Error::Query(
+                        "-tag: 需要一个标签名（可用 `-tag:合同;工作` 表示排除任一）".into(),
+                    ));
+                }
+                q.tag_exclude.extend(names);
+                rest = remain;
+                continue;
             }
 
             if let Some((key, val, remain)) = try_parse_func(rest)? {
@@ -422,6 +456,19 @@ fn apply_func(q: &mut ParsedQuery, key: &str, val: &str) -> std::result::Result<
         "sizedupe" => q.dupe_kind = Some("size".into()),
         "content" => q.content_substring = Some(val.to_string()),
         "utf8content" => q.utf8content_substring = Some(val.to_string()),
+        "tag" => {
+            // 标签名以 `;` 分隔，OR 语义；大小写不敏感（与 GUI 侧一致）。
+            // 空值视为无效修饰符而不是「匹配全部」，避免 `tag:` 静默变成无过滤。
+            let names: Vec<String> = val
+                .split(';')
+                .map(|x| x.trim().to_ascii_lowercase())
+                .filter(|x| !x.is_empty())
+                .collect();
+            if names.is_empty() {
+                return Err(Error::Query("tag: 需要一个标签名（可用 `tag:合同;工作` 表示任一）".into()));
+            }
+            q.tag_include.extend(names);
+        }
         _ => {
             return Err(Error::Query(format!("未知修饰符: {k}")));
         }
@@ -1102,6 +1149,7 @@ fn try_parse_func(s: &str) -> Result<Option<(&'static str, &str, &str)>, Error> 
         "sizedupe" => Some("sizedupe"),
         "content" => Some("content"),
         "utf8content" => Some("utf8content"),
+        "tag" => Some("tag"),
         _ => None,
     };
     if let Some(m) = mapped {
@@ -1255,5 +1303,47 @@ mod tests {
     #[test]
     fn unknown_single_word_modifier_still_errors() {
         assert!(QueryParser::parse("foo:bar").is_err());
+    }
+
+    #[test]
+    fn tag_include_accepts_semicolon_or_list_and_normalizes_case() {
+        let q = QueryParser::parse("tag:合同").unwrap();
+        assert_eq!(q.tag_include, vec!["合同"]);
+        assert!(q.tag_exclude.is_empty());
+
+        // 分号分隔 = 任一命中；大小写统一小写（中文不受影响，英文标签要归一）。
+        let q = QueryParser::parse("tag:合同;Work").unwrap();
+        assert_eq!(q.tag_include, vec!["合同", "work"]);
+    }
+
+    #[test]
+    fn tag_exclude_uses_leading_dash_and_does_not_eat_plain_tokens() {
+        let q = QueryParser::parse("-tag:临时").unwrap();
+        assert_eq!(q.tag_exclude, vec!["临时"]);
+        assert!(q.tag_include.is_empty());
+
+        // include 与 exclude 可共存。
+        let q = QueryParser::parse("tag:合同 -tag:作废").unwrap();
+        assert_eq!(q.tag_include, vec!["合同"]);
+        assert_eq!(q.tag_exclude, vec!["作废"]);
+
+        // `-foo` 不是标签语法，必须仍按普通文件名片段处理（不能被 -tag 分支吃掉）。
+        let q = QueryParser::parse("-foo").unwrap();
+        assert!(q.tag_exclude.is_empty());
+    }
+
+    #[test]
+    fn empty_tag_value_is_an_error_not_a_silent_match_all() {
+        // `tag:` 后没有值：必须报错。静默当成「无过滤」会让调用方误以为筛选生效了。
+        assert!(QueryParser::parse("tag:").is_err());
+        assert!(QueryParser::parse("-tag:").is_err());
+    }
+
+    #[test]
+    fn tag_with_free_text_combines() {
+        let q = QueryParser::parse("报告 tag:重要 sort:size").unwrap();
+        assert_eq!(q.tag_include, vec!["重要"]);
+        assert!(q.name_terms.contains(&"报告".to_string()));
+        assert!(q.sort_explicit);
     }
 }

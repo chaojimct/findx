@@ -119,6 +119,12 @@ pub struct LocalPrefs {
     /// 引导页版本：0 = 未完成；完成/跳过后写成当前 `ONBOARDING_VERSION`。
     #[serde(default)]
     pub onboarding_version: u32,
+    /// 通知设置（类别开关、投递方式、合并窗口）。
+    ///
+    /// `#[serde(default)]`：旧配置文件没有这一节，解析成默认值即可，
+    /// 不能因为新增字段让用户丢全部设置。
+    #[serde(default)]
+    pub notice: crate::notice_settings::NoticeSettings,
 }
 
 fn default_usage_depth()->usize{3}
@@ -165,6 +171,7 @@ impl Default for LocalPrefs {
             window_material: crate::window_material::WindowMaterial::default(),
             material_opacity: default_material_opacity(),
             onboarding_version: 0,
+            notice: Default::default(),
         }
     }
 }

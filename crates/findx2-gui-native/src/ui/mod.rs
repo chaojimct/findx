@@ -13,6 +13,7 @@ mod native_focus;
 mod result_table;
 pub mod rich_view;
 pub mod settings_window;
+pub mod approval_window;
 pub mod ui_stall;
 pub mod update_card;
 
@@ -88,6 +89,47 @@ pub fn start(opts: LaunchOptions) {
                 });
             })
             .detach();
+
+            // 补发「GUI 不在时」攒下的通知。
+            //
+            // service（Session 0）和 `findx mcp`（AI 宿主进程）都无法直接弹托盘气泡：
+            // 前者在 Session 0 没有交互桌面，后者没有 HWND。它们把通知落盘到
+            // spool，GUI 启动后在这里补发——这是「通知一定送到用户」的最后一环。
+            //
+            // 放到 background_spawn 里：spool 读取 + 气泡投递有几十毫秒 IO，
+            // 不能阻塞首帧。
+            cx.spawn(async move |cx| {
+                let (shown, failed) = cx
+                    .background_spawn(async {
+                        // 用户设置：关掉的类别不弹系统通知（但仍会进应用内列表，
+                        // 由 GUI 从 spool 读出来渲染，不在这一步丢弃）。
+                        let settings = crate::prefs::load_prefs().notice;
+                        let mut d = if matches!(
+                            settings.mode,
+                            crate::notice_settings::DeliveryMode::InAppOnly
+                        ) {
+                            // 只落盘不弹窗：补发时把通知留在盘上供应用内展示。
+                            findx2_notify::Dispatcher::new(findx2_notify::DispatcherConfig::default())
+                        } else {
+                            findx2_notify::default_dispatcher()
+                        };
+                        // 同时读「本机 spool」和「service 的 ProgramData spool」：
+                        // service 在 Session 0 攒下的通知只有从这里才能到用户眼前。
+                        d.resend_from_dirs(&findx2_notify::resend_source_dirs())
+                    })
+                    .await;
+                if shown > 0 || failed > 0 {
+                    eprintln!("FindX: 补发离线通知 成功 {shown} 条，失败 {failed} 条");
+                }
+            })
+            .detach();
+
+            // 启动时若有 AI 提交的待审批计划，直接把审批窗口拉起来。
+            //
+            // AI 提交时 GUI 可能没开（`findx mcp` 是独立进程），
+            // 所以这个检查是必要的——否则用户永远不知道 AI 在等他。
+            // 没有待批项时**不**开窗（不打扰）。
+            open_approval_window_if_pending(cx);
 
             let window_size = launch_window_size();
             let bounds = Bounds::centered(None, window_size, cx);
@@ -198,6 +240,48 @@ pub fn open_settings_window(session: Entity<AppSession>, cx: &mut App) {
             });
         }
         Err(err) => eprintln!("findx2-gui-native: failed to open settings: {err:?}"),
+    }
+}
+
+/// 打开 AI 操作审批窗口。
+///
+/// ## 为什么按需打开而不是常驻
+///
+/// 审批窗口常驻会让用户觉得「总有个东西在等我」，而实际上大多数时候
+/// 队列是空的。按需打开（托盘红点/菜单点击）符合「有事才找你」的原则。
+///
+/// 窗口关闭后 AI 仍在等待——计划在文件系统里，用户重新打开就能看到。
+/// 这也是队列相对弹窗的核心优势：**不依赖窗口存活**。
+pub fn open_approval_window(cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(720.), px(560.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(480.), px(360.))),
+        ..gpui_kit::component::TitleBar::window_options()
+    };
+    match gpui_kit::open_window(options, cx, |window, cx| {
+        window.set_window_title("FindX — AI 操作审批");
+        cx.new(|cx| approval_window::ApprovalWindow::new(window, cx))
+    }) {
+        Ok(_) => {}
+        Err(err) => eprintln!("findx2-gui-native: failed to open approval window: {err:?}"),
+    }
+}
+
+/// 启动时若有待审批项，自动打开审批窗口。
+///
+/// 只在**确实有事**时打扰用户。AI 提交计划时 GUI 可能没开
+/// （`findx mcp` 独立进程），所以启动检查是必要的——
+/// 否则用户永远不知道 AI 在等他。
+pub fn open_approval_window_if_pending(cx: &mut App) {
+    let pending = crate::approval_ui::ApprovalUi::default_location()
+        .map(|mut ui| {
+            ui.refresh(findx2_actions::approval::now_ms(), 0);
+            ui.pending_count()
+        })
+        .unwrap_or(0);
+    if pending > 0 {
+        open_approval_window(cx);
     }
 }
 

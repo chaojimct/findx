@@ -744,6 +744,15 @@ pub struct UsageItemDto {
     pub files: u64,
     pub directories: u64,
     pub unknown: u64,
+    /// 物理占用（磁盘实际分配字节数）。`None` = 服务端未提供。
+    ///
+    /// 与 `logical` 的差别在稀疏文件、NTFS 压缩、硬链接下可能**很大**：
+    /// 一个 1GB 的稀疏文件可能只占几 MB。做磁盘清理建议必须用这个数，
+    /// 否则会向用户承诺一个删不出来的空间量。
+    ///
+    /// 缺省 `None`：老版 service 不提供，客户端应退回用 `logical` 并标注口径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocated: Option<u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsagePageDto {

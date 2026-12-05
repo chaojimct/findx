@@ -242,6 +242,7 @@ fn scan_tree_parallel(
         parent_id: 0,
         name: String::new(),
         size: 0,
+allocated: 0,
         mtime: 0,
         ctime: 0,
         attrs: 0x10,

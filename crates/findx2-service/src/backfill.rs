@@ -15,9 +15,13 @@
 //! - 删除了 `MERGE_CHUNK / MERGE_BREATHE / try_write_for 礼让`等所有"和 search 抢锁"的代码；
 //! - overlay 不再是 DashMap，是平铺 `Vec<AtomicU64>`，内存固定 16B × entry_count。
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+#[cfg(unix)]
+use std::time::Duration;
 
 /// 防止启动时与 JournalGap 重建后重复拉起两条回填线程。
 static BACKFILL_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -45,6 +49,7 @@ fn backfill_enabled() -> bool {
 
 /// 单次往 overlay 灌入的批大小——纯内存操作，给个稍大点的值减少调度开销。
 /// overlay.put 是 atomic store，无锁；这里大小只影响日志/进度更新粒度。
+#[cfg(unix)]
 const OVERLAY_BATCH: usize = 8_192;
 
 pub(crate) fn spawn_backfill(engine: Arc<SearchEngine>, index_path: std::path::PathBuf, stop: Arc<AtomicBool>) {
@@ -55,9 +60,25 @@ pub(crate) fn spawn_backfill(engine: Arc<SearchEngine>, index_path: std::path::P
         ));
         return;
     }
-    if engine.metadata_ready() {
-        info!("索引 metadata_ready 已为 true，跳过后台回填");
+    // 两个就绪位是**正交**的：
+    // - `metadata_ready`：size/mtime 是否已回填（搜索排序/过滤依赖它）
+    // - `allocated_ready`：`FileEntry::allocated`（物理占用）是否已采集
+    //
+    // 只有两者都就绪才能跳过。SSD 建库后 `metadata_ready == true` 但老库
+    // `allocated_ready == false` 是升级后的常态——那种情况必须继续跑，
+    // 否则磁盘清理建议会对所有文件报「未知」。
+    let (meta_ok, alloc_ok) = {
+        let g = engine.index_store();
+        (g.metadata_ready, g.allocated_ready)
+    };
+    if meta_ok && alloc_ok {
+        info!("索引 metadata_ready 与 allocated_ready 均已为 true，跳过后台回填");
         return;
+    }
+    if !meta_ok && alloc_ok {
+        info!("索引需补元数据（metadata_ready=false），启动后台回填");
+    } else if meta_ok && !alloc_ok {
+        info!("索引缺物理占用列（allocated_ready=false，v7 之前的老库），启动一次补采");
     }
     if BACKFILL_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -95,6 +116,7 @@ pub(crate) fn spawn_backfill(engine: Arc<SearchEngine>, index_path: std::path::P
 ///
 /// overlay flush 在 `bulk_apply` 里记一条 `FullResync`，`persist_index` 见到后走
 /// v6 全量分段重写（与旧 v5 一次 549MB 同量级，但一生一次）。独立线程跑，不阻塞调用者。
+#[cfg(unix)]
 fn spawn_final_persist(engine: Arc<SearchEngine>, path: std::path::PathBuf) {
     spawn_final_persist_for_epoch(engine,path,None)
 }
@@ -159,7 +181,9 @@ fn spawn_final_persist_for_epoch(engine:Arc<SearchEngine>,path:std::path::PathBu
                 }
             }
             // 终态已落盘：断点边车使命完成，删除（下次回填从头也不怕，因为 ready=true 不会再回填）。
+            // 边车本身是 Unix 回填路径的产物；Windows 走 `backfill_bounded`，没有边车要删。
             if epoch.is_some_and(|e| engine.metadata_epoch() != e) { return; }
+            #[cfg(unix)]
             delete_overlay_sidecar(&path);
             crate::runtime_lifecycle::success_optional(&mut lifecycle);
             let msg = format!(
@@ -338,19 +362,25 @@ fn unix_dir_name<'a>(
 
 /// 单卷待回填集合（P1-5 按卷画像独立建池时跨函数传递）。
 
+// 断点边车整段只在 Unix 回填路径（`backfill_loop` 的 unix 版本）里用；
+// Windows 走 `backfill_bounded`，不需要它，所以逐项标 `cfg(unix)`。
 /// overlay 断点边车 `<index>.overlay.bin`（P2 回填续跑）。
 /// 格式（LE）：magic "FXOV" u32 + version u32(1) + entry_count u64 + count u64 +
 /// 每条 24B（idx u64, size u64, mtime_secs u32, ctime_secs u32）。
 /// 原子落盘（tmp + rename）；entry_count 对不上直接丢弃（索引换过）。
+#[cfg(unix)]
 const OVERLAY_MAGIC: u32 = 0x4658_4F56;
+#[cfg(unix)]
 const OVERLAY_VERSION: u32 = 1;
 
+#[cfg(unix)]
 fn overlay_sidecar_path(index_path: &std::path::Path) -> std::path::PathBuf {
     let mut p = index_path.as_os_str().to_owned();
     p.push(".overlay.bin");
     std::path::PathBuf::from(p)
 }
 
+#[cfg(unix)]
 fn save_overlay_sidecar(
     engine: &Arc<SearchEngine>,
     index_path: &std::path::Path,
@@ -379,6 +409,7 @@ fn save_overlay_sidecar(
     );
     Ok(())
 }
+#[cfg(unix)]
 
 /// 加载断点边车（entry_count 对不上就丢弃）；返回载入条数。
 fn load_overlay_sidecar(
@@ -435,6 +466,7 @@ fn load_overlay_sidecar(
     Ok(loaded)
 }
 
+#[cfg(unix)]
 fn delete_overlay_sidecar(index_path: &std::path::Path) {
     let _ = std::fs::remove_file(overlay_sidecar_path(index_path));
 }
@@ -497,6 +529,13 @@ fn backfill_loop(engine:Arc<SearchEngine>,index_path:std::path::PathBuf,stop:Arc
     if coverage.unknown!=0 {
         engine.set_backfill_error(Some(format!("元数据回填遍历完成但仍有 {} 条未验证（失败/并发变更）；metadata_ready 保持 false，重启/重建后可重试",coverage.unknown)));
         return Ok(());
+    }
+    // 这一趟 `commit_metadata_observation` 已经把 `FILE_ID_EXTD_DIR_INFO.AllocationSize`
+    // 写进了 `entries[i].allocated`，所以物理占用列到此采集完成。
+    // 标记后落盘，下次启动不再重跑（v5/v6 老库升级靠的就是这一步）。
+    if !engine.index_store().allocated_ready {
+        engine.set_allocated_ready(true).map_err(anyhow::Error::msg)?;
+        info!("物理占用列（allocated）采集完成，已标记落盘");
     }
     // No full overlay sidecar snapshot. The existing overlay is drained in bounded
     // pages at final persist; failure coverage never becomes metadata_ready=true.

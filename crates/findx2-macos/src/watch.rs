@@ -432,6 +432,7 @@ fn path_to_event(path: &str, flags: u32, event_inode: Option<u64>) -> Option<Cha
         return Some(ChangeEvent::DataOrMeta {
             file_id: ino,
             size: Some(size),
+allocated: 0,
             mtime: Some(mtime),
             ctime: Some(ctime),
             create_if_missing: None,

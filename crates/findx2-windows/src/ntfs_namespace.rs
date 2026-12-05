@@ -70,7 +70,8 @@ fn live_pending_placement(event:&ChangeEvent, expected:NamespaceScope, observed:
  // directory may be created by a later journal batch; never invent its lineage.
  let Some(link)=observed.links.iter().find(|link|known_parent(link.parent))else{return Ok(None)};
  if known_identity {Ok(Some(ChangeEvent::Rename{file_id:*file_id,new_parent_id:link.parent,new_name:link.name.clone()}))}
- else {Ok(Some(ChangeEvent::Create{entry:findx2_core::RawEntry{file_id:*file_id,file_id_128:*file_id_128,parent_id:link.parent,name:link.name.clone(),size,mtime,ctime,attrs,is_dir:false}}))}
+ else {Ok(Some(ChangeEvent::Create{entry:findx2_core::RawEntry{file_id:*file_id,file_id_128:*file_id_128,parent_id:link.parent,name:link.name.clone(),size,allocated:0,mtime,ctime,attrs,is_dir:false}}))}
+
 }
 fn reconcile_live_pending(pending:&[ChangeEvent],expected:NamespaceScope,internal_parent:Option<u64>,mut observe:impl FnMut(u64)->Result<LiveFileObservation,String>,known_parent:impl Fn(u64)->bool,known_identity:impl Fn(u64)->bool)->Result<Vec<ChangeEvent>,String>{
  let mut seen=Vec::new();let mut result=Vec::new();seen.try_reserve(pending.len().min(64)).map_err(|_|"parked recovery allocation failed; cursor retained")?;
@@ -371,7 +372,8 @@ mod windows_resolver {
    for link in links {
     if self.recover_parent(link.parent,known,prefix,visiting,events,pending)? {
      let(size,mtime,ctime,attrs)=meta.ok_or("recovered ordinary parent lacks verified metadata")?;
-     prefix.push(ChangeEvent::Create{entry:findx2_core::RawEntry{file_id:id,file_id_128:None,parent_id:link.parent,name:link.name,size,mtime,ctime,attrs,is_dir:true}});
+     prefix.push(ChangeEvent::Create{entry:findx2_core::RawEntry{file_id:id,file_id_128:None,parent_id:link.parent,name:link.name,size,allocated:0,mtime,ctime,attrs,is_dir:true}});
+
      visiting.remove(&id);return Ok(true);
     }
    }
@@ -439,7 +441,8 @@ mod windows_resolver {
      }
      if let Some(link)=chosen {
       if known_identity(id){result.push(ChangeEvent::Rename{file_id:id,new_parent_id:link.parent,new_name:link.name});}
-      else{let(size,mtime,ctime,attrs)=meta.ok_or_else(||super::annotate("ordinary alias lacks verified metadata".into(),"file",id,Some(ev),&[],&[]))?;result.push(ChangeEvent::Create{entry:findx2_core::RawEntry{file_id:id,file_id_128:None,parent_id:link.parent,name:link.name,size,mtime,ctime,attrs,is_dir:attrs&16!=0}});}
+      else{let(size,mtime,ctime,attrs)=meta.ok_or_else(||super::annotate("ordinary alias lacks verified metadata".into(),"file",id,Some(ev),&[],&[]))?;result.push(ChangeEvent::Create{entry:findx2_core::RawEntry{file_id:id,file_id_128:None,parent_id:link.parent,name:link.name,size,allocated:0,mtime,ctime,attrs,is_dir:attrs&16!=0}});}
+
      }else if !ordinary_seen&&(internal||meta.is_none()){result.push(ChangeEvent::Delete{file_id:id});}
      else{return Err(super::annotate(NamespaceResolveError::Retry("live ordinary alias parent unresolved; exact prefix retained".into()),"file-links",id,Some(ev),&[],&[]));}
     }else if index<events.len(){result.push(ev.clone());}
@@ -539,9 +542,9 @@ mod tests {
   assert_eq!(found.name, name);
   let file_only = ChangeEvent::CreatePending { file_id: FILE, file_id_128: None, parent_id: PARENT, name: name.into(), attrs: 0, is_dir: false };
   assert!(journal_directory(std::slice::from_ref(&file_only), &[], FILE).is_none());
-  let root = findx2_core::platform::RawEntry { file_id: 1, file_id_128: None, parent_id: 0, name: String::new(), size: 0, mtime: 0, ctime: 0, attrs: 0x10, is_dir: true };
-  let parent = findx2_core::platform::RawEntry { file_id: PARENT, file_id_128: None, parent_id: 1, name: "parent".into(), size: 0, mtime: 0, ctime: 0, attrs: 0x10, is_dir: true };
-  let base = findx2_core::platform::RawEntry { file_id: BASE, file_id_128: None, parent_id: 1, name: "Microsoft.VisualStudio.WebToolsExtensions.vsix".into(), size: 9, mtime: 0, ctime: 0, attrs: 0, is_dir: false };
+  let root = findx2_core::platform::RawEntry { file_id: 1, file_id_128: None, parent_id: 0, name: String::new(), size: 0, allocated: 0, mtime: 0, ctime: 0, attrs: 0x10, is_dir: true };
+  let parent = findx2_core::platform::RawEntry { file_id: PARENT, file_id_128: None, parent_id: 1, name: "parent".into(), size: 0, allocated: 0, mtime: 0, ctime: 0, attrs: 0x10, is_dir: true };
+  let base = findx2_core::platform::RawEntry { file_id: BASE, file_id_128: None, parent_id: 1, name: "Microsoft.VisualStudio.WebToolsExtensions.vsix".into(), size: 9, allocated: 0, mtime: 0, ctime: 0, attrs: 0, is_dir: false };
   let store = findx2_core::IndexBuilder::new(b'C', 1, 7, 10).build_from_raw(vec![base], vec![root, parent], false).unwrap();
   let engine = findx2_core::SearchEngine::new(store);
   engine.enable_usage(1024 * 1024).unwrap();

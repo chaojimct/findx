@@ -54,3 +54,6 @@ __pycache__/
 \
 # dev web UI (untracked workdir, never commit)\
 gui/
+
+# 打 tag 时的临时提交信息文件（scripts/_tagmsg.txt）
+_tagmsg.txt

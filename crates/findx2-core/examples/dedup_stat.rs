@@ -21,6 +21,7 @@ fn raw(id: u64, parent: u64, name: &str, is_dir: bool, size: u64) -> RawEntry {
         parent_id: parent,
         name: name.to_string(),
         size,
+        allocated: 0,
         mtime: 0,
         ctime: 0,
         attrs: if is_dir { 0x10 } else { 0 },

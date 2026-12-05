@@ -117,7 +117,7 @@ fn pdf_cache() -> &'static std::sync::Mutex<PageCache> {
 /// Split a worker reply into its JSON header and raw PNG body.
 /// Framing: one `\n`-terminated JSON `Result<OutputHead, String>`,
 /// then exactly `png_len` raw bytes for `Pdf` (no JSON integer array).
-fn decode_response(bytes: &[u8]) -> Result<Output, String> {
+pub fn decode_response(bytes: &[u8]) -> Result<Output, String> {
     let nl = bytes
         .iter()
         .position(|&b| b == b'\n')

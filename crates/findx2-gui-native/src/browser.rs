@@ -82,6 +82,7 @@ pub fn list_with_hidden(
             name: e.file_name().to_string_lossy().into_owned(),
             path: e.path().to_string_lossy().into_owned(),
             size: meta.len(),
+
             mtime: meta
                 .modified()
                 .ok()
@@ -163,6 +164,7 @@ pub fn list_recursive(
                 name: e.file_name().to_string_lossy().into_owned(),
                 path: e.path().to_string_lossy().into_owned(),
                 size: meta.len(),
+
                 mtime: meta
                     .modified()
                     .ok()

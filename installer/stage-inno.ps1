@@ -3,6 +3,9 @@ param(
   [string] $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
   [string] $ReleaseDir = "",
   [string] $StageDir = "",
+  # GUI 实现类型。自 crates/findx2-gui-native 起只剩原生 GPUI 一种，默认 native。
+  [ValidateSet('native')]
+  [string] $Gui = 'native',
   [switch] $PlanOnly
 )
 $ErrorActionPreference = "Stop"

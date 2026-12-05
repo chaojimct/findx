@@ -249,6 +249,7 @@ fn scan_parallel(
         parent_id: 0,
         name: String::new(),
         size: 0,
+allocated: 0,
         mtime: 0,
         ctime: 0,
         attrs: 0x10,
@@ -364,6 +365,7 @@ struct MetaAt {
     is_dir: bool,
     is_link: bool,
     size: u64,
+allocated: 0,
     mtime: u64,
     ctime: u64,
 }
@@ -416,6 +418,7 @@ fn fstatat_fallback(dirfd: i32, name: &CString) -> Option<MetaAt> {
         is_dir: (st.st_mode & libc::S_IFMT) == libc::S_IFDIR,
         is_link: (st.st_mode & libc::S_IFMT) == libc::S_IFLNK,
         size: st.st_size as u64,
+allocated: 0,
         mtime: unix_secs_to_filetime(st.st_mtime.max(0) as u32),
         ctime: unix_secs_to_filetime(st.st_ctime.max(0) as u32),
     })

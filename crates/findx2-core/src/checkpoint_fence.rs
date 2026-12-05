@@ -274,6 +274,7 @@ mod checkpoint_fence_tests {
             parent_id: parent,
             name: name.into(),
             size: if dir { 0 } else { 10 },
+allocated: 0,
             mtime: 0,
             ctime: 0,
             attrs: if dir { 0x10 } else { 0 },

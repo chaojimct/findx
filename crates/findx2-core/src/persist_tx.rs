@@ -147,7 +147,7 @@ pub fn read_published(layout: &V6Layout) -> Result<Option<PublishedPointer>> {
     if ptr.format != FORMAT {
         return Err(persist_err(format!("unsupported published format {}", ptr.format)));
     }
-    if ptr.manifest.version != V6_VERSION {
+    if ptr.manifest.version != V6_VERSION && ptr.manifest.version != V6_VERSION - 1 {
         return Err(persist_err(format!("published manifest version {}", ptr.manifest.version)));
     }
     Ok(Some(ptr))
@@ -407,25 +407,28 @@ fn commit_delta_into(
                 for (idx, data) in patches {
                     if *idx as usize >= cur_e { return Err(persist_err("metadata batch slot out of bounds, need full")); }
                     let at = (*idx as usize * ENTRY_SIZE) as u64;
-                    pwrite(fe.as_mut().unwrap(), at, &data[..16], F_ENTRIES)?;
-                    pwrite(fe.as_mut().unwrap(), at + 30, &data[16..18], F_ENTRIES)?;
-                    bytes += 18;
+                    // v7：size[0..8] allocated[8..16] mtime[16..20] ctime[20..24] _pad[24..26]
+                    // 盘上布局与内存一致 → 前 24 字节整段 pwrite，_pad 落偏移 38。
+                    pwrite(fe.as_mut().unwrap(), at, &data[..24], F_ENTRIES)?;
+                    pwrite(fe.as_mut().unwrap(), at + 38, &data[24..26], F_ENTRIES)?;
+                    bytes += 26;
                 }
             }
-            Mutation::Meta { idx, size, mtime, ctime } => {
+            Mutation::Meta { idx, size, allocated, mtime, ctime } => {
                 let idx = *idx as usize;
                 if idx >= cur_e { return Err(persist_err(format!("Meta idx {idx} 越界, need full"))); }
-                let mut b = [0u8; 16];
+                let mut b = [0u8; 24];
                 b[0..8].copy_from_slice(&size.to_le_bytes());
-                b[8..12].copy_from_slice(&mtime.to_le_bytes());
-                b[12..16].copy_from_slice(&ctime.to_le_bytes());
+                b[8..16].copy_from_slice(&allocated.to_le_bytes());
+                b[16..20].copy_from_slice(&mtime.to_le_bytes());
+                b[20..24].copy_from_slice(&ctime.to_le_bytes());
                 pwrite(fe.as_mut().unwrap(), (idx * ENTRY_SIZE) as u64, &b, F_ENTRIES)?;
-                bytes += 16;
+                bytes += 24;
             }
             Mutation::PatchEntry { idx, entry } => {
                 let idx = *idx as usize;
                 if idx >= cur_e { return Err(persist_err(format!("PatchEntry {idx} 越界, need full"))); }
-                let b = crate::persist::file_entry_to_disk_bytes_v5(entry);
+                let b = crate::persist::file_entry_to_disk_bytes_v7(entry);
                 pwrite(fe.as_mut().unwrap(), (idx * ENTRY_SIZE) as u64, &b, F_ENTRIES)?;
                 bytes += ENTRY_SIZE as u64;
             }
@@ -438,7 +441,7 @@ fn commit_delta_into(
             }
             Mutation::PushFile { entry, frn, name } => {
                 append_name(&mut fn_, entry.name_offset, name, &mut bytes)?;
-                let b = crate::persist::file_entry_to_disk_bytes_v5(entry);
+                let b = crate::persist::file_entry_to_disk_bytes_v7(entry);
                 pwrite(fe.as_mut().unwrap(), (cur_e * ENTRY_SIZE) as u64, &b, F_ENTRIES)?;
                 pwrite(ff.as_mut().unwrap(), (cur_e * FRN_SIZE) as u64, &frn.to_le_bytes(), F_FRNS)?;
                 bytes += (ENTRY_SIZE + FRN_SIZE) as u64;
@@ -446,7 +449,7 @@ fn commit_delta_into(
             }
             Mutation::PushDir { entry, frn, dir, name } => {
                 append_name(&mut fn_, entry.name_offset, name, &mut bytes)?;
-                let eb = crate::persist::file_entry_to_disk_bytes_v5(entry);
+                let eb = crate::persist::file_entry_to_disk_bytes_v7(entry);
                 pwrite(fe.as_mut().unwrap(), (cur_e * ENTRY_SIZE) as u64, &eb, F_ENTRIES)?;
                 pwrite(ff.as_mut().unwrap(), (cur_e * FRN_SIZE) as u64, &frn.to_le_bytes(), F_FRNS)?;
                 let db = crate::persist::dir_entry_to_bytes(dir);
@@ -460,7 +463,7 @@ fn commit_delta_into(
                 let idx = *idx as usize;
                 if idx >= cur_e { return Err(persist_err(format!("RepathFile idx {idx} 越界, need full"))); }
                 append_name(&mut fn_, entry.name_offset, name, &mut bytes)?;
-                let b = crate::persist::file_entry_to_disk_bytes_v5(entry);
+                let b = crate::persist::file_entry_to_disk_bytes_v7(entry);
                 pwrite(fe.as_mut().unwrap(), (idx * ENTRY_SIZE) as u64, &b, F_ENTRIES)?;
                 bytes += ENTRY_SIZE as u64;
             }
@@ -468,7 +471,7 @@ fn commit_delta_into(
                 let (idx, di) = (*idx as usize, *di as usize);
                 if idx >= cur_e || di >= cur_d { return Err(persist_err(format!("RepathDir {idx}/{di} 越界, need full"))); }
                 append_name(&mut fn_, entry.name_offset, name, &mut bytes)?;
-                let eb = crate::persist::file_entry_to_disk_bytes_v5(entry);
+                let eb = crate::persist::file_entry_to_disk_bytes_v7(entry);
                 pwrite(fe.as_mut().unwrap(), (idx * ENTRY_SIZE) as u64, &eb, F_ENTRIES)?;
                 let db = crate::persist::dir_entry_to_bytes(dir);
                 pwrite(fd.as_mut().unwrap(), (di * DIR_SIZE) as u64, &db, F_DIRS)?;
@@ -646,7 +649,7 @@ fn walk_size(path: &Path) -> u64 {
 
 fn entries_bytes(store: &IndexStore) -> Vec<u8> {
     let mut b = Vec::with_capacity(store.entries.len() * ENTRY_SIZE);
-    for e in &store.entries { b.extend_from_slice(&crate::persist::file_entry_to_disk_bytes_v5(e)); }
+    for e in &store.entries { b.extend_from_slice(&crate::persist::file_entry_to_disk_bytes_v7(e)); }
     b
 }
 fn dirs_bytes(store: &IndexStore) -> Vec<u8> {
@@ -1345,6 +1348,7 @@ mod clone_tests {
             parent_id: parent,
             name: name.into(),
             size: 10,
+allocated: 0,
             mtime: 1,
             ctime: 1,
             attrs: 0,
@@ -1356,6 +1360,7 @@ mod clone_tests {
             parent_id: parent,
             name: name.into(),
             size: 0,
+allocated: 0,
             mtime: 0,
             ctime: 0,
             attrs: 0x10,
@@ -1371,6 +1376,7 @@ mod clone_tests {
         let name = b"tmp.bin".to_vec();
         let entry = FileEntry {
             size: 123,
+allocated: 0,
             mtime: 2,
             ctime: 2,
             name_offset: base_names as u32,

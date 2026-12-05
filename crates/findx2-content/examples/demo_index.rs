@@ -16,6 +16,7 @@ fn raw(file_id: u64, parent_id: u64, name: &str, is_dir: bool) -> RawEntry {
         parent_id,
         name: name.to_owned(),
         size: 0,
+allocated: 0,
         mtime: 0,
         ctime: 0,
         attrs: 0,

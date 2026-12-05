@@ -35,14 +35,22 @@ use roaring::RoaringBitmap;
 
 use crate::index::{DirEntry, FileEntry, FrnIdxMap, IndexStore, Mutation, VolumeState};
 use crate::persist::{
-    dir_entry_from_bytes, file_entry_from_disk_bytes_v5,
+    dir_entry_from_bytes, file_entry_from_disk_bytes_v5, file_entry_from_disk_bytes_v7,
     load_exclude_sidecar, mount_trigram_sidecars,
-    FILE_ENTRY_V5_DISK_SIZE,
+    FILE_ENTRY_V7_DISK_SIZE,
 };
 use crate::Result;
 
-pub const V6_VERSION: u32 = 6;
-pub(crate) const ENTRY_SIZE: usize = FILE_ENTRY_V5_DISK_SIZE; // 32
+/// 分段目录的布局版本。
+///
+/// v6 段目录的 `entries.dat` 是 32 字节/条；v7 因 `FileEntry` 加了 `allocated`
+/// 变成 40 字节/条。**段目录没有独立的版本字段**，版本只在 manifest 里，
+/// 所以这里必须跟着 `FileEntry` 的布局一起 bump —— 否则 v6 段目录会被按 40 字节
+/// 误读成垃圾（长度校验恰好能挡住，但报错信息会指向「文件损坏」而非「版本过旧」）。
+pub const V6_VERSION: u32 = 7;
+/// v6 段目录的 `entries.dat` 条目尺寸（`allocated` 缺失，加载时落 0）。
+pub(crate) const ENTRY_SIZE_V6: usize = 32;
+pub(crate) const ENTRY_SIZE: usize = FILE_ENTRY_V7_DISK_SIZE; // 40
 pub(crate) const FRN_SIZE: usize = 8;
 pub(crate) const DIR_SIZE: usize = 24;
 pub(crate) const RANGE_SIZE: usize = 8;
@@ -181,13 +189,19 @@ pub(crate) fn read_legacy_manifest(layout: &V6Layout) -> Result<V6Manifest> {
         .map_err(|e| crate::Error::Persist(format!("v6 读 manifest 失败 {}: {e}", p.display())))?;
     let m: V6Manifest = serde_json::from_slice(&bytes)
         .map_err(|e| crate::Error::Persist(format!("v6 manifest 解析失败: {e}")))?;
-    if m.version != V6_VERSION {
+    if m.version != V6_VERSION && m.version != V6_VERSION - 1 {
         return Err(crate::Error::Persist(format!(
-            "v6 manifest 版本 {} 不受支持（期望 {V6_VERSION}）",
-            m.version
+            "v6 manifest 版本 {} 不受支持（期望 {V6_VERSION} 或 {}）",
+            m.version,
+            V6_VERSION - 1
         )));
     }
     Ok(m)
+}
+
+/// 按 manifest 版本决定 `entries.dat` 的条目尺寸。
+fn entry_size_for(version: u32) -> usize {
+    if version >= V6_VERSION { ENTRY_SIZE } else { ENTRY_SIZE_V6 }
 }
 
 pub fn v6_save_full(layout: &V6Layout, store: &IndexStore) -> Result<u64> {
@@ -202,15 +216,25 @@ pub fn v6_save_full_at(layout: &V6Layout, store: &IndexStore, wal_seq: u64) -> R
     crate::persist_tx::save_full_generation(layout, store, wal_seq)
 }
 
-fn parse_entries(buf: &[u8]) -> Result<Vec<FileEntry>> {
-    if buf.len() % ENTRY_SIZE != 0 {
-        return Err(crate::Error::Persist("v6 entries 长度非 32 整数倍".into()));
+fn parse_entries(buf: &[u8], entry_size: usize) -> Result<Vec<FileEntry>> {
+    if buf.len() % entry_size != 0 {
+        return Err(crate::Error::Persist(format!(
+            "v6 entries 长度 {} 非条目尺寸 {entry_size} 的整数倍",
+            buf.len()
+        )));
     }
-    let mut out = Vec::with_capacity(buf.len() / ENTRY_SIZE);
-    for chunk in buf.chunks_exact(ENTRY_SIZE) {
-        let mut a = [0u8; ENTRY_SIZE];
-        a.copy_from_slice(chunk);
-        out.push(file_entry_from_disk_bytes_v5(&a));
+    let mut out = Vec::with_capacity(buf.len() / entry_size);
+    for chunk in buf.chunks_exact(entry_size) {
+        if entry_size == ENTRY_SIZE {
+            let mut a = [0u8; ENTRY_SIZE];
+            a.copy_from_slice(chunk);
+            out.push(file_entry_from_disk_bytes_v7(&a));
+        } else {
+            // v6（32 字节）没有 `allocated` → 解出 `allocated == 0`（未知）。
+            let mut v6 = [0u8; 32];
+            v6.copy_from_slice(&chunk[..32]);
+            out.push(file_entry_from_disk_bytes_v5(&v6));
+        }
     }
     Ok(out)
 }
@@ -312,7 +336,8 @@ pub(crate) fn load_from_dir(
     let entry_count = m.entry_count;
     let dir_count = m.dir_count;
 
-    let entries = parse_entries(&read_section_in(dir, F_ENTRIES, entry_count * ENTRY_SIZE)?)?;
+    let esz = entry_size_for(m.version);
+    let entries = parse_entries(&read_section_in(dir, F_ENTRIES, entry_count * esz)?, esz)?;
     let frns = parse_frns(&read_section_in(dir, F_FRNS, entry_count * FRN_SIZE)?)?;
     if frns.len() != entries.len() {
         return Err(crate::Error::Persist("v6 frns 与 entries 不等长".into()));
@@ -414,6 +439,9 @@ fn assemble_v6_store(
         matcher: None,
         mutation_log: None,
         legacy_global_scope: false,
+        // 段目录 v6 的 `entries.dat` 是 32 字节/条、没有 `allocated`；
+        // v7 起才有。老库置 false 让服务端补采一次物理占用。
+        allocated_ready: m.version >= V6_VERSION,
     };
     store.rebuild_scoped_identity_maps()?;
     store.rebuild_cjk_bitmap();

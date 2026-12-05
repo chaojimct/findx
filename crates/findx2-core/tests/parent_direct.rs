@@ -10,6 +10,7 @@ fn raw(id: u64, parent: u64, name: &str, dir: bool) -> RawEntry {
         parent_id: parent,
         name: name.into(),
         size: id + 1,
+allocated: 0,
         mtime: 116444736000000000 + id * 10000000,
         ctime: 116444736000000000 + id * 10000000,
         attrs: if dir { 0x10 } else { 0 },

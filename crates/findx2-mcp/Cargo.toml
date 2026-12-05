@@ -1,0 +1,20 @@
+[package]
+name = "findx2-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FindX2 的 MCP（Model Context Protocol）服务端：把搜索、标签、占用、整理能力以工具形式开放给 AI 客户端。stdio 传输，零依赖进程外启动。"
+
+[dependencies]
+findx2-ipc = { path = "../findx2-ipc" }
+findx2-notify = { path = "../findx2-notify" }
+findx2-actions = { path = "../findx2-actions" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }

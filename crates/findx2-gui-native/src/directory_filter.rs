@@ -215,6 +215,7 @@ mod tests {
             name: name.into(),
             path: format!("fixture/{name}"),
             size: 1,
+
             mtime: 1,
             is_directory: i == 2,
             name_highlight: vec![],

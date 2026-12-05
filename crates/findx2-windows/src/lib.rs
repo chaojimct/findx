@@ -3,7 +3,6 @@
 #[cfg(windows)]
 mod full_index_build;
 mod metadata_fill;
-mod mft_identity;
 mod mft;
 mod mft_extents;
 mod mft_read;

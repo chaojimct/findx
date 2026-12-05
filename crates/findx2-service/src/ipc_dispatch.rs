@@ -156,6 +156,11 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                     files: n.files,
                     directories: n.directories,
                     unknown: n.unknown,
+                    // v7 索引带 `allocated`（建库时从 `$DATA` 非驻留属性 `+0x28` /
+                    // `FILE_ID_EXTD_DIR_INFO.AllocationSize` 取），磁盘清理建议直接用它，
+                    // 不再需要逐文件 `GetCompressedFileSizeW` 物理扫描。
+                    // `None` = 该项物理口径未覆盖（v5/v6 老库，或后代部分缺失）。
+                    allocated: n.allocated,
                 };
                 IpcResponse::UsageChildrenResult {
                     page: findx2_ipc::UsagePageDto {
@@ -826,6 +831,7 @@ pub(crate) fn search_ipc(
                 name: h.name.clone(),
                 path: h.path.clone(),
                 size: h.size,
+
                 mtime: h.mtime,
                 is_directory: h.is_directory,
                 name_highlight: h.name_highlight.clone(),
@@ -941,6 +947,8 @@ mod usage_tests {
             parent_id: 0,
             name: "fixture".into(),
             size: 0,
+             allocated: 0,
+
             mtime: 0,
             ctime: 0,
             attrs: 0x10,
@@ -1015,6 +1023,8 @@ mod usage_tests {
             parent_id: 0,
             name: "fixture".into(),
             size: 0,
+             allocated: 0,
+
             mtime: 0,
             ctime: 0,
             attrs: 0x10,
@@ -1056,7 +1066,7 @@ mod usage_tests {
     fn fake_watcher_fences_failed_prefix_and_recovers_only_after_restart() {
         let _health = crate::watch_health::test_health_guard();
         use findx2_core::{ChangeEvent, RawEntry};
-        let raw=|id,parent,dir| RawEntry {file_id:id,file_id_128:None,parent_id:parent,name:"synthetic".into(),size:1,mtime:0,ctime:0,attrs:if dir {0x10}else{0},is_dir:dir};
+        let raw=|id,parent,dir| RawEntry {file_id:id,file_id_128:None,parent_id:parent,name:"synthetic".into(),size:1, allocated:0, mtime:0,ctime:0,attrs:if dir {0x10}else{0},is_dir:dir};
         let g=findx2_core::IndexBuilder::new(b'F',1,7,10).build_from_raw(vec![],vec![raw(1,0,true)],true).unwrap();
         let e=Arc::new(SearchEngine::new(g)); e.enable_usage(1024*1024).unwrap();
         let slot:EngineSlot=Arc::new(RwLock::new(Some(e.clone())));
@@ -1097,7 +1107,7 @@ mod usage_tests {
     }
 
     #[test] fn directory_kind_is_carried_by_search_snapshot() {
-        let raw=|id,parent,name:&str,dir|findx2_core::RawEntry { file_id:id,file_id_128:None,parent_id:parent,name:name.into(),size:if dir {0}else{123},mtime:0,ctime:0,attrs:if dir{16}else{0},is_dir:dir };
+        let raw=|id,parent,name:&str,dir|findx2_core::RawEntry { file_id:id,file_id_128:None,parent_id:parent,name:name.into(),size:if dir {0}else{123}, allocated:0, mtime:0,ctime:0,attrs:if dir{16}else{0},is_dir:dir };
         let store=findx2_core::IndexBuilder::new(b'F',1,7,0).build_from_raw(vec![raw(10,2,"public-file.txt",false)],vec![raw(1,0,"root",true),raw(2,1,"public-folder",true)],true).unwrap();
         let engine=findx2_core::SearchEngine::new(store);
         let (hits,_,_)=super::search_ipc(&engine,"public",false,50,0,true,true,0,0,None).unwrap();
@@ -1108,7 +1118,7 @@ mod usage_tests {
     #[cfg(test)] mod search_cancel_tests {
         use super::super::*;
         fn tiny_engine() -> SearchEngine {
-            let raw=|id,parent,name:&str,dir|findx2_core::RawEntry { file_id:id,file_id_128:None,parent_id:parent,name:name.into(),size:if dir {0}else{123},mtime:0,ctime:0,attrs:if dir{16}else{0},is_dir:dir };
+            let raw=|id,parent,name:&str,dir|findx2_core::RawEntry { file_id:id,file_id_128:None,parent_id:parent,name:name.into(),size:if dir {0}else{123}, allocated:0, mtime:0,ctime:0,attrs:if dir{16}else{0},is_dir:dir };
             let store=findx2_core::IndexBuilder::new(b'F',1,7,0).build_from_raw(vec![raw(10,2,"cancel-me.txt",false)],vec![raw(1,0,"root",true),raw(2,1,"folder",true)],true).unwrap();
             SearchEngine::new(store)
         }
@@ -1247,6 +1257,7 @@ fn merge_archive_page(
             name,
             path,
             size: entry.size,
+
             mtime: entry.mtime as u64,
             is_directory: false,
             name_highlight: Vec::new(),

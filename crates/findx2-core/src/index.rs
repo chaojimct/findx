@@ -336,27 +336,35 @@ pub struct DirEntry {
     pub name_len: u16,
 }
 
-/// 单文件元数据，32 字节（v5 紧凑布局）。
+/// 单文件元数据，40 字节（v7 布局）。
 ///
-/// 历史 v4 是 40B（mtime/ctime 都 u64 FILETIME 100ns，浪费）。
-/// v5 改用 u32 秒数（自 Unix epoch 1970-01-01 UTC），范围覆盖到 2106 年。
-/// 8.5M 条目省 8B = 68 MB。
+/// 历史：v4 是 40B（mtime/ctime 都 u64 FILETIME 100ns，浪费）；
+/// v5 改用 u32 秒数并压到 32B（8.5M 条目省 68 MB）；
+/// v7 加回 8 字节 `allocated`，回到 40B —— 换来「磁盘清理建议不必逐文件现算」。
+/// 200 万条目的库：139 MB → 174 MB（+35 MB）。
 ///
-/// 字段顺序按 8 字节对齐手排，编译器零 padding，sizeof = 32：
+/// 字段顺序按 8 字节对齐手排，编译器零 padding，sizeof = 40：
 /// ```text
-///   0..8   size       u64
-///   8..12  mtime      u32  (秒，1970-)
-///  12..16  ctime      u32  (秒，1970-)
-///  16..20  name_offset u32
-///  20..24  dir_idx    u32
-///  24..28  attrs      u32  (低 8 位 = 类型标志，bits[8..15] = ext_hash_u8)
-///  28..30  n_len      u16
-///  30..32  _pad       u16
+///   0..8   size       u64   逻辑大小
+///   8..16  allocated  u64   簇对齐后的磁盘成本（0 = 未取到）
+///  16..20  mtime      u32   秒，1970-；0 = 未知
+///  20..24  ctime      u32   秒，1970-；0 = 未知
+///  24..28  name_offset u32
+///  28..32  dir_idx    u32
+///  32..36  attrs      u32  (低 8 位 = 类型标志，bits[8..15] = ext_hash_u8)
+///  36..38  n_len      u16
+///  38..40  _pad       u16
 /// ```
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FileEntry {
     pub size: u64,
+    /// 簇对齐后的磁盘成本（`AllocationSize`）。`0` = 未取到（老索引 / 驻留小文件）。
+    ///
+    /// 磁盘清理建议必须用它而不是 `size`：逻辑大小会向用户承诺一个删不出来的
+    /// 空间量（稀疏文件可差 50000×）。以前这个数要逐文件 `GetCompressedFileSizeW`
+    /// 现算，现在建库时顺手带进索引。
+    pub allocated: u64,
     /// 秒，自 1970-01-01 UTC；0 表示「未知」（mft 首遍未回填或老索引）。
     pub mtime: u32,
     /// 秒，自 1970-01-01 UTC；0 表示「未知」。
@@ -490,6 +498,13 @@ pub struct IndexStore {
     pub frn_to_entry: FrnIdxMap,
     /// `false` 表示首遍快速建库尚未回填 size/mtime；时间/大小过滤与排序将降级（见 [`SearchEngine`]）。
     pub metadata_ready: bool,
+    /// `false` 表示这一份索引的 `FileEntry::allocated` 尚未采集过（v5/v6 老库）。
+    ///
+    /// 与 `metadata_ready` 正交：老库的 size/mtime 是可信的，只是没有「簇对齐的磁盘成本」
+    /// 这一列。置 `false` 时服务端应触发一次 MFT 重读，**只补 `allocated`**，不动 size/mtime
+    /// —— 否则升级后磁盘清理建议会对所有文件报「未知」，功能等于失效。
+    /// 新库（v7 起）一律 `true`；全部文件都拿到物理占用后落盘为 `true`。
+    pub allocated_ready: bool,
     /// 三字节倒排索引（`<index>.tri` 边车 mmap）；`None` = 边车缺失 / 损坏 → 子串查询回退全表扫描。
     /// 只读；USN 增量不原地改写，全部进 `tri_pending`，超阈值后由上层重建边车。
     pub trigram: Option<Arc<crate::trigram::TrigramIndex>>,
@@ -560,13 +575,15 @@ impl PolicyDelta {
 ///   commit 见到它就走全量分段重写（仍远少于 v5 的单文件全量 + 原子 rename 开销，且低频）。
 #[derive(Debug, Clone)]
 pub enum Mutation {
-    /// Coalesced checkpoint: 16 bytes of size/mtime/ctime plus the 2-byte trust pad.
-    /// The pad is written at entry offset 30, not appended onto the first 16 bytes.
-    MetadataBatch(Vec<(u32, [u8; 18])>),
-    /// `DataOrMeta` / 单条元数据 patch：只改 `entries[idx]` 的 size/mtime/ctime（16B 原地 pwrite）。
+    /// Coalesced checkpoint: 24 bytes of size/allocated/mtime/ctime plus the 2-byte trust pad.
+    /// The pad is written at entry offset 38, not appended onto the first 24 bytes.
+    MetadataBatch(Vec<(u32, [u8; 26])>),
+    /// `DataOrMeta` / 单条元数据 patch：只改 `entries[idx]` 的 size/allocated/mtime/ctime
+    /// （24B 原地 pwrite）。
     Meta {
         idx: u32,
         size: u64,
+        allocated: u64,
         mtime: u32,
         ctime: u32,
     },
@@ -780,15 +797,17 @@ impl IndexStore {
                 for (idx, b) in items {
                     let e = self.entries.get_mut(*idx as usize).ok_or_else(|| format!("wal replay: meta idx {idx} OOB"))?;
                     e.size = u64::from_le_bytes(b[..8].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
-                    e.mtime = u32::from_le_bytes(b[8..12].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
-                    e.ctime = u32::from_le_bytes(b[12..16].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
-                    e._pad = u16::from_le_bytes(b[16..18].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
+                    e.allocated = u64::from_le_bytes(b[8..16].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
+                    e.mtime = u32::from_le_bytes(b[16..20].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
+                    e.ctime = u32::from_le_bytes(b[20..24].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
+                    e._pad = u16::from_le_bytes(b[24..26].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
                 }
                 Ok(())
             }
-            Mutation::Meta { idx, size, mtime, ctime } => {
+            Mutation::Meta { idx, size, allocated, mtime, ctime } => {
                 let e = self.entries.get_mut(*idx as usize).ok_or_else(|| format!("wal replay: meta idx {idx} OOB"))?;
                 e.size = *size;
+                e.allocated = *allocated;
                 e.mtime = *mtime;
                 e.ctime = *ctime;
                 e.set_metadata_unverified(false);
@@ -1337,6 +1356,7 @@ impl IndexStore {
         let new_idx = self.entries.len() as u32;
         let entry = FileEntry {
             size: raw.size,
+allocated: 0,
             mtime: filetime_to_unix_secs(raw.mtime),
             ctime: filetime_to_unix_secs(raw.ctime),
             name_offset: name_off,
@@ -1808,6 +1828,7 @@ impl IndexStore {
         let new_idx = self.entries.len() as u32;
         let entry = FileEntry {
             size: 0,
+allocated: 0,
             mtime: filetime_to_unix_secs(raw.mtime),
             ctime: filetime_to_unix_secs(raw.ctime),
             name_offset: name_off,
@@ -1971,6 +1992,7 @@ impl IndexStore {
             parent_id: new_parent_id,
             name: new_name.to_string(),
             size: self.entries[idx as usize].size,
+allocated: 0,
             mtime: unix_secs_to_filetime(self.entries[idx as usize].mtime),
             ctime: unix_secs_to_filetime(self.entries[idx as usize].ctime),
             attrs: (self.entries[idx as usize].attrs & 0xff) as u32,
@@ -2285,6 +2307,7 @@ impl IndexStore {
                                 parent_id: *parent_id,
                                 name: name.clone(),
                                 size: 0,
+allocated: 0,
                                 mtime: 0,
                                 ctime: 0,
                                 attrs: *attrs,
@@ -2337,6 +2360,7 @@ impl IndexStore {
                         parent_id: *parent_id,
                         name: name.clone(),
                         size: 0,
+allocated: 0,
                         mtime: 0,
                         ctime: 0,
                         attrs: *attrs,
@@ -2384,6 +2408,7 @@ impl IndexStore {
                                 parent_id: c.parent_id,
                                 name: c.name.clone(),
                                 size: size.unwrap_or(0),
+allocated: 0,
                                 mtime: mtime.unwrap_or(0),
                                 ctime: ctime.unwrap_or(0),
                                 attrs: c.attrs,
@@ -2419,11 +2444,13 @@ impl IndexStore {
                         if let Some(c) = ctime {
                             e.ctime = filetime_to_unix_secs(*c);
                         }
-                        // v6 日志：16B 原地 patch（日常 mtime 抖动的主路径）。
-                        let (size, mtime, ctime) = (e.size, e.mtime, e.ctime);
+                        // v6/v7 日志：24B 原地 patch（日常 mtime 抖动的主路径）。
+                        let (size, allocated, mtime, ctime) =
+                            (e.size, e.allocated, e.mtime, e.ctime);
                         self.log_mut(Mutation::Meta {
                             idx,
                             size,
+                            allocated,
                             mtime,
                             ctime,
                         });
@@ -2450,6 +2477,26 @@ impl IndexStore {
             }
         }
         self.volumes.get(chosen)
+    }
+
+    /// 条目在卷内的 File Reference Number（NTFS FRN）；越界或未记录时为 0。
+    ///
+    /// 与 `volume_serial` 组成稳定身份键 `volume_serial|frn`：重命名、移动目录都不会变，
+    /// 因此适合做标签/收藏这类「跟着文件走」的外部数据主键（见 `findx2-actions`）。
+    #[inline]
+    pub fn frn_for_entry(&self, idx: usize) -> u64 {
+        self.frns.get(idx).copied().unwrap_or(0)
+    }
+
+    /// 条目所属卷的序列号；无法确定时为 0。
+    ///
+    /// 优先用父目录解析（对 USN 增量追加的条目也准），失败再退回区间推断。
+    #[inline]
+    pub fn volume_serial_for_entry(&self, idx: usize) -> u32 {
+        self.volume_for_entry_by_parent(idx)
+            .or_else(|| self.volume_for_entry(idx))
+            .map(|v| v.volume_serial)
+            .unwrap_or(0)
     }
 
     /// 从父目录查找条目所属的卷（适用于增量追加的条目）。
@@ -2699,10 +2746,13 @@ impl IndexStore {
         e.size = size;
         e.mtime = filetime_to_unix_secs(mtime);
         e.ctime = filetime_to_unix_secs(ctime);
-        let (size, mtime, ctime) = (e.size, e.mtime, e.ctime);
+        // 回填只补 size/mtime/ctime；`allocated` 由建库扫描一次带进来，
+        // 这里保留原值（0 = 仍未知），不因回填而清零。
+        let (size, allocated, mtime, ctime) = (e.size, e.allocated, e.mtime, e.ctime);
         self.log_mut(Mutation::Meta {
             idx: idx as u32,
             size,
+            allocated,
             mtime,
             ctime,
         });
@@ -2944,6 +2994,7 @@ impl IndexBuilder {
             attrs |= (eh as u32) << 8;
             entries.push(FileEntry {
                 size: f.size,
+allocated: 0,
                 mtime: filetime_to_unix_secs(f.mtime),
                 ctime: filetime_to_unix_secs(f.ctime),
                 name_offset: name_off,
@@ -2967,6 +3018,7 @@ impl IndexBuilder {
             let attrs = FileEntry::ATTR_IS_DIR | ((eh as u32) << 8);
             entries.push(FileEntry {
                 size: 0,
+allocated: 0,
                 mtime: 0,
                 ctime: 0,
                 name_offset: d.name_offset,
@@ -3092,6 +3144,7 @@ impl IndexBuilder {
             matcher: None,
             mutation_log: None,
             legacy_global_scope: false,
+             allocated_ready: true,
         };
         store.rebuild_cjk_bitmap();
         Ok(store)
@@ -3238,6 +3291,7 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
         matcher: None,
         mutation_log: None,
         legacy_global_scope: false,
+         allocated_ready: true,
     };
     store.rebuild_cjk_bitmap();
     Ok(store)
@@ -3254,6 +3308,7 @@ mod policy_tests {
             parent_id: parent,
             name: name.into(),
             size: if dir { 0 } else { 10 },
+allocated: 0,
             mtime: 0,
             ctime: 0,
             attrs: if dir { 0x10 } else { 0 },

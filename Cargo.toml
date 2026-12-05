@@ -12,10 +12,13 @@ members = [
     "crates/findx2-gui-native",
     "crates/findx2-archive",
     "crates/findx2-policy",
+    "crates/findx2-notify",
+    "crates/findx2-mcp",
+    "crates/findx2-actions",
 ]
 
 [workspace.package]
-version = "2.6.4"
+version = "2.7.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.75"

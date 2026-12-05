@@ -19,7 +19,7 @@ fn tmp(label: &str) -> (PathBuf, V6Layout) {
 fn sample() -> findx2_core::IndexStore {
     let raw = |id, parent, name: &str, dir| RawEntry {
         file_id: id, file_id_128: None, parent_id: parent, name: name.into(),
-        size: if dir { 0 } else { 10 }, mtime: 1, ctime: 1, attrs: if dir { 0x10 } else { 0 }, is_dir: dir,
+        size: if dir { 0 } else { 10 }, allocated: 0, mtime: 1, ctime: 1, attrs: if dir { 0x10 } else { 0 }, is_dir: dir,
     };
     IndexBuilder::new(b'C', 1, 7, 10)
         .build_from_raw(vec![raw(2, 1, "public-file.txt", false)], vec![raw(1, 0, "root", true)], true)

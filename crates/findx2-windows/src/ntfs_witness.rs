@@ -378,9 +378,9 @@ mod tests {
             extension_action(IdRole::File, Some(live), false),
             ExtensionAction::Retain("in-use extension file name is not a base hardlink")
         );
-        let root = findx2_core::platform::RawEntry { file_id: 1, file_id_128: None, parent_id: 0, name: String::new(), size: 0, mtime: 0, ctime: 0, attrs: 0x10, is_dir: true };
-        let base_file = findx2_core::platform::RawEntry { file_id: BASE, file_id_128: None, parent_id: 1, name: "Microsoft.VisualStudio.WebToolsExtensions.vsix".into(), size: 1, mtime: 0, ctime: 0, attrs: 0, is_dir: false };
-        let expired = findx2_core::platform::RawEntry { file_id: OLD, file_id_128: None, parent_id: 1, name: "00060000000855717B2A73E5".into(), size: 1, mtime: 0, ctime: 0, attrs: 0, is_dir: false };
+        let root = findx2_core::platform::RawEntry { file_id: 1, file_id_128: None, parent_id: 0, name: String::new(), size: 0, allocated: 0, mtime: 0, ctime: 0, attrs: 0x10, is_dir: true };
+        let base_file = findx2_core::platform::RawEntry { file_id: BASE, file_id_128: None, parent_id: 1, name: "Microsoft.VisualStudio.WebToolsExtensions.vsix".into(), size: 1, allocated: 0, mtime: 0, ctime: 0, attrs: 0, is_dir: false };
+        let expired = findx2_core::platform::RawEntry { file_id: OLD, file_id_128: None, parent_id: 1, name: "00060000000855717B2A73E5".into(), size: 1, allocated: 0, mtime: 0, ctime: 0, attrs: 0, is_dir: false };
         let store = findx2_core::IndexBuilder::new(b'C', 1, 7, 10).build_from_raw(vec![base_file, expired], vec![root], false).unwrap();
         let engine = findx2_core::SearchEngine::new(store);
         engine.enable_usage(1024 * 1024).unwrap();

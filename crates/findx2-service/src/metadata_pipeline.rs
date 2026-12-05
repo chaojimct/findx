@@ -1,4 +1,4 @@
-﻿//! Shared bounded fallback scheduler. It scans each index slot once and admits only
+//! Shared bounded fallback scheduler. It scans each index slot once and admits only
 //! one byte-charged work window. No corpus-sized pending/results/identity maps.
 use findx2_core::{SearchEngine,usage::MetadataWorkItem};
 use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
@@ -54,7 +54,7 @@ mod tests {
  use super::*;
  use findx2_core::{IndexBuilder,RawEntry};
  fn engine(n:usize,budget:usize)->Arc<SearchEngine>{
-  let raw=|id,dir|RawEntry{file_id:id,file_id_128:None,parent_id:if dir{0}else{1},name:"synthetic".into(),size:0,mtime:0,ctime:0,attrs:if dir{0x10}else{0},is_dir:dir};
+  let raw=|id,dir|RawEntry{file_id:id,file_id_128:None,parent_id:if dir{0}else{1},name:"synthetic".into(),size:0, allocated: 0,mtime:0,ctime:0,attrs:if dir{0x10}else{0},is_dir:dir};
   let mut g=IndexBuilder::new(b'F',1,7,10).build_from_raw(vec![raw(10,false)],vec![raw(1,true)],false).unwrap();
   let file=g.entries.iter().find(|e|!e.is_dir_entry()).copied().unwrap();
   g.entries.reserve(n);g.frns.reserve(n);
@@ -110,7 +110,7 @@ mod tests {
  #[test] fn stale_directory_observation_cannot_overwrite_namespace(){
   let e=engine(0,1024*1024);let epoch=e.metadata_epoch();let stamp=e.begin_metadata_observation(epoch).unwrap();
   e.apply_volume_change(b'F',&findx2_core::ChangeEvent::DataOrMeta{file_id:10,size:Some(99),mtime:None,ctime:None,create_if_missing:None}).unwrap();
-  assert_eq!(e.commit_metadata_observation(b'F',stamp,&[(10,1,0,0)],4096).unwrap(),0);
+  assert_eq!(e.commit_metadata_observation(b'F',stamp,&[(10,1,0,0,0)],4096).unwrap(),0);
   assert_eq!(e.usage_page("F:\\",None,None,4096).unwrap().root.logical,99);
  }
 }

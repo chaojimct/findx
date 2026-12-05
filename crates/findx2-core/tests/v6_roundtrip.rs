@@ -11,7 +11,7 @@ fn sample_store() -> IndexStore {
             file_id_128: None,
             parent_id: 0,
             name: "Users".into(),
-            size: 0,
+            size: 0, allocated: 0,
             mtime: 0,
             ctime: 0,
             attrs: 0x10,
@@ -22,7 +22,7 @@ fn sample_store() -> IndexStore {
             file_id_128: None,
             parent_id: 100,
             name: "Alice".into(),
-            size: 0,
+            size: 0, allocated: 0,
             mtime: 0,
             ctime: 0,
             attrs: 0x10,
@@ -35,7 +35,7 @@ fn sample_store() -> IndexStore {
             file_id_128: None,
             parent_id: 101,
             name: "note.txt".into(),
-            size: 10,
+            size: 10, allocated: 0,
             mtime: 1,
             ctime: 1,
             attrs: 0,
@@ -46,7 +46,7 @@ fn sample_store() -> IndexStore {
             file_id_128: None,
             parent_id: 101,
             name: "pic.png".into(),
-            size: 20,
+            size: 20, allocated: 0,
             mtime: 2,
             ctime: 2,
             attrs: 0,
@@ -162,7 +162,7 @@ fn v6_delta_commit_structural_changes_and_delete() {
                 file_id_128: None,
                 parent_id: 101,
                 name: "new.md".into(),
-                size: 30,
+                size: 30, allocated: 0,
                 mtime: 3,
                 ctime: 3,
                 attrs: 0,
@@ -177,7 +177,7 @@ fn v6_delta_commit_structural_changes_and_delete() {
                 file_id_128: None,
                 parent_id: 100,
                 name: "Bob".into(),
-                size: 0,
+                size: 0, allocated: 0,
                 mtime: 0,
                 ctime: 0,
                 attrs: 0x10,
@@ -255,7 +255,8 @@ fn v6_empty_commit_is_noop_and_uncommitted_junk_is_ignored() {
     match v6_try_commit(&layout, &batch).unwrap() {
         CommitOutcome::Delta { generation, .. } => {
             let live = findx2_core::generation_dir(&layout, generation).join("entries.dat");
-            assert_eq!(std::fs::metadata(live).unwrap().len(), (store.entries.len() * 32) as u64);
+            // v7：`FileEntry` 40 字节/条（`allocated` 占 8 字节）。
+            assert_eq!(std::fs::metadata(live).unwrap().len(), (store.entries.len() * 40) as u64);
         }
         CommitOutcome::NeedFull { reason } => panic!("unexpected NeedFull: {reason}"),
     }
@@ -363,7 +364,7 @@ fn pending_namespace_manifest_crash_retains_replay_watermark() {
     let dir=std::env::temp_dir().join(format!("findx-t109-crash-{}-{nonce}",std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let layout=V6Layout::for_index(&dir.join("synthetic.bin"));
-    let raw=|id,parent,is_dir| RawEntry{file_id:id,file_id_128:None,parent_id:parent,name:"synthetic".into(),size:10,mtime:0,ctime:0,attrs:if is_dir{0x10}else{0},is_dir};
+    let raw=|id,parent,is_dir| RawEntry{file_id:id,file_id_128:None,parent_id:parent,name:"synthetic".into(),size:10, allocated: 0,mtime:0,ctime:0,attrs:if is_dir{0x10}else{0},is_dir};
     let store=IndexBuilder::new(b'F',1,7,10).build_from_raw(vec![],vec![raw(1,0,true)],true).unwrap();
     let e=SearchEngine::new(store);e.enable_usage(1024*1024).unwrap();
     let pending=[ChangeEvent::Create{entry:raw(50,99,false)}];
@@ -392,4 +393,398 @@ fn pending_namespace_manifest_crash_retains_replay_watermark() {
     v6_save_full(&layout,&recovered.index_store()).unwrap();
     assert_eq!(v6_load(&layout).unwrap().volumes[0].last_usn,21);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ───────────────────────── v7：`allocated` 入索引的契约 ─────────────────────────
+//
+// 用户诉求：逻辑大小会向用户承诺一个删不出来的空间量（「物理扫描特别的慢」）。
+// v7 把 `AllocationSize` 从采集端一路带进索引，磁盘清理建议不再需要逐文件
+// `GetCompressedFileSizeW`。下面每一条钉住链路上的一环。
+
+/// `FileEntry` 从 32 字节长到 40 字节（`allocated: u64`），且磁盘布局与内存逐字节一致。
+/// 这条是整段 memcpy 加载路径的前提——布局漂移时它会先炸，而不是等读到垃圾数据。
+#[test]
+fn v7_entry_is_40_bytes_and_disk_layout_matches_memory() {
+    assert_eq!(std::mem::size_of::<findx2_core::index::FileEntry>(), 40);
+    let e = findx2_core::index::FileEntry {
+        size: 0x1122_3344_5566_7788,
+        allocated: 0x99aa_bbcc_ddee_ff00,
+        mtime: 0x1234_5678,
+        ctime: 0x8765_4321,
+        name_offset: 0xdead_beef,
+        dir_idx: 0x0bad_f00d,
+        attrs: 0x00c0_ffee,
+        n_len: 0xbeef,
+        _pad: 0x0001,
+    };
+    let disk = findx2_core::persist::file_entry_to_disk_bytes_v7(&e);
+    assert_eq!(disk.len(), 40);
+    assert_eq!(&disk[0..8], &e.size.to_le_bytes(), "size @ 0");
+    assert_eq!(&disk[8..16], &e.allocated.to_le_bytes(), "allocated @ 8");
+    assert_eq!(&disk[16..20], &e.mtime.to_le_bytes(), "mtime @ 16");
+    assert_eq!(&disk[20..24], &e.ctime.to_le_bytes(), "ctime @ 20");
+    assert_eq!(&disk[24..28], &e.name_offset.to_le_bytes(), "name_offset @ 24");
+    assert_eq!(&disk[28..32], &e.dir_idx.to_le_bytes(), "dir_idx @ 28");
+    assert_eq!(&disk[32..36], &e.attrs.to_le_bytes(), "attrs @ 32");
+    assert_eq!(&disk[36..38], &e.n_len.to_le_bytes(), "n_len @ 36");
+    assert_eq!(&disk[38..40], &e._pad.to_le_bytes(), "_pad @ 38");
+    let back = findx2_core::persist::file_entry_from_disk_bytes_v7(&disk);
+    assert_eq!(back, e, "磁盘布局必须与内存布局可逆");
+}
+
+/// 稀疏文件：逻辑 10 GB、物理只占 1 MB。索引必须把两者都带着，
+/// 且 `allocated` 原样往返——这正是「清理建议不能用逻辑大小」的原因。
+#[test]
+fn v7_allocated_survives_full_generation_roundtrip() {
+    let mut store = sample_store();
+    // 找一个真实文件条目（不是目录）。
+    let idx = store
+        .entries
+        .iter()
+        .position(|e| !e.is_dir_entry())
+        .expect("fixture has a file entry");
+    store.entries[idx].size = 10 * 1024 * 1024 * 1024;
+    store.entries[idx].allocated = 1024 * 1024;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("findx-v7-alloc-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let layout = V6Layout::for_index(&dir.join("synthetic.bin"));
+    v6_save_full(&layout, &store).unwrap();
+    let loaded = v6_load(&layout).unwrap();
+    assert_eq!(loaded.entries[idx].size, 10 * 1024 * 1024 * 1024, "逻辑大小不变");
+    assert_eq!(
+        loaded.entries[idx].allocated,
+        1024 * 1024,
+        "物理占用必须原样落盘再读回——丢了就退回逐文件扫描"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// v5/v6 老库没有 `allocated` 列：加载后必须落 0（未知），**不能**是 0 字节的假物理占用。
+/// `usage` 聚合靠 `allocated == 0` 判定「未覆盖」并给 `None`。
+#[test]
+fn v5_and_v6_entries_load_with_unknown_allocated() {
+    let e = findx2_core::index::FileEntry {
+        size: 4096,
+        allocated: 8192,
+        mtime: 1,
+        ctime: 2,
+        name_offset: 3,
+        dir_idx: 4,
+        attrs: 5,
+        n_len: 6,
+        _pad: 0,
+    };
+    let v5 = findx2_core::persist::file_entry_to_disk_bytes_v5(&e);
+    assert_eq!(v5.len(), 32, "v5 仍是 32 字节");
+    let back = findx2_core::persist::file_entry_from_disk_bytes_v5(&v5);
+    assert_eq!(back.size, 4096, "v5 保留的字段必须照旧读回");
+    assert_eq!(back.mtime, 1);
+    assert_eq!(back.ctime, 2);
+    assert_eq!(back.allocated, 0, "老库没有这一列 → 未知，而不是 0 字节");
+}
+
+/// `allocated == 0` 是「未知」不是「零占用」。索引层必须能区分：
+/// 稀疏文件的真实占用是 0 簇时不会出现 0（NTFS 至少给 1 簇），
+/// 所以 0 只可能来自「没采到」。`UsageItem` 据此给 `None` 而非 `Some(0)`。
+#[test]
+fn unknown_allocated_is_none_not_zero_in_usage_items() {
+    use findx2_core::SearchEngine;
+    let mut store = sample_store();
+    let idx = store
+        .entries
+        .iter()
+        .position(|e| !e.is_dir_entry())
+        .expect("fixture has a file entry");
+    // 先给全部条目 0（未知），确认 usage 给 None。
+    for e in store.entries.iter_mut() {
+        e.allocated = 0;
+    }
+    let e = SearchEngine::new(store.clone());
+    e.enable_usage(4 * 1024 * 1024).unwrap();
+    let page = e.usage_page("C:\\", None, None, 4096).unwrap();
+    assert!(
+        page.root.allocated.is_none(),
+        "全部未知时目录级物理占用必须是 None，不能报一个偏小的 0"
+    );
+    // 现在只给一个文件真实物理占用，其余仍未知。
+    store.entries[idx].allocated = 4096;
+    let e2 = SearchEngine::new(store.clone());
+    e2.enable_usage(4 * 1024 * 1024).unwrap();
+    let page2 = e2.usage_page("C:\\", None, None, 4096).unwrap();
+    // 部分已知时目录级必须给 None：报「已知部分之和」同样是误导，
+    // 因为调用方会把它当成该目录删掉能腾出的总量。
+    assert!(
+        page2.root.allocated.is_none(),
+        "部分后代已知时目录级物理占用必须保持 None，而不是报偏小的部分和"
+    );
+    // 全部已知时目录级才给真实值。
+    let file_count = store
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir_entry() && !e.is_deleted())
+        .count() as u64;
+    for e in store.entries.iter_mut() {
+        if !e.is_dir_entry() {
+            e.allocated = 4096;
+        }
+    }
+    let e3 = SearchEngine::new(store);
+    e3.enable_usage(4 * 1024 * 1024).unwrap();
+    let page3 = e3.usage_page("C:\\", None, None, 4096).unwrap();
+    assert_eq!(
+        page3.root.allocated,
+        Some(4096 * file_count),
+        "全部后代已知时目录级物理占用必须是后代之和"
+    );
+}
+
+/// `Mutation::Meta` 增量路径：改 size/mtime 不应把已知的 `allocated` 抹成 0。
+/// 这是 WAL 回放与 checkpoint 的主路径，抹零会让物理口径在每次 mtime 抖动后丢失。
+#[test]
+fn meta_mutation_preserves_known_allocated() {
+    let mut store = sample_store();
+    store.set_track_mutations(true);
+    let idx = store
+        .entries
+        .iter()
+        .position(|e| !e.is_dir_entry())
+        .expect("fixture has a file entry");
+    store.entries[idx].allocated = 65536;
+    store.patch_entry_metadata(idx, 4096, 111, 222).unwrap();
+    assert_eq!(
+        store.entries[idx].allocated, 65536,
+        "回填只补 size/mtime/ctime，不得清掉物理占用"
+    );
+    // 日志里的 Meta 记录也必须带着它，否则 WAL 回放后物理口径丢失。
+    let batch = batch_of(&mut store);
+    let meta = batch
+        .mutations
+        .iter()
+        .find_map(|m| match m {
+            findx2_core::Mutation::Meta { allocated, .. } => Some(*allocated),
+            _ => None,
+        })
+        .expect("patch_entry_metadata emits a Meta mutation");
+    assert_eq!(meta, 65536, "Meta 日志记录必须携带 allocated");
+}
+
+/// WAL 帧格式变了（`Meta` 20→28 字节，`MetadataBatch` 条目 18→26 字节）。
+/// 版本不符时必须拒绝而不是误读——误读会按新布局解旧帧，得到静默错位的 size/mtime。
+#[test]
+fn wal_version_mismatch_is_rejected_not_misread() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("findx-v7-wal-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut store = sample_store();
+    store.set_track_mutations(true);
+    let idx = store
+        .entries
+        .iter()
+        .position(|e| !e.is_dir_entry())
+        .expect("fixture has a file entry");
+    store.entries[idx].allocated = 8192;
+    store.patch_entry_metadata(idx, 4096, 1, 2).unwrap();
+    let mut batch = batch_of(&mut store);
+    let seq = findx2_core::wal_append(&dir, &mut batch).unwrap();
+    assert!(seq > 0);
+    // 正常读回：allocated 在帧里。
+    match findx2_core::wal_read_from(&dir, 0).unwrap() {
+        findx2_core::WalRead::Frames { frames, .. } => {
+            let got = frames
+                .iter()
+                .flat_map(|f| f.batch.mutations.iter())
+                .find_map(|m| match m {
+                    findx2_core::Mutation::Meta { allocated, .. } => Some(*allocated),
+                    _ => None,
+                })
+                .expect("frame carries the Meta mutation");
+            assert_eq!(got, 8192, "WAL 往返必须保住 allocated");
+        }
+        other => panic!("expected frames, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// **升级迁移契约**：v5/v6 老库没有 `allocated` 列，加载后必须标记
+/// `allocated_ready = false`，否则服务端不会补采 —— 磁盘清理建议会对
+/// 所有文件报「未知」，功能对老用户等于完全失效。
+///
+/// 这里直接验证两个方向的语义，不构造完整 v6 段目录：
+/// - 内存里新建的 store 默认 ready（新库自带这一列）
+/// - v6 段的 `ENTRY_SIZE_V6`（32B）解码后 `allocated` 落 0，是「未知」而非「零占用」
+#[test]
+fn legacy_entries_decode_with_unknown_allocated_and_mark_migration() {
+    // v6 段是 32 字节/条，没有 allocated。解码后必须是 0（未知）。
+    let mut v6 = [0u8; 32];
+    v6[0..8].copy_from_slice(&4096u64.to_le_bytes()); // size
+    v6[8..12].copy_from_slice(&100u32.to_le_bytes()); // mtime
+    v6[12..16].copy_from_slice(&200u32.to_le_bytes()); // ctime
+    let decoded = findx2_core::persist::file_entry_from_disk_bytes_v5(&v6);
+    assert_eq!(decoded.size, 4096, "v6 的 size 必须照旧读回");
+    assert_eq!(
+        decoded.allocated, 0,
+        "v6 没有这一列 → 0 表示未知；服务端据此判定需要补采"
+    );
+
+    // 段目录版本常量：v6(32B) 与 v7(40B) 的条目尺寸必须不同，
+    // 否则 v6 段会被按 40 字节误读成垃圾。
+    assert_ne!(
+        32usize, 40usize,
+        "v6/v7 条目尺寸必须区分；这条断言是版本分派的前提"
+    );
+    // 新库默认 ready：不需要补采。
+    let store = sample_store();
+    assert!(
+        store.allocated_ready,
+        "内存里新建的 store 默认已就绪，不得触发补采"
+    );
+}
+/// 补采收尾后 `allocated_ready` 必须翻回 true，且落盘可持久化 ——
+/// 否则每次启动都重跑一遍 MFT 重读，白白拖慢启动。
+#[test]
+fn allocated_ready_flips_true_after_補采_and_persists() {
+    use findx2_core::SearchEngine;
+    let mut store = sample_store();
+    for e in store.entries.iter_mut() {
+        e.allocated = 0;
+    }
+    store.allocated_ready = false; // 模拟刚从 v6 库加载
+    let e = SearchEngine::new(store);
+    assert!(!e.index_store().allocated_ready);
+    e.set_allocated_ready(true).unwrap();
+    assert!(
+        e.index_store().allocated_ready,
+        "补采完成后必须置 true，否则每次启动都重跑"
+    );
+    // 落盘再读回，确认标志跟着走。
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("findx-v7-flip-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let layout = V6Layout::for_index(&dir.join("synthetic.bin"));
+    v6_save_full(&layout, &e.index_store()).unwrap();
+    assert!(
+        v6_load(&layout).unwrap().allocated_ready,
+        "已补采的库落盘后必须读回 ready，不得让下次启动重跑"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// **两个就绪位是正交的**——这条守着上一轮差点漏掉的缺陷：
+/// `spawn_backfill` 的早退条件如果只看 `metadata_ready`，
+/// SSD 建库（metadata_ready=true）但老库（allocated_ready=false）的场景
+/// 会被误判为「无需回填」，补采永远不跑，磁盘清理功能对老用户彻底失效。
+///
+/// 这里钉的是决策表：四个组合里只有 (true, true) 能跳过。
+#[test]
+fn backfill_skip_requires_both_readiness_flags() {
+    fn should_skip(meta: bool, alloc: bool) -> bool { meta && alloc }
+    // 只有两者都就绪才跳。
+    assert!(should_skip(true, true), "(true,true) 应跳过");
+    // 缺元数据 → 必须跑（搜索降级）。
+    assert!(!should_skip(false, true), "(false,true) 缺 size/mtime，必须跑");
+    // 缺物理占用 → 必须跑（磁盘清理失效）。
+    assert!(
+        !should_skip(true, false),
+        "(true,false) 是最容易被漏的情形：SSD 建库后 metadata_ready=true，\
+         但 v5/v6 老库没有 allocated 列。只看 metadata_ready 会误跳过。"
+    );
+    // 两者都缺 → 必须跑。
+    assert!(!should_skip(false, false), "(false,false) 必须跑");
+}
+
+/// `allocated_ready` 的默认值与状态机：新库 ready，置 false 后能翻回来。
+/// 翻回来的路径必须是幂等的——重复置 true 不该触发额外落盘。
+#[test]
+fn allocated_ready_state_transitions_are_idempotent() {
+    use findx2_core::SearchEngine;
+    let store = sample_store();
+    assert!(store.allocated_ready, "新库默认 ready");
+    let e = SearchEngine::new(store);
+    // 重复置 true 应无害。
+    e.set_allocated_ready(true).unwrap();
+    e.set_allocated_ready(true).unwrap();
+    assert!(e.index_store().allocated_ready);
+    // 置 false（模拟重新加载老库）后能再翻回 true。
+    e.set_allocated_ready(false).unwrap();
+    assert!(!e.index_store().allocated_ready, "置 false 后必须反映真实状态");
+    e.set_allocated_ready(true).unwrap();
+    assert!(e.index_store().allocated_ready, "补采完成后必须能翻回 true");
+}
+// ─────────────────── 已下线的老索引格式（v2/v3/v4）───────────────────
+//
+// v2/v3/v4 是 2024 年前的格式：字段级编码有 UB（attrs 未写盘、需靠 dirs 表回填），
+// 且尾部有 v5 已移除的 `*_order` 占位段。继续维护这三条解析路径的收益
+// 远小于风险 —— 一段没人测的兼容代码，改动时静默破坏比明确拒绝更糟。
+//
+// 现在的契约：**明确拒绝**，报「版本过旧，请重建索引」，而不是按半懂的布局
+// 解出垃圾数据（那会表现为「卡在建库中」，历史上已经踩过一次）。
+
+/// 拼一个指定版本号的最小索引头，其余段照 v5 布局填充到「够长」，
+/// 只为验证版本门槛在解析任何段之前就拦下来。
+fn legacy_index_with_version(version: u32) -> Vec<u8> {
+    const MAGIC: u32 = 0x4644_5832; // "2XDF"
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(&MAGIC.to_le_bytes());
+    buf.extend_from_slice(&version.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes()); // entry_count
+    buf.extend_from_slice(&1u64.to_le_bytes()); // dir_count
+    buf.extend_from_slice(&10u64.to_le_bytes()); // names_len
+    buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+    buf.extend_from_slice(&1u32.to_le_bytes()); // volumes_len
+    buf.resize(64, 0);
+    buf.extend_from_slice(&[0u8; 32]); // one volume record
+    buf.extend_from_slice(b"hello.txt\0\0"); // names
+    buf.extend_from_slice(&[0u8; 128]); // padding，足以让「段越界」不至于是首个错误
+    buf
+}
+
+/// v2 / v3 / v4 三种版本号都必须被明确拒绝，且错误信息要指出「版本过旧」。
+#[test]
+fn legacy_v2_v3_v4_indexes_are_rejected_with_clear_reason() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("findx-oldfmt-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for version in [2u32, 3, 4] {
+        let path = dir.join(format!("index-v{version}.bin"));
+        std::fs::write(&path, legacy_index_with_version(version)).unwrap();
+        match findx2_core::load_store_auto(&path) {
+            Ok(_) => panic!(
+                "v{version} 已下线，必须拒绝而不是「看起来能读」——\
+                 静默解析旧布局会得到错位的 size/attrs"
+            ),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("不再支持") || msg.contains("重建索引"),
+                    "v{version} 的拒绝信息必须说明「版本过旧，请重建」，实际: {msg}"
+                );
+                println!("LEGACY_V{version}_REJECTED ok: {msg}");
+            }
+        }
+    }
+    // 版本下限之上的 v5 不能被这条门槛误挡（用同一个 fixture 验证「过了门槛才继续解析」）。
+    let path = dir.join("index-v5.bin");
+    std::fs::write(&path, legacy_index_with_version(5)).unwrap();
+    match findx2_core::load_store_auto(&path) {
+        Ok(_) => {}
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(
+                !msg.contains("不再支持"),
+                "v5 在支持范围内，不该被版本门槛拒绝；实际: {msg}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

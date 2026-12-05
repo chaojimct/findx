@@ -50,7 +50,6 @@ fn capture_before_scan<C, T, E>(
 fn index_one_volume(
     volume_trim: &str,
     full_stat: bool,
-    metadata_ready: bool,
 ) -> findx2_core::Result<IndexStore> {
     let letter = volume_trim
         .chars()
@@ -94,7 +93,35 @@ fn index_one_volume(
         volume_trim
     );
     let _ = std::io::stderr().flush();
+
+    let metadata_ready = metadata_is_complete(&files);
+    if !metadata_ready {
+        findx2_core::progress!(
+            "卷 {volume_trim}：扫描未取到任何元数据（size/mtime 全 0），标记 metadata_ready=false，由 service 回填兜底"
+        );
+    }
     builder.build_from_raw(files, dirs, metadata_ready)
+}
+
+/// 扫描结果里元数据是否完整（可直接交给搜索排序/过滤）。
+///
+/// ## 为什么不再是 `full_stat`
+///
+/// 早期 `scan_volume_fast` 只枚举 FRN/名字，size/mtime 是占位 0，所以要靠
+/// `metadata_ready = full_stat` 标记「后台回填还没跑完」。
+///
+/// 现在 `mft.rs::scan_volume_inner` 的**两条路径都同步填满**元数据：
+/// SSD 走 `NtQueryDirectoryFile` + `OpenFileById` 兜底，HDD 走 `$MFT` 直读 +
+/// 未命中兜底。没有任何一条把缺口留给后台。旧等式会让「元数据已全」的索引
+/// 对外报 false，连带拉起无用的回填线程、分配 overlay 内存、并让搜索走降级路径。
+///
+/// ## 判定语义
+///
+/// 「有没有取到元数据」而不是「有没有缺元数据」——空文件（size=0）是合法的，
+/// 一个全是空文件的卷不该被判成未就绪。只在**一个非零值都没有**时才算缺口，
+/// 那种情况才真的需要 service 回填兜底。
+fn metadata_is_complete(files: &[findx2_core::RawEntry]) -> bool {
+    files.iter().any(|f| f.size != 0 || f.mtime != 0)
 }
 
 /// 并行扫描、合并、写入 `output`；`progress_file` 与 GUI 轮询格式一致（`.indexing.json`）。
@@ -112,7 +139,23 @@ pub fn build_full_disk_index(
     policy: findx2_policy::IndexPolicy,
 ) -> findx2_core::Result<()> {
     let vol_list = resolve_volume_list(volume, volumes);
-    let metadata_ready = full_stat;
+    // 元数据完整性**不再**等于 `full_stat`。
+    //
+    // 历史：早期 `scan_volume_fast` 只枚举 FRN/名字，size/mtime 是占位 0，
+    // 所以需要 `metadata_ready = full_stat` 来标记「后台回填还没跑完」。
+    //
+    // 现状（`mft.rs::scan_volume_inner`）：fast 与 full-stat **两条路径都同步
+    // 填满** size/mtime/ctime——SSD 走 `NtQueryDirectoryFile` + `OpenFileById`
+    // 兜底，HDD 走 `$MFT` 直读 + 未命中兜底。没有任何一条把缺口留给后台。
+    //
+    // 所以旧等式会让「元数据已全」的索引对外报 `metadata_ready=false`，
+    // 连带三处浪费：
+    //   1. service 仍然拉起后台回填线程（`run.rs` 无条件 spawn）；
+    //   2. `meta_overlay` 仍按 `16B × entry_count` 分配（460 万条 ≈ 74 MB）；
+    //   3. 搜索走降级路径（`search.rs` 的 `if store.metadata_ready || sort_explicit`），
+    //      明明数据是全的却按「可能过期」处理。
+    //
+    // 这里改为由扫描结果如实判定（见 `index_one_volume`）。
     let legacy_excludes = policy.legacy_excluded_dirs();
     // P1-5：HDD 卷串行（多磁头并行只会互相抢寻道）；SSD 卷仍可并行。
     let (ssd_vols, hdd_vols): (Vec<String>, Vec<String>) = vol_list
@@ -192,7 +235,7 @@ pub fn build_full_disk_index(
 
     let scan_one = |v: &String| -> findx2_core::Result<IndexStore> {
         let vol_s = v.trim();
-        let r = index_one_volume(vol_s, full_stat, metadata_ready);
+        let r = index_one_volume(vol_s, full_stat);
         if let Ok(ref store) = r {
             let added = store.entry_count() as u64;
             let entries_so_far = entries_accumulated.fetch_add(added, Ordering::Relaxed) + added;
@@ -308,6 +351,7 @@ pub fn build_full_disk_index(
 #[cfg(test)]
 mod watermark_tests {
     use super::capture_before_scan;
+    use super::metadata_is_complete;
     use std::cell::{Cell, RefCell};
     #[test]
     fn checkpoint_precedes_scan_and_its_journal_mutations() {
@@ -336,5 +380,62 @@ mod watermark_tests {
     fn failed_scan_does_not_yield_a_committable_result() {
         let result = capture_before_scan(|| 100u64, || Err::<(), _>("scan failed"));
         assert_eq!(result, Err("scan failed"));
+    }
+
+    fn raw(size: u64, mtime: u64) -> findx2_core::RawEntry {
+        findx2_core::RawEntry {
+     allocated: 0,
+            file_id: 1,
+            file_id_128: None,
+            parent_id: 0,
+            name: "f".into(),
+            size,
+            mtime,
+            ctime: 0,
+            attrs: 0x20,
+            is_dir: false,
+        }
+    }
+
+    #[test]
+    fn fast_scan_that_filled_metadata_is_ready() {
+        // 回归钉子：曾经的实现是 `metadata_ready = full_stat`，fast 模式会误报 false，
+        // 导致白拉回填线程 + 搜索降级。现在按扫描结果如实判定。
+        let files = vec![raw(4096, 1_700_000_000), raw(0, 1_700_000_000)];
+        assert!(metadata_is_complete(&files));
+    }
+
+    #[test]
+    fn scan_with_only_mtime_is_still_ready() {
+        // 空文件 size=0 是合法的；只要时间戳取到就算元数据完整。
+        let files = vec![raw(0, 1_700_000_000)];
+        assert!(metadata_is_complete(&files));
+    }
+
+    #[test]
+    fn scan_with_only_size_is_still_ready() {
+        let files = vec![raw(1234, 0)];
+        assert!(metadata_is_complete(&files));
+    }
+
+    #[test]
+    fn completely_unfilled_scan_is_not_ready() {
+        // 只有全 0 才是真缺口（扫描降级彻底失败），此时需要 service 回填兜底。
+        let files = vec![raw(0, 0), raw(0, 0)];
+        assert!(!metadata_is_complete(&files));
+    }
+
+    #[test]
+    fn empty_scan_is_not_ready() {
+        assert!(!metadata_is_complete(&[]));
+    }
+
+    #[test]
+    fn a_single_real_file_makes_the_whole_volume_ready() {
+        // 一个卷里混着大量未取到元数据的条目时仍判 ready：
+        // 少量缺口由 service 回填补齐，不该让整卷搜索降级。
+        let mut files = vec![raw(0, 0); 100];
+        files.push(raw(1, 1));
+        assert!(metadata_is_complete(&files));
     }
 }

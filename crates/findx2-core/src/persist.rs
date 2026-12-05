@@ -98,34 +98,65 @@ fn deserialize_volume(b: &[u8; 32]) -> VolumeState {
     }
 }
 
-/// v2：含 `dir_paths_buf` / `dir_path_ranges` / `frns`，尾部三段 `*_order` 占位向量。
-const FORMAT_VERSION_V2: u32 = 2;
-/// v3：与 v2 字节兼容，`flags` 新增 `FLAG_METADATA_PENDING` 语义。
-const FORMAT_VERSION_V3: u32 = 3;
-/// v4：FileEntry 字段级 LE 编码（attrs 进盘，修复 v3 UB），尾部去掉三段 `*_order`。
-const FORMAT_VERSION_V4: u32 = 4;
+/// 可加载的最低版本。v2/v3/v4（字段级编码有 UB）已停止支持：
+/// 遇到时明确报「版本过旧，请重建索引」，而不是按半懂的布局解出垃圾数据。
+///
+/// v5 起 `FileEntry` 是紧凑的 u32 秒数布局，语义与当前一致，只需按尺寸分派解码。
+const FORMAT_VERSION_MIN_SUPPORTED: u32 = 5;
 /// v5：FileEntry 紧凑布局（mtime/ctime u64 FILETIME → u32 unix-secs，40B → 32B）。
 /// 8.5M 文件可省 ~68 MB 持久化体积，内存同样减半。
 const FORMAT_VERSION_V5: u32 = 5;
 /// v6：volumes 32 字节记录之后、`names_buf` 之前追加每卷 `root_prefix` / `volume_id` 长度前缀字符串。
 /// v5 仍可加载（按盘符合成 `C:\`）。新库一律写 v6。
 const FORMAT_VERSION_V6: u32 = 6;
+/// v7：`FileEntry` 加 `allocated`（簇对齐的磁盘成本），32B → 40B。
+/// v5/v6 仍可加载（`allocated` 落 0 = 未知，磁盘清理建议回退现算）。
+const FORMAT_VERSION_V7: u32 = 7;
 /// 当前写入的版本。
-const FORMAT_VERSION_CURRENT: u32 = FORMAT_VERSION_V6;
+const FORMAT_VERSION_CURRENT: u32 = FORMAT_VERSION_V7;
 /// 快速首遍建库未完成元数据回填（`IndexStore.metadata_ready == false`）
 const FLAG_METADATA_PENDING: u32 = 1;
 
-/// FileEntry 在 v3/v4 持久化里固定 40 字节字段级 LE 布局：
-/// `[0..4 name_offset][4..6 n_len][6..8 _pad][8..12 dir_idx][12..16 attrs]
-///  [16..24 size][24..32 mtime u64 FILETIME][32..40 ctime u64 FILETIME]`
-const FILE_ENTRY_V4_DISK_SIZE: usize = 40;
 
-/// v5 紧凑布局，32 字节（与内存 FileEntry sizeof 一致）：
+/// v5 紧凑布局，32 字节：
 /// `[0..8 size][8..12 mtime u32 unix-secs][12..16 ctime u32 unix-secs]
 ///  [16..20 name_offset][20..24 dir_idx][24..28 attrs][28..30 n_len][30..32 _pad]`
 pub(crate) const FILE_ENTRY_V5_DISK_SIZE: usize = 32;
 
-pub(crate) fn file_entry_to_disk_bytes_v5(e: &FileEntry) -> [u8; FILE_ENTRY_V5_DISK_SIZE] {
+/// v7 布局，40 字节（`allocated` 插在 `size` 之后，与内存 `FileEntry` 逐字节一致）：
+/// `[0..8 size][8..16 allocated][16..20 mtime][20..24 ctime]
+///  [24..28 name_offset][28..32 dir_idx][32..36 attrs][36..38 n_len][38..40 _pad]`
+pub(crate) const FILE_ENTRY_V7_DISK_SIZE: usize = 40;
+
+pub fn file_entry_to_disk_bytes_v7(e: &FileEntry) -> [u8; FILE_ENTRY_V7_DISK_SIZE] {
+    let mut b = [0u8; FILE_ENTRY_V7_DISK_SIZE];
+    b[0..8].copy_from_slice(&e.size.to_le_bytes());
+    b[8..16].copy_from_slice(&e.allocated.to_le_bytes());
+    b[16..20].copy_from_slice(&e.mtime.to_le_bytes());
+    b[20..24].copy_from_slice(&e.ctime.to_le_bytes());
+    b[24..28].copy_from_slice(&e.name_offset.to_le_bytes());
+    b[28..32].copy_from_slice(&e.dir_idx.to_le_bytes());
+    b[32..36].copy_from_slice(&e.attrs.to_le_bytes());
+    b[36..38].copy_from_slice(&e.n_len.to_le_bytes());
+    b[38..40].copy_from_slice(&e._pad.to_le_bytes());
+    b
+}
+
+pub fn file_entry_from_disk_bytes_v7(b: &[u8; FILE_ENTRY_V7_DISK_SIZE]) -> FileEntry {
+    FileEntry {
+        size: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+        allocated: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+        mtime: u32::from_le_bytes(b[16..20].try_into().unwrap()),
+        ctime: u32::from_le_bytes(b[20..24].try_into().unwrap()),
+        name_offset: u32::from_le_bytes(b[24..28].try_into().unwrap()),
+        dir_idx: u32::from_le_bytes(b[28..32].try_into().unwrap()),
+        attrs: u32::from_le_bytes(b[32..36].try_into().unwrap()),
+        n_len: u16::from_le_bytes(b[36..38].try_into().unwrap()),
+        _pad: u16::from_le_bytes(b[38..40].try_into().unwrap()),
+    }
+}
+
+pub fn file_entry_to_disk_bytes_v5(e: &FileEntry) -> [u8; FILE_ENTRY_V5_DISK_SIZE] {
     let mut b = [0u8; FILE_ENTRY_V5_DISK_SIZE];
     b[0..8].copy_from_slice(&e.size.to_le_bytes());
     b[8..12].copy_from_slice(&e.mtime.to_le_bytes());
@@ -138,9 +169,10 @@ pub(crate) fn file_entry_to_disk_bytes_v5(e: &FileEntry) -> [u8; FILE_ENTRY_V5_D
     b
 }
 
-pub(crate) fn file_entry_from_disk_bytes_v5(b: &[u8; FILE_ENTRY_V5_DISK_SIZE]) -> FileEntry {
+pub fn file_entry_from_disk_bytes_v5(b: &[u8; FILE_ENTRY_V5_DISK_SIZE]) -> FileEntry {
     FileEntry {
         size: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+allocated: 0,
         mtime: u32::from_le_bytes(b[8..12].try_into().unwrap()),
         ctime: u32::from_le_bytes(b[12..16].try_into().unwrap()),
         name_offset: u32::from_le_bytes(b[16..20].try_into().unwrap()),
@@ -151,26 +183,6 @@ pub(crate) fn file_entry_from_disk_bytes_v5(b: &[u8; FILE_ENTRY_V5_DISK_SIZE]) -
     }
 }
 
-/// v3/v4 老格式加载：mtime/ctime 还是 u64 FILETIME，落地时转 u32 secs。
-fn file_entry_from_disk_bytes_v4(b: &[u8; FILE_ENTRY_V4_DISK_SIZE], with_attrs: bool) -> FileEntry {
-    let mt = u64::from_le_bytes(b[24..32].try_into().unwrap());
-    let ct = u64::from_le_bytes(b[32..40].try_into().unwrap());
-    FileEntry {
-        size: u64::from_le_bytes(b[16..24].try_into().unwrap()),
-        mtime: crate::index::filetime_to_unix_secs(mt),
-        ctime: crate::index::filetime_to_unix_secs(ct),
-        name_offset: u32::from_le_bytes(b[0..4].try_into().unwrap()),
-        dir_idx: u32::from_le_bytes(b[8..12].try_into().unwrap()),
-        // v3 该 4 字节是 align padding（写时未写入 attrs），加载时务必置 0、由 dirs 表回填。
-        attrs: if with_attrs {
-            u32::from_le_bytes(b[12..16].try_into().unwrap())
-        } else {
-            0
-        },
-        n_len: u16::from_le_bytes(b[4..6].try_into().unwrap()),
-        _pad: u16::from_le_bytes(b[6..8].try_into().unwrap()),
-    }
-}
 
 /// 与 `entries` 对齐的 FRN 表（写入时与头 `entry_count` 必须一致，避免服务加载失败）
 fn frns_for_persist(store: &IndexStore) -> Vec<u64> {
@@ -223,11 +235,11 @@ pub fn write_index_bin<W: Write>(w: &mut W, store: &IndexStore) -> Result<()> {
         f.write_all(&b.to_le_bytes())?;
     }
 
-    // 单次拷贝到一个 32 × N 的连续缓冲后整段 write_all，保留一次大块 I/O；不再走每条 syscall。
+    // 单次拷贝到一个 40 × N 的连续缓冲后整段 write_all，保留一次大块 I/O；不再走每条 syscall。
     let mut entry_bytes: Vec<u8> =
-        Vec::with_capacity(store.entries.len() * FILE_ENTRY_V5_DISK_SIZE);
+        Vec::with_capacity(store.entries.len() * FILE_ENTRY_V7_DISK_SIZE);
     for e in &store.entries {
-        entry_bytes.extend_from_slice(&file_entry_to_disk_bytes_v5(e));
+        entry_bytes.extend_from_slice(&file_entry_to_disk_bytes_v7(e));
     }
     f.write_all(&entry_bytes)?;
 
@@ -426,8 +438,8 @@ pub(crate) fn dir_entry_to_bytes(d: &DirEntry) -> [u8; 24] {
     b
 }
 
-/// v5 磁盘 `FileEntry` 布局与内存布局逐字节一致的编译期保证（整段 memcpy 的前提）。
-const _: () = assert!(std::mem::size_of::<FileEntry>() == FILE_ENTRY_V5_DISK_SIZE);
+/// v7 磁盘 `FileEntry` 布局与内存布局逐字节一致的编译期保证（整段 memcpy 的前提）。
+const _: () = assert!(std::mem::size_of::<FileEntry>() == FILE_ENTRY_V7_DISK_SIZE);
 
 pub(crate) fn dir_entry_from_bytes(b: &[u8; 24]) -> DirEntry {
     DirEntry {
@@ -540,6 +552,12 @@ pub fn load_index_bin_with_progress(
             hdr.version, FORMAT_VERSION_CURRENT
         )));
     }
+    if hdr.version < FORMAT_VERSION_MIN_SUPPORTED {
+        return Err(crate::Error::Persist(format!(
+            "索引版本 {} 已不再支持（最低 {}）；请重建索引",
+            hdr.version, FORMAT_VERSION_MIN_SUPPORTED
+        )));
+    }
 
     let vbuf = take((nvol as usize) * 32)?;
     let mut volumes = Vec::with_capacity(nvol as usize);
@@ -564,41 +582,29 @@ pub fn load_index_bin_with_progress(
 
     let names_buf = take(hdr.names_buf_len as usize)?.to_vec();
 
-    let dir_paths_buf: Vec<u8>;
-    let dir_path_ranges: Vec<(u32, u32)>;
-
-    if hdr.version >= FORMAT_VERSION_V2 {
-        let dlen = u64::from_le_bytes(take(8)?.try_into().unwrap()) as usize;
-        dir_paths_buf = take(dlen)?.to_vec();
-        let nr = u64::from_le_bytes(take(8)?.try_into().unwrap()) as usize;
-        let nr_bytes = take(nr * 8)?;
-        let mut ranges = Vec::with_capacity(nr);
-        for pair in nr_bytes.chunks_exact(8) {
-            let a = u32::from_le_bytes(pair[0..4].try_into().unwrap());
-            let b = u32::from_le_bytes(pair[4..8].try_into().unwrap());
-            ranges.push((a, b));
-        }
-        dir_path_ranges = ranges;
-    } else {
-        dir_paths_buf = Vec::new();
-        dir_path_ranges = Vec::new();
+    // v2 起的 `dir_paths` / `ranges` 段：所有受支持版本（v5+）都有。
+    let dlen = u64::from_le_bytes(take(8)?.try_into().unwrap()) as usize;
+    let dir_paths_buf = take(dlen)?.to_vec();
+    let nr = u64::from_le_bytes(take(8)?.try_into().unwrap()) as usize;
+    let nr_bytes = take(nr * 8)?;
+    let mut dir_path_ranges = Vec::with_capacity(nr);
+    for pair in nr_bytes.chunks_exact(8) {
+        let a = u32::from_le_bytes(pair[0..4].try_into().unwrap());
+        let b = u32::from_le_bytes(pair[4..8].try_into().unwrap());
+        dir_path_ranges.push((a, b));
     }
 
     let n_entries = hdr.entry_count as usize;
     on_phase(LoadPhase::Entries);
     let mut entries: Vec<FileEntry> = Vec::with_capacity(n_entries);
     if n_entries > 0 {
-        if hdr.version >= FORMAT_VERSION_V5 {
+        if hdr.version >= FORMAT_VERSION_V7 {
+            let section = take(n_entries * FILE_ENTRY_V7_DISK_SIZE)?;
+            bulk_copy_or_parse_v7(section, &mut entries);
+        } else {
+            // v5/v6：32 字节紧凑布局，没有 `allocated`（落 0 = 未知）。
             let section = take(n_entries * FILE_ENTRY_V5_DISK_SIZE)?;
             bulk_copy_or_parse_v5(section, &mut entries);
-        } else {
-            let with_attrs = hdr.version >= FORMAT_VERSION_V4;
-            let section = take(n_entries * FILE_ENTRY_V4_DISK_SIZE)?;
-            for chunk in section.chunks_exact(FILE_ENTRY_V4_DISK_SIZE) {
-                let mut arr = [0u8; FILE_ENTRY_V4_DISK_SIZE];
-                arr.copy_from_slice(chunk);
-                entries.push(file_entry_from_disk_bytes_v4(&arr, with_attrs));
-            }
         }
     }
 
@@ -615,7 +621,8 @@ pub fn load_index_bin_with_progress(
     }
 
     on_phase(LoadPhase::Frns);
-    let frns: Vec<u64> = if hdr.version >= FORMAT_VERSION_V2 {
+    // v2 起的 frns 段：`u64 计数 + u64 数组`。所有受支持版本（v5+）都有。
+    let frns: Vec<u64> = {
         let n_stored = u64::from_le_bytes(take(8)?.try_into().unwrap()) as usize;
         // 这道检查只用来挡"明显是垃圾/错位"的计数，**不是业务容量限制**。
         //
@@ -662,17 +669,7 @@ pub fn load_index_bin_with_progress(
             }
         }
         v
-    } else {
-        vec![0u64; n_entries]
     };
-
-    // v2/v3：跳过 size_order / mtime_order / ctime_order
-    if hdr.version < FORMAT_VERSION_V4 {
-        for _ in 0..3 {
-            let n = u64::from_le_bytes(take(8)?.try_into().unwrap()) as usize;
-            let _ = take(n * 4)?; // 直接丢弃旧版占位段
-        }
-    }
 
     on_phase(LoadPhase::Filters);
     let mut ext_filter: [Option<RoaringBitmap>; 256] = std::array::from_fn(|_| None);
@@ -710,21 +707,16 @@ pub fn load_index_bin_with_progress(
     }
     frn_to_entry.finalize_build();
 
-    // v3：attrs 历史从未写盘，靠 dirs 表 + ext_hash 回填，否则 `is_dir_entry()` 全 false、文件夹筛选恒为空。
-    if hdr.version < FORMAT_VERSION_V4 {
-        repair_attrs_v3(&mut entries, &dirs, &names_buf, &frn_to_entry, &deleted);
-    } else {
-        // v4/v5：历史上曾把 Windows 低字节 attrs 直接写入，`FILE_ATTRIBUTE_ARCHIVE`(0x20) 与
-        // `ATTR_DELETED`(1<<5) 同位，持久化后普通文件会被 `is_deleted()` 全部滤掉。
-        // 真删除以 `deleted` Roaring 位图为准（`delete_entry` 必写位图）；不在位图中的条目清除误设的 ATTR_DELETED。
-        repair_attrs_deleted_bitmap_alignment(&mut entries, &deleted);
-    }
+    // v4 起的 attrs 修复：历史上曾把 Windows 低字节 attrs 直接写入，
+    // `FILE_ATTRIBUTE_ARCHIVE`(0x20) 与 `ATTR_DELETED`(1<<5) 同位，持久化后普通文件会被
+    // `is_deleted()` 全部滤掉。真删除以 `deleted` Roaring 位图为准（`delete_entry` 必写位图）；
+    // 不在位图中的条目清除误设的 ATTR_DELETED。
+    //
+    // （v3 及更早的 `repair_attrs_v3` 已随 v2/v3/v4 格式下线一并移除。）
+    repair_attrs_deleted_bitmap_alignment(&mut entries, &deleted);
 
-    let metadata_ready = if hdr.version >= FORMAT_VERSION_V3 {
-        (hdr.flags & FLAG_METADATA_PENDING) == 0
-    } else {
-        true
-    };
+    // v3 起的 flags 语义：所有受支持版本（v5+）都按 FLAG_METADATA_PENDING 判定。
+    let metadata_ready = (hdr.flags & FLAG_METADATA_PENDING) == 0;
 
     // trigram 边车挂载：`.tri` mmap + `.tri.pending`（v5/v6 共用 helper）。
     let (trigram, tri_pending) = mount_trigram_sidecars(path, n_entries);
@@ -750,15 +742,18 @@ pub fn load_index_bin_with_progress(
         matcher: None,
         mutation_log: None,
         legacy_global_scope: false,
+        // v7 之前没有 `allocated` 列：老库的 size/mtime 可信，但物理占用是空的。
+        // 置 false 让服务端触发一次 MFT 重读补采（只补 allocated，不动 size/mtime），
+        // 否则升级后磁盘清理建议会对所有文件报「未知」。
+        allocated_ready: hdr.version >= FORMAT_VERSION_V7,
     };
     // 拼音候选剪枝位图：并行扫一遍名字（1.15M 条目 ~10ms，8.5M ~100ms），之后 USN 增量维护。
     on_phase(LoadPhase::CjkBitmap);
     store.rebuild_scoped_identity_maps()?;
     store.rebuild_cjk_bitmap();
 
-    if hdr.version < FORMAT_VERSION_V2 {
-        store.rebuild_dir_paths();
-    }
+    // （v1 的 `rebuild_dir_paths` 补算已随 v2/v3/v4 格式下线一并移除：
+    //  受支持版本 v5+ 的 `dir_paths_buf` / `dir_path_ranges` 段恒存在。）
 
     // 边车「排除目录」零格式破坏地随 index.bin 一起加载；GUI 改设置后直接覆写边车，下次 service 启动即生效。
     store.excluded_dirs = load_exclude_sidecar(path);
@@ -783,7 +778,34 @@ pub fn load_index_bin_with_progress(
     Ok(store)
 }
 
-/// v5 entries 整段 memcpy；首条目序列化 roundtrip 校验布局，不一致则退回逐条解析。
+/// v7 entries 整段 memcpy；首条目序列化 roundtrip 校验布局，不一致则退回逐条解析。
+fn bulk_copy_or_parse_v7(section: &[u8], entries: &mut Vec<FileEntry>) {
+    let n = section.len() / FILE_ENTRY_V7_DISK_SIZE;
+    debug_assert_eq!(section.len(), n * FILE_ENTRY_V7_DISK_SIZE);
+    let src_aligned = (section.as_ptr() as usize) % std::mem::align_of::<FileEntry>() == 0;
+    if src_aligned && n > 0 {
+        unsafe {
+            let dst = entries.as_mut_ptr();
+            std::ptr::copy_nonoverlapping(section.as_ptr() as *const FileEntry, dst, n);
+            entries.set_len(n);
+        }
+        let layout_ok = entries.first().is_none_or(|e| {
+            file_entry_to_disk_bytes_v7(e).as_slice() == &section[..FILE_ENTRY_V7_DISK_SIZE]
+        });
+        if layout_ok {
+            return;
+        }
+    }
+    // 未对齐 / 字段序漂移（未来 FileEntry 布局改动未同步 persist）：退回逐条解析保证正确性。
+    entries.clear();
+    for chunk in section.chunks_exact(FILE_ENTRY_V7_DISK_SIZE) {
+        let mut arr = [0u8; FILE_ENTRY_V7_DISK_SIZE];
+        arr.copy_from_slice(chunk);
+        entries.push(file_entry_from_disk_bytes_v7(&arr));
+    }
+}
+
+/// v5/v6 entries 整段 memcpy；首条目序列化 roundtrip 校验布局，不一致则退回逐条解析。
 fn bulk_copy_or_parse_v5(section: &[u8], entries: &mut Vec<FileEntry>) {
     let n = section.len() / FILE_ENTRY_V5_DISK_SIZE;
     debug_assert_eq!(section.len(), n * FILE_ENTRY_V5_DISK_SIZE);
@@ -812,44 +834,6 @@ fn bulk_copy_or_parse_v5(section: &[u8], entries: &mut Vec<FileEntry>) {
         entries.push(file_entry_from_disk_bytes_v5(&arr));
     }
 }
-
-/// v3 兼容修复：根据 dirs 表与 deleted bitmap 回填 entries 的 `ATTR_IS_DIR` / `ATTR_DELETED`，
-/// 顺带把 `ext_hash_u8()` 高 8 位补回去（搜索可选过滤路径会用到）。
-fn repair_attrs_v3(
-    entries: &mut [FileEntry],
-    dirs: &[DirEntry],
-    names_buf: &[u8],
-    frn_to_entry: &crate::index::FrnIdxMap,
-    deleted: &RoaringBitmap,
-) {
-    for d in dirs {
-        if let Some(&idx) = frn_to_entry.get(&d.frn) {
-            if let Some(e) = entries.get_mut(idx as usize) {
-                let nl = d.name_len as usize;
-                let off = d.name_offset as usize;
-                let name =
-                    std::str::from_utf8(names_buf.get(off..off + nl).unwrap_or(&[])).unwrap_or("");
-                let eh = hash_ext8(name);
-                e.attrs = FileEntry::ATTR_IS_DIR | ((eh as u32) << 8);
-            }
-        }
-    }
-    for (i, e) in entries.iter_mut().enumerate() {
-        if (e.attrs & FileEntry::ATTR_IS_DIR) == 0 {
-            // 非目录条目：补 ext_hash（基于文件名首段或后缀）；attrs 低位标志位无来源，置 0 即可。
-            let off = e.name_offset as usize;
-            let nl = e.n_len as usize;
-            let name =
-                std::str::from_utf8(names_buf.get(off..off + nl).unwrap_or(&[])).unwrap_or("");
-            let eh = hash_ext8(name);
-            e.attrs = (eh as u32) << 8;
-        }
-        if deleted.contains(i as u32) {
-            e.attrs |= FileEntry::ATTR_DELETED;
-        }
-    }
-}
-
 /// v4+ 加载后：以 `deleted` 位图为「已删除」真源，去掉仅因与 Windows 存档位冲突而误置的 `ATTR_DELETED`。
 fn repair_attrs_deleted_bitmap_alignment(entries: &mut [FileEntry], deleted: &RoaringBitmap) {
     for (i, e) in entries.iter_mut().enumerate() {

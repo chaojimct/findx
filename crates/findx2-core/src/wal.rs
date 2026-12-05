@@ -30,7 +30,12 @@ use crate::index::{DirEntry, FileEntry, Mutation, VolumeState, IndexStore};
 use crate::persist_v6::CommitBatch;
 
 const WAL_MAGIC: u32 = 0x5741_4c31; // "WAL1"
-const WAL_VERSION: u16 = 1;
+/// v2：`Mutation::Meta` 带 `allocated`（20B → 28B），`MetadataBatch` 条目 18B → 26B。
+///
+/// 不做向后兼容读取：旧 WAL 的帧长度与新格式不匹配，误读比拒绝更危险。
+/// 版本不符时 recovery 直接放弃 WAL，退回「从 generation 游标续 USN 监听」——
+/// 这本来就是 `FullResync` 帧的既有降级路径，代价只是重做崩溃窗口内的 stat。
+const WAL_VERSION: u16 = 2;
 const WAL_DIR: &str = "wal";
 const WAL_FILE: &str = "wal.log";
 
@@ -156,6 +161,7 @@ fn encode_entry(w: &mut Writer, e: &FileEntry) {
 fn decode_entry(r: &mut Reader) -> Result<FileEntry, String> {
     Ok(FileEntry {
         size: r.u64()?,
+allocated: 0,
         mtime: r.u32()?,
         ctime: r.u32()?,
         name_offset: r.u32()?,
@@ -189,16 +195,17 @@ fn encode_mutation(w: &mut Writer, m: &Mutation) {
             w.u32(items.len() as u32);
             for (idx, b) in items {
                 w.u32(*idx);
-                debug_assert_eq!(b.len(), 18);
-                let mut fixed = [0u8; 18];
-                fixed.copy_from_slice(&b[..b.len().min(18)]);
+                debug_assert_eq!(b.len(), 26);
+                let mut fixed = [0u8; 26];
+                fixed.copy_from_slice(&b[..b.len().min(26)]);
                 w.raw(&fixed);
             }
         }
-        Mutation::Meta { idx, size, mtime, ctime } => {
+        Mutation::Meta { idx, size, allocated, mtime, ctime } => {
             w.u8(1);
             w.u32(*idx);
             w.u64(*size);
+            w.u64(*allocated);
             w.u32(*mtime);
             w.u32(*ctime);
         }
@@ -256,8 +263,8 @@ fn decode_mutation(r: &mut Reader) -> Result<Mutation, String> {
             let mut items = Vec::with_capacity(n.min(1024));
             for _ in 0..n {
                 let idx = r.u32()?;
-                let b = r.take(18)?;
-                let mut fixed = [0u8; 18];
+                let b = r.take(26)?;
+                let mut fixed = [0u8; 26];
                 fixed.copy_from_slice(b);
                 items.push((idx, fixed));
             }
@@ -266,6 +273,7 @@ fn decode_mutation(r: &mut Reader) -> Result<Mutation, String> {
         1 => Mutation::Meta {
             idx: r.u32()?,
             size: r.u64()?,
+            allocated: r.u64()?,
             mtime: r.u32()?,
             ctime: r.u32()?,
         },
@@ -950,7 +958,7 @@ mod tests {
     }
 
     fn entry(size: u64) -> FileEntry {
-        FileEntry { size, mtime: 1, ctime: 2, name_offset: 0, dir_idx: 0, attrs: 0, n_len: 5, _pad: 0 }
+        FileEntry { size, allocated: 0, mtime: 1, ctime: 2, name_offset: 0, dir_idx: 0, attrs: 0, n_len: 5, _pad: 0 }
     }
 
     fn dir() -> DirEntry {
@@ -969,8 +977,8 @@ mod tests {
     fn sample_batch() -> CommitBatch {
         CommitBatch {
             mutations: vec![
-                Mutation::MetadataBatch(vec![(0, [1u8; 18]), (7, [2u8; 18])]),
-                Mutation::Meta { idx: 0, size: 9, mtime: 9, ctime: 9 },
+                Mutation::MetadataBatch(vec![(0, [1u8; 26]), (7, [2u8; 26])]),
+                Mutation::Meta { idx: 0, size: 9, allocated: 0, mtime: 9, ctime: 9 },
                 Mutation::PatchEntry { idx: 1, entry: entry(10) },
                 Mutation::PatchDir { di: 0, dir: dir() },
                 Mutation::PushFile { entry: entry(11), frn: 2, name: b"b.txt".to_vec() },
@@ -1015,7 +1023,7 @@ mod tests {
         // FullResync + MetadataBatch + Meta + Patch + Push + Repath coverage:
         let mut all = sample_batch();
         all.mutations.push(Mutation::FullResync);
-        all.mutations.push(Mutation::Meta { idx: 1, size: 9, mtime: 9, ctime: 9 });
+        all.mutations.push(Mutation::Meta { idx: 1, size: 9, allocated: 0, mtime: 9, ctime: 9 });
         let seq2 = wal_append(&dir, &mut all).unwrap();
         assert_eq!(seq2, 2);
         let WalRead::Frames { frames, .. } = wal_read_from(&dir, 2).unwrap();
@@ -1098,7 +1106,7 @@ mod tests {
         // Base store: two files + one dir, tracking on.
         let raw = |id: u64, parent: u64, name: &str, dir: bool| RawEntry {
             file_id: id, file_id_128: None, parent_id: parent, name: name.into(),
-            size: 10, mtime: 100, ctime: 200, attrs: if dir { 0x10 } else { 0 }, is_dir: dir,
+            size: 10, allocated: 0, mtime: 100, ctime: 200, attrs: if dir { 0x10 } else { 0 }, is_dir: dir,
         };
         let mut live = IndexBuilder::new(b'F', 1, 7, 10)
             .build_from_raw(vec![raw(1, 100, "a.txt", false)], vec![raw(100, 0, "root", true)], false)
@@ -1155,7 +1163,7 @@ mod tests {
         use crate::RawEntry;
         let raw = |id: u64, parent: u64, name: &str| RawEntry {
             file_id: id, file_id_128: None, parent_id: parent, name: name.into(),
-            size: 10, mtime: 100, ctime: 200, attrs: 0, is_dir: false,
+            size: 10, allocated: 0, mtime: 100, ctime: 200, attrs: 0, is_dir: false,
         };
         let mut live = IndexBuilder::new(b'F', 1, 7, 10)
             .build_from_raw(vec![raw(1, 100, "a.txt")], vec![], false)
@@ -1266,6 +1274,7 @@ mod tests {
             let raw = crate::RawEntry {
                 file_id: u64::MAX - 7, file_id_128: None, parent_id: 0,
                 name: "probe-bootchain-xyz.txt".into(), size: 1,
+                 allocated: 0,
                 mtime: 1_700_000_000, ctime: 1_700_000_001, attrs: 0x20, is_dir: false,
             };
             g.append_file_entry(&raw);
@@ -1301,6 +1310,7 @@ mod tests {
                 parent_id: 0,
                 name: "probe-heartbeat-xyz.txt".into(),
                 size: 123,
+allocated: 0,
                 mtime: 1_700_000_000,
                 ctime: 1_700_000_001,
                 attrs: 0x20,

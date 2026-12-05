@@ -32,6 +32,8 @@ tar = "0.4"
 flate2 = "1"
 findx2-ipc = { path = "../findx2-ipc" }
 findx2-policy = { path = "../findx2-policy" }
+findx2-actions = { path = "../findx2-actions" }
+findx2-notify = { path = "../findx2-notify" }
 findx2-archive = { path = "../findx2-archive" }
 gpui-kit = "=0.9.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "webp"] }

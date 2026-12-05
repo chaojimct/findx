@@ -40,7 +40,7 @@ pub fn inspector_facts(scan:&crate::disk_usage::Scan,selected:Option<usize>)->Op
 #[cfg(test)]mod inspector_tests{
  #[test]fn selected_counts_and_aggregate_quality_remain_distinct_after_reroot(){
   use findx2_ipc::{UsageItemDto as I,UsagePageDto as P};
-  let item=|id,name:&str,files,directories,unknown|I{id,name:name.into(),directory:true,logical:100,files,directories,unknown};
+  let item=|id,name:&str,files,directories,unknown|I{id,name:name.into(),directory:true,logical:100,files,directories,unknown,allocated:None};
   let p=P{epoch:7,generation:11,root:item(1,"C",10,8,3900935),children:vec![item(2,"Users",3416011,444296,23)],next:None,resident_bytes:0,state:"fixture".into(),watch_error:None,metadata_error:None};
   let scan=crate::indexed_usage::scan_from_page(&p,"C".into());let f=super::inspector_facts(&scan,Some(1)).unwrap();
   assert_eq!(f.selected.files,3416011);assert_eq!(f.selected.directories,444296);assert_eq!(f.selected.path,std::path::Path::new("C").join("Users"));assert_eq!(f.statistics_root,std::path::Path::new("C"));assert_eq!(scan.unknown,3900935);assert_eq!(f.selected.mtime,0);

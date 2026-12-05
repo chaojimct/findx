@@ -2359,6 +2359,7 @@ mod tests {
                 name: path.file_name().unwrap().to_string_lossy().into_owned(),
                 path: path.to_string_lossy().into_owned(),
                 size: m.len(),
+
                 mtime: m
                     .modified()
                     .unwrap()

@@ -35,6 +35,7 @@ fn store() -> IndexStore {
             parent_id,
             name: name.into(),
             size: if is_dir { 0 } else { 42 },
+allocated: 0,
             mtime: 1,
             ctime: 1,
             attrs: if is_dir { 0x10 } else { 0 },
@@ -54,12 +55,15 @@ fn store() -> IndexStore {
     s.metadata_ready = false;
     s
 }
+/// 把当前库（v7）降级成 v5 字节：去掉 v6 起的每卷字符串段，
+/// 并把 entry 段从 40 字节/条压回 v5 的 32 字节/条（丢弃 `allocated`）。
 fn v5_bytes(current: &[u8]) -> Vec<u8> {
-    assert_eq!(u32::from_le_bytes(current[4..8].try_into().unwrap()), 6);
-    let n = u32::from_le_bytes(current[36..40].try_into().unwrap()) as usize;
-    let start = 64 + n * 32;
+    assert_eq!(u32::from_le_bytes(current[4..8].try_into().unwrap()), 7);
+    // header[36..40] = volumes 数量；volumes 记录是 32 字节（与 v6/v7 相同）。
+    let n_vol = u32::from_le_bytes(current[36..40].try_into().unwrap()) as usize;
+    let start = 64 + n_vol * 32;
     let mut end = start;
-    for _ in 0..n {
+    for _ in 0..n_vol {
         for _ in 0..2 {
             let len = u16::from_le_bytes(current[end..end + 2].try_into().unwrap()) as usize;
             end += 2 + len;
@@ -67,6 +71,25 @@ fn v5_bytes(current: &[u8]) -> Vec<u8> {
     }
     let mut v5 = current.to_vec();
     v5.drain(start..end);
+
+    // v5 的 entry 段是 32 字节/条：定位它并逐条丢掉 `allocated`（偏移 8..16）。
+    let entry_count = u64::from_le_bytes(v5[8..16].try_into().unwrap()) as usize;
+    let dir_count = u64::from_le_bytes(v5[16..24].try_into().unwrap()) as usize;
+    let names_len = u64::from_le_bytes(v5[24..32].try_into().unwrap()) as usize;
+    let entries_at = 64
+        + n_vol * 32
+        + names_len
+        + 8
+        + u64::from_le_bytes(v5[64 + n_vol * 32 + names_len..64 + n_vol * 32 + names_len + 8].try_into().unwrap()) as usize
+        + 8
+        + dir_count * 8;
+    let mut packed = Vec::with_capacity(entry_count * 32);
+    for i in 0..entry_count {
+        let at = entries_at + i * 40;
+        packed.extend_from_slice(&v5[at..at + 8]); // size
+        packed.extend_from_slice(&v5[at + 16..at + 40]); // mtime 起整体前移 8 字节
+    }
+    v5.splice(entries_at..entries_at + entry_count * 40, packed);
     v5[4..8].copy_from_slice(&5u32.to_le_bytes());
     v5
 }
@@ -207,6 +230,7 @@ fn store_with_pinyin() -> IndexStore {
             parent_id,
             name: name.into(),
             size: if is_dir { 0 } else { 42 },
+allocated: 0,
             mtime: 1,
             ctime: 1,
             attrs: if is_dir { 0x10 } else { 0 },
@@ -262,7 +286,7 @@ fn second_volume_self_parent_root_and_nested_paths_match_cached_and_uncached() {
     for (letter, id) in [(b'C', 100u64), (b'D', 200)] {
         let raw = |file_id, parent_id, name: &str, is_dir| RawEntry {
             file_id, file_id_128: None, parent_id, name: name.into(),
-            size: 0, mtime: 0, ctime: 0, attrs: if is_dir { 0x10 } else { 0 }, is_dir,
+            size: 0, allocated: 0, mtime: 0, ctime: 0, attrs: if is_dir { 0x10 } else { 0 }, is_dir,
         };
         stores.push(IndexBuilder::new(letter, id as u32, id, id).build_from_raw(
             vec![raw(id+1,id,"root.txt",false),raw(id+3,id+2,"child.txt",false)],
@@ -314,7 +338,7 @@ fn second_volume_self_parent_root_and_nested_paths_match_cached_and_uncached() {
 
 #[test]
 fn identical_full_frns_across_volumes_never_cross_parent_or_root_after_reload() {
-    let raw=|file_id,parent_id,name:&str,is_dir| RawEntry {file_id,file_id_128:None,parent_id,name:name.into(),size:7,mtime:0,ctime:0,attrs:if is_dir{0x10}else{0},is_dir};
+    let raw=|file_id,parent_id,name:&str,is_dir| RawEntry {file_id,file_id_128:None,parent_id,name:name.into(),size:7, allocated: 0,mtime:0,ctime:0,attrs:if is_dir{0x10}else{0},is_dir};
     let root=0x5000000000005u64;
     let mut stores=Vec::new();
     for letter in [b'Z',b'Y'] {

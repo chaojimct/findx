@@ -376,17 +376,18 @@ mod imp {
                     Ok((_record_size, mmap)) => {
                         let mut hit = 0usize;
                         for e in files.iter_mut() {
-                            if let Some((sz, mt, ct)) =
+                            if let Some((sz, mt, ct, alloc)) =
                                 crate::mft_read::lookup_meta(&mmap, e.file_id)
                             {
                                 e.size = sz;
+                                e.allocated = alloc;
                                 e.mtime = mt;
                                 e.ctime = ct;
                                 hit += 1;
                             }
                         }
                         for e in dirs.iter_mut() {
-                            if let Some((_sz, mt, ct)) =
+                            if let Some((_sz, mt, ct, _alloc)) =
                                 crate::mft_read::lookup_meta(&mmap, e.file_id)
                             {
                                 e.mtime = mt;
@@ -428,10 +429,11 @@ mod imp {
                         let mut hit = 0usize;
                         let mut miss_indices: Vec<usize> = Vec::new();
                         for (i, e) in files.iter_mut().enumerate() {
-                            if let Some((sz, mt, ct)) =
+                            if let Some((sz, mt, ct, alloc)) =
                                 crate::mft_read::lookup_meta(&meta_map, e.file_id)
                             {
                                 e.size = sz;
+                                e.allocated = alloc;
                                 e.mtime = mt;
                                 e.ctime = ct;
                                 hit += 1;
@@ -441,7 +443,7 @@ mod imp {
                         }
                         // 目录也需要回填 mtime/ctime
                         for e in dirs.iter_mut() {
-                            if let Some((_sz, mt, ct)) =
+                            if let Some((_sz, mt, ct, _alloc)) =
                                 crate::mft_read::lookup_meta(&meta_map, e.file_id)
                             {
                                 e.mtime = mt;
@@ -501,6 +503,7 @@ mod imp {
                     parent_id: 0,
                     name: String::new(),
                     size: 0,
+allocated: 0,
                     mtime: 0,
                     ctime: 0,
                     attrs: 0x10,
@@ -536,16 +539,17 @@ mod imp {
             dir_list.len(),
         );
         let dir_meta = crate::nt_dir_query::fetch_dir_meta_batched(path, &dir_list, None, None);
-        let mut by_frn: std::collections::HashMap<u64, (u64, u64, u64)> =
+        let mut by_frn: std::collections::HashMap<u64, (u64, u64, u64, u64)> =
             std::collections::HashMap::with_capacity(dir_meta.len());
-        for (frn, sz, mt, ct) in dir_meta {
-            by_frn.insert(frn, (sz, mt, ct));
+        for (frn, sz, mt, ct, alloc) in dir_meta {
+            by_frn.insert(frn, (sz, mt, ct, alloc));
         }
         let mut hit = 0usize;
         let mut miss_indices: Vec<usize> = Vec::new();
         for (i, e) in files.iter_mut().enumerate() {
-            if let Some(&(sz, mt, ct)) = by_frn.get(&e.file_id) {
+            if let Some(&(sz, mt, ct, alloc)) = by_frn.get(&e.file_id) {
                 e.size = sz;
+                e.allocated = alloc;
                 e.mtime = mt;
                 e.ctime = ct;
                 hit += 1;
@@ -691,6 +695,7 @@ mod imp {
                     parent_id,
                     name,
                     size: 0,
+allocated: 0,
                     mtime: ts,
                     ctime: ts,
                     attrs: file_attr,
@@ -755,6 +760,7 @@ mod imp {
                 parent_id: 0,
                 name: String::new(),
                 size: 0,
+allocated: 0,
                 mtime: 0,
                 ctime: 0,
                 attrs: 0x10,
@@ -791,6 +797,7 @@ mod imp {
                 parent_id,
                 name,
                 size: meta.len(),
+allocated: 0,
                 mtime: 0,
                 ctime: 0,
                 attrs: attr,
@@ -994,6 +1001,7 @@ mod imp {
                     parent_id,
                     name,
                     size: if fast { 0 } else { size },
+allocated: 0,
                     mtime: if fast { 0 } else { mtime },
                     ctime: if fast { 0 } else { ctime },
                     attrs: attr_u32,

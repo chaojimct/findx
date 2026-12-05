@@ -33,25 +33,43 @@ fn next_epoch() -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Totals {
     bytes: u64,
+    /// 簇对齐后的磁盘成本聚合。`0` 不代表「零占用」，而可能是「这一支还没有物理口径」——
+    /// 目录级 `allocated` 只在**全部**后代的 `allocated` 都已知时才有意义，
+    /// 所以另用 `alloc_known` 计数区分。
+    allocated: u64,
+    /// 本分支里 `allocated` 已知的文件数。等于 `files` 时目录级物理占用可信。
+    alloc_known: u64,
     files: u64,
     dirs: u64,
     unknown: u64,
 }
 impl Totals {
     fn file(bytes: u64, unknown: bool) -> Self {
-        Self { bytes, files: 1, dirs: 0, unknown: u64::from(unknown) }
+        Self { bytes, allocated: 0, alloc_known: 0, files: 1, dirs: 0, unknown: u64::from(unknown) }
+    }
+    /// 带物理口径的文件增量。`allocated = None` 表示这条没有物理数据。
+    fn file_alloc(bytes: u64, allocated: Option<u64>, unknown: bool) -> Self {
+        let (a, k) = match allocated {
+            Some(v) => (v, 1),
+            None => (0, 0),
+        };
+        Self { bytes, allocated: a, alloc_known: k, files: 1, dirs: 0, unknown: u64::from(unknown) }
     }
     fn dir_self() -> Self {
-        Self { bytes: 0, files: 0, dirs: 1, unknown: 0 }
+        Self { bytes: 0, allocated: 0, alloc_known: 0, files: 0, dirs: 1, unknown: 0 }
     }
     fn add(&mut self, b: Self) {
         self.bytes = self.bytes.saturating_add(b.bytes);
+        self.allocated = self.allocated.saturating_add(b.allocated);
+        self.alloc_known = self.alloc_known.saturating_add(b.alloc_known);
         self.files = self.files.saturating_add(b.files);
         self.dirs = self.dirs.saturating_add(b.dirs);
         self.unknown = self.unknown.saturating_add(b.unknown);
     }
     fn sub(&mut self, b: Self) {
         self.bytes = self.bytes.saturating_sub(b.bytes);
+        self.allocated = self.allocated.saturating_sub(b.allocated);
+        self.alloc_known = self.alloc_known.saturating_sub(b.alloc_known);
         self.files = self.files.saturating_sub(b.files);
         self.dirs = self.dirs.saturating_sub(b.dirs);
         self.unknown = self.unknown.saturating_sub(b.unknown);
@@ -63,6 +81,10 @@ impl Totals {
 #[derive(Clone, Copy, Debug)]
 struct DirAgg {
     logical: u64,
+    /// 后代 `allocated` 之和（仅已知部分）。
+    allocated: u64,
+    /// 后代里 `allocated` 已知的文件数。`== files` 时目录级物理占用完整可信。
+    alloc_known: u32,
     files: u32,
     dirs: u32,
     unknown: u32,
@@ -79,24 +101,35 @@ struct DirAgg {
 impl DirAgg {
     fn empty(parent: u32, volume_slot: u8) -> Self {
         Self {
-            logical: 0, files: 0, dirs: 0, unknown: 0,
+            logical: 0, allocated: 0, alloc_known: 0, files: 0, dirs: 0, unknown: 0,
             parent, first_dir: NIL, next_dir: NIL, prev_dir: NIL,
             owner_entry: NIL, first_file: NIL, flags: ACTIVE, volume_slot, pad: [0; 2],
         }
     }
     fn totals(&self) -> Totals {
-        Totals { bytes: self.logical, files: self.files as u64, dirs: self.dirs as u64, unknown: self.unknown as u64 }
+        Totals {
+            bytes: self.logical,
+            allocated: self.allocated,
+            alloc_known: self.alloc_known as u64,
+            files: self.files as u64,
+            dirs: self.dirs as u64,
+            unknown: self.unknown as u64,
+        }
     }
     fn set_totals(&mut self, t: Totals) -> Result<(), String> {
         let files=u32::try_from(t.files).map_err(|_|"usage file count exceeds namespace index space")?;
         let dirs=u32::try_from(t.dirs).map_err(|_|"usage directory count exceeds namespace index space")?;
         let unknown=u32::try_from(t.unknown).map_err(|_|"usage unknown count exceeds namespace index space")?;
-        self.logical=t.bytes; self.files=files; self.dirs=dirs; self.unknown=unknown;
+        let alloc_known=u32::try_from(t.alloc_known).map_err(|_|"usage allocated coverage exceeds namespace index space")?;
+        self.logical=t.bytes; self.allocated=t.allocated; self.alloc_known=alloc_known;
+        self.files=files; self.dirs=dirs; self.unknown=unknown;
         Ok(())
     }
     fn active(self) -> bool { self.flags & ACTIVE != 0 }
 }
-const _: () = assert!(std::mem::size_of::<DirAgg>() == 48);
+/// `DirAgg` 48 → 64 字节：多出的 16 字节是 `allocated` + `alloc_known`，
+/// 换来磁盘清理建议不再需要逐文件物理扫描。
+const _: () = assert!(std::mem::size_of::<DirAgg>() == 64);
 /// 8-byte intrusive file sibling links; parent is FileEntry.dir_idx.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -147,6 +180,11 @@ pub struct UsageItem {
     pub files: u64,
     pub directories: u64,
     pub unknown: u64,
+    /// 簇对齐后的磁盘成本。`None` = 索引里没有这一列（v5/v6 老库，或该条目
+    /// 由 USN 增量建出来、还没被元数据回填覆盖到）。
+    ///
+    /// 做清理建议必须用它：`logical` 会向用户承诺一个删不出来的空间量。
+    pub allocated: Option<u64>,
 }
 #[derive(Clone, Debug)]
 pub struct UsagePage {
@@ -369,7 +407,9 @@ impl UsageRuntime {
             let unknown = e.metadata_unverified() || !g.metadata_ready;
             t.freshness.set(idx, u8::from(!unknown));
             if !e.is_deleted() {
-                let w = Totals::file(e.size, unknown);
+                // `allocated == 0` 是「未知」而非「零字节」——v5/v6 老库、USN 增量新建
+                // 但还没被元数据回填覆盖的条目都会落 0。建树时如实标成 None。
+                let w = Totals::file_alloc(e.size, (e.allocated != 0).then_some(e.allocated), unknown);
                 let mut tot = t.dirs[p as usize].totals();
                 tot.add(w);
                 t.dirs[p as usize].set_totals(tot)?;
@@ -514,7 +554,21 @@ impl UsageRuntime {
             let bytes = g.names_buf.get(start..start + d.name_len as usize).unwrap_or(b"");
             (String::from_utf8_lossy(bytes).into_owned(), di)
         };
-        Ok(UsageItem { id, name, directory: true, logical: n.logical, files: n.files as u64, directories: n.dirs as u64, unknown: n.unknown as u64 })
+        // 目录级物理占用只在**全部**后代都已知时才是完整口径；部分已知时给 None，
+        // 让调用方退回逻辑大小并标注，而不是报一个偏小、同样误导的数。
+        let allocated = (n.files > 0 && n.alloc_known as u64 == n.files as u64)
+            .then_some(n.allocated)
+            .or(if n.files == 0 { Some(0) } else { None });
+        Ok(UsageItem {
+            id,
+            name,
+            directory: true,
+            logical: n.logical,
+            files: n.files as u64,
+            directories: n.dirs as u64,
+            unknown: n.unknown as u64,
+            allocated,
+        })
     }
     fn item_file(&self, g: &IndexStore, idx: u32, size_of_file: &impl Fn(usize) -> u64) -> Result<UsageItem, String> {
         let e = g.entries.get(idx as usize).ok_or("usage entry unavailable")?;
@@ -526,6 +580,8 @@ impl UsageRuntime {
             files: 1,
             directories: 0,
             unknown: u64::from(self.freshness.get(idx as usize) != 1),
+            // `0` 是「未知」而非「零字节」，所以要区分成 None。
+            allocated: (e.allocated != 0).then_some(e.allocated),
         })
     }
     fn resolve(&self, g: &IndexStore, path: &str, size_of_file: &impl Fn(usize) -> u64) -> Result<u32, String> {
@@ -620,14 +676,23 @@ impl UsageRuntime {
         }
         Ok(())
     }
-    pub(crate) fn metadata_sync(&mut self, parent: u32, old_size: u64, new_size: u64, was_unknown: bool, idx: usize) {
+    /// 增量元数据变更。物理口径直接从 `entries[idx].allocated` 读——
+    /// 调用方已经写过索引（`patch_entry_metadata` / overlay 落盘），
+    /// 这里不需要再传一遍，避免两个来源不一致。
+    pub(crate) fn metadata_sync(&mut self, parent: u32, old_size: u64, new_size: u64, was_unknown: bool, idx: usize, old_allocated: Option<u64>, new_allocated: Option<u64>) {
         if self.epoch == 0 || self.error.is_some() { return; }
         self.freshness.set(idx, 1);
-        self.apply_file_delta(parent, Totals::file(old_size, was_unknown), Totals::file(new_size, false), true, true);
+        self.apply_file_delta(
+            parent,
+            Totals::file_alloc(old_size, old_allocated, was_unknown),
+            Totals::file_alloc(new_size, new_allocated, false),
+            true,
+            true,
+        );
         self.invalidate_ticket(idx);
     }
-    pub(crate) fn overlay_delta(&mut self, parent: u32, old_size: u64, new_size: u64, was_unknown: bool, idx: usize) {
-        self.metadata_sync(parent, old_size, new_size, was_unknown, idx);
+    pub(crate) fn overlay_delta(&mut self, parent: u32, old_size: u64, new_size: u64, was_unknown: bool, idx: usize, old_allocated: Option<u64>, new_allocated: Option<u64>) {
+        self.metadata_sync(parent, old_size, new_size, was_unknown, idx, old_allocated, new_allocated);
     }
     #[cfg(test)]
     pub(crate) fn payload_stats(&self) -> (usize, usize, usize, usize, usize) {
@@ -676,6 +741,18 @@ impl SearchEngine {
     }
     fn effective_size(&self, g: &IndexStore, idx: usize) -> u64 {
         self.metadata_overlay.get(idx).map(|t| t.0).unwrap_or_else(|| g.entries.get(idx).map(|e| e.size).unwrap_or(0))
+    }
+    /// 簇对齐后的磁盘成本（`FileEntry::allocated`），与 `effective_size` 同优先级：
+    /// overlay 命中时用 overlay 的 size 近似，否则读索引里建库时带进来的 `allocated`。
+    ///
+    /// `0` = 索引里没有（老库 v5/v6、或回填路径只补了 size/mtime/ctime）。
+    /// 调用方**不能**把它当 0 字节处理——那会低估空间占用；应回退到 `effective_size`
+    /// 或按需物理探测。`usage_top`/`disk_report` 的 caveat 字段就是为这个准备的。
+    pub fn effective_allocated(&self, g: &IndexStore, idx: usize) -> u64 {
+        if let Some(t) = self.metadata_overlay.get(idx) {
+            return t.0;
+        }
+        g.entries.get(idx).map(|e| e.allocated).unwrap_or(0)
     }
     pub fn usage_page(&self, path: &str, expected: Option<(u64, u64)>, after: Option<u32>, max_bytes: usize) -> Result<UsagePage, String> {
         let g = self.store.read();
@@ -770,14 +847,15 @@ impl SearchEngine {
         let e = g.entries.get(t.entry).ok_or("usage entry unavailable")?;
         if e.is_deleted() || e.is_dir_entry() { return Ok(false); }
         let parent = e.dir_idx;
-        let old = Totals::file(self.effective_size(&g, t.entry), r.freshness.get(t.entry) != 1);
+        let alloc_opt = (e.allocated != 0).then_some(e.allocated);
+        let old = Totals::file_alloc(self.effective_size(&g, t.entry), alloc_opt, r.freshness.get(t.entry) != 1);
         // Ticket validation, store mutation and overlay publication share one lock.
         // Do not confuse incomplete metadata coverage with an inconsistent snapshot.
         g.entries.get_mut(t.entry).ok_or("usage entry unavailable")?.set_metadata_unverified(false);
         self.mirror_metadata_for_persistence(&mut g,t.entry,size,mtime,ctime).map_err(|e| e.to_string())?;
         self.metadata_overlay.put(t.entry, size, crate::index::filetime_to_unix_secs(mtime), crate::index::filetime_to_unix_secs(ctime));
         r.freshness.set(t.entry, 1);
-        r.apply_file_delta(parent, old, Totals::file(size, false), true, true);
+        r.apply_file_delta(parent, old, Totals::file_alloc(size, alloc_opt, false), true, true);
         r.invalidate_ticket(t.entry);
         self.bump_revision();
         drop(g);
@@ -799,9 +877,10 @@ impl SearchEngine {
         if r.epoch != 0 && r.error.is_none() {
             let parent = g.entries[idx].dir_idx;
             let size = self.effective_size(&g, idx);
-            let old = Totals::file(size, r.freshness.get(idx) != 1);
+            let alloc_opt = (g.entries[idx].allocated != 0).then_some(g.entries[idx].allocated);
+            let old = Totals::file_alloc(size, alloc_opt, r.freshness.get(idx) != 1);
             r.freshness.set(idx, 2);
-            r.apply_file_delta(parent, old, Totals::file(size, true), true, true);
+            r.apply_file_delta(parent, old, Totals::file_alloc(size, alloc_opt, true), true, true);
             r.invalidate_ticket(idx);
         }
         drop(r);
@@ -1390,6 +1469,7 @@ mod tests {
     fn raw(id: u64, parent: u64, name: &str, size: u64, dir: bool) -> crate::RawEntry {
         crate::RawEntry {
             file_id: id, file_id_128: None, parent_id: parent, name: name.into(), size,
+             allocated: 0,
             mtime: 0, ctime: 0, attrs: if dir { 0x10 } else { 0 }, is_dir: dir,
         }
     }
@@ -1599,7 +1679,7 @@ mod tests {
         assert_eq!(e.metadata_ticket_storage().0,0);
         e.enable_usage(16*1024*1024).unwrap();
         assert!(!e.commit_metadata(ticket,999,0,0).unwrap());
-        assert!(e.commit_metadata_observation(b'C',stamp,&[(10,888,0,0)],1024).is_err());
+        assert!(e.commit_metadata_observation(b'C',stamp,&[(10,888,0,0,4096)],1024).is_err());
         assert!(e.flush_metadata_overlay_for_epoch(Some(epoch)).is_err());
         assert!(e.complete_metadata_if_covered(epoch).is_err());
         assert_eq!(e.index_store().entries[ticket.entry].size,7);
@@ -2078,7 +2158,7 @@ mod scale_tests {
         let raw = |id: u64, parent: u64, dir: bool| crate::RawEntry {
             file_id: id, file_id_128: None, parent_id: parent,
             name: if dir { "root".into() } else { "x".into() },
-            size: 1, mtime: 0, ctime: 0, attrs: if dir { 0x10 } else { 0 }, is_dir: dir,
+            size: 1, allocated: 0, mtime: 0, ctime: 0, attrs: if dir { 0x10 } else { 0 }, is_dir: dir,
         };
         let mut g = crate::IndexBuilder::new(b'C', 1, 1, 1)
             .build_from_raw(vec![raw(2, 1, false)], vec![raw(1, 0, true)], true)
@@ -2109,7 +2189,7 @@ mod scale_tests {
         let d = 179_981usize;
         let raw = |id: u64, parent: u64, dir: bool| crate::RawEntry {
             file_id: id, file_id_128: None, parent_id: parent, name: "synthetic".into(),
-            size: u64::from(!dir), mtime: 0, ctime: 0, attrs: if dir { 0x10 } else { 0 }, is_dir: dir,
+            size: u64::from(!dir), allocated: 0, mtime: 0, ctime: 0, attrs: if dir { 0x10 } else { 0 }, is_dir: dir,
         };
         let dirs = (0..d).map(|i| raw(1+i as u64, if i == 0 { 0 } else { 1+((i-1)/8) as u64 }, true)).collect();
         let mut g = crate::IndexBuilder::new(b'F', 1, 7, 10)
@@ -2168,10 +2248,10 @@ mod scale_tests {
             + links.capacity() * std::mem::size_of::<FileLinks>()
             + fresh.capacity_bytes();
         record_mem("sidecar_arrays_6m", mem0, mem1, &format!("payload_capacity_bytes={payload} dir_len={} dir_cap={} file_len={} file_cap={} fresh_cap={}", dirs.len(), dirs.capacity(), links.len(), links.capacity(), fresh.capacity_bytes()));
-        let expected = 48 * d + 8 * n + n.div_ceil(4);
-        assert_eq!(std::mem::size_of::<DirAgg>(), 48);
+        let expected = 64 * d + 8 * n + n.div_ceil(4);
+        assert_eq!(std::mem::size_of::<DirAgg>(), 64);
         assert_eq!(std::mem::size_of::<FileLinks>(), 8);
-        assert!(payload <= expected + 48 * d, "capacity may grow but must stay near tight payload, got {payload} vs {expected}");
+        assert!(payload <= expected + 64 * d, "capacity may grow but must stay near tight payload, got {payload} vs {expected}");
         assert!(payload < 120 * 1024 * 1024, "production-scale sidecar payload should stay near the compact payload model, got {payload}");
         eprintln!("production-scale compact payload bytes={payload} tight={expected} dir_cap={} file_cap={}", dirs.capacity(), links.capacity());
     }
@@ -2259,18 +2339,20 @@ impl SearchEngine {
         if r.epoch!=epoch||r.error.is_some(){return Err("metadata observation epoch changed".into());}
         Ok(MetadataObservation{epoch,revision:self.metadata_revision()})
     }
-    pub fn commit_metadata_observation(&self,volume:u8,stamp:MetadataObservation,records:&[(u64,u64,u64,u64)],active_bytes:usize)->Result<usize,String> {
-        if records.len().saturating_mul(32)>active_bytes{return Err("metadata observation page exceeds byte budget".into());}
+    pub fn commit_metadata_observation(&self,volume:u8,stamp:MetadataObservation,records:&[(u64,u64,u64,u64,u64)],active_bytes:usize)->Result<usize,String> {
+        if records.len().saturating_mul(40)>active_bytes{return Err("metadata observation page exceeds byte budget".into());}
         let mut g=self.store.write();let mut r=self.usage.lock();
         if r.epoch!=stamp.epoch||r.error.is_some(){return Err("metadata observation epoch changed".into());}
         if self.metadata_revision()!=stamp.revision{return Ok(0);}
         let mut committed=0;
-        for &(frn,size,mtime,ctime) in records {
+        for &(frn,size,mtime,ctime,allocated) in records {
             let Some(idx)=g.entry_on_volume(volume,frn).map(|i|i as usize) else{continue};
             let e=&g.entries[idx];
             if e.is_deleted()||e.is_dir_entry()||r.freshness.get(idx)==1 {continue;}
             let parent=e.dir_idx;let old=Totals::file(self.effective_size(&g,idx),true);
             g.entries[idx].set_metadata_unverified(false);
+            // `allocated` 落进索引：磁盘清理建议此后不必再逐文件现算物理占用。
+            g.entries[idx].allocated=allocated;
             self.mirror_metadata_for_persistence(&mut g,idx,size,mtime,ctime).map_err(|e|e.to_string())?;
             self.metadata_overlay.put(idx,size,crate::index::filetime_to_unix_secs(mtime),crate::index::filetime_to_unix_secs(ctime));
             r.freshness.set(idx,1);r.invalidate_ticket(idx);
@@ -2309,7 +2391,7 @@ mod internal_unlink_transaction_tests {
  use super::*;
  #[test]
  fn parked_internal_alias_rebind_is_atomic_and_idempotent(){
-  let raw=|id,parent,name:&str,dir|crate::RawEntry{file_id:id,file_id_128:None,parent_id:parent,name:name.into(),size:if dir{0}else{100},mtime:0,ctime:0,attrs:if dir{16}else{0},is_dir:dir};
+  let raw=|id,parent,name:&str,dir|crate::RawEntry{file_id:id,file_id_128:None,parent_id:parent,name:name.into(),size:if dir{0}else{100}, allocated: 0,mtime:0,ctime:0,attrs:if dir{16}else{0},is_dir:dir};
   let store=crate::IndexBuilder::new(b'C',1,7,10).build_from_raw(vec![raw(42,2,"old.bin",false)],vec![raw(1,0,"root",true),raw(2,1,"ordinary",true)],true).unwrap();
   let e=SearchEngine::new(store);e.enable_usage(16*1024*1024).unwrap();
   e.apply_volume_batch(b'C',&[ChangeEvent::CreatePending{file_id:42,file_id_128:None,parent_id:900,name:"internal".into(),attrs:0,is_dir:false},ChangeEvent::DataOrMeta{file_id:42,size:Some(150),mtime:None,ctime:None,create_if_missing:None}],7,20).unwrap();assert!(e.has_pending_namespace(b'C'));
@@ -2320,8 +2402,8 @@ mod internal_unlink_transaction_tests {
 
 #[cfg(test)]mod compact_aggregate_tests {
  use super::*;
- #[test]fn compact_counts_keep_public_u64_and_full_logical_range(){let mut d=DirAgg::empty(0,0);d.set_totals(Totals{bytes:u64::MAX,files:u32::MAX as u64,dirs:u32::MAX as u64,unknown:u32::MAX as u64}).unwrap();assert_eq!(std::mem::size_of::<DirAgg>(),48);assert_eq!(d.totals().bytes,u64::MAX);assert_eq!(d.totals().unknown,u32::MAX as u64);}
- #[test]fn overflowing_count_fails_atomically_not_wrapped(){let mut d=DirAgg::empty(0,0);d.set_totals(Totals::file(7,true)).unwrap();let old=d.totals();for v in [Totals{files:u32::MAX as u64+1,..old},Totals{dirs:u32::MAX as u64+1,..old},Totals{unknown:u32::MAX as u64+1,..old}]{assert!(d.set_totals(v).is_err());assert_eq!(d.totals(),old);}}
+  #[test]fn compact_counts_keep_public_u64_and_full_logical_range(){let mut d=DirAgg::empty(0,0);d.set_totals(Totals{bytes:u64::MAX,files:u32::MAX as u64,dirs:u32::MAX as u64,unknown:u32::MAX as u64,allocated:u64::MAX,alloc_known:u32::MAX as u64}).unwrap();assert_eq!(std::mem::size_of::<DirAgg>(),64);assert_eq!(d.totals().bytes,u64::MAX);assert_eq!(d.totals().unknown,u32::MAX as u64);assert_eq!(d.totals().allocated,u64::MAX);}
+  #[test]fn overflowing_count_fails_atomically_not_wrapped(){let mut d=DirAgg::empty(0,0);d.set_totals(Totals::file(7,true)).unwrap();let old=d.totals();for v in [Totals{files:u32::MAX as u64+1,..old},Totals{dirs:u32::MAX as u64+1,..old},Totals{unknown:u32::MAX as u64+1,..old},Totals{alloc_known:u32::MAX as u64+1,..old}]{assert!(d.set_totals(v).is_err());assert_eq!(d.totals(),old);}}
  #[test]fn ancestor_overflow_is_truthful_usage_error(){let mut r=UsageRuntime::default();r.dirs.push(DirAgg::empty(0,0));r.dirs[0].set_totals(Totals{files:u32::MAX as u64,..Totals::default()}).unwrap();r.ancestors(0,Totals::file(1,false),true);assert!(r.error.is_some());assert_eq!(r.dirs[0].totals().files,u32::MAX as u64);}
 }
 
@@ -2418,7 +2500,7 @@ impl SearchEngine {
 mod parent_direct_capability_tests {
  use super::*;
  use crate::{IndexBuilder, QueryParser, SearchOptions, RawEntry};
- fn raw(id:u64,parent:u64,name:&str,dir:bool)->RawEntry {RawEntry{file_id:id,file_id_128:None,parent_id:parent,name:name.into(),size:0,mtime:0,ctime:0,attrs:if dir{16}else{0},is_dir:dir}}
+ fn raw(id:u64,parent:u64,name:&str,dir:bool)->RawEntry {RawEntry{file_id:id,file_id_128:None,parent_id:parent,name:name.into(),size:0, allocated: 0,mtime:0,ctime:0,attrs:if dir{16}else{0},is_dir:dir}}
  fn engine()->SearchEngine {let mut s=IndexBuilder::new(b'C',1,2,3).build_from_raw(vec![raw(30,20,"inside",false),raw(31,10,"outside",false)],vec![raw(10,0,"",true),raw(20,10,"dev",true)],true).unwrap();s.set_track_mutations(true);let e=SearchEngine::new(s);e.enable_usage(16*1024*1024).unwrap();e}
  #[test]fn eligible_root_and_deep_use_links_not_fallback(){let e=engine();for text in ["parent:C:/","parent:C:/dev"]{let q=QueryParser::parse(text).unwrap();let direct=e.direct_parent_candidates(&e.store.read(),&q).expect("eligible branch must not silently scan");assert!(!direct.is_empty());let (legacy,total)=e.search(&q,&SearchOptions::default()).unwrap();assert_eq!(direct.len(),total as usize);let mut ids:Vec<_>=legacy.iter().map(|h|h.entry_idx).collect();ids.sort_unstable();assert_eq!(direct,ids);}}
  #[test]fn parked_namespace_disables_links_until_attachment(){let e=engine();let q=QueryParser::parse("parent:C:/").unwrap();e.apply_volume_batch(b'C',&[ChangeEvent::Create{entry:raw(44,999,"parked",false)}],2,4).unwrap();assert!(e.direct_parent_candidates(&e.store.read(),&q).is_none());e.apply_volume_batch(b'C',&[ChangeEvent::Create{entry:raw(999,10,"attached",true)}],2,5).unwrap();assert!(e.direct_parent_candidates(&e.store.read(),&q).is_some());let q=QueryParser::parse("parent:C:/attached").unwrap();assert_eq!(e.direct_parent_candidates(&e.store.read(),&q).unwrap().len(),1);}
@@ -2429,7 +2511,7 @@ mod parent_direct_capability_tests {
 #[cfg(test)] mod namespace_binding_tests {
  use super::*;
  fn engine()->SearchEngine{
-  let raw=|id,parent,name:&str,dir|crate::RawEntry{file_id:id,file_id_128:None,parent_id:parent,name:name.into(),size:if dir{0}else{7},mtime:0,ctime:0,attrs:if dir{16}else{0},is_dir:dir};
+  let raw=|id,parent,name:&str,dir|crate::RawEntry{file_id:id,file_id_128:None,parent_id:parent,name:name.into(),size:if dir{0}else{7}, allocated: 0,mtime:0,ctime:0,attrs:if dir{16}else{0},is_dir:dir};
   let store=crate::IndexBuilder::new(b'F',123,7,10).build_from_raw(vec![raw(2,1,"keep.txt",false)],vec![raw(1,0,"root",true)],true).unwrap();SearchEngine::new(store)
  }
  #[test]fn namespace_binding_real_index_replace_rejects_retained_batch_without_cursor_mutation(){

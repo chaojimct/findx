@@ -403,76 +403,15 @@ struct Info {
     #[cfg(not(windows))]
     links: u32,
 }
-#[cfg(windows)]
-fn info(path: &Path) -> Result<Info, String> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows::Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{
-            FILE_ID_INFO, FILE_STANDARD_INFO, FileIdInfo, FileStandardInfo,
-            GetFileInformationByHandleEx,
-        },
-    };
-    let file = std::fs::OpenOptions::new()
-        .access_mode(0x80)
-        .share_mode(7)
-        .custom_flags(0x02000000)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    let mut standard = FILE_STANDARD_INFO::default();
-    let mut id = FILE_ID_INFO::default();
-    let h = HANDLE(file.as_raw_handle());
-    unsafe {
-        GetFileInformationByHandleEx(
-            h,
-            FileStandardInfo,
-            &mut standard as *mut _ as *mut _,
-            std::mem::size_of_val(&standard) as u32,
-        )
-        .map_err(|e| e.to_string())?;
-        GetFileInformationByHandleEx(
-            h,
-            FileIdInfo,
-            &mut id as *mut _ as *mut _,
-            std::mem::size_of_val(&id) as u32,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    // AllocationSize is the reservation size for sparse/compressed NTFS files, not
-    // necessarily their disk cost. Query the filesystem's actual storage bytes.
-    let allocated = if std::fs::symlink_metadata(path)
-        .map_err(|e| e.to_string())?
-        .is_dir()
-    {
-        standard.AllocationSize.max(0) as u64
-    } else {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::{
-            Foundation::{GetLastError, SetLastError, WIN32_ERROR},
-            Storage::FileSystem::GetCompressedFileSizeW,
-        };
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut high = 0;
-        unsafe {
-            SetLastError(WIN32_ERROR(0));
-            let low = GetCompressedFileSizeW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut high));
-            if low == u32::MAX {
-                let e = GetLastError();
-                if e.0 != 0 {
-                    return Err(format!("读取实际占用失败：{}", e.0));
-                }
-            }
-            ((high as u64) << 32) | low as u64
-        }
-    };
-    Ok(Info {
-        identity: (
-            id.VolumeSerialNumber,
-            u128::from_le_bytes(id.FileId.Identifier),
-        ),
-        allocated,
-    })
-}
+
+/// 测量单个路径的物理占用。
+///
+/// 实现已下沉到 `findx2-actions::alloc`（与 AI 的 `disk_report` 工具共用同一份，
+/// 不会出现「GUI 算出来的占用」和「AI 算出来的占用」不一致）。
+///
+/// 这里保留本地 `Info` 结构是因为 GUI 侧还需要 `links`（unix 硬链接计数），
+/// 而能力层的 `AllocationInfo` 刻意不带它——硬链接去重靠 128 位文件 ID，
+/// 不需要链接数。
 #[cfg(unix)]
 fn info(path: &Path) -> Result<Info, String> {
     use std::os::unix::fs::MetadataExt;
@@ -481,6 +420,16 @@ fn info(path: &Path) -> Result<Info, String> {
         identity: (m.dev(), m.ino() as u128),
         allocated: m.blocks() * 512,
         links: m.nlink() as u32,
+    })
+}
+
+#[cfg(windows)]
+fn info(path: &Path) -> Result<Info, String> {
+    let a = findx2_actions::alloc::measure(path)?;
+    // 身份拿不到时退回 (0,0)——调用方把它当「未知」，不做去重。
+    Ok(Info {
+        identity: a.identity.unwrap_or((0, 0)),
+        allocated: a.allocated,
     })
 }
 #[cfg(not(any(unix, windows)))]

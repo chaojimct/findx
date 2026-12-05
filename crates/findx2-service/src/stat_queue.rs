@@ -353,6 +353,7 @@ mod tests {
             parent_id: if dir { 0 } else { 1 },
             name: if dir { "root".into() } else { "file".into() },
             size: 0,
+             allocated: 0,
             mtime: 0,
             ctime: 0,
             attrs: if dir { 0x10 } else { 0 },
@@ -376,6 +377,7 @@ mod tests {
     struct Identity {
         frn: u64,
         size: u64,
+
         mtime: u32,
         ctime: u32,
         dir_idx: u32,
@@ -432,6 +434,7 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let file = |id, name: &str, size, mtime| RawEntry {
+         allocated: 0,
             file_id: id,
             file_id_128: None,
             parent_id: 1,
@@ -456,6 +459,7 @@ mod tests {
                     parent_id: 0,
                     name: "root".into(),
                     size: 0,
+                     allocated: 0,
                     mtime: 0,
                     ctime: 0,
                     attrs: 0x10,

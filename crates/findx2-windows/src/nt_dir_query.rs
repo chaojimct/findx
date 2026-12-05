@@ -39,17 +39,20 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
 #[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ExtendedFileIdType, FileIdBothDirectoryInfo, FileIdType,
+    CreateFileW, ExtendedFileIdType, FileIdExtdDirectoryInfo, FileIdType,
     GetFileInformationByHandleEx, OpenFileById, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_128,
-    FILE_ID_BOTH_DIR_INFO, FILE_ID_DESCRIPTOR, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
+    FILE_ID_DESCRIPTOR, FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
-/// 单条回填结果：`(frn, size, mtime_filetime, ctime_filetime)`。
+/// 单条回填结果：`(frn, size, mtime_filetime, ctime_filetime, allocated)`。
+///
+/// `allocated` = `FILE_ID_EXTD_DIR_INFO.AllocationSize`：簇对齐后的磁盘成本。
+/// `0` = 未取到（老 API 回退路径）。
 #[cfg(windows)]
-pub type DirMetaRec = (u64, u64, u64, u64);
+pub type DirMetaRec = (u64, u64, u64, u64, u64);
 #[cfg(not(windows))]
-pub type DirMetaRec = (u64, u64, u64, u64);
+pub type DirMetaRec = (u64, u64, u64, u64, u64);
 
 /// syscall 缓冲区大小。1MB：普通目录一次吃完，node_modules 这类大目录也少几次往返。
 /// 每个 rayon 任务一份 buf；HDD 2 线程 ≈ 2MB，SSD 十余线程 ≈ 十几 MB，可接受。
@@ -260,9 +263,13 @@ unsafe fn enumerate_dir_into(dir_h: HANDLE, buf: &mut [u64], out: &mut Vec<DirMe
     let buf_len = (buf.len() * 8) as u32;
 
     loop {
+        // 用 FileIdExtdDirectoryInfo（不是 FileIdBothDirectoryInfo）：只有 EXTD 同时带
+        // `EndOfFile`（逻辑大小）和 `AllocationSize`（簇对齐的磁盘成本）。BOTH 只有前者，
+        // 物理占用必须事后逐文件 `GetCompressedFileSizeW`——那条路在 200 万条上要多花几秒，
+        // 而且拿不到「索引里已经有多少」的一致口径。
         let r = GetFileInformationByHandleEx(
             dir_h,
-            FileIdBothDirectoryInfo,
+            FileIdExtdDirectoryInfo,
             buf_bytes as *mut _,
             buf_len,
         );
@@ -270,14 +277,14 @@ unsafe fn enumerate_dir_into(dir_h: HANDLE, buf: &mut [u64], out: &mut Vec<DirMe
             // 首次就失败（含 ERROR_NO_MORE_FILES / ERROR_ACCESS_DENIED 等）：直接退出该目录。
             break;
         }
-        // 遍历链式 FILE_ID_BOTH_DIR_INFO：每条 NextEntryOffset=0 表示末尾。
+        // 遍历链式 FILE_ID_EXTD_DIR_INFO：每条 NextEntryOffset=0 表示末尾。
         let mut p = buf_bytes;
         loop {
-            let rec = &*(p as *const FILE_ID_BOTH_DIR_INFO);
+            let rec = &*(p as *const FILE_ID_EXTD_DIR_INFO);
             let next = rec.NextEntryOffset;
             // 过滤 "." / ".." / 子目录。
             let is_dir = (rec.FileAttributes & ATTR_DIRECTORY) != 0;
-            // FILE_ID_BOTH_DIR_INFO.FileName 是 WCHAR 变长数组，长度字节数 rec.FileNameLength；
+            // FileName 是 WCHAR 变长数组，长度字节数 rec.FileNameLength；
             // 我们不关心文件名，只看 [".", ".."]：第 1 字符 '.' 且长度 2/4 字节。
             let name_bytes = rec.FileNameLength as usize;
             let is_dot = if name_bytes == 2 || name_bytes == 4 {
@@ -296,14 +303,18 @@ unsafe fn enumerate_dir_into(dir_h: HANDLE, buf: &mut [u64], out: &mut Vec<DirMe
             };
 
             if !is_dir && !is_dot {
-                // FileId 字段：NTFS 下等于 FRN；ReFS/其他可能是不稳定 128 位 id，我们仍写入，
-                // 上层按 frn 映射找不到就自然丢弃。
-                let frn = rec.FileId as u64;
+                // FileId 是 128 位；NTFS 下低 64 位等于 FRN，与 `FileIdBothDirectoryInfo`
+                // 的语义一致。ReFS/其他可能是不稳定 id，上层按 frn 映射找不到就自然丢弃。
+                let frn = rec.FileId.Identifier[0] as u64
+                    | (rec.FileId.Identifier[1] as u64) << 32;
                 // LARGE_INTEGER：这里直接拼成 i64 当 FILETIME 处理。
                 let mtime = rec.LastWriteTime as u64;
                 let ctime = rec.CreationTime as u64;
                 let size = rec.EndOfFile as u64;
-                out.push((frn, size, mtime, ctime));
+                // 稀疏/压缩文件：AllocationSize 是「预留」而非真实成本，但它是索引里
+                // 唯一能零成本拿到的物理口径；精确值仍由 `findx2-actions::alloc` 按需测。
+                let allocated = rec.AllocationSize as u64;
+                out.push((frn, size, mtime, ctime, allocated));
             }
             if next == 0 {
                 break;
@@ -326,7 +337,7 @@ impl DirMetadataReader {
     fn storage(bytes:usize)->Result<(Vec<u64>,Vec<DirMetaRec>),String> {
         if !(4096..=1024*1024).contains(&bytes){return Err("directory IO page byte budget must be 4KiB..1MiB".into());}
         let mut buffer=Vec::new();buffer.try_reserve_exact(bytes/8).map_err(|_|"directory IO buffer allocation failed")?;buffer.resize(bytes/8,0);
-        let max_records=bytes/std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO,FileName);
+        let max_records=bytes/std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO,FileName);
         let mut records=Vec::new();records.try_reserve_exact(max_records).map_err(|_|"directory record page allocation failed")?;
         Ok((buffer,records))
     }
@@ -357,7 +368,7 @@ impl DirMetadataReader {
         self.records.clear();
         let bytes=self.buffer.len()*8;
         let base=self.buffer.as_mut_ptr() as *mut u8;
-        if let Err(error)=unsafe{GetFileInformationByHandleEx(dir,FileIdBothDirectoryInfo,base as *mut _,bytes as u32)} {
+        if let Err(error)=unsafe{GetFileInformationByHandleEx(dir,FileIdExtdDirectoryInfo,base as *mut _,bytes as u32)} {
             if error.code().0 as u32 & 0xffff == 18 {return Ok(None);}
             return Err(error.to_string());
         }
@@ -368,16 +379,16 @@ impl DirMetadataReader {
         self.records.clear();
         let bytes=self.buffer.len()*8;
         let base=self.buffer.as_ptr() as *const u8;
-        let header=std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO,FileName);
+        let header=std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO,FileName);
         let mut offset=0usize;
         loop {
-            if offset.saturating_add(size_of::<FILE_ID_BOTH_DIR_INFO>())>bytes{return Err("short directory record page".into());}
-            let rec=unsafe{&*(base.add(offset) as *const FILE_ID_BOTH_DIR_INFO)};
+            if offset.saturating_add(size_of::<FILE_ID_EXTD_DIR_INFO>())>bytes{return Err("short directory record page".into());}
+            let rec=unsafe{&*(base.add(offset) as *const FILE_ID_EXTD_DIR_INFO)};
             let name_bytes=rec.FileNameLength as usize;
             if name_bytes<2 || name_bytes%2!=0 || offset.saturating_add(header).saturating_add(name_bytes)>bytes{return Err("invalid directory name length".into());}
             if rec.FileAttributes&0x10==0 {
                 if self.records.len()==self.records.capacity(){return Err("directory record page exceeds reserved byte budget".into());}
-                self.records.push((rec.FileId as u64,rec.EndOfFile.max(0) as u64,rec.LastWriteTime as u64,rec.CreationTime as u64));
+                self.records.push((rec.FileId.Identifier[0] as u64 | (rec.FileId.Identifier[1] as u64) << 32,rec.EndOfFile.max(0) as u64,rec.LastWriteTime as u64,rec.CreationTime as u64,rec.AllocationSize.max(0) as u64));
             }
             if rec.NextEntryOffset==0{break;}
             let next=rec.NextEntryOffset as usize;
@@ -403,15 +414,20 @@ mod streaming_fixture_tests {
   let (buffer,records)=DirMetadataReader::storage(4096).unwrap();
   let mut reader=DirMetadataReader{volume:None,directory:None,buffer,records};
   let write=|r:&mut DirMetadataReader,name:u32,next:u32|{
-   let mut rec:FILE_ID_BOTH_DIR_INFO=unsafe{std::mem::zeroed()};rec.FileNameLength=name;rec.NextEntryOffset=next;rec.FileId=10;rec.EndOfFile=7;
-   unsafe{std::ptr::write(r.buffer.as_mut_ptr() as *mut FILE_ID_BOTH_DIR_INFO,rec);}
+   let mut rec:FILE_ID_EXTD_DIR_INFO=unsafe{std::mem::zeroed()};rec.FileNameLength=name;rec.NextEntryOffset=next;rec.EndOfFile=7;rec.AllocationSize=4096;
+   rec.FileId.Identifier[0]=10;rec.FileId.Identifier[1]=0;
+   unsafe{std::ptr::write(r.buffer.as_mut_ptr() as *mut FILE_ID_EXTD_DIR_INFO,rec);}
   };
   write(&mut reader,2,0);reader.decode_page().unwrap();assert_eq!(reader.records.len(),1);
+  // EXTD 记录同时带出 AllocationSize，索引里直接有物理占用。
+  assert_eq!(reader.records[0].0,10,"FRN 取 128 位 id 的低 64 位");
+  assert_eq!(reader.records[0].1,7,"EndOfFile = 逻辑大小");
+  assert_eq!(reader.records[0].4,4096,"AllocationSize = 簇对齐的磁盘成本");
   write(&mut reader,3,0);assert!(reader.decode_page().unwrap_err().contains("name"));
   write(&mut reader,u32::MAX-1,0);assert!(reader.decode_page().unwrap_err().contains("name"));
-  let header=std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO,FileName);
+  let header=std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO,FileName);
   write(&mut reader,256,((header+7)/8*8) as u32);assert!(reader.decode_page().unwrap_err().contains("link"));
-  write(&mut reader,2,0);reader.buffer.truncate(size_of::<FILE_ID_BOTH_DIR_INFO>()/8-1);
+  write(&mut reader,2,0);reader.buffer.truncate(size_of::<FILE_ID_EXTD_DIR_INFO>()/8-1);
   assert!(reader.decode_page().unwrap_err().contains("short"));
  }
  #[test]

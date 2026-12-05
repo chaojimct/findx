@@ -2,6 +2,9 @@
 //! 窗口代码在同一 crate 的 `main` 里组装。
 pub mod cli;
 pub mod image_key;
+pub mod approval_ui;
+pub mod approval_preview;
+pub mod notice_settings;
 pub mod tags;
 pub mod tag_ui;
 pub mod ipc;

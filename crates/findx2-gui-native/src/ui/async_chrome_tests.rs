@@ -176,7 +176,8 @@ fn settings_identification_keeps_permanent_rows_and_diagnostics_viewport() {
 }
 
 #[test] fn tables_retain_until_response_and_terminal_failure_ends_pending() {
- let src=include_str!("main_window.rs");
+ // `run_search` 已拆到 `main_window_search.rs`（god object 拆分）。
+ let src=include_str!("main_window_search.rs");
  let start=src.split("fn run_search").nth(1).unwrap().split("let old_generation").next().unwrap();
  let nonempty=start.split("self.page_loading = false").nth(1).unwrap();
  assert!(!nonempty.contains("self.hits.clear()"));
@@ -189,7 +190,10 @@ fn settings_identification_keeps_permanent_rows_and_diagnostics_viewport() {
 }
 #[test] fn preview_publishes_payload_and_camera_together_not_loading_placeholder() {
  let src=include_str!("main_window.rs");
- let request=src.split("fn request_preview").nth(1).unwrap().split("fn move_sel").next().unwrap();
+ // `request_preview` 已拆到 `main_window_media.rs` 且是该文件的最后一个函数（god object 拆分）；
+ // 约束改为扫该文件从锚点到结尾，避免拆分后测试扫不到而静默失效。
+ let media = include_str!("main_window_media.rs");
+ let request=media.split("fn request_preview").nth(1).unwrap();
  // First paint from a blank slate may show loading; replacing live content
  // with a placeholder (flashing) stays forbidden.
  assert!(!request.contains("PreviewState::loading(")
@@ -197,7 +201,10 @@ fn settings_identification_keeps_permanent_rows_and_diagnostics_viewport() {
      "request_preview must only paint a loading placeholder over Empty, never over live content");
  assert!(request.contains("this.preview_options = options;"));
  assert!(request.contains("is_current_generation"));
- let render=src.split("fn render_pdf_controls").nth(1).unwrap().split("fn render_diag").next().unwrap();
+ // `render_pdf_controls` 已拆到 `main_window_render.rs`（god object 拆分）；
+ // 该文件里它后面不再有 `render_diag`，所以扫到 `render_archive_entry_layout` 为止。
+ let render_src = include_str!("main_window_render.rs");
+ let render=render_src.split("fn render_pdf_controls").nth(1).unwrap().split("fn render_archive_entry_layout").next().unwrap();
  assert!(!render.contains("self.pdf_options"));
  assert!(src.contains(".set_interactive(self.preview_is_current() && !snippet_active)"));
 }
@@ -679,11 +686,15 @@ fn directory_filter_collapses_to_an_icon_and_animates_in_a_clipped_child() {
         "focus loss collapses only an empty, truly unfocused field");
 
     let main = include_str!("main_window.rs");
+    let search = include_str!("main_window_search.rs");
     assert!(main.contains("dismiss_directory_filter") || main.contains("collapse_directory_filter"),
         "Esc must collapse/dismiss the expanded filter");
-    assert!(main.contains("filter_expanded") && main.contains("typeahead_input"),
+    // `filter_expanded` 仍在 `main_window.rs`（Esc 处理），`typeahead_input` 在
+    // `main_window_search.rs`（搜索管道）——拆分后两者分处不同文件，各查各的。
+    assert!((main.contains("filter_expanded") || search.contains("filter_expanded"))
+        && search.contains("typeahead_input"),
         "type-ahead must be disabled while directory filter is expanded");
-    assert!(!main.contains("suggest_scoped_search"),
+    assert!(!search.contains("suggest_scoped_search"),
         "type-ahead must not offer a scoped-search chip");
     let table = include_str!("workspace_pages.rs")
         .split("fn render_directory_table")

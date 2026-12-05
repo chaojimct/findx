@@ -1,0 +1,19 @@
+[package]
+name = "findx2-notify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FindX2 通知子系统：统一的 Notice 事件模型、通道降级链、去重合并与落盘补发。GUI 与能力宿主共用。"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }

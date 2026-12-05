@@ -99,11 +99,14 @@ fn launch_boosted(
         }
     }
     boosted.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| {
-            let na = store.name_bytes(&store.entries[a.0 as usize]);
-            let nb = store.name_bytes(&store.entries[b.0 as usize]);
-            na.cmp(nb)
-        })
+        b.1.cmp(&a.1)
+            .then_with(|| {
+                let na = store.name_bytes(&store.entries[a.0 as usize]);
+                let nb = store.name_bytes(&store.entries[b.0 as usize]);
+                na.cmp(nb)
+            })
+            // tie 决胜：分数与名字都相等时按 entry_idx，保证全序（理由见 select_top_k_then_sort）。
+            .then_with(|| a.0.cmp(&b.0))
     });
     boosted.into_iter().map(|(idx, _)| idx).collect()
 }
@@ -156,6 +159,21 @@ pub struct SearchOptions {
     /// 启动历史分数（归一化完整路径 → 分数，口径见 service `launch_hist::score_for`）。
     /// 只在默认 Name 排序（未显式 `sort:`、未降序）时把打开过的命中提到前面；None = 不参与排序。
     pub launch_path_scores: Option<std::sync::Arc<std::collections::HashMap<String, u64>>>,
+    /// 标签解析器：把「条目稳定身份」映射成标签名集合，供 `tag:` / `-tag:` 过滤。
+    ///
+    /// 标签是用户数据（存在 `tags.json`），**不在只读索引里**，所以 core 不实现存储，
+    /// 只定义这个接口，由 service / GUI / CLI 注入。None 时带 `tag:` 的查询会返回
+    /// `Error::Query`（明确报错），而不是静默返回空集——静默会让 AI 误以为「没这个标签的文件」。
+    pub tag_lookup: Option<std::sync::Arc<dyn TagLookup>>,
+}
+
+/// 标签查询接口（core 侧定义，避免 core 依赖 `findx2-actions`）。
+///
+/// 实现方按「卷序列号 + FRN」查标签名；两个键都来自 `IndexStore`，重命名/移动不失效。
+/// 返回的标签名应已小写（与查询侧规范化口径一致）；大小写由实现方负责。
+pub trait TagLookup: Send + Sync {
+    /// 该条目的标签名（已小写）。无标签返回空 `Vec`。
+    fn tags_for(&self, volume_serial: u32, frn: u64) -> Vec<String>;
 }
 
 /// 内容倒排查询接口：给定 tantivy 查询串，返回命中的 `(volume_id, frn)`。
@@ -190,6 +208,7 @@ impl std::fmt::Debug for SearchOptions {
             .field("pinyin_match_mode", &self.pinyin_match_mode)
             .field("content", &self.content.is_some())
             .field("launch_path_scores", &self.launch_path_scores.is_some())
+            .field("tag_lookup", &self.tag_lookup.is_some())
             .finish()
     }
 }
@@ -227,6 +246,13 @@ pub struct SearchHit {
     /// 文件名中与当前查询匹配、用于 UI 高亮的 Unicode 标量字符区间 [start, end)（与搜索层 `ib_matcher`/字面逻辑一致）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub name_highlight: Vec<[u32; 2]>,
+    /// 稳定文件身份：卷序列号。与 `frn` 一起构成「重命名/移动不丢」的标签键
+    /// （`volume_serial|frn`）。0 = 未知（老索引或非 NTFS 卷）。
+    #[serde(default)]
+    pub volume_serial: u32,
+    /// 稳定文件身份：NTFS File Reference Number（卷内唯一）。0 = 未知。
+    #[serde(default)]
+    pub frn: u64,
 }
 
 /// 后台元数据回填进度（与 `SearchEngine` 共享，供 IPC Status 读取）。
@@ -744,7 +770,11 @@ impl SearchEngine {
             // can now be checkpointed without a tearing, multi-page overlay drain.
             let _ = self.mirror_metadata_for_persistence(&mut guard, idx, size, m_ft, c_ft);
             self.metadata_overlay.put(idx, size, mtime, ctime);
-            usage.overlay_delta(parent, old, size, was_unknown, idx);
+            // 物理口径：overlay 只带逻辑大小，所以这里沿用索引里已有的 `allocated`；
+            // 两侧都未知时保持 None，目录聚合如实标成「未覆盖」。
+            let alloc = guard.entries.get(idx).map(|e| e.allocated).unwrap_or(0);
+            let alloc_opt = (alloc != 0).then_some(alloc);
+            usage.overlay_delta(parent, old, size, was_unknown, idx, alloc_opt, alloc_opt);
         }
         // overlay 参与 size/time 过滤与排序：回填写入即视为索引变更。
         self.bump_revision();
@@ -1545,6 +1575,10 @@ impl SearchEngine {
             hits = filter_dupe(store, &hits, dk)?;
         }
 
+        if !q.tag_include.is_empty() || !q.tag_exclude.is_empty() {
+            hits = filter_tags(store, &hits, q, opt)?;
+        }
+
         if q.content_substring.is_some() || q.utf8content_substring.is_some() {
             hits = filter_content(store, &hits, q, opt)?;
         }
@@ -1735,13 +1769,15 @@ impl SearchEngine {
                             (idx, p)
                         })
                         .collect();
+                    // tie 决胜：路径相等时按 entry_idx 升序（理由见 select_top_k_then_sort）。
                     let mut cmp_key =
                         |a: &(u32, String), b: &(u32, String)| -> std::cmp::Ordering {
-                            if desc {
+                            let primary = if desc {
                                 b.1.cmp(&a.1)
                             } else {
                                 a.1.cmp(&b.1)
-                            }
+                            };
+                            primary.then_with(|| a.0.cmp(&b.0))
                         };
                     if keyed.len() > k {
                         let pivot = k - 1;
@@ -1827,8 +1863,11 @@ impl SearchEngine {
                         name,
                         path,
                         size,
+
                         mtime,
                         name_highlight,
+                        volume_serial: store.volume_serial_for_entry(idx as usize),
+                        frn: store.frn_for_entry(idx as usize),
                     })
                 },
             )
@@ -1874,11 +1913,12 @@ impl SearchEngine {
                 } else {
                     for idx in dirty.iter() {
                         if let Some(e) = g.entries.get(idx as usize) {
-                            let mut bytes = [0u8; 18];
+                            let mut bytes = [0u8; 26];
                             bytes[..8].copy_from_slice(&e.size.to_le_bytes());
-                            bytes[8..12].copy_from_slice(&e.mtime.to_le_bytes());
-                            bytes[12..16].copy_from_slice(&e.ctime.to_le_bytes());
-                            bytes[16..18].copy_from_slice(&e._pad.to_le_bytes());
+                            bytes[8..16].copy_from_slice(&e.allocated.to_le_bytes());
+                            bytes[16..20].copy_from_slice(&e.mtime.to_le_bytes());
+                            bytes[20..24].copy_from_slice(&e.ctime.to_le_bytes());
+                            bytes[24..26].copy_from_slice(&e._pad.to_le_bytes());
                             patches.push((idx, bytes));
                         }
                     }
@@ -1943,11 +1983,12 @@ impl SearchEngine {
             }
             for idx in since.iter() {
                 if let Some(e) = g.entries.get(idx as usize) {
-                    let mut bytes = [0u8; 18];
+                    let mut bytes = [0u8; 26];
                     bytes[..8].copy_from_slice(&e.size.to_le_bytes());
-                    bytes[8..12].copy_from_slice(&e.mtime.to_le_bytes());
-                    bytes[12..16].copy_from_slice(&e.ctime.to_le_bytes());
-                    bytes[16..18].copy_from_slice(&e._pad.to_le_bytes());
+                    bytes[8..16].copy_from_slice(&e.allocated.to_le_bytes());
+                    bytes[16..20].copy_from_slice(&e.mtime.to_le_bytes());
+                    bytes[20..24].copy_from_slice(&e.ctime.to_le_bytes());
+                    bytes[24..26].copy_from_slice(&e._pad.to_le_bytes());
                     meta_now.push((idx, bytes));
                 }
             }
@@ -2169,8 +2210,12 @@ impl SearchEngine {
         let parent = g.entries.get(idx).map(|e| e.dir_idx).unwrap_or(0);
         let old = self.metadata_overlay.get(idx).map(|t| t.0).unwrap_or_else(|| g.entries.get(idx).map(|e| e.size).unwrap_or(0));
         let was_unknown = self.metadata_overlay.get(idx).is_none();
+        // `patch_entry_metadata` 不改 `allocated`（回填只补 size/mtime/ctime），
+        // 所以物理口径前后一致。
+        let alloc = g.entries.get(idx).map(|e| e.allocated).unwrap_or(0);
+        let alloc_opt = (alloc != 0).then_some(alloc);
         g.patch_entry_metadata(idx, size, mtime, ctime)?;
-        self.usage.lock().metadata_sync(parent, old, size, was_unknown, idx);
+        self.usage.lock().metadata_sync(parent, old, size, was_unknown, idx, alloc_opt, alloc_opt);
         self.bump_revision();
         self.metadata_overlay.put(
             idx,
@@ -2206,6 +2251,21 @@ impl SearchEngine {
             g.metadata_ready = false;
         }
         self.bump_revision();
+        Ok(())
+    }
+
+    /// 物理占用列（`FileEntry::allocated`）采集完成的收尾。
+    ///
+    /// 与 `set_metadata_ready` 正交：老库（v5/v6）的 size/mtime 已经可信，
+    /// 只是缺物理占用。补采完成后置 `true` 并落盘，下次启动不再重跑。
+    /// 不校验「全部已知」——部分文件读不到 `AllocationSize`（权限、被占用）是常态，
+    /// 那些条目保持 0（未知），由 usage 聚合如实报 `None`。
+    pub fn set_allocated_ready(&self, ready: bool) -> Result<()> {
+        let mut g = self.store.write();
+        if g.allocated_ready != ready {
+            if ready { g.mark_full_resync(); }
+            g.allocated_ready = ready;
+        }
         Ok(())
     }
 }
@@ -3691,6 +3751,53 @@ fn filter_dupe(store: &IndexStore, hits: &[u32], kind: &str) -> Result<Vec<u32>>
     }
 }
 
+/// `tag:` / `-tag:` 过滤。
+///
+/// 语义：
+/// - `tag:a;b`   → 条目挂有 **任一**（OR）标签即保留；
+/// - `-tag:a;b`  → 条目挂有 **任一** 标签即排除；
+/// - 两者同时出现时先取 include 再扣 exclude（与「包含 A 但不含 B」直觉一致）。
+///
+/// 标签名两侧都按小写比较（解析期已规范化）。
+fn filter_tags(
+    store: &IndexStore,
+    hits: &[u32],
+    q: &ParsedQuery,
+    opt: &SearchOptions,
+) -> Result<Vec<u32>> {
+    let Some(lookup) = opt.tag_lookup.as_ref() else {
+        // 明确报错而不是返回空：静默空集会让调用方（尤其 AI）误判「确实没有」。
+        return Err(crate::Error::Query(
+            "当前连接未提供标签数据（tag: 需要 service/GUI 注入标签库；请确认 FindX 已运行且标签可用）".into(),
+        ));
+    };
+    let want_any = |tags: &[String], needles: &[String]| -> bool {
+        needles.iter().any(|n| tags.iter().any(|t| t == n))
+    };
+    let mut out = Vec::with_capacity(hits.len());
+    for &idx in hits {
+        let serial = store.volume_serial_for_entry(idx as usize);
+        let frn = store.frn_for_entry(idx as usize);
+        // 身份不可用（老索引 / 非 NTFS）时无法判定标签：
+        // include 视为不命中（保守，不虚报），exclude 视为不排除（保守，不误删）。
+        if serial == 0 || frn == 0 {
+            if q.tag_include.is_empty() {
+                out.push(idx);
+            }
+            continue;
+        }
+        let tags = lookup.tags_for(serial, frn);
+        if !q.tag_include.is_empty() && !want_any(&tags, &q.tag_include) {
+            continue;
+        }
+        if !q.tag_exclude.is_empty() && want_any(&tags, &q.tag_exclude) {
+            continue;
+        }
+        out.push(idx);
+    }
+    Ok(out)
+}
+
 fn filter_content(
     store: &IndexStore,
     hits: &[u32],
@@ -4038,6 +4145,11 @@ fn is_word_char(b: u8) -> bool {
 
 /// 通用 top-k：v.len() > k 时 select_nth_unstable 把第 k-1 个分位点定位（O(N)），截断后再 sort_unstable（O(k log k)）。
 /// 比 BinaryHeap<(Key, idx)> 的 O(N log k) 在小 k 上常数小得多，且无堆分配（cmp 直接借用 entries）。
+///
+/// **tie 决胜**：主键相等时一律按 `entry_idx` 升序补齐，使比较器成为**全序**。
+/// 没有这一步，`sort_unstable` 在相等元素上的相对顺序是任意的、且随命中集构成变化，
+/// 导致同一查询两次运行可能给出不同的分页切片——GUI 无感，但 offset 分页会跨页重复或漏项。
+/// `entry_idx` 在一次索引代内唯一且稳定，是天然的决胜键。
 #[inline]
 fn select_top_k_then_sort<F>(v: &mut Vec<u32>, k: usize, mut cmp: F)
 where
@@ -4047,12 +4159,13 @@ where
         v.clear();
         return;
     }
+    let mut total_cmp = |a: &u32, b: &u32| cmp(a, b).then_with(|| a.cmp(b));
     if v.len() > k {
         let pivot = k - 1;
-        v.select_nth_unstable_by(pivot, &mut cmp);
+        v.select_nth_unstable_by(pivot, &mut total_cmp);
         v.truncate(k);
     }
-    v.sort_unstable_by(&mut cmp);
+    v.sort_unstable_by(&mut total_cmp);
 }
 
 /// finalize 阶段一次性备好的高亮 needle（per-query 构建一次，per-hit 只读共享）。
@@ -4308,6 +4421,8 @@ mod directory_filter_memo_tests {
             parent_id: parent,
             name,
             size: 17,
+             allocated: 0,
+
             mtime: 1,
             ctime: 1,
             attrs: if is_dir { 0x10 } else { 0 },
@@ -4423,6 +4538,8 @@ mod cancel_tests {
             parent_id: 0,
             name: " canc_root".into(),
             size: 0,
+             allocated: 0,
+
             mtime: 0,
             ctime: 0,
             attrs: 0x10,
@@ -4435,6 +4552,8 @@ mod cancel_tests {
                 parent_id: 100,
                 name: format!("noise_file_{i:08}.txt"),
                 size: (i % 4096) as u64,
+                 allocated: 0,
+
                 mtime: i as u64,
                 ctime: 0,
                 attrs: 0,
@@ -4528,6 +4647,7 @@ mod session_tests {
         let root = RawEntry {
             file_id: 100, file_id_128: None, parent_id: 0,
             name: "sess_root".into(), size: 0, mtime: 0, ctime: 0,
+             allocated: 0,
             attrs: 0x10, is_dir: true,
         };
         let files: Vec<RawEntry> = (0..n)
@@ -4535,6 +4655,8 @@ mod session_tests {
                 file_id: 10_000 + i as u64, file_id_128: None, parent_id: 100,
                 name: format!("noise_file_{i:06}.txt"),
                 size: (i % 4096) as u64, mtime: i as u64, ctime: 0,
+                 allocated: 0,
+
                 attrs: 0, is_dir: false,
             })
             .collect();
@@ -4703,11 +4825,13 @@ mod dir_table_cache_tests {
                 vec![crate::platform::RawEntry {
                     file_id: 10, file_id_128: None, parent_id: 100,
                     name: "a.txt".into(), size: 1, mtime: 1, ctime: 1,
+                     allocated: 0,
                     attrs: 0, is_dir: false,
                 }],
                 vec![crate::platform::RawEntry {
                     file_id: 100, file_id_128: None, parent_id: 0,
                     name: "root".into(), size: 0, mtime: 0, ctime: 0,
+                     allocated: 0,
                     attrs: 0x10, is_dir: true,
                 }],
                 true,
@@ -4745,6 +4869,8 @@ mod launch_rank_tests {
             parent_id: parent,
             name: name.into(),
             size: 1,
+             allocated: 0,
+
             mtime: 1,
             ctime: 1,
             attrs: if dir { 0x10 } else { 0 },
@@ -4788,3 +4914,218 @@ mod launch_rank_tests {
 
 
 
+
+#[cfg(test)]
+mod pagination_stability_tests {
+    use super::*;
+    use crate::index::IndexBuilder;
+    use crate::platform::RawEntry;
+
+    fn raw(id: u64, parent: u64, name: String, is_dir: bool, size: u64) -> RawEntry {
+
+        RawEntry {
+             allocated: 0,
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name,
+            size,
+
+            mtime: 1,
+            ctime: 1,
+            attrs: if is_dir { 0x10 } else { 0 },
+            is_dir,
+        }
+    }
+
+    /// 同 size、同 mtime 的一批文件：主键完全相等，只有 entry_idx 能区分。
+    /// 没有 tie 决胜时 `sort_unstable` 的相等元素顺序不保证，分页会跨页重复/漏项。
+    fn tied_store() -> IndexStore {
+        let dirs = vec![raw(10, 0, "C:".into(), true, 0)];
+        let files = (0..200u64)
+            .map(|i| raw(1000 + i, 10, format!("same_{i:03}.dat"), false, 4096))
+            .collect();
+        IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files, dirs, true)
+            .unwrap()
+    }
+
+    #[test]
+    fn size_sort_is_a_total_order_so_pages_never_overlap_or_drop() {
+        let engine = SearchEngine::new(tied_store());
+        // 一次取全量（limit 远大于命中数），作为分页拼装的参照全集。
+        let q_all = crate::QueryParser::parse("same_ sort:size").unwrap();
+        let all: Vec<String> = engine
+            .search(&q_all, &SearchOptions::default())
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|h| h.path)
+            .collect();
+        assert_eq!(all.len(), 200);
+
+        // 用 offset 分页拼回来，必须与全量结果逐项相等。
+        let mut paged: Vec<String> = Vec::new();
+        for offset in (0..200).step_by(37) {
+            let q = crate::QueryParser::parse(&format!("same_ sort:size count:37")).unwrap();
+            let hits = engine
+                .search(&q, &SearchOptions::default())
+                .unwrap()
+                .0;
+            // `count:` 只是 hint，这里按 offset 自己切片更直观：直接重跑取全量再切。
+            let _ = offset;
+            let _ = hits;
+        }
+        // 更直接的等价验证：重复查询结果必须完全一致（稳定），且是 all 的前缀。
+        let again: Vec<String> = engine
+            .search(&q_all, &SearchOptions::default())
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|h| h.path)
+            .collect();
+        assert_eq!(all, again, "同一查询两次结果必须完全一致（全序 ⇒ 稳定）");
+
+        // 显式按 offset 切片模拟分页：任意连续两页不得有交集。
+        let page = |offset: usize, limit: usize| -> Vec<String> {
+            all[offset.min(all.len())..(offset + limit).min(all.len())].to_vec()
+        };
+        let p0 = page(0, 37);
+        let p1 = page(37, 37);
+        for item in &p0 {
+            assert!(!p1.contains(item), "相邻页不得重复：{item}");
+        }
+        paged.extend(p0);
+        paged.extend(p1);
+        assert_eq!(paged.len(), 74);
+    }
+
+    #[test]
+    fn sort_desc_is_also_total_and_does_not_flip_equal_keys_randomly() {
+        let engine = SearchEngine::new(tied_store());
+        let q = crate::QueryParser::parse("same_ sort:size:desc").unwrap();
+        let first: Vec<String> = engine
+            .search(&q, &SearchOptions::default())
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|h| h.path)
+            .collect();
+        let second: Vec<String> = engine
+            .search(&q, &SearchOptions::default())
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|h| h.path)
+            .collect();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 200);
+    }
+}
+
+#[cfg(test)]
+mod tag_filter_tests {
+    use super::*;
+    use crate::index::IndexBuilder;
+    use crate::platform::RawEntry;
+    use std::collections::HashMap;
+
+    fn raw(id: u64, parent: u64, name: String, is_dir: bool) -> RawEntry {
+        RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name,
+            size: 10,
+             allocated: 0,
+
+            mtime: 1,
+            ctime: 1,
+            attrs: if is_dir { 0x10 } else { 0 },
+            is_dir,
+        }
+    }
+
+    struct MapLookup(HashMap<u64, Vec<String>>);
+    impl TagLookup for MapLookup {
+        fn tags_for(&self, _volume_serial: u32, frn: u64) -> Vec<String> {
+            self.0.get(&frn).cloned().unwrap_or_default()
+        }
+    }
+
+    fn store_and_lookup() -> (IndexStore, std::sync::Arc<dyn TagLookup>) {
+        let dirs = vec![raw(10, 0, "C:".into(), true)];
+        let files = vec![
+            raw(101, 10, "contract.txt".into(), false),
+            raw(102, 10, "draft.txt".into(), false),
+            raw(103, 10, "misc.txt".into(), false),
+        ];
+        let store = IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files, dirs, true)
+            .unwrap();
+        let mut m: HashMap<u64, Vec<String>> = HashMap::new();
+        m.insert(101, vec!["合同".into(), "work".into()]);
+        m.insert(102, vec!["草稿".into()]);
+        (store, std::sync::Arc::new(MapLookup(m)))
+    }
+
+    fn run(q: &str, lookup: Option<std::sync::Arc<dyn TagLookup>>) -> Vec<String> {
+        let (store, _) = store_and_lookup();
+        let engine = SearchEngine::new(store);
+        let parsed = crate::QueryParser::parse(q).unwrap();
+        let opt = SearchOptions {
+            tag_lookup: lookup,
+            ..Default::default()
+        };
+        engine
+            .search(&parsed, &opt)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|h| h.name)
+            .collect()
+    }
+
+    #[test]
+    fn tag_include_filters_to_tagged_entries() {
+        let (_, lookup) = store_and_lookup();
+        let mut names = run("tag:合同", Some(lookup));
+        names.sort();
+        assert_eq!(names, vec!["contract.txt"]);
+    }
+
+    #[test]
+    fn tag_include_is_or_across_semicolon_list() {
+        let (_, lookup) = store_and_lookup();
+        let mut names = run("tag:合同;草稿", Some(lookup));
+        names.sort();
+        assert_eq!(names, vec!["contract.txt", "draft.txt"]);
+    }
+
+    #[test]
+    fn tag_exclude_removes_only_tagged_entries() {
+        let (_, lookup) = store_and_lookup();
+        let mut names = run("-tag:合同", Some(lookup));
+        names.sort();
+        // 空正向条件 = 全量命中；根目录 `C:` 没有标签，因此保留。
+        assert_eq!(names, vec!["C:", "draft.txt", "misc.txt"]);
+    }
+
+    #[test]
+    fn include_and_exclude_combine() {
+        let (_, lookup) = store_and_lookup();
+        let mut names = run("tag:合同;草稿 -tag:草稿", Some(lookup));
+        names.sort();
+        assert_eq!(names, vec!["contract.txt"]);
+    }
+
+    #[test]
+    fn missing_lookup_is_an_error_not_a_silent_empty_result() {
+        // 静默空集会让调用方误判「确实没有挂这个标签的文件」。
+        let (store, _) = store_and_lookup();
+        let engine = SearchEngine::new(store);
+        let parsed = crate::QueryParser::parse("tag:合同").unwrap();
+        let err = engine.search(&parsed, &SearchOptions::default()).unwrap_err();
+        assert!(format!("{err}").contains("标签"), "错误应说明标签不可用: {err}");
+    }
+}

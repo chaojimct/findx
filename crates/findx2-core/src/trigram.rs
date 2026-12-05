@@ -525,6 +525,7 @@ mod tests {
             parent_id: parent,
             name: name.to_string(),
             size: if is_dir { 0 } else { 1024 },
+allocated: 0,
             mtime: 0,
             ctime: 0,
             attrs: if is_dir { 0x10 } else { 0 },

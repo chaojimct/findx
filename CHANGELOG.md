@@ -8,6 +8,67 @@
 
 # Changelog
 
+## [2.7.0] - 2026-12-04
+
+### 新增
+
+- **AI 能力接口（MCP）**：`findx mcp` 子命令，stdio JSON-RPC 2.0。Claude Desktop / Cursor / Codex 可直接连接。**10 个工具**：`search_files`、`get_index_status`、`usage_top`、`disk_report`、`list_tags`、`organize_plan`、`organize_apply`、`undo_operation`、`tag_apply`、`rename_apply`。
+- **`disk_report` 工具**：直读文件系统的**真实物理占用**，按 128 位文件 ID 去重硬链接。稀疏/压缩文件能得到真实成本，`usage_top`（走索引、只有逻辑大小）做不到这一点。做磁盘清理决策必须用它。
+- **GUI 审批窗口**：AI 的计划在这里等用户点头。启动时若有待批项自动开窗；计划以人话展示（`C:\a.txt → 回收站`，不是 JSON）；支持批量批准/拒绝、历史视图看已过期项。
+- **通知设置**：按类别开关（索引/错误/审批/操作/更新）+ 投递方式（系统+应用内 / 仅应用内）。**审批、错误、操作结果三类不可关闭**——用户能关掉审批通知的话，AI 就能在无人知晓时改文件。
+- **审批队列**：AI 的写操作必须先经用户批准。队列落盘（`%LOCALAPPDATA%\FindX\approvals`），跨进程、可批量处理、超时自动拒绝且计划归档可查。同一个批准不能被复用两次。
+- **通知子系统 `findx2-notify`**：托盘气泡（`NIF_INFO`）、去重合并（30 秒窗口）、落盘补发。索引建库完成现在会通知用户。`ApprovalPending` 永不合并。
+- **能力层 `findx2-actions`**：标签、整理规则、批量重命名、回收站、审批队列从 GUI 下沉为共享 crate。GUI 与 AI 走**同一份实现**，不可能出现「预览一个结果、执行另一个结果」。
+- **`tag:` / `-tag:` 查询下推到引擎**：搜索语法层面支持标签过滤（原先只在 GUI 侧对已加载行过滤，AI 发 `tag:` 会直接报错）。
+
+### 改进
+
+- **回填提前退出按两个正交就绪位判断**：`spawn_backfill` 原来只看 `metadata_ready`，SSD 建库后它已为 `true`，导致老库的 `allocated_ready == false` 被误判为「无需回填」，补采永远不跑。现在两者都就绪才跳过。
+- **建库侧 `metadata_ready` 判定修正**：新增 `metadata_is_complete()`，SSD 快扫已同步拿到 size/mtime 时不再误报 `false`（原先会因此白起回填线程、并让搜索降级）。
+- **分页排序改为全序**：比较器补 `entry_idx` 决胜，消除「同尺寸/同时间条目顺序不定」导致的跨页重复或漏项。这是 AI 分页的前提。
+- **`usage_top` 口径诚实**：优先按物理占用排序并同时给出逻辑/物理两个数字；服务端只有逻辑大小时，响应里明确附 `caveat` 说明稀疏/压缩/硬链接会高估，避免 AI 向用户承诺一个删不出来的空间量。
+- **`SearchHit` 暴露 `volume_serial` + `frn`**：标签可按文件身份落键，重命名/移动不丢。旧客户端无感（`#[serde(default)]`）。
+- **IPC `UsageItemDto` 增加 `allocated` 字段**（可选）：为物理占用开放预留契约，老客户端无感。
+
+### 修复
+
+- **跨会话通知丢失**：service 的通知写 `%ProgramData%\FindX\notify`，GUI 只读 `%LOCALAPPDATA%\FindX\notify`，导致 service 在 Session 0 攒下的通知**永远送不到用户**（写入成功、读取成功、就是没人看到）。现在两个路径由同一函数族管理，GUI 启动时一并补发。
+- **审批请求 id 碰撞**：时间戳+进程号在同一毫秒内会重复，导致后一个计划覆盖前一个的 pending 文件（用户只看到一个，另一个静默消失）。加进程内自增序号；`submit()` 遇重复 id 报错而非覆盖。
+- **`-tag:` 被误判为未知修饰符**：`-tag:临时` 原先会被解析成修饰符 `-tag` 而报错，因为 `-tag:` 的预检查排在 `try_parse_func` 之后。
+- **v2/v3/v4 索引格式下线**：字段级编码有 UB（attrs 未写盘、靠 dirs 表回填），尾部还有 v5 已移除的 `*_order` 占位段。现在明确拒绝并报「版本过旧，请重建索引」，而不是按半懂的布局解出错位数据（那会表现为「卡在建库中」）。
+- **`mft_identity.rs` 整模块删除**（610 行）：与 `ntfs_identity.rs` 是同一功能的重复实现，前者零调用、后者被 `ntfs_namespace` 调用 15 处。
+- **`findx2-mcp` 误依赖 `findx2-core`** 等 4 个死依赖移除。
+- **`ServiceClient::status` 双倍请求**：一次调用发两次管道往返。
+- **`findx2-cli` 重复声明 `findx2-ipc`**。
+- **`alloc.rs` 文档表格错误**：原文声称「1 字节文件占 4 KB，差 4096×」，实测 `GetCompressedFileSizeW` 对普通文件返回的就是逻辑大小——System32 实测 −6.2%、WinSxS 0%。
+
+### 索引（v7）
+
+- **`AllocationSize` 纳入索引**：`mft_read` 读 `$DATA` 非驻留属性 `+0x28`，`nt_dir_query` 换用 `FILE_ID_EXTD_DIR_INFO`（唯一同时带 `EndOfFile` 与 `AllocationSize` 的结构）。`FileEntry` 32 → 40 字节，索引格式升 **v7**，WAL 升 v2，段目录升 v7。磁盘清理建议此后直接读索引里的物理占用，不再逐文件 `GetCompressedFileSizeW`（实测 System32：805 ms → 1127 ms 是 1.4×，全卷 200 万文件是分钟级差距）。
+- **`usage` 聚合带物理口径**：`DirAgg` 48 → 64 字节，新增 `allocated` / `alloc_known`。目录级物理占用只在**全部后代已知**时给出；部分已知时返回 `None`，而不是报一个偏小的部分和（后者同样误导）。
+- **v5/v6 老库自动补采**：新增 `allocated_ready` 就绪位。老库加载时置 `false`，服务端据此跑一次 MFT 重读只补 `allocated`（不动 size/mtime），收尾置 `true` 落盘。不做这一步的话，升级后磁盘清理建议会对所有文件报「未知」，功能等于失效——实测生产库 184.9 万文件、原本已知率 **0.00%**。
+- **格式代价**：生产库实测 185.5 MB → 202.8 MB（**+17.3 MB**），内存 **+18.9 MB**（`entries` +15.7、`DirAgg` +3.2）。
+
+### 架构
+
+- **`main_window.rs` god object 拆分**：12910 → 4149 行（−68%），按职责拆出 7 个子模块——`search`（940）/`preview`（2604）/`render`（2698）/`media`（1387）/`actions`（842）/`chrome`（178）/`quicklook`（158）。沿用同目录既有的 `#[path]` + `use super::*` + `impl MainWindow` 范式，逻辑零改动，589 个 GUI 测试全绿。
+- **`findx2-cli` 双 bin 警告消除**：`findx2` 与 `fx` 共享 `main.rs` 会触发 cargo 的「file present in multiple build targets」。拆出 `lib.rs`，两个 bin 各自做薄壳；`fx` 是安装包/PATH/文档里的产品名，保留。
+
+### 升级说明
+
+- **文件索引格式 v6 → v7**。首次启动会自动迁移：老库照常加载（`allocated` 落 0 = 未知），服务端跑一次 MFT 重读补采物理占用，然后按 v7 落盘。**无需手动重建**，但回填完成前磁盘占用显示为「未知」。
+- 内容索引 schema 未变（tantivy v6）。
+- 2.6.3 可以在应用内更新到 2.7.0。2.5.20 与 2.6.1 仍带旧的更新守卫，需要手动运行一次安装包。
+- AI 写操作本版**仅 Windows**。mac/Linux 只有只读工具。
+
+### 已知限制
+
+- 服务侧全文索引仍读不到用户标签（`LocalSystem` 读不到交互用户的 `tags.json`），因此全文检索不能按标签过滤；GUI 与 `list_tags` 的标签功能正常。
+- **`usage_top` 的 `allocated` 在升级后首轮补采完成前为空**（v7 之前建的老库）。补采是服务端做的、只跑一次；此前磁盘占用显示为「未知」，不是 0。`disk_report` 走实时物理探测，不受影响。
+- 稀疏/压缩文件的 `allocated` 取自 `AllocationSize`，是「预留」而非真实成本；需要精确值时仍用 `disk_report`。
+- 托盘红点未实现。审批窗口在启动时按需打开，但常驻托盘图标的「有待批项」角标需要托盘句柄，属独立子系统。
+- `tag_apply` 的标签只影响 FindX 内部检索，不写 NTFS ADS / 扩展属性——零污染、卸载干净，代价是别的软件看不到。
+
 ## [2.6.4] - 2026-12-04
 
 ### 新增

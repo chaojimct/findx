@@ -51,7 +51,7 @@ where F:FnMut(Option<u32>,Option<(u64,u64)>)->Fut,Fut:Future<Output=Result<Page,
 }
 #[cfg(test)]mod tests{
  use super::*;use std::sync::atomic::Ordering;
- fn item(id:u32,name:&str,size:u64,dir:bool)->Item{Item{id,name:name.into(),logical:size,directory:dir,files:1,directories:1,unknown:0}}
+ fn item(id:u32,name:&str,size:u64,dir:bool)->Item{Item{id,name:name.into(),logical:size,directory:dir,files:1,directories:1,unknown:0,allocated:None}}
  fn page(children:Vec<Item>,next:Option<u32>)->Page{Page{epoch:7,generation:11,root:item(1,"C",100,true),children,next,resident_bytes:0,state:"fixture".into(),watch_error:None,metadata_error:None}}
  #[tokio::test]async fn parent_only_paging_size_order_identity_and_verified_cache(){
   let cache=Arc::new(Mutex::new(PageCache::default()));let cancel=Arc::new(AtomicBool::new(false));let mut calls=0;

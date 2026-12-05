@@ -512,10 +512,12 @@ fn write_item2_payload(ms: &mut Vec<u8>, r: &IpcHit, rf: u32, wide: bool) {
     }
 }
 
+#[cfg(test)]
 fn u32_at(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
 }
 
+#[cfg(test)]
 fn utf16_at(buf: &[u8], off: usize) -> String {
     let mut units = Vec::new();
     let mut i = off;
@@ -528,6 +530,7 @@ fn utf16_at(buf: &[u8], off: usize) -> String {
     String::from_utf16_lossy(&units)
 }
 
+#[cfg(test)]
 fn sample(dir: bool) -> IpcHit {
     IpcHit {
         full_path: if dir { "C:\\Windows".into() } else { "C:\\Windows\\notepad.exe".into() },
@@ -535,12 +538,14 @@ fn sample(dir: bool) -> IpcHit {
         parent: if dir { "C:".into() } else { "C:\\Windows".into() },
         is_dir: dir,
         size: if dir { 0 } else { 42 },
+
         mtime: 100,
         ctime: 80,
         attrs: if dir { 0x10 } else { 0x20 },
     }
 }
 
+#[cfg(test)]
 fn parts(loading: bool, ready: bool, done: u64, total: u64, mask: u32) -> StatusParts {
     StatusParts { loading, metadata_ready: ready, backfill_done: done, backfill_total: total, drive_mask: mask, volume_letter: None }
 }
@@ -595,6 +600,7 @@ mod tests {
         assert_eq!(sdk_flags(snapshot_from_status(Some(parts(cold.loading, cold.metadata_ready, cold.backfill_done, cold.backfill_total, cold.drive_mask))), false).loaded, 0);
     }
 
+    #[test]
     fn empty_ready_loading_backfill_and_offline_stay_distinct() {
         let empty = sdk_flags(snapshot_from_status(Some(parts(false, true, 0, 0, 0))), false);
         assert_eq!(empty, SdkFlags { loaded: 1, busy: 0, file_info_indexed: 1 });

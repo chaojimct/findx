@@ -836,7 +836,7 @@ mod tests {
 
     #[test]
     fn renamed_new_directory_can_own_same_batch_children() {
-        let root = findx2_core::platform::RawEntry { file_id: 100, file_id_128: None, parent_id: 0, name: String::new(), size: 0, mtime: 0, ctime: 0, attrs: 0x10, is_dir: true };
+        let root = findx2_core::platform::RawEntry { file_id: 100, file_id_128: None, parent_id: 0, name: String::new(), size: 0, allocated: 0, mtime: 0, ctime: 0, attrs: 0x10, is_dir: true };
         let store = findx2_core::IndexBuilder::new(b'C', 1, 7, 10).build_from_raw(vec![], vec![root], true).unwrap();
         let engine = findx2_core::SearchEngine::new(store);
         engine.enable_usage(1024 * 1024).unwrap();

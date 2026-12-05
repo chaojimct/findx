@@ -132,6 +132,7 @@ fn root_hit(path: &Path) -> SearchHitDto {
             .unwrap_or_else(|| display_path(path)),
         path: display_path(path),
         size: 0,
+
         mtime: 0,
         is_directory: true,
         name_highlight: vec![],
@@ -1203,6 +1204,7 @@ impl MainWindow {
                         .into_owned(),
                     path: display_path(&node.path),
                     size: node.logical,
+
                     mtime: node.mtime,
                     is_directory: node.directory,
                     name_highlight: vec![],
@@ -1782,6 +1784,7 @@ impl MainWindow {
                         .into_owned(),
                     path: display_path(&n.path),
                     size: scan.weight(n),
+
                     mtime: n.mtime,
                     is_directory: n.directory,
                     name_highlight: vec![],

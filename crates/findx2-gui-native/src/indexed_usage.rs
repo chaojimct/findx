@@ -260,12 +260,12 @@ pub fn patch_metrics(scan:&mut Scan, page:&findx2_ipc::UsagePageDto){
 mod continuation_tests {
  use super::*;
  fn page(next:Option<u32>,children:bool)->findx2_ipc::UsagePageDto {
-  let item=findx2_ipc::UsageItemDto{id:0,name:"public".into(),directory:true,logical:1,files:1,directories:1,unknown:0};
+  let item=findx2_ipc::UsageItemDto{id:0,name:"public".into(),directory:true,logical:1,files:1,directories:1,unknown:0,allocated:None};
   findx2_ipc::UsagePageDto{epoch:1,generation:2,root:item.clone(),children:if children{vec![item]}else{vec![]},next,resident_bytes:0,state:"test".into(),watch_error:None,metadata_error:None}
  }
  fn vol(name:&str,logical:u64,files:u64,dirs:u64,unknown:u64)->findx2_ipc::UsagePageDto{
-  let item=findx2_ipc::UsageItemDto{id:1,name:name.into(),directory:true,logical,files,directories:dirs,unknown};
-  findx2_ipc::UsagePageDto{epoch:9,generation:11,root:item.clone(),children:vec![findx2_ipc::UsageItemDto{id:2,name:"top".into(),directory:true,logical,files,directories:dirs,unknown:0}],next:None,resident_bytes:0,state:"fixture".into(),watch_error:None,metadata_error:None}
+  let item=findx2_ipc::UsageItemDto{id:1,name:name.into(),directory:true,logical,files,directories:dirs,unknown,allocated:None};
+  findx2_ipc::UsagePageDto{epoch:9,generation:11,root:item.clone(),children:vec![findx2_ipc::UsageItemDto{id:2,name:"top".into(),directory:true,logical,files,directories:dirs,unknown:0,allocated:None}],next:None,resident_bytes:0,state:"fixture".into(),watch_error:None,metadata_error:None}
  }
  #[test]fn home_scene_merges_volume_scans_without_a_runtime_generation(){
   let a=scan_from_page(&vol("C:/",300,3,2,0),PathBuf::from("C:/"));
@@ -355,7 +355,7 @@ mod structure_tests {
     use super::*;
     use std::path::PathBuf;
     fn item(name:&str,logical:u64,unknown:u64)->findx2_ipc::UsageItemDto{
-        findx2_ipc::UsageItemDto{id:1,name:name.into(),directory:true,logical,files:3,directories:2,unknown}
+        findx2_ipc::UsageItemDto{id:1,name:name.into(),directory:true,logical,files:3,directories:2,unknown,allocated:None}
     }
     fn page(generation:u64,unknown:u64,logical:u64,child_name:&str,child_logical:u64)->findx2_ipc::UsagePageDto{
         findx2_ipc::UsagePageDto{epoch:9,generation,root:item("dev",logical,unknown),children:vec![item(child_name,child_logical,0)],next:None,resident_bytes:0,state:"ok".into(),watch_error:None,metadata_error:None}
@@ -403,7 +403,7 @@ mod navigation_scene_tests {
     use crate::usage_view::{build_scene, SceneKey};
     use std::sync::Arc;
     fn page(generation: u64, unknown: u64, bytes: u64) -> findx2_ipc::UsagePageDto {
-        let item = |name: &str, logical| findx2_ipc::UsageItemDto { id: 1, name: name.into(), directory: true, logical, files: 10, directories: 2, unknown };
+        let item = |name: &str, logical| findx2_ipc::UsageItemDto { id: 1, name: name.into(), directory: true, logical, files: 10, directories: 2, unknown, allocated: None };
         findx2_ipc::UsagePageDto { epoch: 9, generation, root: item("C:", bytes), children: vec![item("Users", bytes)], next: None, resident_bytes: 0, state: "ok".into(), watch_error: None, metadata_error: None }
     }
     #[test]

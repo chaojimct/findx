@@ -111,7 +111,7 @@ pub fn same_geometry(a:&Scan,b:&Scan)->bool{a.logical_generation.map(|s|s.0)==b.
 #[cfg(test)]
 mod tests{
  use super::*;
- fn item(id:u32,name:&str,directory:bool,logical:u64,files:u64,directories:u64)->Item{Item{id,name:name.into(),directory,logical,files,directories,unknown:0}}
+ fn item(id:u32,name:&str,directory:bool,logical:u64,files:u64,directories:u64)->Item{Item{id,name:name.into(),directory,logical,files,directories,unknown:0,allocated:None}}
  fn page(root:Item,children:Vec<Item>)->Page{Page{epoch:7,generation:11,root,children,next:None,resident_bytes:0,state:"owned fixture".into(),watch_error:None,metadata_error:None}}
  fn fixture()->(Page,Page,Page){
   let a=item(2,"A",true,80,2,1);let d=item(3,"deep",true,80,2,0);
@@ -161,7 +161,7 @@ mod tests{
 
 #[cfg(test)] mod conflict_regressions {
  use super::*;
- fn item(id:u32,name:&str,dir:bool,size:u64,files:u64,dirs:u64)->Item{Item{id,name:name.into(),directory:dir,logical:size,files,directories:dirs,unknown:0}}
+ fn item(id:u32,name:&str,dir:bool,size:u64,files:u64,dirs:u64)->Item{Item{id,name:name.into(),directory:dir,logical:size,files,directories:dirs,unknown:0,allocated:None}}
  fn page(root:Item,children:Vec<Item>)->Page{Page{epoch:1,generation:5,root,children,next:None,resident_bytes:0,state:"fixture".into(),watch_error:None,metadata_error:None}}
  #[tokio::test] async fn conflicting_identity_branch_is_closed_atomically_while_confirmed_sibling_reaches_depth_three(){
   let a=item(2,"bad",true,80,2,0);let b=item(3,"good",true,20,1,1);let nested=item(4,"nested",true,20,1,0);
@@ -191,11 +191,11 @@ mod tests{
 #[cfg(test)] mod retained_directory_cache_tests {
  use super::*;
  #[tokio::test] async fn more_than_sixty_four_verified_directories_survive_refresh_without_refetch_or_flatten(){
-  let item=|id,name:String,directory,logical,files,directories|Item{id,name,directory,logical,files,directories,unknown:0};
+  let item=|id,name:String,directory,logical,files,directories|Item{id,name,directory,logical,files,directories,unknown:0,allocated:None};
   let root=Page{epoch:1,generation:8,root:item(1,"R".into(),true,80,80,80),children:(0..80).map(|i|item(i+2,format!("dir{i:03}"),true,1,1,0)).collect(),next:None,resident_bytes:0,state:"fixture".into(),watch_error:None,metadata_error:None};
   let cache=Arc::new(Mutex::new(PageCache::default()));let mut counts=vec![];
   for pass in 0..4 {
-   let r=root.clone();let tree=expand(&root,"R".into(),2,cache.clone(),Arc::new(AtomicBool::new(false)),move|path,_,_|{let name=path.file_name().unwrap().to_str().unwrap();let i=name.trim_start_matches("dir").parse::<u32>().unwrap();let mut p=r.clone();p.root=r.children[i as usize].clone();p.children=vec![Item{id:1000+i,name:"leaf".into(),directory:false,logical:1,files:1,directories:0,unknown:0}];async move{Ok(p)}}).await.unwrap();
+   let r=root.clone();let tree=expand(&root,"R".into(),2,cache.clone(),Arc::new(AtomicBool::new(false)),move|path,_,_|{let name=path.file_name().unwrap().to_str().unwrap();let i=name.trim_start_matches("dir").parse::<u32>().unwrap();let mut p=r.clone();p.root=r.children[i as usize].clone();p.children=vec![Item{id:1000+i,name:"leaf".into(),directory:false,logical:1,files:1,directories:0,unknown:0,allocated:None}];async move{Ok(p)}}).await.unwrap();
    counts.push(tree.scan.nodes.len());if pass==3{assert_eq!(tree.requests,0);assert_eq!(tree.scan.nodes.len(),161);}
   }
   assert!(counts.windows(2).all(|w|w[1]>=w[0]));
@@ -205,7 +205,7 @@ mod tests{
 #[cfg(test)]mod partial_failure_tests{
  use super::*;
  #[tokio::test]async fn unreadable_descendant_keeps_authoritative_parent_and_reports_exact_scope(){
- let i=|id,name:&str,logical|Item{id,name:name.into(),directory:true,logical,files:10,directories:2,unknown:10};let r=Page{epoch:1,generation:2,root:i(1,"R",100),children:vec![i(2,"denied",80),i(3,"good",20)],next:None,resident_bytes:0,state:"fixture".into(),watch_error:None,metadata_error:None};
+ let i=|id,name:&str,logical|Item{id,name:name.into(),directory:true,logical,files:10,directories:2,unknown:10,allocated:None};let r=Page{epoch:1,generation:2,root:i(1,"R",100),children:vec![i(2,"denied",80),i(3,"good",20)],next:None,resident_bytes:0,state:"fixture".into(),watch_error:None,metadata_error:None};
  let tree=expand(&r,"R".into(),2,Arc::default(),Arc::new(AtomicBool::new(false)),move|path,_,_|{let good=Page{epoch:1,generation:2,root:i(3,"good",20),children:vec![],next:None,resident_bytes:0,state:"fixture".into(),watch_error:None,metadata_error:None};async move{if path.ends_with("denied"){Err("access denied".into())}else{Ok(good)}}}).await.unwrap();
  assert_eq!(tree.scan.nodes[0].logical,100);assert!(tree.scan.nodes.iter().any(|n|n.path.ends_with("good")));assert!(tree.scan.partial&&tree.limited);let issue=tree.issue.unwrap();assert!(issue.contains("denied")&&issue.contains("access denied"));
  }
@@ -217,7 +217,7 @@ pub fn effective_depth(preferred:usize,available:usize)->usize{preferred.clamp(1
  use super::*;
  #[tokio::test]async fn selected_three_or_two_survives_leaf_parent_cache_and_async_publication(){
   use findx2_ipc::{UsageItemDto as I,UsagePageDto as P};
-  let item=|id,name:&str,dir,files,dirs|I{id,name:name.into(),directory:dir,logical:10,files,directories:dirs,unknown:0};
+  let item=|id,name:&str,dir,files,dirs|I{id,name:name.into(),directory:dir,logical:10,files,directories:dirs,unknown:0,allocated:None};
   let root=item(1,"R",true,1,2);let a=item(2,"A",true,1,1);let d=item(3,"D",true,1,0);let f=item(4,"file",false,1,0);
   let page=|root,children|P{epoch:7,generation:11,root,children,next:None,resident_bytes:0,state:"owned".into(),watch_error:None,metadata_error:None};
   let deep=page(root,vec![a.clone()]);let pa=page(a,vec![d.clone()]);let pd=page(d,vec![f.clone()]);let shallow=page(item(90,"leaf",true,1,0),vec![f]);
@@ -231,7 +231,7 @@ pub fn effective_depth(preferred:usize,available:usize)->usize{preferred.clamp(1
 
 #[cfg(test)] mod retained_cache_regression {
  use super::*;
- fn item(id:u32,name:&str,bytes:u64,dirs:u64)->Item{Item{id,name:name.into(),directory:true,logical:bytes,files:0,directories:dirs,unknown:0}}
+ fn item(id:u32,name:&str,bytes:u64,dirs:u64)->Item{Item{id,name:name.into(),directory:true,logical:bytes,files:0,directories:dirs,unknown:0,allocated:None}}
  fn page(root:Item,children:Vec<Item>)->Page{Page{epoch:7,generation:11,root,children,next:None,resident_bytes:0,state:"bounded roundtrip".into(),watch_error:None,metadata_error:None}}
  #[tokio::test] async fn cross_root_return_reuses_only_matching_stamp_identity_and_metrics(){
   let child=item(2,"A",80,1);let deep=item(3,"B",80,0);let root=page(item(1,"R",80,2),vec![child.clone()]);let a=page(child,vec![deep.clone()]);let b=page(deep,vec![]);let cache=Arc::new(Mutex::new(PageCache::default()));
@@ -247,7 +247,7 @@ pub fn effective_depth(preferred:usize,available:usize)->usize{preferred.clamp(1
 
 #[cfg(test)] mod boundary_work_tests {
  use super::*;
- fn item(id:u32,name:String,logical:u64,dirs:u64)->Item{Item{id,name,directory:true,logical,files:0,directories:dirs,unknown:0}}
+ fn item(id:u32,name:String,logical:u64,dirs:u64)->Item{Item{id,name,directory:true,logical,files:0,directories:dirs,unknown:0,allocated:None}}
  fn page(root:Item,children:Vec<Item>)->Page{Page{epoch:7,generation:11,root,children,next:None,resident_bytes:0,state:"bounded directory-only fixture".into(),watch_error:None,metadata_error:None}}
  #[tokio::test] #[ignore] async fn profile_warm_depth_boundary(){
   let root=item(1,"R".into(),64000,6464);

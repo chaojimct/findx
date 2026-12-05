@@ -14,6 +14,13 @@ pub struct RawEntry {
     pub parent_id: u64,
     pub name: String,
     pub size: u64,
+    /// 簇对齐后的磁盘成本（`FILE_ID_EXTD_DIR_INFO.AllocationSize` /
+    /// `$DATA` 非驻留属性 `+0x28`）。`0` = 未取到。
+    ///
+    /// 有了它，「删掉能腾出多少空间」不必再逐文件 `GetCompressedFileSizeW`——
+    /// 索引里直接带。稀疏/压缩文件上它只是「预留」而非真实成本，精确值仍由
+    /// `findx2-actions::alloc` 按需测。
+    pub allocated: u64,
     pub mtime: u64,
     pub ctime: u64,
     pub attrs: u32,

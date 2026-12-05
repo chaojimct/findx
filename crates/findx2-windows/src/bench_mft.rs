@@ -237,6 +237,7 @@ mod windows_impl {
 
     struct MftMeta {
         size: u64,
+
         mtime: u64,
         ctime: u64,
     }

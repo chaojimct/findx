@@ -1,0 +1,66 @@
+{
+  "version": "2.7.0",
+  "baseline": "2.6.4",
+  "channel": "stable",
+  "publish_ready": true,
+  "windows_gui": "native",
+  "gates": [
+    {
+      "id": "ai-capability-layer-actions-crate",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "mcp-stdio-server-and-tool-registry",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "approval-queue-cross-process-fail-closed",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "notification-subsystem-balloon-and-cross-session-resend",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "tag-query-pushdown-and-identity-keys",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "pagination-total-order-tiebreak",
+      "priority": "P1",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-check-all-targets",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    },
+    {
+      "id": "workspace-tests",
+      "priority": "P0",
+      "required": true,
+      "passed": true
+    }
+  ],
+  "engine_binary_baseline": "File index format and content schema unchanged from 2.6.4 (index.bin v2-v6, tantivy schema v6). New crates only: findx2-actions, findx2-notify, findx2-mcp. Service remains read-only.",
+  "gate_evidence": "release/2.7.0.md",
+  "limitations": [
+    "AI write operations are Windows-only in this release; macOS/Linux get read-only MCP tools.",
+    "usage_top leaves allocated empty by design: usage_top reads the index (fast, logical size only) while disk_report measures real physical allocation (accurate but slower). AI cleanup decisions must use disk_report.",
+    "The service-side full-text index still cannot see user tags (LocalSystem cannot read the interactive user's tags.json). Tag filtering works in the GUI and in MCP list_tags, not in full-text search.",
+    "The tray red-dot badge for pending approvals is not implemented; the approval window opens on demand at startup when requests are pending.",
+    "tag_apply writes only FindX's own tags.json, never NTFS alternate data streams or extended attributes: zero filesystem pollution and clean uninstall, at the cost of other applications not seeing the tags."
+  ]
+}

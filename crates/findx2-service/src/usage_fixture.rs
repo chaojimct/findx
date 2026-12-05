@@ -44,6 +44,8 @@ pub fn create_index(root: &Path, index: &Path) -> anyhow::Result<()> {
                 .to_string_lossy()
                 .into_owned(),
             size: if is_dir { 0 } else { md.len() },
+             allocated: 0,
+
             mtime: 0,
             ctime: 0,
             attrs: if is_dir { 0x10 } else { 0 },
@@ -108,6 +110,8 @@ pub fn spawn_events(engine: Arc<SearchEngine>, script: PathBuf, stop: Arc<Atomic
                                     parent_id: c.parent_id,
                                     name: c.name,
                                     size: c.size,
+                                     allocated: 0,
+
                                     mtime: 0,
                                     ctime: 0,
                                     attrs: if c.directory { 0x10 } else { 0 },
@@ -127,6 +131,7 @@ pub fn spawn_events(engine: Arc<SearchEngine>, script: PathBuf, stop: Arc<Atomic
                             "size" => ChangeEvent::DataOrMeta {
                                 file_id: c.file_id,
                                 size: Some(c.size),
+
                                 mtime: None,
                                 ctime: None,
                                 create_if_missing: None,

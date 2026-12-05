@@ -477,6 +477,7 @@ mod imp {
             // record 5（卷根，名 "."）已被上条过滤；根注入由调用方统一逻辑补回空名根。
             name,
             size: if is_dir { 0 } else { size },
+             allocated: 0,
             mtime,
             ctime,
             attrs,

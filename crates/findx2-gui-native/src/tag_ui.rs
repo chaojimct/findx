@@ -289,6 +289,7 @@ impl TagUi {
                 name,
                 path: path.to_string_lossy().into_owned(),
                 size: meta.len(),
+
                 mtime: meta
                     .modified()
                     .ok()

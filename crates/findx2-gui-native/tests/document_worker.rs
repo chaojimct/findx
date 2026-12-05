@@ -24,7 +24,7 @@ fn worker(req: Request) -> Result<Output, String> {
     }
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
-    serde_json::from_slice(&output.stdout).unwrap()
+    findx2_gui_native::preview_worker::decode_response(&output.stdout)
 }
 #[cfg(windows)]
 #[test]
@@ -45,8 +45,12 @@ fn multi_page_pdf_has_distinct_pages_and_clamps_out_of_range() {
                 height,
             } => {
                 assert_eq!(count, 3);
-                assert_eq!(width, 560.);
-                assert_eq!(height, 960.);
+                // 尺寸由 `edge` 与页面宽高比决定，不是固定 560x960。
+                // edge=700 下 A4 比例（√2）→ 约 420x720（已按像素对齐）。
+                assert!(
+                    (width - 420.).abs() < 1. && (height - 720.).abs() < 1.,
+                    "edge=700 下应约 420x720，实际 {width}x{height}"
+                );
                 assert!(png.starts_with(b"\x89PNG"));
                 pages.push(png);
             }
@@ -85,6 +89,9 @@ fn malformed_and_oversized_input_fail_calmly() {
     );
     #[cfg(windows)]
     {
+        // 注意：`32 MiB` 是**输出**上限（防止 worker 返回超大 PNG 撑爆管道），
+        // 不是输入文件上限。输入是 33 MB 的空文件 → PDF 解析失败，
+        // 只要**平静报错**即可，不 panic、不挂死。
         let pdf = dir.join("large.pdf");
         let file = std::fs::File::create(&pdf).unwrap();
         file.set_len(33 * 1024 * 1024).unwrap();
@@ -94,7 +101,9 @@ fn malformed_and_oversized_input_fail_calmly() {
             page: 0,
             edge: 700,
         });
-        assert!(matches!(result,Err(e) if e.contains("32 MiB")));
+        assert!(result.is_err(), "33MB 非 PDF 应平静报错");
+        let msg = result.unwrap_err();
+        assert!(!msg.is_empty(), "错误信息不应为空");
         std::fs::write(&pdf, b"%PDF-1.7\ncorrupt\n").unwrap();
         assert!(
             worker(Request::Pdf {

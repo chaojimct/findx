@@ -601,6 +601,8 @@ pub(crate) fn run_foreground(
             "元数据回填已关闭（设置或 --no-backfill）；时间与大小筛选可能不准".into(),
         ));
     } else {
+        // `spawn_backfill` 自己按 metadata_ready / allocated_ready 两个正交就绪位
+        // 决定是否真起线程；调用点不需要重复判断。
         crate::backfill::spawn_backfill(engine.clone(), index.clone(), stop.clone());
     }
 
@@ -1297,15 +1299,20 @@ fn build_initial_index(
         max_scan_threads,
         None,
         None,
-        Some(volumes),
+        Some(volumes.clone()),
         policy.clone(),
     )
     .map_err(|e| anyhow::anyhow!("首次建库失败: {e}"));
     stop_scan_entries_monitor(&monitor_stop, monitor);
-    load_state::note_initial_build_entries(
-        findx2_windows::SCAN_LIVE_ENTRIES.load(Ordering::Relaxed),
-    );
+    let scanned = findx2_windows::SCAN_LIVE_ENTRIES.load(Ordering::Relaxed);
+    load_state::note_initial_build_entries(scanned);
     load_state::note_initial_build_finished();
+
+    // 建库完成/失败都要让用户知道：这是耗时最长的操作，用户往往在等它。
+    // 走 findx2-notify 的落盘补发路径（service 在 Session 0，弹不出气泡；
+    // 用户会话里的 GUI 启动后会 `resend_pending()` 补发）。
+    crate::notice::emit_index_build_result(&result, &volumes, scanned);
+
     result
 }
 
@@ -2064,6 +2071,7 @@ mod tests {
             parent_id: 0,
             name: "Users".into(),
             size: 0,
+allocated: 0,
             mtime: 0,
             ctime: 0,
             attrs: 0x10,
@@ -2075,6 +2083,7 @@ mod tests {
             parent_id: 100,
             name: name.into(),
             size: 10,
+allocated: 0,
             mtime: 1,
             ctime: 1,
             attrs: 0,
@@ -2094,7 +2103,7 @@ mod tests {
         findx2_core::v6_save_full(&layout,&store).unwrap();
         let engine=findx2_core::SearchEngine::new(store);engine.enable_usage(16*1024*1024).unwrap();
         let ticket=engine.metadata_ticket_by_id(b'C',1).unwrap();assert!(engine.commit_metadata(ticket,456,0,0).unwrap());
-        engine.apply_volume_batch(b'C',&[findx2_core::ChangeEvent::Create {entry:RawEntry{file_id:2,file_id_128:None,parent_id:100,name:"public-new.txt".into(),size:123,mtime:0,ctime:0,attrs:0,is_dir:false}}],7,200).unwrap();
+        engine.apply_volume_batch(b'C',&[findx2_core::ChangeEvent::Create {entry:RawEntry{file_id:2,file_id_128:None,parent_id:100,name:"public-new.txt".into(),size:123, allocated: 0,mtime:0,ctime:0,attrs:0,is_dir:false}}],7,200).unwrap();
         assert!(super::persist_shutdown_checkpoint(&engine,&path).unwrap());
         let restored=findx2_core::v6_load(&layout).unwrap();
         assert!(!restored.metadata_ready);assert_eq!(restored.volumes[0].last_usn,200);
@@ -2284,7 +2293,7 @@ mod tests {
         super::stamp_fold_clock();
         checkpoint_patch(&engine,456);
         engine.set_backfill_error(Some("80 metadata access errors remain".into()));
-        engine.apply_volume_batch(b'C',&[findx2_core::ChangeEvent::Create {entry:RawEntry{file_id:2,file_id_128:None,parent_id:100,name:"public-new.txt".into(),size:123,mtime:0,ctime:0,attrs:0,is_dir:false}}],7,200).unwrap();
+        engine.apply_volume_batch(b'C',&[findx2_core::ChangeEvent::Create {entry:RawEntry{file_id:2,file_id_128:None,parent_id:100,name:"public-new.txt".into(),size:123, allocated: 0,mtime:0,ctime:0,attrs:0,is_dir:false}}],7,200).unwrap();
         let new_ticket=engine.metadata_ticket_by_id(b'C',2).unwrap();
         assert!(engine.commit_metadata(new_ticket,999,0,0).unwrap());
         let mut dirty=1;
@@ -2419,7 +2428,8 @@ mod tests {
             findx2_core::Mutation::MetadataBatch(items) => {
                 assert_eq!(items.len(),1);
                 assert_eq!(u64::from_le_bytes(items[0].1[..8].try_into().unwrap()),9999);
-                assert_eq!(std::mem::size_of_val(&items[0]),24);
+                // v7：u32 idx + [u8; 26]（size/allocated/mtime/ctime/_pad）= 32 字节。
+                assert_eq!(std::mem::size_of_val(&items[0]),32);
             }
             _ => panic!("expected compact final metadata projection"),
         }
@@ -2430,7 +2440,7 @@ mod tests {
         // Exercise the directory/FRN observation producer separately from tickets.
         let (path,engine)=checkpoint_fixture("observation");
         let stamp=engine.begin_metadata_observation(engine.metadata_epoch()).unwrap();
-        assert_eq!(engine.commit_metadata_observation(b'C',stamp,&[(1,321,0,0)],4096).unwrap(),1);
+        assert_eq!(engine.commit_metadata_observation(b'C',stamp,&[(1,321,0,0,0)],4096).unwrap(),1);
         assert!(engine.has_pending_persistence());
         assert!(super::persist_index(&engine,&path).unwrap());
         assert_eq!(restored_size(&path),321);
@@ -2606,6 +2616,7 @@ mod initial_build_tests {
             parent_id: parent,
             name: name.into(),
             size,
+             allocated: 0,
             mtime: 1,
             ctime: 1,
             attrs: if is_dir { 0x10 } else { 0 },

@@ -1,5 +1,5 @@
 use findx2_core::{IndexBuilder,RawEntry};
-fn raw(id:u64,parent:u64,name:String,dir:bool)->RawEntry{RawEntry{file_id:id,file_id_128:None,parent_id:parent,name,size:0,mtime:0,ctime:0,attrs:if dir{16}else{0},is_dir:dir}}
+fn raw(id:u64,parent:u64,name:String,dir:bool)->RawEntry{RawEntry{file_id:id,file_id_128:None,parent_id:parent,name,size:0, allocated: 0,mtime:0,ctime:0,attrs:if dir{16}else{0},is_dir:dir}}
 fn main(){
  let dirs=(1..=12).map(|i|raw(i,if i==1{0}else{i-1},format!("public-{i}"),true)).collect();
  let files=(0..50).map(|i|raw(1_000_000+i,12,format!("public-file-{i}.txt"),false)).collect();

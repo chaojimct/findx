@@ -31,8 +31,12 @@ mod imp {
 
     struct MftMeta {
         size: u64,
+
         mtime: u64,
         ctime: u64,
+        /// `$DATA` 非驻留属性的 `AllocatedSize`（簇对齐后的真实磁盘成本）。
+        /// `0` = 未取到（驻留小文件、属性头被截断）。
+        allocated: u64,
     }
 
     /// 直读 $MFT，返回 `(record_size, HashMap<full_FRN, (size, mtime, ctime)>)`。
@@ -41,7 +45,7 @@ mod imp {
     /// 命中率取决于 MFT 碎片程度。调用方应通过 NtQueryDirectoryFile 补全未命中的文件。
     pub fn read_mft_metadata(
         volume: &str,
-    ) -> windows::core::Result<(usize, HashMap<u64, (u64, u64, u64)>)> {
+    ) -> windows::core::Result<(usize, HashMap<u64, (u64, u64, u64, u64)>)> {
         let vol_path = normalize_volume_path(volume);
         let vol_wide: Vec<u16> = vol_path.encode_utf16().chain(Some(0)).collect();
         let h = unsafe {
@@ -60,7 +64,7 @@ mod imp {
             return Err(windows::core::Error::from_thread());
         }
 
-        let result = (|| -> windows::core::Result<(usize, HashMap<u64, (u64, u64, u64)>)> {
+        let result = (|| -> windows::core::Result<(usize, HashMap<u64, (u64, u64, u64, u64)>)> {
             // 获取卷信息
             let mut vol_data_buf = vec![0u8; size_of::<NTFS_VOLUME_DATA_BUFFER>() + 256];
             let mut returned: u32 = 0;
@@ -125,7 +129,7 @@ mod imp {
 
             // 顺序读取并解析 MFT 记录
             let mut mft_buf = vec![0u8; READ_BUF_SIZE];
-            let mut meta_map: HashMap<u64, (u64, u64, u64)> = HashMap::new();
+            let mut meta_map: HashMap<u64, (u64, u64, u64, u64)> = HashMap::new();
             let mut total_read: u64 = 0;
             let mut records_parsed: u64 = 0;
             let mut records_in_use: u64 = 0;
@@ -169,7 +173,7 @@ mod imp {
                         batch_parsed += 1;
                         if meta.size > 0 || meta.mtime > 0 || meta.ctime > 0 {
                             records_in_use += 1;
-                            meta_map.insert(full_frn, (meta.size, meta.mtime, meta.ctime));
+                            meta_map.insert(full_frn, (meta.size, meta.mtime, meta.ctime, meta.allocated));
                         }
                     }
                 }
@@ -249,6 +253,7 @@ mod imp {
         let first_attr_off = u16::from_le_bytes(record[0x14..0x16].try_into().ok()?) as usize;
 
         let mut size: u64 = 0;
+        let mut allocated: u64 = 0;
         let mut mtime: u64 = 0;
         let mut ctime: u64 = 0;
         let mut found_si = false;
@@ -290,8 +295,19 @@ mod imp {
                         let content_size =
                             u32::from_le_bytes(attr_data[16..20].try_into().ok()?) as u64;
                         size = content_size;
+                        // 驻留小文件（内容就在 MFT 记录里）：磁盘成本 = 记录本身，
+                        // 没有独立簇。用逻辑大小近似（最小 1 簇由调用方兜底）。
+                        allocated = content_size;
                     } else {
+                        // 非驻留属性头（NTFS 3.1）：
+                        //   +0x28 AllocatedSize（簇对齐，含稀疏洞）
+                        //   +0x30 DataSize（逻辑长度）
+                        //   +0x38 InitializedSize
+                        // 以前只读 +0x30，物理占用要靠事后 `GetCompressedFileSizeW`
+                        // 逐文件补——那是「磁盘清理建议」的原始诉求。
                         if attr_data.len() >= 0x38 {
+                            allocated =
+                                u64::from_le_bytes(attr_data[0x28..0x30].try_into().ok()?);
                             size = u64::from_le_bytes(attr_data[0x30..0x38].try_into().ok()?);
                         }
                     }
@@ -305,13 +321,19 @@ mod imp {
         if !found_si {
             return None;
         }
-        Some(MftMeta { size, mtime, ctime })
+        Some(MftMeta {
+            size,
+            mtime,
+            ctime,
+            allocated,
+        })
     }
 
+    /// 返回 `(size, mtime, ctime, allocated)`；`allocated == 0` 表示未取到。
     pub fn lookup_meta(
-        meta_map: &HashMap<u64, (u64, u64, u64)>,
+        meta_map: &HashMap<u64, (u64, u64, u64, u64)>,
         frn: u64,
-    ) -> Option<(u64, u64, u64)> {
+    ) -> Option<(u64, u64, u64, u64)> {
         // A reused MFT slot is a different identity. Never borrow its metadata
         // from an ordinal-only, old-sequence or unqualified record.
         if frn >> 48 == 0 { return None; }
@@ -338,8 +360,8 @@ mod imp {
         }
         #[test] fn reused_slot_does_not_backfill_a_previous_full_identity(){
             let rec=record(42,7);let full=corroborated_mft_identity(&rec,42).unwrap();
-            let map=HashMap::from([(full,(999,888,777))]);
-            assert_eq!(lookup_meta(&map,(7u64<<48)|42),Some((999,888,777)));
+            let map=HashMap::from([(full,(999,888,777,666))]);
+            assert_eq!(lookup_meta(&map,(7u64<<48)|42),Some((999,888,777,666)));
             assert_eq!(lookup_meta(&map,(6u64<<48)|42),None);
             assert_eq!(lookup_meta(&map,42),None);
         }
@@ -359,7 +381,7 @@ mod imp {
             assert_eq!(corroborated_mft_identity(&record(42,7),(1u64<<48)|42),None);
         }
         #[test] fn uncorroborated_ordinal_is_not_a_full_frn_metadata_hit(){
-            let map=HashMap::from([(42,(999,888,777))]);
+            let map=HashMap::from([(42,(999,888,777,666))]);
             assert_eq!(lookup_meta(&map,(7u64<<48)|42),None,"lower-48 ordinal is not corroborated full NTFS identity");
         }
     }

@@ -18,14 +18,11 @@ pub struct Source {
 /// Normalized path key used by the cut-row fade (case-insensitive, slash
 /// canonical, verbatim prefix stripped). One implementation for the clipboard
 /// set and the table lookups so they can never drift.
+///
+/// 实现已下沉到 `findx2-actions::paths`，与整理计划、标签键共用同一口径。
+/// 保留这个转发函数是为了 GUI 内既有调用点零改动。
 pub fn path_key(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else {
-        s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
-    };
-    s.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    findx2_actions::paths::path_key(path)
 }
 
 #[derive(Clone, Default)]
