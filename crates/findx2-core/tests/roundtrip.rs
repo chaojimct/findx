@@ -158,8 +158,10 @@ fn index_persist_roundtrip() {
 ///
 /// 偏移推导严格照 `load_index_bin_with_progress` 的解析顺序：
 ///   header(64) + nvol*32 + [v6: 每卷 (2+len) 两次] + names_buf_len
-///   + 8 + dir_paths_len + 8 + nr*8 + entry_count*32 + dir_count*24
+///   + 8 + dir_paths_len + 8 + nr*8 + entry_count*ESZ + dir_count*24
 /// 之后紧跟的就是 `frns` 的 u64 计数。
+///
+/// `ESZ` 按版本取：v7 起 `FileEntry` 是 40 字节（多了 `allocated`），v5/v6 是 32。
 #[test]
 fn frns_count_guard_accepts_large_but_rejects_absurd() {
     fn frns_count_offset(bytes: &[u8]) -> usize {
@@ -169,6 +171,10 @@ fn frns_count_guard_accepts_large_but_rejects_absurd() {
         let dir_count = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
         let names_buf_len = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
         let nvol = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
+
+        // v7 给 `FileEntry` 加了 `allocated`（32 → 40 字节），偏移推导必须跟着走，
+        // 否则后面所有段都错位——这里曾经硬编码 32，格式升 v7 后本测试必然失败。
+        let entry_size = if version >= 7 { 40 } else { 32 };
 
         let mut off = 64 + nvol * 32;
         if version >= 6 {
@@ -186,7 +192,7 @@ fn frns_count_guard_accepts_large_but_rejects_absurd() {
             let nr = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()) as usize;
             off += 8 + nr * 8;
         }
-        off += entry_count * 32;
+        off += entry_count * entry_size;
         off += dir_count * 24;
         off
     }

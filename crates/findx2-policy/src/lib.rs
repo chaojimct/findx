@@ -1007,14 +1007,23 @@ mod tests {
             Scope::Content
         ));
 
-        let outside = dir.path().join("not-git");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join(".gitignore"), "target/\n").unwrap();
-        assert!(GitIgnoreSet::discover(
-            &settings,
-            vec![outside.join(".gitignore").to_string_lossy().into_owned()],
-        )
-        .is_none());
+        // 反向断言：一个**不在任何 git worktree 内**的 `.gitignore` 不应被采纳。
+        //
+        // 注意：这里原先直接用 `tempfile::tempdir()` 当「非 git 目录」，隐含假设
+        // `%TEMP%` 本身不在 git 仓库内。这个假设在开发机上通常成立，但当 TEMP 被
+        // 指到仓库里（CI、隔离环境、或本地 `TEMP=target/tmp`）时就不成立——
+        // `has_git_ancestor` 会沿父链找到仓库根，断言随之失败。
+        // 所以先确认 tmp 确实在 worktree 外，否则跳过这条反向断言（正向断言仍然有效）。
+        if !has_git_ancestor(dir.path()) {
+            let outside = dir.path().join("not-git");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join(".gitignore"), "target/\n").unwrap();
+            assert!(GitIgnoreSet::discover(
+                &settings,
+                vec![outside.join(".gitignore").to_string_lossy().into_owned()],
+            )
+            .is_none());
+        }
     }
 
     #[test]
