@@ -168,6 +168,16 @@ impl MainWindow {
             button = button.label(label).tooltip(label);
         } else if label == "⋯" {
             button = button.tooltip("文件操作");
+        } else {
+            // icon-only：没有文字标签，但必须有 tooltip，否则鼠标悬停毫无提示。
+            // 按 action 给默认说明，调用方传空 label 即可得到「只有图标」的控件。
+            button = button.tooltip(match action {
+                0 => "预览面板",
+                1 => "设置",
+                2 => "文件操作",
+                3 => "在文件夹中显示",
+                _ => "",
+            });
         }
         button
             .on_click(cx.listener(move |this, _, window, cx| match action {
@@ -327,19 +337,13 @@ impl MainWindow {
 
     fn render_search_toolbar(&self, preview: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Self::tokens(cx);
-        // 全文入口只在索引就绪时出现；缺失/构建中/过期/失败时只保留一个
-        // 指向设置页「全文」的入口，进度由底部状态栏实时展示。
-        let (content_setting_enabled, content_ready, content_state, content_scanned, content_total) = {
+        // 全文索引的「建立/重建」入口已从工具条移除（统一走设置页），
+        // 这里只需要判断「能不能搜全文」来决定搜索框是否挂模式切换器。
+        let content_enabled = {
             let session = self.session.read(cx);
-            (
-                session.settings.content_enabled,
-                crate::settings_logic::content_index_searchable(&session.content_index.state),
-                session.content_index.state.clone(),
-                session.content_index.scanned,
-                session.content_index.entry_total,
-            )
+            session.settings.content_enabled
+                && crate::settings_logic::content_index_searchable(&session.content_index.state)
         };
-        let content_enabled = content_setting_enabled && content_ready;
         h_flex()
             .w_full()
             .px_3()
@@ -389,56 +393,11 @@ impl MainWindow {
                     }
                 }),
             )
-            .when(!content_enabled, |view| {
-                let (label, tip) = if !content_setting_enabled {
-                    (
-                        "开启全文检索".to_string(),
-                        "全文检索默认关闭；点击到设置里开启后即可使用全文 / 混合搜索".to_string(),
-                    )
-                } else {
-                    match content_state.as_str() {
-                        findx2_ipc::content_state::BUILDING => {
-                            let pct = if content_total > 0 {
-                                ((content_scanned.min(content_total) as f64
-                                    / content_total as f64)
-                                    * 100.0) as u32
-                            } else {
-                                0
-                            };
-                            (
-                                if content_total > 0 {
-                                    format!("全文索引构建中 {pct}%")
-                                } else {
-                                    "全文索引构建中…".to_string()
-                                },
-                                "点击打开设置查看全文索引进度".to_string(),
-                            )
-                        }
-                        findx2_ipc::content_state::STALE => (
-                            "重建全文索引".to_string(),
-                            "全文索引已过期；点击到设置里重建".to_string(),
-                        ),
-                        findx2_ipc::content_state::FAILED => (
-                            "全文索引失败".to_string(),
-                            "全文索引构建失败；点击到设置里查看".to_string(),
-                        ),
-                        _ => (
-                            "建立全文索引".to_string(),
-                            "全文索引未建；点击到设置里建立".to_string(),
-                        ),
-                    }
-                };
-                view.child(
-                    Button::new("enable-content-search")
-                        .ghost()
-                        .label(label)
-                        .tooltip(tip)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_settings_page_at(Some("content"), window, cx)
-                        })),
-                )
-            })
-            .child(self.tool_button("search-preview", "预览", 0, preview, cx))
+            // 全文索引的状态/入口按钮已移除：搜索框右侧不再常驻「建立/重建全文索引」。
+            // 这类低频、带破坏性的操作统一走设置页（设置 → 全文），避免误点重建。
+            // 预览开关只要图标：文字标签在密集工具条里占地，图标 + tooltip 已经够。
+            // 选中态由 `.selected()` 的底色承担（`tool_button` 里 icon-only 不挂 label 槽）。
+            .child(self.tool_button("search-preview", "", 0, preview, cx))
     }
 
     pub(super) fn render_directory_table(

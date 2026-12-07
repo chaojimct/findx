@@ -2994,7 +2994,11 @@ impl IndexBuilder {
             attrs |= (eh as u32) << 8;
             entries.push(FileEntry {
                 size: f.size,
-allocated: 0,
+                // 物理占用从扫描层一路带进来（`mft_extents` 读 `$DATA` +0x28 /
+                // `nt_dir_query` 读 `AllocationSize`）。这里必须原样传递 ——
+                // 曾经写成 `allocated: 0`（批量补字段时只求编译通过），
+                // 导致建库产物的物理占用恒为 0、磁盘清理功能整条链路失效。
+                allocated: f.allocated,
                 mtime: filetime_to_unix_secs(f.mtime),
                 ctime: filetime_to_unix_secs(f.ctime),
                 name_offset: name_off,
@@ -3163,6 +3167,8 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
     }
 
     let metadata_ready = stores.iter().all(|s| s.metadata_ready);
+    // 物理占用就绪位同样取 AND：任一卷没有 allocated 就不能说整库有。
+    let allocated_ready = stores.iter().all(|s| s.allocated_ready);
 
     let mut merged_names: Vec<u8> = Vec::new();
     let mut merged_dirs: Vec<DirEntry> = Vec::new();
@@ -3291,10 +3297,100 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
         matcher: None,
         mutation_log: None,
         legacy_global_scope: false,
-         allocated_ready: true,
+         allocated_ready,
     };
     store.rebuild_cjk_bitmap();
     Ok(store)
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod allocated_propagation_tests {
+    use super::*;
+
+    fn raw(id: u64, parent: u64, name: &str, size: u64, allocated: u64) -> RawEntry {
+        RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name: name.into(),
+            size,
+            allocated,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0,
+            is_dir: false,
+        }
+    }
+
+    fn dir_raw(id: u64, parent: u64, name: &str) -> RawEntry {
+        RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name: name.into(),
+            size: 0,
+            allocated: 0,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0x10,
+            is_dir: true,
+        }
+    }
+
+    /// **物理占用必须从扫描层一路带到索引里。**
+    ///
+    /// 这条守着本轮最隐蔽的缺陷：`build_from_raw` 里曾经写成 `allocated: 0`
+    /// （批量补字段时只求编译通过），导致扫描层辛苦采到的 AllocatedSize
+    /// 在最后一步被整条丢弃 —— 建库产物里 `allocated` 恒为 0，
+    /// 磁盘清理建议整条链路失效，而且任何上层测试都发现不了。
+    #[test]
+    fn build_from_raw_carries_allocated_from_scan_layer() {
+        let dirs = vec![dir_raw(100, 0, "root")];
+        // 稀疏文件：逻辑 10 GB，物理只占 1 MB
+        let files = vec![raw(1, 100, "sparse.iso", 10 * 1024 * 1024 * 1024, 1024 * 1024)];
+        let store = IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files, dirs, true)
+            .unwrap();
+        let e = store
+            .entries
+            .iter()
+            .find(|e| !e.is_dir_entry())
+            .expect("file entry");
+        assert_eq!(e.size, 10 * 1024 * 1024 * 1024, "逻辑大小");
+        assert_eq!(
+            e.allocated,
+            1024 * 1024,
+            "物理占用必须原样进索引；为 0 说明 build_from_raw 又丢字段了"
+        );
+    }
+
+    /// 目录条目没有独立 `$DATA` 簇，`allocated` 应为 0（不是把目录大小当占用）。
+    #[test]
+    fn directory_entries_have_no_allocated() {
+        let dirs = vec![dir_raw(100, 0, "root")];
+        let files = vec![raw(1, 100, "a.txt", 100, 4096)];
+        let store = IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files, dirs, true)
+            .unwrap();
+        for e in store.entries.iter().filter(|e| e.is_dir_entry()) {
+            assert_eq!(e.allocated, 0, "目录不该有物理占用");
+        }
+    }
+
+    /// 簇对齐语义：小于 1 簇的文件，物理占用按 1 簇算（由扫描层给出），
+    /// 索引只是原样承载，不做二次换算。
+    #[test]
+    fn sub_cluster_file_keeps_scan_layer_allocation() {
+        let dirs = vec![dir_raw(100, 0, "root")];
+        let files = vec![raw(1, 100, "tiny.txt", 2560, 4096)];
+        let store = IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files, dirs, true)
+            .unwrap();
+        let e = store.entries.iter().find(|e| !e.is_dir_entry()).unwrap();
+        assert_eq!(e.size, 2560);
+        assert_eq!(e.allocated, 4096, "索引原样承载扫描层的簇对齐结果");
+    }
 }
 
 #[cfg(test)]

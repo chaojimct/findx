@@ -84,10 +84,25 @@ pub(crate) fn test_health_guard() -> std::sync::MutexGuard<'static, ()> {
 
 /// Exactly one failed prefix is retained. Newer receiver messages/heartbeats must
 /// not be consumed until it succeeds or the watcher is explicitly reconstructed.
-#[derive(Default)] pub(crate) struct NamespaceRetry<T>{batch:Option<T>}
+///
+/// 但「永远重试」是错的：`MFT witness unavailable` 这类失败对**已删除的临时目录**
+/// 是**永久性**的——USN journal 里残留了它（以及它父目录）的 create 事件，
+/// 而那两个 FRN 早已不存在，重试 17 天也不会成功，只会每秒刷一条日志、
+/// 让游标永远卡住（生产日志实测累计 2.8 万条）。
+///
+/// 所以加上尝试上限：超过 `MAX_ATTEMPTS` 就放弃该批次，让调用方走 fence
+/// （记录 watch_error + 要求重建），而不是无限重试。
+pub(crate) const NAMESPACE_RETRY_LIMIT: u32 = 20;
+
+#[derive(Default)] pub(crate) struct NamespaceRetry<T>{batch:Option<T>,attempts:u32}
 impl<T> NamespaceRetry<T>{
  pub fn hold(&mut self,batch:T)->Result<(),String>{if self.batch.is_some(){return Err("retained namespace prefix cannot be overwritten".into());}self.batch=Some(batch);Ok(())}
  pub fn take(&mut self)->Option<T>{self.batch.take()}
+ /// 记一次失败尝试；返回 `true` 表示已达上限、应当放弃该批次。
+ pub fn record_attempt(&mut self)->bool{self.attempts=self.attempts.saturating_add(1);self.attempts>=NAMESPACE_RETRY_LIMIT}
+ /// 成功应用后清空计数，下一批从零开始。
+ pub fn reset_attempts(&mut self){self.attempts=0}
+ pub fn attempts(&self)->u32{self.attempts}
 }
 #[cfg(test)] mod namespace_retry_tests{
  use super::*;
@@ -97,5 +112,20 @@ impl<T> NamespaceRetry<T>{
  }
  #[test]fn namespace_retry_drops_without_waiting_on_blocked_sender(){
   let(tx,rx)=std::sync::mpsc::sync_channel(1);tx.send(1).unwrap();let w=std::thread::spawn(move||tx.send(2));let mut retry=NamespaceRetry::default();retry.hold(0).unwrap();drop(retry);drop(rx);assert!(w.join().unwrap().is_err());
+ }
+ /// 永久性失败必须有终点：达到上限后 `record_attempt` 报 true，调用方据此放弃。
+ #[test]fn retry_attempts_are_bounded_so_permanent_failures_end(){
+  let mut retry:NamespaceRetry<u8>=NamespaceRetry::default();
+  for i in 1..NAMESPACE_RETRY_LIMIT{ assert!(!retry.record_attempt(),"第 {i} 次不应达上限"); }
+  assert!(retry.record_attempt(),"第 {NAMESPACE_RETRY_LIMIT} 次必须达上限");
+  assert_eq!(retry.attempts(),NAMESPACE_RETRY_LIMIT);
+ }
+ /// 成功应用后计数归零：短暂抖动不该累积成永久放弃。
+ #[test]fn successful_apply_resets_attempt_budget(){
+  let mut retry:NamespaceRetry<u8>=NamespaceRetry::default();
+  for _ in 0..NAMESPACE_RETRY_LIMIT-1{ retry.record_attempt(); }
+  retry.reset_attempts();
+  assert_eq!(retry.attempts(),0);
+  assert!(!retry.record_attempt(),"重置后重新从 1 开始，不该立刻达上限");
  }
 }

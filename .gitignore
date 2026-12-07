@@ -57,3 +57,7 @@ gui/
 
 # 打 tag 时的临时提交信息文件（scripts/_tagmsg.txt）
 _tagmsg.txt
+
+# 本地部署/打包产物（不进版本库）
+deploy-service.ps1
+release-artifacts/

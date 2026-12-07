@@ -503,11 +503,30 @@ fn backfill_loop(engine:Arc<SearchEngine>,index_path:std::path::PathBuf,stop:Arc
         let Some((_,r))=reader.as_mut() else{directory_errors+=1;continue};
         if r.start_directory(frn,None).is_err(){directory_errors+=1;continue;}
         loop {
-            let stamp=engine.begin_metadata_observation(epoch).map_err(anyhow::Error::msg)?;
+            // `epoch changed` 不是故障，是索引被替换了（重建 / 重新加载 / 换 generation）。
+            // 这时本轮回填的成果全部作废，应当**优雅退出**让上层决定是否重跑，
+            // 而不是让错误穿透出去把整个服务打挂 —— 生产上正是这条把
+            // `run_foreground` 逼成 exit=1，之后服务重启也不再跑回填，
+            // 索引永远停在旧格式（v6），v7 的 `allocated` 也就永远采不到。
+            let stamp = match engine.begin_metadata_observation(epoch) {
+                Ok(s) => s,
+                Err(e) if e.contains("epoch changed") => {
+                    info!("回填中止：索引代际已替换（{e}）；本批成果作废，等待重新触发");
+                    return Ok(());
+                }
+                Err(e) => return Err(anyhow::Error::msg(e)),
+            };
             match r.read_page(){
                 Ok(Some(records))=>{
                     directory_pages+=1;
-                    let committed=engine.commit_metadata_observation(volume,stamp,records,limits.directory_bytes).map_err(anyhow::Error::msg)?;
+                    let committed = match engine.commit_metadata_observation(volume,stamp,records,limits.directory_bytes) {
+                        Ok(c) => c,
+                        Err(e) if e.contains("epoch changed") => {
+                            info!("回填中止：提交时代际已替换（{e}）；本批成果作废，等待重新触发");
+                            return Ok(());
+                        }
+                        Err(e) => return Err(anyhow::Error::msg(e)),
+                    };
                     directory_committed+=committed;engine.add_backfill_done(committed as u64);
                 }
                 Ok(None)=>break,
@@ -524,7 +543,14 @@ fn backfill_loop(engine:Arc<SearchEngine>,index_path:std::path::PathBuf,stop:Arc
         let ids=vec![None;items.len()];let indices:Vec<_>=(0..items.len()).collect();
         Ok(pool.install(||fill_metadata_by_id_pooled(&path,&frns,&ids,&indices,None,Some(cancel.clone()))))
     }).map_err(anyhow::Error::msg)?;
-    let coverage=engine.metadata_coverage(epoch).map_err(anyhow::Error::msg)?;
+    let coverage = match engine.metadata_coverage(epoch) {
+        Ok(c) => c,
+        Err(e) if e.contains("epoch changed") => {
+            info!("回填收尾跳过：索引代际已替换（{e}）");
+            return Ok(());
+        }
+        Err(e) => return Err(anyhow::Error::msg(e)),
+    };
     info!(directory_pages,directory_committed,directory_errors,reader_bytes,?report,unknown=coverage.unknown,"bounded metadata pass complete");
     if coverage.unknown!=0 {
         engine.set_backfill_error(Some(format!("元数据回填遍历完成但仍有 {} 条未验证（失败/并发变更）；metadata_ready 保持 false，重启/重建后可重试",coverage.unknown)));

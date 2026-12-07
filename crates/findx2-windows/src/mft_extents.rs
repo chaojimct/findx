@@ -342,6 +342,8 @@ mod imp {
         let rec_end = record.len();
 
         let mut size: u64 = 0;
+        // `$DATA` 的 AllocatedSize（簇对齐的物理占用）。0 = 未取到。
+        let mut allocated: u64 = 0;
         let mut mtime: u64 = 0;
         let mut ctime: u64 = 0;
         let mut attrs: u32 = 0;
@@ -422,8 +424,18 @@ mod imp {
                                 u32::from_le_bytes(record[off + 16..off + 20].try_into().ok()?)
                                     as u64;
                             size = csize;
+                            // 驻留：内容就在 MFT 记录里，没有独立簇。
+                            // 用内容长度近似（调用方按簇对齐）。
+                            allocated = csize;
                         } else if alen >= 0x38 {
-                            // 非驻留头：real size 在 +0x30（与 mft_read.rs MftMeta 同源）
+                            // 非驻留 $DATA 属性头（NTFS 3.1）：
+                            //   +0x28 AllocatedSize（簇对齐的物理占用，含稀疏洞）
+                            //   +0x30 DataSize（逻辑长度）
+                            //   +0x38 InitializedSize
+                            // 以前只读 +0x30，物理占用只能靠事后逐文件
+                            // `GetCompressedFileSizeW` 现算——那是磁盘清理建议的原始诉求。
+                            allocated =
+                                u64::from_le_bytes(record[off + 0x28..off + 0x30].try_into().ok()?);
                             size =
                                 u64::from_le_bytes(record[off + 0x30..off + 0x38].try_into().ok()?);
                         }
@@ -477,7 +489,7 @@ mod imp {
             // record 5（卷根，名 "."）已被上条过滤；根注入由调用方统一逻辑补回空名根。
             name,
             size: if is_dir { 0 } else { size },
-             allocated: 0,
+             allocated: if is_dir { 0 } else { allocated },
             mtime,
             ctime,
             attrs,

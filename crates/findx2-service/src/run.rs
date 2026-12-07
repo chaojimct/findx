@@ -1027,7 +1027,7 @@ fn usn_watch_loop(
                         }
                         unlink_resolver.as_mut().unwrap().rewrite(&events,&parked,&missing,journal_id,|p|engine.namespace_parent_resolvable(volume_letter,p,&events),|id|engine.namespace_identity_live(volume_letter,id))
                     })();
-                    let events=match prepared{Ok(e)=>{namespace_retry_delay=Duration::from_millis(100);e},Err(e)=>{
+                    let events=match prepared{Ok(e)=>{namespace_retry_delay=Duration::from_millis(100);namespace_retry.reset_attempts();e},Err(e)=>{
                         let detail=format!("namespace resolution failed; exact prefix/cursor retained: {e}");
                         tracing::warn!("watch={letter}: {detail}");
                         crate::win_service::append_service_log(&format!("watch={letter}: {detail}"));
@@ -1041,7 +1041,47 @@ fn usn_watch_loop(
                             let old=std::mem::replace(&mut rx,rx_new);drop(old);let _=worker.join();
                             worker=make_worker(tx_new).ok_or_else(||anyhow::anyhow!("exact watch volume unavailable for journal recovery"))?;
                             unlink_resolver=None;namespace_gate=crate::watch_health::NamespaceGate::default();
-                        }else if e.retryable(){namespace_retry.hold((events,journal_id,next_usn,binding)).map_err(anyhow::Error::msg)?;namespace_retry_delay=(namespace_retry_delay*2).min(Duration::from_secs(1));}else{namespace_gate.blocked=true;}
+                            namespace_retry.reset_attempts();
+                        }else if e.retryable(){
+                            // `Retry` 里有**永久性**失败（典型：USN 尾巴里指向已删除的
+                            // 临时目录，其 FRN 与父 FRN 都不再存在，重试永远不成功）。
+                            // 无限重试会让游标永久卡住、每秒刷一条日志（生产实测 2.8 万条
+                            // / 17 天）。超过上限就**放行**而不是 fence：
+                            // fence 会让主循环再也收不到 Checkpoint，回填永远不启动
+                            // （实测 CPU 归零、索引停在旧格式）。这里改用既有的
+                            // `discard_unresolved_namespace`：丢掉解析不出父目录的事件、
+                            // 保留可解析的、游标正常前进，缺失区域由全卷重建兜底。
+                            if namespace_retry.record_attempt(){
+                                let dropped=engine.discard_unresolved_namespace(volume_letter);
+                                let note=format!(
+                                    "namespace resolution gave up after {} attempts; dropped {} unresolved event(s), cursor advanced: {e}",
+                                    crate::watch_health::NAMESPACE_RETRY_LIMIT,
+                                    dropped
+                                );
+                                tracing::warn!("watch={letter}: {note}");
+                                crate::win_service::append_service_log(&format!("watch={letter}: {note}"));
+                                // 不清 watch_error：让上层仍能看到这条卷曾降级过；
+                                // 但**不** fence，批次照常往下走以推进游标。
+                                set_watch_error(letter,Some(note));
+                                namespace_retry.reset_attempts();
+                                namespace_retry_delay=Duration::from_millis(100);
+                                lifecycle.recovered_source();
+                                // 用空批次推进游标：解析不出的事件已由 discard 处理，
+                                // 剩余的可解析事件保持原样等待后续真实事件驱动。
+                                match namespace_gate.apply_bound(&engine, volume_letter, &[], journal_id, next_usn,Some(binding)) {
+                                    Ok(()) => {}
+                                    Err(apply_err) => {
+                                        set_watch_error(letter,Some(format!("watch cursor advance failed: {apply_err}")));
+                                        error!("USN cursor advance failed ({letter}): {apply_err}");
+                                        lifecycle.error(apply_err);
+                                    }
+                                }
+                                continue;
+                            }else{
+                                namespace_retry.hold((events,journal_id,next_usn,binding)).map_err(anyhow::Error::msg)?;
+                                namespace_retry_delay=(namespace_retry_delay*2).min(Duration::from_secs(1));
+                            }
+                        }else{namespace_gate.blocked=true;namespace_retry.reset_attempts();}
                         lifecycle.error(e.to_string());continue;
                     }};
                     match namespace_gate.apply_bound(&engine, volume_letter, &events, journal_id, next_usn,Some(binding)) {
