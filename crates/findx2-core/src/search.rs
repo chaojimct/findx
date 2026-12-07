@@ -2653,7 +2653,7 @@ where
             if e.is_deleted() {
                 return Ok(acc);
             }
-            if check_deleted_bm && store.deleted.contains(idx) {
+            if check_deleted_bm && (store.deleted.contains(idx) || store.policy_excluded.contains(idx)) {
                 return Ok(acc);
             }
             // 2) dir/file 类型
@@ -2834,7 +2834,7 @@ where
                 if e.is_deleted() {
                     return Ok((acc, pin_local));
                 }
-                if check_deleted_bm && store.deleted.contains(idx) {
+                if check_deleted_bm && (store.deleted.contains(idx) || store.policy_excluded.contains(idx)) {
                     return Ok((acc, pin_local));
                 }
                 let is_dir = e.is_dir_entry();
@@ -3003,7 +3003,7 @@ fn slow_attr_candidates(
             return false;
         };
         // deleted（slow path 保持原语义：位图必查，不做 is_empty 短路）。
-        if store.deleted.contains(idx) || e.is_deleted() {
+        if store.deleted.contains(idx) || store.policy_excluded.contains(idx) || e.is_deleted() {
             return false;
         }
         let is_dir = e.is_dir_entry();

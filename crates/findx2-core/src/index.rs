@@ -493,6 +493,18 @@ pub struct IndexStore {
     pub volumes: Vec<VolumeState>,
     pub ext_filter: [Option<RoaringBitmap>; 256],
     pub deleted: RoaringBitmap,
+    /// 「被排除策略隐藏」的条目位图 —— 与 `deleted` **语义正交**。
+    ///
+    /// 区别是这条架构线的关键：
+    /// - `deleted`：文件真的没了（USN 删除事件）。搜索排除、占用**不计**。
+    /// - `policy_excluded`：文件还在磁盘上，只是用户/默认策略不想在**搜索**里看到它
+    ///   （`\Windows`、`node_modules`、`target/debug` 等）。搜索排除，但**占用必须算**——
+    ///   否则磁盘占用统计会漏掉这些目录，用户看到的「已用空间」远小于真实值
+    ///   （本机实测：索引只覆盖 193 GB / 磁盘实占 890 GB，78% 不可见）。
+    ///
+    /// 运行期字段：加载时从 `entries[].attrs & ATTR_POLICY_EXCLUDED` 重建，
+    /// **不进 `index.bin`**，所以不涉及索引格式版本变更。
+    pub policy_excluded: RoaringBitmap,
     /// 与 `entries[i]` 对齐的文件引用号（Windows FRN），用于 USN 增量删除 / 改名
     pub frns: Vec<u64>,
     pub frn_to_entry: FrnIdxMap,
@@ -1174,9 +1186,9 @@ impl IndexStore {
             let sep = vol.map(|v| v.path_sep_byte()).unwrap_or(b'\\');
             for ex in &normalized {
                 if paths_excluded(&full, ex, sep) {
-                    self.deleted.insert(idx as u32);
+                    self.policy_excluded.insert(idx as u32);
                     self.entries[idx].attrs |=
-                        FileEntry::ATTR_DELETED | FileEntry::ATTR_POLICY_EXCLUDED;
+                        FileEntry::ATTR_POLICY_EXCLUDED;
                     marked += 1;
                     break;
                 }
@@ -1204,9 +1216,9 @@ impl IndexStore {
                 continue;
             };
             if matcher.is_excluded_with_kind(&path, is_dir, scope) {
-                self.deleted.insert(idx as u32);
+                self.policy_excluded.insert(idx as u32);
                 self.entries[idx].attrs |=
-                    FileEntry::ATTR_DELETED | FileEntry::ATTR_POLICY_EXCLUDED;
+                    FileEntry::ATTR_POLICY_EXCLUDED;
                 marked += 1;
             }
         }
@@ -1224,8 +1236,8 @@ impl IndexStore {
         if e.attrs & FileEntry::ATTR_POLICY_EXCLUDED == 0 {
             return false;
         }
-        e.attrs &= !(FileEntry::ATTR_DELETED | FileEntry::ATTR_POLICY_EXCLUDED);
-        self.deleted.remove(idx);
+        e.attrs &= !FileEntry::ATTR_POLICY_EXCLUDED;
+        self.policy_excluded.remove(idx);
         true
     }
 
@@ -1325,12 +1337,12 @@ impl IndexStore {
                 }
             }
 
-            if !was_deleted && new_f {
-                self.deleted.insert(idx as u32);
+            if !was_deleted && !was_policy && new_f {
+                self.policy_excluded.insert(idx as u32);
                 self.entries[idx].attrs |=
-                    FileEntry::ATTR_DELETED | FileEntry::ATTR_POLICY_EXCLUDED;
+                    FileEntry::ATTR_POLICY_EXCLUDED;
                 delta.file_excluded.push(idx as u32);
-            } else if was_deleted && was_policy && !new_f {
+            } else if was_policy && !new_f {
                 if self.revive_policy_entry(idx as u32) {
                     delta.file_included.push(idx as u32);
                 }
@@ -1693,6 +1705,14 @@ allocated: 0,
         self.frn_to_entry = frn_to_entry;
         self.ext_filter = ext_filter;
         self.deleted = RoaringBitmap::new();
+        // 压缩重排了 idx：策略排除位图必须按新下标重建（它是运行期字段，不入盘）。
+        self.policy_excluded = {
+            let mut bm = RoaringBitmap::new();
+            for (i, e) in self.entries.iter().enumerate() {
+                if e.attrs & FileEntry::ATTR_POLICY_EXCLUDED != 0 { bm.insert(i as u32); }
+            }
+            bm
+        };
         self.tri_pending = new_tri_pending;
         self.cjk_names = new_cjk;
         self.volumes = new_volumes;
@@ -2011,6 +2031,18 @@ allocated: 0,
     /// 命中策略与 sidecar 规范一致：把 `<父目录完整路径>\<name>` 拼成小写带盘符的串，
     /// 匹配任一前缀即视为排除。父目录路径来自 dir_index → DirEntry → resolve_dir_path_lower。
     /// 父目录尚未在 dirs 中（USN 出现新顶层目录的极少数瞬时态）则不做过滤——下次扫到子项再判。
+    /// 把一条条目标成「策略排除」：索引照留（占用要算），搜索侧隐藏。
+    ///
+    /// 与 `delete_entry` 的区别是本轮架构线的核心：排除不是删除。
+    /// USN 增量也不能再把排除目录里的新文件**丢弃** —— 丢了占用统计就永远
+    /// 缺这块（Windows Update 之类会持续往里写）。
+    fn mark_policy_excluded_idx(&mut self, idx: u32) {
+        if let Some(e) = self.entries.get_mut(idx as usize) {
+            e.attrs |= FileEntry::ATTR_POLICY_EXCLUDED;
+        }
+        self.policy_excluded.insert(idx);
+    }
+
     fn excluded_for_raw(&self, raw_parent_id: u64, raw_name: &str) -> bool {
         if self.matcher.is_none() && self.excluded_dirs.is_empty() {
             return false;
@@ -2197,6 +2229,7 @@ allocated: 0,
                 if (s.idx as usize) < self.frns.len() { self.frns[s.idx as usize] = s.frn; }
                 self.ext_insert_idx(s.idx, s.entry.ext_hash_u8());
                 if s.deleted { self.deleted.insert(s.idx); } else { self.deleted.remove(s.idx); }
+                if s.entry.attrs & FileEntry::ATTR_POLICY_EXCLUDED != 0 { self.policy_excluded.insert(s.idx); } else { self.policy_excluded.remove(s.idx); }
                 if s.tri { self.tri_pending.insert(s.idx); } else { self.tri_pending.remove(s.idx); }
                 if s.cjk { self.cjk_names.insert(s.idx); } else { self.cjk_names.remove(s.idx); }
             }
@@ -2274,10 +2307,16 @@ allocated: 0,
                 Ok(())
             }
             ChangeEvent::Create { entry } => {
-                if scope.is_none() && self.excluded_for_raw(entry.parent_id, &entry.name) {
-                    return Ok(());
-                }
+                // 排除目录里的新文件照样入库，只打「策略排除」位：
+                // 丢弃会让占用统计永远缺这块（Windows Update 等会持续往里写）。
+                let policy_excluded =
+                    scope.is_none() && self.excluded_for_raw(entry.parent_id, &entry.name);
                 self.upsert_raw_entry(entry, scope)?;
+                if policy_excluded {
+                    if let Some(idx) = self.frn_to_entry.get(&entry.file_id) {
+                        self.mark_policy_excluded_idx(*idx);
+                    }
+                }
                 Ok(())
             }
             ChangeEvent::CreatePending {
@@ -2288,9 +2327,9 @@ allocated: 0,
                 attrs,
                 is_dir,
             } => {
-                if scope.is_none() && self.excluded_for_raw(*parent_id, name) {
-                    return Ok(());
-                }
+                // 排除目录里的新文件照样入库（占用要算），末尾打策略排除位。
+                let policy_excluded_cp =
+                    scope.is_none() && self.excluded_for_raw(*parent_id, name);
                 if scope.map_or_else(
                     || self.frn_to_entry.contains_key(file_id),
                     |s| s.entry.is_some(),
@@ -2368,6 +2407,13 @@ allocated: 0,
                     };
                     self.upsert_raw_entry(&raw, scope)?;
                 }
+                if policy_excluded_cp {
+                    if let Some(idx) =
+                        scope.map_or_else(|| self.frn_to_entry.get(file_id).copied(), |s| s.entry)
+                    {
+                        self.mark_policy_excluded_idx(idx);
+                    }
+                }
                 Ok(())
             }
             ChangeEvent::Rename {
@@ -2375,16 +2421,19 @@ allocated: 0,
                 new_parent_id,
                 new_name,
             } => {
-                // 改名后的新位置若在排除目录里，等同删除（旧位置已不存在，新位置不入库）。
-                if scope.is_none() && self.excluded_for_raw(*new_parent_id, new_name) {
+                // 改名进入排除目录：**不删除**，照常改名后打策略排除位。
+                // 删除会让占用统计丢掉这条文件（它还在磁盘上）。
+                let policy_excluded_rn = scope.is_none()
+                    && self.excluded_for_raw(*new_parent_id, new_name);
+                self.apply_rename_mapped(*file_id, *new_parent_id, new_name, scope)?;
+                if policy_excluded_rn {
                     if let Some(idx) =
                         scope.map_or_else(|| self.frn_to_entry.get(file_id).copied(), |s| s.entry)
                     {
-                        self.delete_entry(idx);
+                        self.mark_policy_excluded_idx(idx);
                     }
-                    return Ok(());
                 }
-                self.apply_rename_mapped(*file_id, *new_parent_id, new_name, scope)
+                Ok(())
             }
             ChangeEvent::DataOrMeta {
                 file_id,
@@ -2401,20 +2450,26 @@ allocated: 0,
                 };
                 if missing_or_tomb {
                     if let Some(c) = create_if_missing {
-                        if scope.is_some() || !self.excluded_for_raw(c.parent_id, &c.name) {
-                            let raw = RawEntry {
-                                file_id: *file_id,
-                                file_id_128: None,
-                                parent_id: c.parent_id,
-                                name: c.name.clone(),
-                                size: size.unwrap_or(0),
-allocated: 0,
-                                mtime: mtime.unwrap_or(0),
-                                ctime: ctime.unwrap_or(0),
-                                attrs: c.attrs,
-                                is_dir: c.is_dir,
-                            };
-                            self.upsert_raw_entry(&raw, scope)?;
+                        // 排除目录里的新文件照样入库并打策略排除位：
+                        // 丢弃会让占用统计永远缺这块。
+                        let cp_excluded = self.excluded_for_raw(c.parent_id, &c.name);
+                        let raw = RawEntry {
+                            file_id: *file_id,
+                            file_id_128: None,
+                            parent_id: c.parent_id,
+                            name: c.name.clone(),
+                            size: size.unwrap_or(0),
+                            allocated: 0,
+                            mtime: mtime.unwrap_or(0),
+                            ctime: ctime.unwrap_or(0),
+                            attrs: c.attrs,
+                            is_dir: c.is_dir,
+                        };
+                        self.upsert_raw_entry(&raw, scope)?;
+                        if cp_excluded && scope.is_none() {
+                            if let Some(idx) = self.frn_to_entry.get(file_id) {
+                                self.mark_policy_excluded_idx(*idx);
+                            }
                         }
                     }
                     // 无回填信息或被排除：保持旧语义（静默忽略未知/墓碑 inode）。
@@ -3137,6 +3192,7 @@ allocated: 0,
             volumes,
             ext_filter,
             deleted: RoaringBitmap::new(),
+            policy_excluded: RoaringBitmap::new(),
             frns,
             frn_to_entry,
             metadata_ready,
@@ -3178,6 +3234,7 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
     let mut merged_dir_path_ranges: Vec<(u32, u32)> = Vec::new();
     let mut merged_volumes: Vec<VolumeState> = Vec::new();
     let mut merged_deleted: RoaringBitmap = RoaringBitmap::new();
+    let mut merged_policy_excluded: RoaringBitmap = RoaringBitmap::new();
     let mut dir_index: FrnIdxMap = FrnIdxMap::default();
     let mut frn_to_entry: FrnIdxMap = FrnIdxMap::default();
 
@@ -3229,6 +3286,9 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
 
         for idx in store.deleted.into_iter() {
             merged_deleted.insert(idx.saturating_add(entry_base));
+        }
+        for idx in store.policy_excluded.into_iter() {
+            merged_policy_excluded.insert(idx.saturating_add(entry_base));
         }
 
         for mut v in store.volumes.drain(..) {
@@ -3286,6 +3346,7 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
         volumes: merged_volumes,
         ext_filter,
         deleted: merged_deleted,
+        policy_excluded: merged_policy_excluded,
         frns: merged_frns,
         frn_to_entry,
         metadata_ready,
@@ -3451,16 +3512,39 @@ allocated: 0,
             store.mark_excluded_entries_for_scope(findx2_policy::Scope::FileIndex),
             2
         );
-        assert!(store.entries[idx as usize].is_deleted());
+        // 新语义：策略排除**不是**删除。文件还在磁盘上，只是搜索时隐藏。
+        // 这条区分是占用统计能覆盖全盘的前提 —— 打成 deleted 会让
+        // Windows、node_modules 等整片目录从占用里消失
+        //（本机实测：索引只覆盖 193 GB / 磁盘实占 890 GB）。
+        assert!(
+            !store.entries[idx as usize].is_deleted(),
+            "策略排除不能置 ATTR_DELETED，否则占用统计会漏掉整片目录"
+        );
         assert_eq!(
             store.entries[idx as usize].attrs & FileEntry::ATTR_POLICY_EXCLUDED,
             FileEntry::ATTR_POLICY_EXCLUDED
+        );
+        assert!(
+            store.policy_excluded.contains(idx),
+            "搜索侧靠这个位图过滤，必须同步维护"
+        );
+        assert!(
+            !store.deleted.contains(idx),
+            "deleted 位图只记真删除，策略排除不得混入"
         );
 
         store
             .apply_policy(findx2_policy::IndexPolicy::default())
             .unwrap();
         assert!(!store.entries[idx as usize].is_deleted());
+        assert!(
+            !store.policy_excluded.contains(idx),
+            "策略放行后必须从排除位图移除，否则搜索仍看不到"
+        );
+        assert_eq!(
+            store.entries[idx as usize].attrs & FileEntry::ATTR_POLICY_EXCLUDED,
+            0
+        );
     }
 
     #[test]

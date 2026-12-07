@@ -86,3 +86,58 @@ async fn remote_search(
         _ => Err(Error::Platform("管道响应类型异常".into())),
     }
 }
+/// 把一份策略投递给运行中的 service（`IpcRequest::PolicySet`），让它重跑全表复核。
+///
+/// 服务端会 revision+1、应用策略、落盘边车并 `mark_applied`。不需要重启服务，
+/// 也不需要提权（复核对索引的写入由 LocalSystem 的 service 自己完成）。
+pub(crate) fn remote_policy_set_blocking(
+    pipe: &str,
+    policy: findx2_core::policy::IndexPolicy,
+) -> Result<String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Error::Platform(e.to_string()))?;
+    rt.block_on(async {
+        tokio::time::timeout(REMOTE_TIMEOUT, remote_policy_set(pipe, policy))
+            .await
+            .map_err(|_| {
+                Error::Platform(format!(
+                    "策略下发超时（>{}s）；全表复核可能仍在进行，稍后用 status 确认",
+                    REMOTE_TIMEOUT.as_secs()
+                ))
+            })?
+    })
+}
+
+async fn remote_policy_set(
+    pipe: &str,
+    policy: findx2_core::policy::IndexPolicy,
+) -> Result<String> {
+    let path = normalize_pipe_path(pipe);
+    let mut client = ClientOptions::new()
+        .open(path)
+        .map_err(|e| Error::Platform(format!("连接管道失败: {e}")))?;
+    let mut body = serde_json::to_string(&IpcRequest::PolicySet { policy })
+        .map_err(|e| Error::Json(e))?;
+    body.push('\n');
+    client
+        .write_all(body.as_bytes())
+        .await
+        .map_err(|e| Error::Platform(e.to_string()))?;
+    let mut reader = BufReader::new(client);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .map_err(|e| Error::Platform(e.to_string()))?;
+    match serde_json::from_str::<IpcResponse>(line.trim()).map_err(|e| Error::Json(e))? {
+        IpcResponse::Policy { policy } => Ok(format!(
+            "策略已重新应用：{} 条规则，revision={}",
+            policy.rules.len(),
+            policy.revision
+        )),
+        IpcResponse::Error { message } => Err(Error::Platform(format!("service 拒绝：{message}"))),
+        other => Err(Error::Platform(format!("未预期的响应：{other:?}"))),
+    }
+}

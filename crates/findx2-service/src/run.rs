@@ -1331,6 +1331,12 @@ fn build_initial_index(
         "索引不存在：自动建立首次索引（卷：{}）…",
         volumes.join("、")
     );
+    // 全新索引 = 没有应用过任何策略：必须让 `<index>.policy-applied.json` 失效。
+    // 否则残留 sidecar 会让 `applied_matches` 返回 true，服务据此跳过全表复核，
+    // 排除规则**静默失效** —— 搜索会泄漏 `\Windows`、`\Program Files` 等条目，
+    // 占用统计也拿不到「策略排除」标记。这是重建索引后最容易漏的一步。
+    let _ = std::fs::remove_file(findx2_core::policy_io::applied_sidecar_path(index));
+
     load_state::note_initial_build_started();
     let (monitor_stop, monitor) = spawn_scan_entries_monitor();
     let result = findx2_windows::build_full_disk_index(
@@ -2593,7 +2599,16 @@ allocated: 0,
         assert_eq!(merged.volumes.len(), 1);
         assert_eq!(merged.volumes[0].last_usn, 50_000);
         assert_eq!(merged.excluded_dirs, vec![r"C:\Users".to_string()]);
-        assert!(merged.deleted.len() > 0, "排除目录下的新扫描条目应被打墓碑");
+        // 排除目录下的条目进 policy_excluded（搜索隐藏但占用计入），
+        // 不能进 deleted —— 那会让占用统计漏掉整片目录。
+        assert!(
+            !merged.policy_excluded.is_empty(),
+            "排除目录下的新扫描条目应进 policy_excluded"
+        );
+        assert!(
+            merged.deleted.is_empty(),
+            "仅策略排除不得产生真删除墓碑"
+        );
     }
 
     #[test]

@@ -721,6 +721,14 @@ pub fn load_index_bin_with_progress(
     // trigram 边车挂载：`.tri` mmap + `.tri.pending`（v5/v6 共用 helper）。
     let (trigram, tri_pending) = mount_trigram_sidecars(path, n_entries);
 
+    // 策略排除位图是运行期字段：从 attrs 重建（不进 index.bin，无格式变更）。
+ let policy_excluded: RoaringBitmap = {
+        let mut bm = RoaringBitmap::new();
+        for (i, e) in entries.iter().enumerate() {
+            if e.attrs & FileEntry::ATTR_POLICY_EXCLUDED != 0 { bm.insert(i as u32); }
+        }
+        bm
+    };
     let mut store = IndexStore {
         names_buf,
         entries,
@@ -731,6 +739,7 @@ pub fn load_index_bin_with_progress(
         volumes,
         ext_filter,
         deleted,
+        policy_excluded,
         frns,
         frn_to_entry,
         metadata_ready,

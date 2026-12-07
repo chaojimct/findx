@@ -156,6 +156,20 @@ enum Commands {
         #[arg(long, value_delimiter = ',', alias = "cols")]
         columns: Option<Vec<OutColumn>>,
     },
+    /// 让运行中的 service 重新应用 `<index>.policy.json`（无需重启、无需提权）。
+    ///
+    /// 场景：重建索引后 `.policy-applied.json` 边车若残留，服务会以为「策略已应用」
+    /// 而跳过全表复核，排除规则静默失效 —— 搜索会泄漏 `\Windows`、`\Program Files`，
+    /// 占用统计也拿不到「策略排除」标记。本命令把策略重新投递给 service 触发复核。
+    #[cfg(windows)]
+    PolicyReapply {
+        /// 管道名（默认 findx2，实际路径 \\\\.\\pipe\\findx2）
+        #[arg(long)]
+        pipe: Option<String>,
+        /// 索引路径（用于读同名 `.policy.json`；默认生产索引）
+        #[arg(short, long, default_value = "C:\\\\ProgramData\\\\FindX\\\\index.bin")]
+        index: std::path::PathBuf,
+    },
     /// 以 MCP（Model Context Protocol）服务端运行，把搜索/占用/标签/整理能力
     /// 开放给 AI 客户端（Claude Desktop、Cursor、Codex 等）。
     ///
@@ -420,6 +434,20 @@ pub fn run() -> Result<()> {
                 });
                 print_table(&hits, &cols);
             }
+        }
+        #[cfg(windows)]
+        Commands::PolicyReapply { pipe, index } => {
+            let pipe_name = pipe.as_deref().unwrap_or("findx2");
+            let policy = findx2_core::policy_io::load(&index).ok_or_else(|| {
+                findx2_core::Error::Platform(format!(
+                    "找不到策略边车 {}（先让 service 生成一次，或指定 --index）",
+                    index.display()
+                ))
+            })?;
+            let rules = policy.rules.len();
+            println!("下发策略：{rules} 条规则 → 管道 {pipe_name} …");
+            let msg = remote::remote_policy_set_blocking(pipe_name, policy)?;
+            println!("{msg}");
         }
         Commands::ContentIndex { index, rebuild } => {
             build_content_index(&index, rebuild)?;

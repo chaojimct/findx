@@ -1481,6 +1481,53 @@ mod tests {
                 true,
             ).unwrap()
     }
+    /// **策略排除的文件必须计入占用统计。**
+    ///
+    /// 这是「索引全盘、排除只在搜索时生效」这个架构线的核心断言。
+    /// 反例（修复前的行为）：排除项被打成 ATTR_DELETED，占用的 `!is_deleted()`
+    /// 过滤器把它们一起排掉，于是 `\Windows`、`node_modules` 等整片目录
+    /// 从「已用空间」里消失 —— 本机实测索引只覆盖 193 GB / 磁盘实占 890 GB，
+    /// 78% 的占用对用户不可见，磁盘清理建议也因此严重偏低。
+    #[test]
+    fn policy_excluded_files_still_count_toward_usage() {
+        let mut g = crate::IndexBuilder::new(b'C', 1, 7, 10)
+            .build_from_raw(
+                vec![
+                    raw(10, 1, "normal.bin", 1000, false),
+                    raw(11, 1, "hidden.bin", 5000, false),
+                ],
+                vec![raw(1, 0, "root", 0, true)],
+                true,
+            )
+            .unwrap();
+        let before = {
+            let e = SearchEngine::new(g.clone());
+            e.enable_usage(16 * 1024 * 1024).unwrap();
+            e.usage_page("C:\\", None, None, 4096).unwrap().root.logical
+        };
+        assert_eq!(before, 6000, "两个文件都应计入");
+
+        // 把 hidden.bin 标成「策略排除」（模拟 `\Windows` / `node_modules` 规则命中）
+        let idx = g.entry_on_volume(b'C', 11).unwrap();
+        g.entries[idx as usize].attrs |= crate::index::FileEntry::ATTR_POLICY_EXCLUDED;
+        g.policy_excluded.insert(idx);
+
+        let e = SearchEngine::new(g);
+        e.enable_usage(16 * 1024 * 1024).unwrap();
+        let after = e.usage_page("C:\\", None, None, 4096).unwrap();
+        assert_eq!(
+            after.root.logical, 6000,
+            "策略排除只是搜索时隐藏，占用必须照算；少了说明又被当成删除"
+        );
+        assert!(
+            after
+                .children
+                .iter()
+                .any(|c| c.name == "hidden.bin"),
+            "占用视图里应能看到被排除的条目（这是它和搜索视图的区别）"
+        );
+    }
+
     fn engine() -> SearchEngine {
         let e = SearchEngine::new(store(b'C'));
         e.enable_usage(16 * 1024 * 1024).unwrap();
