@@ -19,6 +19,7 @@ default = ["pinyin"]
 pinyin = ["dep:ib-matcher"]
 
 [dependencies]
+findx2-pinyin = { path = "../findx2-pinyin" }
 ib-matcher = { version = "0.4", optional = true, features = ["pinyin"] }
 encoding_rs = "0.8"
 rusty-leveldb = "=4.0.2"

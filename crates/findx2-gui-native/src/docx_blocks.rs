@@ -1254,10 +1254,13 @@ pub fn match_hits(text: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
     out
 }
 
-/// 逐字拼音对齐：`machuntian` → `马春天`、`mct` → `马春天`（首字母）。
-/// 逐字尝试「全拼」或「首字母」两种消费方式，命中连续区间。
+// `plain_ascii` / `pinyin_of` 来自 `findx2-pinyin`：全仓唯一拼音字母表。
+// 以前这里复制了一份 `pinyin::ToPinyin` 调用，与内容索引各自维护，
+// 对 ü 的处理漂移（plain() 给 "lü"、查询和索引都是 "lv"），
+// 导致绿/女/吕/律/旅/略 全族「能搜到但预览不高亮」。
+
 fn pinyin_hits(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
-    use pinyin::ToPinyin;
+    use findx2_pinyin::pinyin_of;
     struct Item {
         start: usize,
         end: usize,
@@ -1266,16 +1269,17 @@ fn pinyin_hits(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     }
     let mut seq: Vec<Item> = Vec::new();
     for (i, ch) in text.char_indices() {
-        if let Some(py) = ch.to_pinyin() {
-            let full = py.plain();
-            let first = full.as_bytes().first().copied().unwrap_or(b' ');
-            seq.push(Item {
-                start: i,
-                end: i + ch.len_utf8(),
-                full: full.to_string(),
-                first,
-            });
-        }
+        // `pinyin_of` 来自 findx2-pinyin（全仓唯一拼音字母表，ü 已归一化为 v）。
+        let Some((plain, _)) = pinyin_of(ch) else {
+            continue;
+        };
+        let first = plain.as_bytes().first().copied().unwrap_or(b' ');
+        seq.push(Item {
+            start: i,
+            end: i + ch.len_utf8(),
+            full: plain.to_string(),
+            first,
+        });
     }
     if seq.is_empty() {
         return Vec::new();
@@ -1904,5 +1908,43 @@ mod tests {
             }
         }
         assert_eq!(made, MAX_IMAGES_PER_DOC);
+    }
+}
+#[cfg(test)]
+mod pinyin_ascii_tests {
+    use super::match_hits;
+
+    /// 共享字母表必须已归一化 ü → v（唯一来源：findx2-pinyin）。
+    /// 这条断言不是为了测 GUI：它保证 GUI 依赖的那个 crate 里口径没变。
+    #[test]
+    fn shared_pinyin_table_normalizes_umlaut() {
+        use findx2_pinyin::{pinyin_of, plain_ascii, pinyin_texts};
+        assert_eq!(plain_ascii("lü"), "lv");
+        assert_eq!(plain_ascii("lüe"), "lve");
+        assert_eq!(plain_ascii("nü"), "nv");
+        assert_eq!(plain_ascii("nüe"), "nve");
+        assert_eq!(pinyin_of('绿').map(|p| p.0), Some("lv"));
+        assert_eq!(pinyin_texts("绿证").1, "lv zheng");
+    }
+
+    /// 文档内高亮：ü 族拼音必须能命中中文。
+    /// 实测事故：match_hits 的拼音回退直接比 `plain()`（"lü"）与 "lv"，永远不匹配
+    /// → 搜索能搜到、预览里却没有高亮（马春田这类纯 ASCII 拼音反而正常）。
+    #[test]
+    fn umlaut_pinyin_highlights_chinese_text() {
+        for (text, needle, expect) in [
+            ("青海水网工程绿证系列报告", "lvzheng", "绿证"),
+            ("项目女装展示", "nvzhuang", "女装"),
+            ("战略规划文档", "lve", "略"),
+            ("旅行记录整理", "lvxing", "旅行"),
+            ("马春田的工作", "machuntian", "马春田"),
+        ] {
+            let hits = match_hits(text, needle);
+            let got: Vec<&str> = hits.iter().map(|r| &text[r.clone()]).collect();
+            assert!(
+                got.contains(&expect),
+                "{needle:?} 在 {text:?} 中未高亮 {expect:?}，实际 {got:?}"
+            );
+        }
     }
 }

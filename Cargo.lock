@@ -2217,12 +2217,12 @@ dependencies = [
  "cfb",
  "encoding_rs",
  "findx2-core",
+ "findx2-pinyin",
  "image",
  "memmap2",
  "parking_lot",
  "pdf-extract",
  "pdfium-render",
- "pinyin",
  "quick-xml 0.42.0",
  "rapidocr-core",
  "rayon",
@@ -2273,6 +2273,7 @@ dependencies = [
  "findx2-archive",
  "findx2-ipc",
  "findx2-notify",
+ "findx2-pinyin",
  "findx2-policy",
  "flate2",
  "gpui-kit",
@@ -2351,6 +2352,13 @@ dependencies = [
  "serde",
  "serde_json",
  "windows 0.61.3",
+]
+
+[[package]]
+name = "findx2-pinyin"
+version = "2.7.0"
+dependencies = [
+ "pinyin",
 ]
 
 [[package]]

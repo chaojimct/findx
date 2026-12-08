@@ -1,4 +1,4 @@
-﻿//! 按需 snippet（schema v2）：body 不再 STORED，snippet 在展示时回读原文生成。
+//! 按需 snippet（schema v2）：body 不再 STORED，snippet 在展示时回读原文生成。
 //!
 //! 流程：doc 存 path（STORED 不变）→ `extract_text(path)` 回读 → 按查询词
 //! 切窗口（命中前后各约 120 字）→ 高亮 → HTML。结果按
@@ -681,5 +681,43 @@ mod tests {
         assert_eq!(wclamp, total - 1);
         // 无匹配返回 None。
         assert!(make_snippet_windowed("hello world", &terms, 0).is_none());
+    }
+}
+#[cfg(test)]
+#[cfg(test)]
+mod pinyin_span_tests {
+    use super::pinyin_spans;
+
+    /// 拼音查询必须能在中文正文里定位到命中区间。
+    ///
+    /// 实测事故：`pinyin_of` 曾返回 "lü"（`full_text` 另做归一化后索引可搜），
+    /// 但本函数直接用 `pinyin_of` 拼正文拼音 → "lü zheng" != "lv zheng"
+    /// → 拿不到区间 → 摘要无 `<b>`、文档预览无高亮。
+    /// 绿/女/吕/律/旅/略 全族中招；马/春/田 这类纯 ASCII 拼音正常，
+    /// 所以表现为「有的拼音能搜到、但预览里不高亮」。
+    #[test]
+    fn pinyin_query_locates_spans_in_chinese_text() {
+        let text = "青海水网工程绿证系列报告，专家评审意见回复函。";
+        let spans = pinyin_spans(text, &["lvzheng".to_string()]);
+        assert!(!spans.is_empty(), "lvzheng 应能在正文中定位到「绿证」");
+        let got: Vec<&str> = spans.iter().map(|&(a, b)| &text[a..b]).collect();
+        assert!(got.contains(&"绿证"), "实际定位: {got:?}");
+    }
+
+    #[test]
+    fn umlaut_syllables_all_locate() {
+        for (text, term, expect) in [
+            ("项目女装展示", "nvzhuang", "女装"),
+            ("战略规划文档", "lve", "略"),
+            ("旅行记录整理", "lvxing", "旅行"),
+            ("马春田的工作", "machuntian", "马春田"),
+        ] {
+            let spans = pinyin_spans(text, &[term.to_string()]);
+            let got: Vec<&str> = spans.iter().map(|&(a, b)| &text[a..b]).collect();
+            assert!(
+                got.contains(&expect),
+                "{term:?} 在 {text:?} 中未定位到 {expect:?}，实际 {got:?}"
+            );
+        }
     }
 }

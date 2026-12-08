@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use pinyin::ToPinyin;
+// pinyin 换算全部走 findx2-pinyin（见下方 pub use）；本文件不再直接依赖 pinyin crate。
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocAddress, DocSet, TERMINATED};
 use tantivy::postings::Postings;
@@ -27,11 +27,11 @@ pub const AUX_INITIALS_SUFFIX: &str = ".pinyin-initials";
 pub const AUX_FULL_SUFFIX: &str = ".pinyin-full";
 
 /// initials 分块：每 N 个音节一切（前缀匹配的粒度）。
-pub const CHUNK_SYLLABLES: usize = 20;
+// CHUNK_SYLLABLES / MAX_FULL_CHARS 由 findx2-pinyin 定义并再导出（见上）
 /// 按 doc 切片的大小（定界内存）。
 pub const DOC_SHARD: u32 = 50_000;
 /// 全拼单篇上限（字符数；病态大文档截断，构建不爆内存）。
-pub const MAX_FULL_CHARS: usize = 500_000;
+// CHUNK_SYLLABLES / MAX_FULL_CHARS 由 findx2-pinyin 定义并再导出（见上）
 
 pub fn aux_dir_for(index_bin: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     let mut dir = crate::content_dir_for(index_bin).as_os_str().to_owned();
@@ -64,283 +64,17 @@ pub fn open_aux(index_bin: &std::path::Path) -> (Option<ContentIndex>, Option<Co
     (open_if_compat(&ini), open_if_compat(&full))
 }
 
-/// 文本 → (initials 全文, 全拼全文)：增量路径共用（与回填同一算法）。
-pub fn pinyin_texts(text: &str) -> (String, String) {
-    let chars: Vec<char> = text.chars().filter(|c| is_cjk(*c)).collect();
-    if chars.is_empty() {
-        return (String::new(), String::new());
-    }
-    (initials_text(&chars), full_text(&chars))
-}
-
-/// 单个 CJK 字符 → (全拼, 首字母)；非 CJK 返回 None。
-pub(crate) fn pinyin_of(ch: char) -> Option<(&'static str, char)> {
-    let s = ch.to_string();
-    let mut it = s.as_str().to_pinyin();
-    match it.next() {
-        Some(Some(p)) => p.first_letter().chars().next().map(|c| (p.plain(), c)),
-        _ => None,
-    }
-}
-
-pub(crate) fn is_cjk(c: char) -> bool {
-    // CJK 统一表意 + 扩展 A~G + 兼容区 + 日文假名/谚文（顺带覆盖）。
-    matches!(c,
-        '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' |
-        '\u{20000}'..='\u{2EBEF}' | '\u{30000}'..='\u{3134F}' |
-        '\u{F900}'..='\u{FAFF}' | '\u{3040}'..='\u{30FF}' |
-        '\u{AC00}'..='\u{D7AF}')
-}
-
-/// CJK 字序 → initials 文本（每 CHUNK_SYLLABLES 个音节一块，块内首字母直连）。
-pub fn initials_text(chars: &[char]) -> String {
-    let mut out = String::new();
-    let mut count = 0usize;
-    for ch in chars {
-        let Some((_, first)) = pinyin_of(*ch) else {
-            continue;
-        };
-        if count > 0 && count % CHUNK_SYLLABLES == 0 {
-            out.push(' ');
-        }
-        out.push(first);
-        count += 1;
-    }
-    out
-}
-
-/// CJK 字序 → 全拼文本（空格分隔；超限截断）。
-pub fn full_text(chars: &[char]) -> String {
-    let mut out = String::new();
-    let mut count = 0usize;
-    for ch in chars {
-        if count >= MAX_FULL_CHARS {
-            break;
-        }
-        let Some((plain, _)) = pinyin_of(*ch) else {
-            continue;
-        };
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        // ü 必须归一化成 ASCII 的 v：用户键盘打不出 ü，查询侧 `split_pinyin_query`
-        // 把 "lvzheng" 切成 ["lv","zheng"]。若索引里存 "lü zheng"，
-        // 带 ü 的字（绿/女/吕/律/率/旅/铝…）永远不可能被拼音命中。
-        // 实测 `pinyin_texts("绿证")` 曾返回 "lü zheng"，与查询的 "lv" 不匹配 —— 
-        // 这就是「全拼搜 lvzheng 搜不到绿证」的直接原因。
-        for c in plain.chars() {
-            out.push(match c {
-                'ü' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' => 'v',
-                'Ü' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' => 'V',
-                _ => c,
-            });
-        }
-        count += 1;
-    }
-    out
-}
-
-/// 标准模糊音变体（前后鼻音 + 平翘舌；不含输入本身，调用方自行 prepend）。
-/// 查询扩展用：索引里只会出现真实音节，过度生成无害（匹配不到即无命中）。
-/// 初衷：`shousuo` 命中"搜索"（sou/shou），`zang` 命中"张"（zhang/zh 前缀对）。
-pub(crate) fn fuzzy_variants(syl: &str) -> Vec<&'static str> {
-    // 注：返回 'static 需查表而非拼接；表覆盖常用音节，漏收即无扩展（行为退化为精确）。
-    const PAIRS: &[(&str, &str)] = &[
-        ("zhang", "zang"),
-        ("zhan", "zan"),
-        ("zhao", "zao"),
-        ("zha", "za"),
-        ("zhei", "zei"),
-        ("zhen", "zen"),
-        ("zheng", "zeng"),
-        ("zhi", "zi"),
-        ("zhong", "zong"),
-        ("zhou", "zou"),
-        ("zhu", "zu"),
-        ("zhua", "zua"),
-        ("zhuai", "zuai"),
-        ("zhuan", "zuan"),
-        ("zhuang", "zuang"),
-        ("zhui", "zui"),
-        ("zhun", "zun"),
-        ("zhuo", "zuo"),
-        ("chang", "cang"),
-        ("chan", "can"),
-        ("chao", "cao"),
-        ("cha", "ca"),
-        ("che", "ce"),
-        ("chen", "cen"),
-        ("cheng", "ceng"),
-        ("chi", "ci"),
-        ("chong", "cong"),
-        ("chou", "cou"),
-        ("chu", "cu"),
-        ("chuan", "cuan"),
-        ("chuang", "cuang"),
-        ("chui", "cui"),
-        ("chun", "cun"),
-        ("chuo", "cuo"),
-        ("shang", "sang"),
-        ("shan", "san"),
-        ("shao", "sao"),
-        ("sha", "sa"),
-        ("she", "se"),
-        ("shen", "sen"),
-        ("sheng", "seng"),
-        ("shi", "si"),
-        ("shou", "sou"),
-        ("shu", "su"),
-        ("shua", "sua"),
-        ("shuai", "suai"),
-        ("shuan", "suan"),
-        ("shuang", "suang"),
-        ("shui", "sui"),
-        ("shun", "sun"),
-        ("shuo", "suo"),
-        ("lin", "ling"),
-        ("min", "ming"),
-        ("nin", "ning"),
-        ("bin", "bing"),
-        ("pin", "ping"),
-        ("jin", "jing"),
-        ("qin", "qing"),
-        ("xin", "xing"),
-        ("yin", "ying"),
-        ("men", "meng"),
-        ("fen", "feng"),
-        ("gen", "geng"),
-        ("ken", "keng"),
-        ("hen", "heng"),
-        ("ren", "reng"),
-        ("zen", "zeng"),
-        ("cen", "ceng"),
-        ("sen", "seng"),
-        ("man", "mang"),
-        ("nan", "nang"),
-        ("lan", "lang"),
-        ("gan", "gang"),
-        ("kan", "kang"),
-        ("han", "hang"),
-        ("ran", "rang"),
-        ("zan", "zang"),
-        ("can", "cang"),
-        ("san", "sang"),
-    ];
-    let mut out = vec![];
-    // 精确音节本身是否在表里不重要；调用方保证输入是切分出的真实音节。
-    for (a, b) in PAIRS {
-        if *a == syl {
-            out.push(*b);
-            break;
-        }
-        if *b == syl {
-            out.push(*a);
-            break;
-        }
-    }
-    out
-}
-
-/// 标准无调拼音节集合（含 `lv`/`nv`/`lue`/`nue` 写法；`ü` 按 `v` 归一）。
-///
-/// 覆盖 GB/T 16159 常用音节 + 口语残留（`dei`/`den`/`kei`/`lo` 等），贪心最长
-/// 匹配够用；漏收的生僻拼写走“已切分头 + 尾部前缀”降级，不会零命中。
-pub(crate) fn is_pinyin_syllable(s: &str) -> bool {
-    matches!(s,
-        "a" | "ai" | "an" | "ang" | "ao" | "ba" | "bai" | "ban" | "bang" | "bao"
-        | "bei" | "ben" | "beng" | "bi" | "bian" | "biao" | "bie" | "bin" | "bing"
-        | "bo" | "bu" | "ca" | "cai" | "can" | "cang" | "cao" | "ce" | "cen" | "ceng"
-        | "cha" | "chai" | "chan" | "chang" | "chao" | "che" | "chen" | "cheng"
-        | "chi" | "chong" | "chou" | "chu" | "chuai" | "chuan" | "chuang" | "chui"
-        | "chun" | "chuo" | "ci" | "cong" | "cou" | "cu" | "cuan" | "cui" | "cun"
-        | "cuo" | "da" | "dai" | "dan" | "dang" | "dao" | "de" | "dei" | "den"
-        | "deng" | "di" | "dian" | "diao" | "die" | "ding" | "diu" | "dong" | "dou"
-        | "du" | "duan" | "dui" | "dun" | "duo" | "e" | "ei" | "en" | "eng" | "er"
-        | "fa" | "fan" | "fang" | "fei" | "fen" | "feng" | "fo" | "fou" | "fu"
-        | "ga" | "gai" | "gan" | "gang" | "gao" | "ge" | "gei" | "gen" | "geng"
-        | "gong" | "gou" | "gu" | "gua" | "guai" | "guan" | "guang" | "gui" | "gun"
-        | "guo" | "ha" | "hai" | "han" | "hang" | "hao" | "he" | "hei" | "hen"
-        | "heng" | "hong" | "hou" | "hu" | "hua" | "huai" | "huan" | "huang" | "hui"
-        | "hun" | "huo" | "ji" | "jia" | "jian" | "jiang" | "jiao" | "jie" | "jin"
-        | "jing" | "jiong" | "jiu" | "ju" | "juan" | "jue" | "jun" | "ka" | "kai"
-        | "kan" | "kang" | "kao" | "ke" | "kei" | "ken" | "keng" | "kong" | "kou"
-        | "ku" | "kua" | "kuai" | "kuan" | "kuang" | "kui" | "kun" | "kuo" | "la"
-        | "lai" | "lan" | "lang" | "lao" | "le" | "lei" | "leng" | "li" | "lia"
-        | "lian" | "liang" | "liao" | "lie" | "lin" | "ling" | "liu" | "long"
-        | "lou" | "lu" | "luan" | "lun" | "luo" | "lue" | "lv" | "ma" | "mai"
-        | "man" | "mang" | "mao" | "me" | "mei" | "men" | "meng" | "mi" | "mian"
-        | "miao" | "mie" | "min" | "ming" | "miu" | "mo" | "mou" | "mu" | "na"
-        | "nai" | "nan" | "nang" | "nao" | "ne" | "nei" | "nen" | "neng" | "ni"
-        | "nian" | "niang" | "niao" | "nie" | "nin" | "ning" | "niu" | "nong"
-        | "nou" | "nu" | "nuan" | "nun" | "nuo" | "nue" | "nv" | "o" | "ou" | "pa"
-        | "pai" | "pan" | "pang" | "pao" | "pei" | "pen" | "peng" | "pi" | "pian"
-        | "piao" | "pie" | "pin" | "ping" | "po" | "pou" | "pu" | "qi" | "qia"
-        | "qian" | "qiang" | "qiao" | "qie" | "qin" | "qing" | "qiong" | "qiu"
-        | "qu" | "quan" | "que" | "qun" | "ran" | "rang" | "rao" | "re" | "ren"
-        | "reng" | "ri" | "rong" | "rou" | "ru" | "ruan" | "rui" | "run" | "ruo"
-        | "sa" | "sai" | "san" | "sang" | "sao" | "se" | "sen" | "seng" | "sha"
-        | "shai" | "shan" | "shang" | "shao" | "she" | "shei" | "shen" | "sheng"
-        | "shi" | "shou" | "shu" | "shua" | "shuai" | "shuan" | "shuang" | "shui"
-        | "shun" | "shuo" | "si" | "song" | "sou" | "su" | "suan" | "sui" | "sun"
-        | "suo" | "ta" | "tai" | "tan" | "tang" | "tao" | "te" | "tei" | "teng"
-        | "ti" | "tian" | "tiao" | "tie" | "ting" | "tong" | "tou" | "tu" | "tuan"
-        | "tui" | "tun" | "tuo" | "wa" | "wai" | "wan" | "wang" | "wei" | "wen"
-        | "weng" | "wo" | "wu" | "xi" | "xia" | "xian" | "xiang" | "xiao" | "xie"
-        | "xin" | "xing" | "xiong" | "xiu" | "xu" | "xuan" | "xue" | "xun" | "ya"
-        | "yan" | "yang" | "yao" | "ye" | "yi" | "yin" | "ying" | "yo" | "yong"
-        | "you" | "yu" | "yuan" | "yue" | "yun" | "za" | "zai" | "zan" | "zang"
-        | "zao" | "ze" | "zei" | "zen" | "zeng" | "zha" | "zhai" | "zhan" | "zhang"
-        | "zhao" | "zhe" | "zhei" | "zhen" | "zheng" | "zhi" | "zhong" | "zhou"
-        | "zhu" | "zhua" | "zhuai" | "zhuan" | "zhuang" | "zhui" | "zhun" | "zhuo"
-        | "zi" | "zong" | "zou" | "zu" | "zuan" | "zui" | "zun" | "zuo")
-}
-
-/// 连写全拼切音节（如 `quanwen` → 头 `["quan"]` + 尾 `"wen"` 全切；`quanwe` →
-/// 头 `["quan"]` + 尾 `"we"` 待补全；`qw` → `None` 走首字母正则）。
-///
-/// 只接受纯小写字母（调用方保证已小写、无空格）；含其他字符直接 `None`。
-/// 返回 `(已切完整音节, 剩余尾巴)`；完整切分时尾巴为空串。
-/// 全切失败且一个完整音节都拿不到时返回 `None`（首字母/垃圾输入走原正则路）。
-pub fn split_pinyin_query(q: &str) -> Option<(Vec<String>, String)> {
-    if q.is_empty() || !q.bytes().all(|b| b.is_ascii_lowercase()) {
-        return None;
-    }
-    let mut heads: Vec<String> = Vec::new();
-    let mut pos = 0usize;
-    let bytes = q.as_bytes();
-    while pos < q.len() {
-        let mut matched: Option<&str> = None;
-        let max_len = (q.len() - pos).min(6);
-        for len in (1..=max_len).rev() {
-            let cand = &q[pos..pos + len];
-            if is_pinyin_syllable(cand) {
-                matched = Some(cand);
-                break;
-            }
-        }
-        match matched {
-            Some(syl) => {
-                heads.push(syl.to_string());
-                pos += syl.len();
-            }
-            None => {
-                // 剩下的全是尾巴（用户正在输入的半个音节）。
-                let tail = q[pos..].to_string();
-                // 尾巴必须是纯字母（已保证）且不能太长（防 `qw` 类首字母串被误切）。
-                if heads.is_empty() {
-                    return None;
-                }
-                let _ = bytes;
-                return Some((heads, tail));
-            }
-        }
-    }
-    if heads.len() < 2 && heads.first().map(|h| h == q).unwrap_or(false) {
-        // 单音节原样（如 `ma`）：与原单 token 路等价，交回调用方走原路。
-        return None;
-    }
-    Some((heads, String::new()))
-}
+// ── 拼音字母表：已抽到 `findx2-pinyin`（全仓唯一实现）────────────────────────
+//
+// 这段（pinyin_of / plain_ascii / split_pinyin_query / full_text / initials_text
+// / fuzzy_variants / is_pinyin_syllable / pinyin_texts）原先只在这里，导致 GUI
+// 为了预览高亮又复制了一份 `pinyin::ToPinyin` 调用，两边字母表漂移：
+// `plain()` 对 ü 返回 "lü"，而用户输入与索引都是 "lv" → 绿/女/吕/律/旅/略 全族
+// 「搜索能搜到、预览不高亮」。现在只有 `findx2-pinyin` 一份实现，两处共用。
+pub use findx2_pinyin::{
+    full_text, fuzzy_variants, initials_text, is_cjk, is_pinyin_syllable, pinyin_of,
+    pinyin_texts, plain_ascii, split_pinyin_query, CHUNK_SYLLABLES, MAX_FULL_CHARS,
+};
 
 /// 从主索引倒排回填拼音辅库（initials + full 一次走完）。
 /// `progress(scanned_docs, aux_docs)` 返回 false 即中止。
