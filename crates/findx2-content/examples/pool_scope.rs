@@ -31,7 +31,7 @@ fn main() {
     let dir = tempfile::tempdir().unwrap();
     let cdir = dir.path().join("scope.content");
     let mut st = BuildStats::default();
-    match build_from_plan(&items, &cdir, true, &mut st, |s| {
+    match build_from_plan(&items, &cdir, true, &mut st, true, |s| {
         eprintln!(
             "progress ext={} skip={} fail={}",
             s.extracted, s.skipped, s.failed

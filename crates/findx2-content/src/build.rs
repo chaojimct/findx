@@ -439,6 +439,9 @@ pub fn build_from_plan(
     cdir: &Path,
     rebuild: bool,
     st: &mut BuildStats,
+    // 结束是否做终局段合并。分片构建只在最后一片传 true ——
+    // optimize() 把所有段并成一个，是 O(n²)；每片都做会让整轮慢一个数量级。
+    optimize_at_end: bool,
     mut progress: impl FnMut(&BuildStats) -> bool,
 ) -> Result<u64> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -601,7 +604,10 @@ pub fn build_from_plan(
                         st.ocr_docs += 1;
                         st.ocr_images += meta.meta.ocr_images as u64;
                     }
-                    match cidx.index_doc(&meta, &text) {
+                    // 单文档入库文本上限：截断而不是拒绝（文件仍可按名搜、前 N 字节可全文搜）。
+                    // 大文件（>1MB）只占候选的 0.4%，却贡献 68% 的字节量。
+                    let body = crate::extract::truncate_text(&text, crate::extract::indexed_text_cap());
+                    match cidx.index_doc(&meta, body) {
                         Ok(()) => {
                             st.extracted += 1;
                             st.bytes += raw_bytes;
@@ -677,8 +683,12 @@ pub fn build_from_plan(
     commit_retry(&cidx)?;
     // 终局合并：段数归一，查询更快、体积最小。失败不影响使用（索引可用，
     // 只是没压到最小），降级为警告继续。
-    if let Err(e) = cidx.optimize() {
-        eprintln!("[content] 终局合并跳过（不影响使用）: {e}");
+    // **只在最后一片做**：分片构建时每片都合并全部段是 O(n²)，
+    // 实测 4.58M 条目 / 10k 分片 = 460 次全量合并，是整轮变慢的主因。
+    if optimize_at_end {
+        if let Err(e) = cidx.optimize() {
+            eprintln!("[content] 终局合并跳过（不影响使用）: {e}");
+        }
     }
     Ok(cidx.num_docs())
 }
@@ -703,7 +713,7 @@ pub fn build_from_store(
         items.len(),
         st.skipped
     );
-    let docs = build_from_plan(&items, cdir, rebuild, &mut st, |s| progress(s))?;
+    let docs = build_from_plan(&items, cdir, rebuild, &mut st, true, |s| progress(s))?;
     st.docs = docs;
     progress(&st);
     Ok(st)

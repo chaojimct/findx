@@ -1575,7 +1575,9 @@ fn run_build(
         let rebuild_flag = first && resume.is_none() && (rebuild || use_tmp);
         first = false;
         let flag = cancel_flag.clone();
-        match findx2_content::build_from_plan(&items, &cdir, rebuild_flag, &mut st, |s| {
+        // 终局段合并只在**最后一片**做：optimize() 是 O(n²)（每片都合并全部段会让整轮慢一个数量级）。
+        let is_last_chunk = end >= entry_len;
+        match findx2_content::build_from_plan(&items, &cdir, rebuild_flag, &mut st, is_last_chunk, |s| {
             if let Ok(mut g) = hub().lock() {
                 if let Some(b) = g.build.as_mut() {
                     b.scanned = s.scanned;
