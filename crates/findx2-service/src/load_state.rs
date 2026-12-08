@@ -43,6 +43,22 @@ struct LoadState {
     /// 加载收尾后引擎尚未挂上 EngineSlot，压缩就在这个空档跑 —— 对 Status 而言
     /// 它是「第 9/9 阶段」，GUI 状态栏因此显示推进而不是静默。
     compaction: Mutex<Option<(Instant, u64)>>,
+    /// 批量重建进度（按卷）。与 custom 并存：custom 只负责“是否有加载状态”，
+    /// 这里提供百分比、当前卷和预计剩余时间。
+    rebuild: Mutex<Option<RebuildState>>,
+
+    /// v6/v7 分片索引没有 v5 那套 `LoadPhase` 回调；用自由文案单独上报，
+    /// 避免大索引加载的几分钟里 Status 只有一个无阶段的 `loading=true`。
+    custom: Mutex<Option<(&'static str, Instant)>>,
+}
+
+#[derive(Clone, Copy)]
+struct RebuildState {
+    label: &'static str,
+    started: Instant,
+    /// 已完成的卷数（正在扫描第 done+1 卷）。
+    done: u32,
+    total: u32,
 }
 
 fn state() -> &'static LoadState {
@@ -54,6 +70,8 @@ fn state() -> &'static LoadState {
         entry_count: AtomicU64::new(0),
         initial_build: Mutex::new(None),
         compaction: Mutex::new(None),
+        custom: Mutex::new(None),
+        rebuild: Mutex::new(None),
     })
 }
 
@@ -141,6 +159,69 @@ pub fn note_initial_build_finished() {
     }
 }
 
+/// v6/v7 分片索引的加载阶段（自由文案）。首次调用记录开始时间，
+/// 后续阶段沿用同一开始时间，直到 [`note_custom_finished`]。
+pub fn note_custom_phase(label: &'static str) {
+    let mut g = state().custom.lock().unwrap_or_else(|e| e.into_inner());
+    let started = g.map(|(_, started)| started).unwrap_or_else(Instant::now);
+    *g = Some((label, started));
+}
+
+/// 结束 v6/v7 自定义加载阶段。
+pub fn note_custom_finished() {
+    *state().custom.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// 批量重建开始（自动重建 / 旧拓扑升级）。total = 卷数。
+pub fn note_rebuild_started(label: &'static str, total: u32) {
+    *state().rebuild.lock().unwrap_or_else(|e| e.into_inner()) = Some(RebuildState {
+        label,
+        started: Instant::now(),
+        done: 0,
+        total: total.max(1),
+    });
+}
+
+/// 开始扫描下一卷；done = 已完成的卷数。
+pub fn note_rebuild_volume(done: u32) {
+    if let Some(r) = state().rebuild.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        r.done = done;
+    }
+}
+
+/// 批量重建结束。
+pub fn note_rebuild_finished() {
+    *state().rebuild.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// 重建进度文案（底栏/Status 用）：百分比 + 当前卷 + 预计剩余。
+/// 至少完成一卷后才给 ETA；第一卷只显示已用时间，避免用零样本外推。
+pub fn rebuild_progress_line() -> Option<String> {
+    let guard = state().rebuild.lock().ok()?;
+    let r = (*guard)?;
+    let secs = r.started.elapsed().as_secs();
+    let pct = (r.done.saturating_mul(100) / r.total.max(1)).min(100);
+    let ago = if secs < 60 { format!("已 {secs}s") } else { format!("已 {}m{}s", secs / 60, secs % 60) };
+    let eta = if r.done > 0 && r.done < r.total {
+        let per = secs as f64 / r.done as f64;
+        let remain = (per * (r.total - r.done) as f64).round() as u64;
+        if remain >= 60 { format!("，剩余约 {}m{}s", remain / 60, remain % 60) } else { format!("，剩余约 {remain}s") }
+    } else if r.done >= r.total {
+        "，即将完成".to_string()
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} {}%（第 {}/{} 卷，{}{}）",
+        r.label,
+        pct,
+        (r.done + 1).min(r.total),
+        r.total,
+        ago,
+        eta
+    ))
+}
+
 /// 进入启动自动压缩窗口（加载收尾后、引擎挂上 EngineSlot 前）。
 pub fn note_compaction_started(tombstones: u64) {
     if let Ok(mut g) = state().compaction.lock() {
@@ -170,6 +251,16 @@ pub fn snapshot() -> Option<LoadSnapshot> {
             phases_done: 1,
             phases_total: 1,
             entry_count: entries,
+        });
+    }
+    // v6/v7 分片加载/迁移：没有 LoadPhase 序号，但至少给阶段名和耗时。
+    if let Some((label, started)) = *s.custom.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Some(LoadSnapshot {
+            label,
+            started,
+            phases_done: 1,
+            phases_total: 1,
+            entry_count: 0,
         });
     }
     // 压缩窗口：加载已收尾（phase 已清空）、压缩进行中。压缩排在加载收尾之后，
@@ -228,9 +319,12 @@ pub fn progress_line_of(snap: &LoadSnapshot) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 三个用例共享进程级快照状态，并行执行会互相污染（CI 默认并行）。
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn initial_build_snapshot_lifecycle() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         note_initial_build_finished();
         note_compaction_finished();
         note_finished();
@@ -257,7 +351,29 @@ mod tests {
     }
 
     #[test]
+    fn custom_v6_phases_are_visible_and_clearable() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        note_initial_build_finished();
+        note_custom_finished();
+        note_compaction_finished();
+        note_finished();
+        assert!(snapshot().is_none());
+
+        note_custom_phase("正在加载索引分片");
+        let snap = snapshot().expect("v6 加载期间必须有快照");
+        assert_eq!(snap.label, "正在加载索引分片");
+        assert_eq!(snap.phases_done, 1);
+
+        note_custom_phase("正在回放变更日志");
+        assert_eq!(snapshot().unwrap().label, "正在回放变更日志");
+
+        note_custom_finished();
+        assert!(snapshot().is_none());
+    }
+
+    #[test]
     fn compaction_snapshot_lifecycle() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 压缩窗口只在「加载已收尾 + 压缩进行中」出现；结束后回到 None。
         note_finished();
         note_compaction_finished(); // 确保无残留

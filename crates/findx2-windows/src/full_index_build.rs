@@ -120,7 +120,7 @@ fn index_one_volume(
 /// 「有没有取到元数据」而不是「有没有缺元数据」——空文件（size=0）是合法的，
 /// 一个全是空文件的卷不该被判成未就绪。只在**一个非零值都没有**时才算缺口，
 /// 那种情况才真的需要 service 回填兜底。
-fn metadata_is_complete(files: &[findx2_core::RawEntry]) -> bool {
+pub fn metadata_is_complete(files: &[findx2_core::RawEntry]) -> bool {
     files.iter().any(|f| f.size != 0 || f.mtime != 0)
 }
 

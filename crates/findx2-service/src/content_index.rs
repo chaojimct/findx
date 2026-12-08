@@ -793,11 +793,17 @@ fn start_build_scope(
             return Err("内容索引已过期（文件索引已重建），请点“重建”而不是“构建”".into());
         }
         let engine = g.engine.clone().ok_or("文件名索引尚未加载")?;
-        // 防死锁：元数据回填和内容索引构建都要拿索引写锁，并发会互相等
-        // （实测服务卡在 StopPending 十几分钟、搜索全部超时）。
-        // 回填未完成（metadata_ready=false）时拒绝启动内容构建，让上层提示用户等待。
+        // 元数据回填与内容索引可以并行：前者只在每页提交时短暂持写锁，
+        // 后者只在规划分片时短暂持读锁，二者不会互相等待。旧的“回填未完成
+        // 就拒绝内容构建”把用户永久挡在门外（回填一旦卡住，内容索引就永远
+        // 不能开始）。这里只记录降级信息，由 run_build 降低并发让路。
         if !engine.metadata_ready() {
-            return Err("正在后台补全文件元数据（metadata_ready=false），请等它完成后再构建内容索引，避免两者争索引锁导致搜索卡死".into());
+            let (done, total) = engine.backfill_progress_snapshot();
+            tracing::warn!(
+                done,
+                total,
+                "文件元数据仍在补全；内容索引将并行构建并降低抽取并发"
+            );
         }
         // 构建期间停增量 worker（同一目录不允许两个 writer），job 进 stash。
         stop_incremental_locked(&mut g);
@@ -1543,7 +1549,11 @@ fn run_build(
     // 之后用**低并发**通道补建 —— 不抢 IO/CPU，前台使用不受影响，最终全量收录。
     const LARGE_FILE_THRESHOLD: u64 = 1024 * 1024;
     const LARGE_BACKLOG_CAP: usize = 20_000;
-    let extract_threads = findx2_content::BuildConfig::auto().extract_threads;
+    let mut extract_threads = findx2_content::BuildConfig::auto().extract_threads;
+    // 元数据补全同时进行时给回填/搜索让路：减半抽取线程。
+    if !engine.metadata_ready() {
+        extract_threads = (extract_threads / 2).max(2);
+    }
     // 大文件通道只用四分之一的抽取线程（至少 2 条），把机器留给用户。
     let low_threads = (extract_threads / 4).max(2);
     let mut large_backlog: Vec<findx2_content::PlanItem> = Vec::new();

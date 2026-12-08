@@ -1733,6 +1733,28 @@ mod tests {
         assert!(!e.index_store().metadata_ready);
     }
     #[test]
+    fn unrelated_revision_churn_does_not_starve_metadata_observation() {
+        // 回归：实时 USN 写入在两帧之间 bump revision 是常态；补采不能因此
+        // 丢弃整页，否则 done 永远停在 0、metadata_ready 永远 false。
+        let e = engine();
+        e.set_metadata_ready(false).unwrap();
+        let idx = e.index_store().entry_on_volume(b'C', 10).unwrap() as usize;
+        // 模拟“该文件元数据仍未知”的补采场景（已 fresh 的条目本来就会被跳过）。
+        e.usage.lock().freshness.set(idx, 0);
+        let epoch = e.metadata_epoch();
+        let stamp = e.begin_metadata_observation(epoch).unwrap();
+        e.bump_revision();
+        let committed = e
+            .commit_metadata_observation(b'C', stamp, &[(10, 888, 0, 0, 4096)], 1024)
+            .unwrap();
+        assert_eq!(committed, 1, "无关 revision 变化不得丢弃整页观测");
+        let g = e.index_store();
+        let idx = g.entry_on_volume(b'C', 10).unwrap() as usize;
+        assert_eq!(g.entries[idx].size, 888);
+        assert_eq!(g.entries[idx].allocated, 4096);
+    }
+
+    #[test]
     fn replacement_between_flush_pages_rejects_old_finalizer() {
         let mut initial=store(b'C');
         let file=*initial.entries.iter().find(|e|!e.is_dir_entry()).unwrap();
@@ -2390,7 +2412,17 @@ impl SearchEngine {
         if records.len().saturating_mul(40)>active_bytes{return Err("metadata observation page exceeds byte budget".into());}
         let mut g=self.store.write();let mut r=self.usage.lock();
         if r.epoch!=stamp.epoch||r.error.is_some(){return Err("metadata observation epoch changed".into());}
-        if self.metadata_revision()!=stamp.revision{return Ok(0);}
+        // 曾经这里要求 `metadata_revision()==stamp.revision`，否则整页丢弃。
+        // 但 USN 实时写入会持续 bump revision，而一页 MFT 观测可能耗时几十毫秒，
+        // 结果是一边写、一边永远丢页：补采 `done` 长期停在 0，`metadata_ready`
+        // 永远 false，内容索引也被永久拒绝（真实事故）。
+        //
+        // 一页观测的有效性不依赖「期间没有任何无关写入」：下面每条记录都会按
+        // (volume, frn) 重新查到当前条目，并跳过已删除/目录/已被重新验证的槽位；
+        // 真正会替换整个索引的 epoch/error 仍在上面的检查里。因此这里只做逐条
+        // 校验，不再用全局 revision 否决整页。`stamp.revision` 保留在类型里供
+        // 老调用方兼容。
+        let _ = stamp.revision;
         let mut committed=0;
         for &(frn,size,mtime,ctime,allocated) in records {
             let Some(idx)=g.entry_on_volume(volume,frn).map(|i|i as usize) else{continue};

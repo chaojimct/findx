@@ -46,6 +46,8 @@ pub fn summarize_status(resp: &IpcResponse, enable_metadata_backfill: bool) -> I
             metadata_ready,
             backfill_done,
             backfill_total,
+            backfill_scanned_dirs,
+            backfill_total_dirs,
             loading,
             loading_stage,
             loading_elapsed_secs,
@@ -59,15 +61,18 @@ pub fn summarize_status(resp: &IpcResponse, enable_metadata_backfill: bool) -> I
                 // 新装首次建库/异常索引修复与“加载已有索引”区分。
                 let initial_build = stage.starts_with("建立首次索引");
                 let repairing = stage.starts_with("修复异常索引");
+                let rebuilding = stage.contains("重建");
                 let summary = if repairing {
                     "正在修复索引".to_string()
+                } else if rebuilding || stage.contains("升级") {
+                    "正在重建索引".to_string()
                 } else if initial_build {
                     "正在建立首次索引".to_string()
                 } else {
                     "索引加载中".to_string()
                 };
                 let detail = if !stage.is_empty() {
-                    if initial_build || repairing {
+                    if initial_build || repairing || rebuilding {
                         Some(stage.to_string())
                     } else {
                         Some(format!("索引加载中：{stage}"))
@@ -112,6 +117,25 @@ pub fn summarize_status(resp: &IpcResponse, enable_metadata_backfill: bool) -> I
                         summary: format!("{base}，元数据回填已关闭"),
                         detail: Some("元数据回填已关闭，可在设置中开启。".into()),
                     };
+                }
+                if *backfill_done == 0 {
+                    if let (Some(scanned), Some(total)) =
+                        (backfill_scanned_dirs, backfill_total_dirs)
+                    {
+                        if *total > 0 {
+                            let pct = ((*scanned as f64 / *total as f64) * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as u32;
+                            return IndexStatusView {
+                                summary: format!("{base}，正在扫描目录 {pct}%"),
+                                detail: Some(format!(
+                                    "文件信息补全的目录扫描阶段：{} / {}。",
+                                    format_zh_int(*scanned),
+                                    format_zh_int(*total)
+                                )),
+                            };
+                        }
+                    }
                 }
                 if *backfill_total > 0 {
                     let pct = ((*backfill_done as f64 / *backfill_total as f64) * 100.0)
@@ -332,6 +356,10 @@ mod tests {
             metadata_ready: true,
             backfill_done: 0,
             backfill_total: 0,
+
+            backfill_scanned_dirs: None,
+
+            backfill_total_dirs: None,
             loading: false,
             loading_stage: None,
             loading_elapsed_secs: None,
@@ -391,6 +419,10 @@ mod tests {
             metadata_ready: true,
             backfill_done: 0,
             backfill_total: 0,
+
+            backfill_scanned_dirs: None,
+
+            backfill_total_dirs: None,
             loading: false,
             loading_stage: None,
             loading_elapsed_secs: None,
@@ -459,6 +491,10 @@ mod tests {
             metadata_ready: false,
             backfill_done: 0,
             backfill_total: 0,
+
+            backfill_scanned_dirs: None,
+
+            backfill_total_dirs: None,
             loading: true,
             loading_stage: Some("解析条目（3/8 阶段）".into()),
             loading_elapsed_secs: Some(42),
@@ -542,6 +578,10 @@ mod tests {
             metadata_ready: false,
             backfill_done: 10,
             backfill_total: 100,
+
+            backfill_scanned_dirs: None,
+
+            backfill_total_dirs: None,
             loading: false,
             loading_stage: None,
             loading_elapsed_secs: None,
@@ -595,6 +635,10 @@ mod tests {
             metadata_ready: false,
             backfill_done: 10,
             backfill_total: 100,
+
+            backfill_scanned_dirs: None,
+
+            backfill_total_dirs: None,
             loading: true,
             loading_stage: None,
             loading_elapsed_secs: None,

@@ -204,6 +204,8 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 metadata_ready: false,
                 backfill_done: 0,
                 backfill_total: 0,
+                backfill_scanned_dirs: None,
+                backfill_total_dirs: None,
                 loading: true,
                 loading_stage: l.as_ref().map(|s| crate::load_state::progress_line_of(s)),
                 loading_elapsed_secs: l.as_ref().map(|s| s.started.elapsed().as_secs()),
@@ -352,6 +354,10 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
         (IpcRequest::Status, Some(eng)) => {
             let backfill = eng.backfill_progress_snapshot();
             let backfill_error = eng.backfill_error_snapshot();
+            // 自动重建期间引擎仍可搜索；用加载阶段文案告诉 GUI“正在重建索引”。
+            let rebuild = crate::load_state::snapshot();
+            let rebuild_stage = crate::load_state::rebuild_progress_line()
+                .or_else(|| rebuild.as_ref().map(crate::load_state::progress_line_of));
             match eng.try_index_store() {
                 Some(g) => {
                     let cs = crate::content_index::status_snapshot();
@@ -362,6 +368,10 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                         (0u64, 0u64)
                     } else {
                         backfill
+                    };
+                    let (backfill_scanned_dirs, backfill_total_dirs) = {
+                        let (scanned, total) = eng.backfill_scan_snapshot();
+                        if total == 0 { (None, None) } else { (Some(scanned), Some(total)) }
                     };
                     let volume_letter = vol
                         .filter(|v| v.volume_letter != 0)
@@ -390,12 +400,13 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                         metadata_ready: g.metadata_ready,
                         backfill_done,
                         backfill_total,
-                        loading: false,
-                        // 索引已可用，加载阶段信息不再有意义。
-                        loading_stage: None,
-                        loading_elapsed_secs: None,
-                        loading_phase_done: None,
-                        loading_phase_total: None,
+                        backfill_scanned_dirs,
+                        backfill_total_dirs,
+                        loading: rebuild.is_some(),
+                        loading_stage: rebuild_stage,
+                        loading_elapsed_secs: rebuild.as_ref().map(|s| s.started.elapsed().as_secs()),
+                        loading_phase_done: rebuild.as_ref().map(|s| s.phases_done),
+                        loading_phase_total: rebuild.as_ref().map(|s| s.phases_total),
                         watch_error: crate::watch_health::watch_error_summary(),
                         backfill_error: if g.metadata_ready {
                             None
@@ -447,6 +458,7 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                         watch_error.is_none(),
                     );
                     let l = crate::load_state::snapshot();
+                    let loading_now = locked.loading || l.is_some();
                     // WAL depth doesn't need the store lock; report it even on the fallback path.
                     let (wal_bytes, last_fold_secs_ago) = persistence_health_snapshot();
                     let cs = crate::content_index::status_snapshot();
@@ -462,11 +474,19 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                         metadata_ready: locked.metadata_ready,
                         backfill_done: locked.backfill_done,
                         backfill_total: locked.backfill_total,
-                        loading: locked.loading,
-                        loading_stage: if locked.loading { l.as_ref().map(|s| crate::load_state::progress_line_of(s)) } else { None },
-                        loading_elapsed_secs: if locked.loading { l.as_ref().map(|s| s.started.elapsed().as_secs()) } else { None },
-                        loading_phase_done: if locked.loading { l.as_ref().map(|s| s.phases_done) } else { None },
-                        loading_phase_total: if locked.loading { l.as_ref().map(|s| s.phases_total) } else { None },
+                        backfill_scanned_dirs: {
+                            let (scanned, total) = eng.backfill_scan_snapshot();
+                            if total == 0 { None } else { Some(scanned) }
+                        },
+                        backfill_total_dirs: {
+                            let (_, total) = eng.backfill_scan_snapshot();
+                            if total == 0 { None } else { Some(total) }
+                        },
+                        loading: loading_now,
+                        loading_stage: if loading_now { crate::load_state::rebuild_progress_line().or_else(|| l.as_ref().map(|s| crate::load_state::progress_line_of(s))) } else { None },
+                        loading_elapsed_secs: if loading_now { l.as_ref().map(|s| s.started.elapsed().as_secs()) } else { None },
+                        loading_phase_done: if loading_now { l.as_ref().map(|s| s.phases_done) } else { None },
+                        loading_phase_total: if loading_now { l.as_ref().map(|s| s.phases_total) } else { None },
                         watch_error,
                         backfill_error,
                         tombstone_count: locked.tombstone_count,

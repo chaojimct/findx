@@ -585,14 +585,24 @@ impl MainWindow {
             let cache=self.workspace.usage_page_cache.clone();
             let session=self.session.read(cx);let ipc=session.ipc.clone();let endpoint=session.endpoint.clone();
             cx.spawn(async move|this,cx|{
-                let result=crate::indexed_siblings::load(dir.clone(),expected,cache,cancel.clone(),|after,stamp|{
-                    let ipc=ipc.clone();let endpoint=endpoint.clone();let cancel=cancel.clone();let path=display_path(&dir);
-                    async move{match ipc.request_cancellable(endpoint,findx2_ipc::IpcRequest::UsageChildren{path,expected:stamp,after,max_bytes:48*1024},cancel).await.map_err(|_|"读取已取消".to_string())??{
-                        findx2_ipc::IpcResponse::UsageChildrenResult{page}=>Ok(page),
-                        findx2_ipc::IpcResponse::Error{message}=>Err(message),
-                        _=>Err("索引响应不兼容".into()),
-                    }}
-                }).await;
+                let mut result: Result<crate::indexed_siblings::Listing, String> = Err("读取已取消".into());
+                let mut attempt=0u32;
+                loop{
+                    // 服务重启/升级期间管道会短暂消失；面包屑子项是少数需要实时 IPC 的地方，
+                    // 不应该在服务恢复后仍留着一个“服务未运行”的失败项。
+                    result=crate::indexed_siblings::load(dir.clone(),expected,cache.clone(),cancel.clone(),|after,stamp|{
+                        let ipc=ipc.clone();let endpoint=endpoint.clone();let cancel=cancel.clone();let path=display_path(&dir);
+                        async move{match ipc.request_cancellable(endpoint,findx2_ipc::IpcRequest::UsageChildren{path,expected:stamp,after,max_bytes:48*1024},cancel).await.map_err(|_|"读取已取消".to_string())??{
+                            findx2_ipc::IpcResponse::UsageChildrenResult{page}=>Ok(page),
+                            findx2_ipc::IpcResponse::Error{message}=>Err(message),
+                            _=>Err("索引响应不兼容".into()),
+                        }}
+                    }).await;
+                    let retryable=result.as_ref().err().is_some_and(|e|crate::status_logic::is_service_not_listening(e));
+                    if !retryable||attempt>=180||cancel.load(Ordering::Acquire){break}
+                    attempt+=1;
+                    cx.background_executor().timer(std::time::Duration::from_millis(2000)).await;
+                }
                 this.update(cx,|this,cx|{
                     if generation!=this.workspace.address_menu_generation||this.workspace.address_menu.is_none()||cancel.load(Ordering::Acquire)||this.workspace.mode!=ViewMode::Usage||!this.workspace.engine_usage{return}
                     let result=result.and_then(|r|if this.workspace.engine_generation.is_some_and(|g|g!=r.stamp){Err("索引已变化，请重新打开".into())}else{Ok(r)});
@@ -601,7 +611,7 @@ impl MainWindow {
                             let menu=menu.min_w(px(372.)).max_w(px(372.)).max_h(px(312.));
                             match result{
                                 Ok(list)=>Self::sibling_menu_items(menu,list.items,Some(list.total),&current,owner,mode,cx),
-                                Err(message)=>menu.item(PopupMenuItem::label(format!("读取失败：{message}"))),
+                                Err(message)=>menu.item(PopupMenuItem::label(if crate::status_logic::is_service_not_listening(&message){format!("索引服务暂不可用，已自动重试 {attempt} 次；服务恢复后重新点开此目录即可")}else{format!("读取失败：{message}")})),
                             }
                         }));
                     });

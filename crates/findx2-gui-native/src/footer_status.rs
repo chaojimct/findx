@@ -7,6 +7,15 @@ pub struct Snapshot {
     pub healthy: bool,
     pub metadata_ready: bool,
     pub loading: bool,
+    /// 加载阶段原文（例如 `建立首次索引（1/1 阶段，已 42s）`、`解析条目（3/8 阶段）`）。
+    /// 底栏用它区分「加载已有索引 / 建立首次索引 / 自动压缩」。
+    pub loading_stage: Option<String>,
+    /// 元数据补全（Windows 目录批读）进度；完成后为 0。
+    pub backfill_done: u64,
+    pub backfill_total: u64,
+    /// 目录批读阶段进度；旧版 service 或未进入该阶段时为 `None`。
+    pub backfill_scanned_dirs: Option<u64>,
+    pub backfill_total_dirs: Option<u64>,
     pub watching: bool,
     pub watch_error: Option<String>,
     pub metadata_error: Option<String>,
@@ -83,6 +92,36 @@ pub fn format_ago_cn(secs: u64) -> String {
         format!("{}小时前", secs / 3600)
     }
 }
+/// 补全阶段的短标签（底栏用）。返回 `None` 表示不在补全阶段。
+///
+/// 旧库升级时目录批读可能几十分钟 `backfill_done == 0`；这时必须显示
+/// “正在扫描目录 x%”，否则用户会认为索引卡死（真实反馈）。
+fn backfill_label(s: &Snapshot) -> Option<String> {
+    if s.metadata_ready {
+        return None;
+    }
+    let total_dirs = s.backfill_total_dirs.unwrap_or(0);
+    let scanned_dirs = s.backfill_scanned_dirs.unwrap_or(0);
+    let dir_pct = |scanned: u64, total: u64| {
+        ((scanned as f64 / total.max(1) as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u32
+    };
+    if s.backfill_total > 0 {
+        let pct = ((s.backfill_done as f64 / s.backfill_total as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u32;
+        if s.backfill_done == 0 && total_dirs > 0 {
+            return Some(format!("正在扫描目录 {}%", dir_pct(scanned_dirs, total_dirs)));
+        }
+        return Some(format!("补全文件信息 {pct}%"));
+    }
+    if total_dirs > 0 {
+        return Some(format!("正在扫描目录 {}%", dir_pct(scanned_dirs, total_dirs)));
+    }
+    None
+}
+
 impl EngineFooter {
     pub fn set_source(&mut self, endpoint: &str) {
         if self.source.as_deref() != Some(endpoint) {
@@ -104,9 +143,14 @@ impl EngineFooter {
                 healthy,
                 metadata_ready,
                 loading,
+                loading_stage,
                 last_usn,
                 journal_id,
                 watch_error,
+                backfill_done,
+                backfill_total,
+                backfill_scanned_dirs,
+                backfill_total_dirs,
                 backfill_error,
                 wal_bytes,
                 last_fold_secs_ago,
@@ -122,6 +166,11 @@ impl EngineFooter {
                     healthy: *healthy,
                     metadata_ready: *metadata_ready,
                     loading: *loading,
+                    loading_stage: loading_stage.clone(),
+                    backfill_done: *backfill_done,
+                    backfill_total: *backfill_total,
+                    backfill_scanned_dirs: *backfill_scanned_dirs,
+                    backfill_total_dirs: *backfill_total_dirs,
                     watching: *last_usn > 0 && *journal_id > 0,
                     watch_error: watch_error.clone(),
                     metadata_error: backfill_error.clone(),
@@ -141,6 +190,11 @@ impl EngineFooter {
         !self.connected
             || self.error.is_some()
             || self.busy
+            || self.last.as_ref().is_some_and(|s| {
+                s.metadata_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("文件信息补全已"))
+            })
             || self
                 .last
                 .as_ref()
@@ -176,10 +230,37 @@ impl EngineFooter {
             return "状态待确认".into();
         };
         if s.loading {
-            return "正在加载…".into();
+            let stage = s.loading_stage.as_deref().unwrap_or("");
+            return if stage.contains("建立首次索引") {
+                "正在建立首次索引".into()
+            } else if stage.contains("修复异常索引") {
+                "正在修复索引".into()
+            } else if stage.contains("自动压缩") {
+                "正在压缩索引".into()
+            } else if stage.contains("重建") || stage.contains("升级") {
+                stage
+                    .split('（')
+                    .next()
+                    .unwrap_or("正在重建索引")
+                    .trim()
+                    .to_string()
+            } else {
+                "正在加载索引".into()
+            };
+        }
+        if s.metadata_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("文件信息补全已"))
+        {
+            return "补全已停滞".into();
         }
         if s.watch_error.is_some() || !s.healthy {
             return "更新异常".into();
+        }
+        if !s.metadata_ready {
+            if let Some(label) = backfill_label(s) {
+                return label;
+            }
         }
         if self.busy {
             return "刷新稍候".into();
@@ -289,7 +370,32 @@ impl EngineFooter {
             return "正在获取状态，请稍候。".into();
         };
         if s.loading {
-            return "正在加载文件列表，完成后即可搜索。".into();
+            return match s.loading_stage.as_deref() {
+                Some(stage) if !stage.trim().is_empty() => {
+                    if stage.contains("重建") || stage.contains("升级") {
+                        format!("{stage}。重建期间旧索引继续提供搜索，完成后自动切换。")
+                    } else {
+                        format!("{stage}。加载完成后即可搜索，无需重启。")
+                    }
+                }
+                _ => "正在加载索引，完成后即可搜索。".into(),
+            };
+        }
+        if !s.metadata_ready {
+            if let Some(label) = backfill_label(s) {
+                let detail = if s.backfill_total > 0 {
+                    format!(
+                        "已补全 {} / {} 个文件",
+                        grouped(s.backfill_done),
+                        grouped(s.backfill_total)
+                    )
+                } else {
+                    "正在扫描目录".to_string()
+                };
+                return format!(
+                    "{label}（{detail}）。名称搜索可用；补全完成前大小/时间筛选可能不全。"
+                );
+            }
         }
         if let Some(e) = &s.watch_error {
             let reason = watch_error_reason(e);
@@ -315,6 +421,9 @@ impl EngineFooter {
                     .unwrap_or_else(|| {
                         "部分文件大小或时间未读全，名称搜索可用，相关筛选可能不全".into()
                     })
+                }
+                Some(e) if e.starts_with("文件信息补全已") => {
+                    return format!("{e}。可稍后重试内容索引；也可以重启服务让补采重新开始。");
                 }
                 Some(e) if e.contains("写入") || e.contains("persist") => {
                     "文件信息保存未完成".into()
@@ -460,7 +569,43 @@ mod tests {
             *loading = true
         };
         f.observe(&Ok(s));
-        assert_eq!(f.label(), "正在加载…");
+        assert_eq!(f.label(), "正在加载索引");
+    }
+
+    #[test]
+    fn backfill_scan_and_file_progress_are_visible_not_stuck_at_zero() {
+        let mut f = EngineFooter::default();
+        let mut s = status(500, 80);
+        if let IpcResponse::StatusResult {
+            metadata_ready,
+            backfill_done,
+            backfill_total,
+            backfill_scanned_dirs,
+            backfill_total_dirs,
+            backfill_error,
+            ..
+        } = &mut s
+        {
+            *metadata_ready = false;
+            *backfill_done = 0;
+            *backfill_total = 7_980_181;
+            *backfill_scanned_dirs = Some(400_000);
+            *backfill_total_dirs = Some(1_000_000);
+            *backfill_error = None;
+        }
+        f.observe(&Ok(s.clone()));
+        // 目录阶段 done 还是 0，但不能显示成“索引统计待获取/已连接”。
+        assert_eq!(f.label(), "正在扫描目录 40%");
+        assert!(f.tooltip().contains("正在扫描目录"));
+
+        if let IpcResponse::StatusResult {
+            backfill_done, ..
+        } = &mut s
+        {
+            *backfill_done = 1_995_045;
+        }
+        f.observe(&Ok(s));
+        assert_eq!(f.label(), "补全文件信息 25%");
     }
     #[test]
     fn zero_loading_preserves_counts_without_faking_zero_or_offline() {

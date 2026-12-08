@@ -260,8 +260,30 @@ pub struct SearchHit {
 pub struct BackfillProgress {
     pub done: AtomicU64,
     pub total: AtomicU64,
+    /// Windows 目录批读阶段：已扫描目录数 / 目录总数。
+    /// 这一阶段可能持续几十分钟且 `done` 一直为 0；必须单独上报，
+    /// 否则 GUI 只能显示「元数据回填 0%」，和卡死无法区分。
+    pub scanned_dirs: AtomicU64,
+    pub total_dirs: AtomicU64,
+    /// 最近一次进度变化（Unix 秒）。任何 done / scanned_dirs / total 更新都会刷新；
+    /// 用于停滞检测（长时间不变即认为补采卡住/pathological）。
+    pub last_progress_unix: AtomicU64,
     /// 回填被关闭 / 全部失败 / 线程异常时的说明；无问题时为 `None`。
     pub error: parking_lot::Mutex<Option<String>>,
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl BackfillProgress {
+    fn touch(&self) {
+        self.last_progress_unix
+            .store(now_unix(), Ordering::Relaxed);
+    }
 }
 
 impl Default for BackfillProgress {
@@ -269,6 +291,9 @@ impl Default for BackfillProgress {
         Self {
             done: AtomicU64::new(0),
             total: AtomicU64::new(0),
+            scanned_dirs: AtomicU64::new(0),
+            total_dirs: AtomicU64::new(0),
+            last_progress_unix: AtomicU64::new(0),
             error: parking_lot::Mutex::new(None),
         }
     }
@@ -835,6 +860,42 @@ impl SearchEngine {
     pub fn set_backfill_total(&self, total: u64) {
         self.backfill.total.store(total, Ordering::Relaxed);
         self.backfill.done.store(0, Ordering::Relaxed);
+        self.backfill.touch();
+    }
+
+    /// Windows 目录批读阶段：上报目录总数并清零已扫描计数。
+    pub fn set_backfill_scan_total(&self, total_dirs: u64) {
+        self.backfill.total_dirs.store(total_dirs, Ordering::Relaxed);
+        self.backfill.scanned_dirs.store(0, Ordering::Relaxed);
+        self.backfill.touch();
+    }
+
+    /// 更新目录扫描进度（只增不减；调用方按批上报，避免每条一个原子写）。
+    pub fn set_backfill_scanned_dirs(&self, scanned: u64) {
+        self.backfill.scanned_dirs.store(scanned, Ordering::Relaxed);
+        self.backfill.touch();
+    }
+
+    /// `(已扫描目录, 目录总数)`；未进入目录阶段时为 `(0, 0)`。
+    pub fn backfill_scan_snapshot(&self) -> (u64, u64) {
+        (
+            self.backfill.scanned_dirs.load(Ordering::Relaxed),
+            self.backfill.total_dirs.load(Ordering::Relaxed),
+        )
+    }
+
+    /// 标记补采仍在活动（例如读到一页目录但本页无需写入）。
+    pub fn touch_backfill_progress(&self) {
+        self.backfill.touch();
+    }
+
+    /// 距最近一次进度变化过去的秒数；尚未开始/已清空时为 `None`。
+    pub fn backfill_progress_age_secs(&self) -> Option<u64> {
+        let last = self.backfill.last_progress_unix.load(Ordering::Relaxed);
+        if last == 0 {
+            return None;
+        }
+        Some(now_unix().saturating_sub(last))
     }
 
     /// 回填关闭 / 失败原因；GUI 状态栏优先展示。
@@ -847,18 +908,26 @@ impl SearchEngine {
     }
 
     pub fn add_backfill_done(&self, n: u64) {
+        if n == 0 {
+            return;
+        }
         self.backfill.done.fetch_add(n, Ordering::Relaxed);
+        self.backfill.touch();
     }
 
     /// 把 done 直接置为 `n`（用于回填扫描完后从"目录扫描估算量"切回"实际命中量"，
     /// 避免双重计数）。
     pub fn reset_backfill_done_to(&self, n: u64) {
         self.backfill.done.store(n, Ordering::Relaxed);
+        self.backfill.touch();
     }
 
     fn clear_backfill_progress(&self) {
         self.backfill.done.store(0, Ordering::Relaxed);
         self.backfill.total.store(0, Ordering::Relaxed);
+        self.backfill.scanned_dirs.store(0, Ordering::Relaxed);
+        self.backfill.total_dirs.store(0, Ordering::Relaxed);
+        self.backfill.last_progress_unix.store(0, Ordering::Relaxed);
         *self.backfill.error.lock() = None;
         // overlay 不在这里清——上层 flush 落盘成功后再显式 clear。
     }

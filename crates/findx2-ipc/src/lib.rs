@@ -280,6 +280,13 @@ pub enum IpcResponse {
         backfill_done: u64,
         #[serde(default)]
         backfill_total: u64,
+        /// Windows 目录批读阶段：已扫描目录数 / 目录总数。
+        /// 老库补 `allocated` 时可能几十分钟 `backfill_done` 都为 0，
+        /// 这两个字段让 GUI 能显示"正在扫描目录 x%"而不是误判卡死。
+        #[serde(default)]
+        backfill_scanned_dirs: Option<u64>,
+        #[serde(default)]
+        backfill_total_dirs: Option<u64>,
         /// `true` 表示 service 进程已起、命名管道已监听，但 `index.bin` 还没加载完成。
         /// GUI 在该状态下应显示「索引加载中…」而不是「管道超时」。
         #[serde(default)]

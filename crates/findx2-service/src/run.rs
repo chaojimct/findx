@@ -213,6 +213,11 @@ fn maybe_rebuild_trigram(engine: &Arc<SearchEngine>, index: &Path) {
     }
 }
 
+/// 多个卷的批量重建（自动重建 / 旧拓扑升级）期间，单卷 rebuild_volume
+/// 不应各自拉起逐文件回填；统一由批量流程结束后决定。
+static BULK_REBUILD_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// 前台运行。（非 Windows 下不提供本模块）
 /// 控制台模式用的「永不停止」标志：无 Ctrl+C 优雅停（journal 重放兜底），签名对齐服务模式。
 pub(crate) fn never_stop_flag() -> Arc<AtomicBool> {
@@ -334,6 +339,7 @@ pub(crate) fn run_foreground(
     }
     let _index_owner = index_owner;
 
+    crate::load_state::note_custom_phase("正在加载索引分片");
     info!("加载索引 {:?}", index);
     let load_t0 = Instant::now();
     // v6 优先（增量分段文件）；v5 老库或 v6 损坏时回退 v5 并重建 v6（自愈，一次性全量写）。
@@ -355,6 +361,7 @@ pub(crate) fn run_foreground(
             if v6.manifest_exists() {
                 info!("v6 加载失败，回退 v5 并重建（{e:#}）");
             }
+            crate::load_state::note_custom_finished();
             let s = match load_index_bin_with_progress(&index, &|p| {
                 load_state::note_phase(p);
             }) {
@@ -383,6 +390,7 @@ pub(crate) fn run_foreground(
         }
     };
     // v6 变更记录从此刻开始：之后的 mark/compact/USN 都会进日志，commit 时回放进分段文件。
+    crate::load_state::note_custom_phase("正在回放变更日志");
     replay_wal_at_boot(&v6, &mut store);
     // Boot is not a fold: the clock starts now so the first periodic ticks
     // only heartbeat. (A restart backlog folds on size/journal bounds.)
@@ -427,6 +435,8 @@ pub(crate) fn run_foreground(
     // Status 显示「自动压缩墓碑」阶段（load_state 上报），GUI 状态栏可见。
     // 落盘失败只降级提示（内存已回收，下次启动重试）；守卫触发则 Err 退出，
     // 宁可不服务也不带可疑索引上线（历史事故教训，见 startup_compact 模块注释）。
+    // 压缩阶段有自己的 label（自动压缩墓碑）；先结束 v6 加载阶段。
+    crate::load_state::note_custom_finished();
     match crate::startup_compact::auto_compact_if_needed(&mut store, &index)? {
         crate::startup_compact::AutoCompactOutcome::Skipped => {}
         crate::startup_compact::AutoCompactOutcome::Compacted { saved_ok, .. } => {
@@ -544,14 +554,21 @@ pub(crate) fn run_foreground(
                 // 轮询 Status；重建期间不可设置 watch_error——healthy 按位图汇总，
                 // 任何卷带 error 都会把 healthy 打成 false，安装器 12s 门必超时）。
                 // 进度只走日志，不打扰 healthy / 代数回执校验。
+                crate::load_state::note_custom_phase("正在升级旧索引");
+                crate::load_state::note_rebuild_started("正在升级旧索引", total as u32);
                 std::thread::sleep(std::time::Duration::from_secs(20));
+                BULK_REBUILD_RUNNING.store(true, Ordering::Release);
                 let mut ok = 0usize;
-                for letter in letters {
+                for (i, letter) in letters.into_iter().enumerate() {
+                    crate::load_state::note_rebuild_volume(i as u32);
                     // 停机请求优先于升级：合并换入会长期占用写锁，等它自然结束会把
                     // SCM STOP 拖成数分钟的 StopPending（安装器只能超时拒绝替换）。
                     // 已完成的卷保留新拓扑，剩余卷下次启动自动重试。
                     if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
                         info!("停机请求：中止旧拓扑升级（已完成 {ok}/{total} 卷），剩余卷下次启动重试");
+                        BULK_REBUILD_RUNNING.store(false, Ordering::Release);
+                        crate::load_state::note_rebuild_finished();
+                        crate::load_state::note_custom_finished();
                         return;
                     }
                     info!(
@@ -567,12 +584,16 @@ pub(crate) fn run_foreground(
                         }
                     }
                 }
+                BULK_REBUILD_RUNNING.store(false, Ordering::Release);
+                crate::load_state::note_rebuild_finished();
+                crate::load_state::note_custom_finished();
                 if ok == total {
                     info!("旧版索引拓扑升级完成（{total} 卷）：目录占用树已随最后重建挂载");
                 } else {
                     tracing::warn!(
                         "旧版索引拓扑升级部分完成（{ok}/{total}）：占用树仍不可用，失败卷下次启动自动重试"
                     );
+                    crate::backfill::spawn_backfill(Arc::clone(&eng), idx.clone(), stop_flag.clone());
                 }
             })
             .map_err(|e| anyhow::anyhow!("spawn legacy-index-upgrade 失败: {e}"))?;
@@ -595,11 +616,91 @@ pub(crate) fn run_foreground(
         Some(crate::everything_ipc::spawn_everything_ipc(engine.clone()))
     };
 
+    // 老库缺元数据（size/mtime）或物理占用（v7 之前）时，直接按卷静默重建：
+    // 一次 $MFT 重扫同步拿全 size/mtime/allocated，比逐文件回填数百万条快，
+    // 也不会再出现 `metadata_ready=false` 长期卡住内容索引。重建期间旧索引
+    // 继续服务（freeze/回放协议见 rebuild_volume）。
+    let auto_rebuild = if flags.no_watch || flags.no_backfill {
+        false
+    } else {
+        let (alloc_ready, legacy, files) = {
+            let g = engine.index_store();
+            (g.allocated_ready, g.legacy_global_scope, g.entry_count())
+        };
+        let unknown = engine
+            .metadata_coverage(engine.metadata_epoch())
+            .map(|c| c.unknown)
+            .unwrap_or(0);
+        let gap_pct = if files > 0 {
+            unknown as f64 * 100.0 / files as f64
+        } else {
+            0.0
+        };
+        // 20% 缺口才值得整卷重建；小残留交给（已修复的）逐文件补采。
+        // legacy_global_scope 已由上面的旧拓扑升级线程负责重建，不重复。
+        let rebuild = !legacy && (!alloc_ready || gap_pct > 20.0);
+        if rebuild {
+            info!(
+                alloc_ready,
+                unknown,
+                files,
+                gap_pct,
+                "检测到索引元数据缺口：改为静默按卷重建文件索引，不再逐文件回填"
+            );
+        }
+        rebuild
+    };
+
     if flags.no_backfill {
         info!("已通过 --no-backfill 关闭后台元数据回填（fast 首遍后 size/mtime 可能为 0）");
         engine.set_backfill_error(Some(
             "元数据回填已关闭（设置或 --no-backfill）；时间与大小筛选可能不准".into(),
         ));
+    } else if auto_rebuild {
+        let eng = engine.clone();
+        let idx = index.clone();
+        let stop_flag = stop.clone();
+        let letters: Vec<char> = {
+            let g = engine.index_store();
+            g.volumes
+                .iter()
+                .map(|v| (v.volume_letter as char).to_ascii_uppercase())
+                .collect()
+        };
+        let spawned = std::thread::Builder::new()
+            .name("findx2-auto-rebuild".into())
+            .spawn(move || {
+                crate::load_state::note_custom_phase("正在重建文件索引");
+                crate::load_state::note_rebuild_started("正在重建文件索引", letters.len() as u32);
+                // 20s 启动宽限：等 USN watch 线程就绪（与旧拓扑升级线程一致）。
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                BULK_REBUILD_RUNNING.store(true, Ordering::Release);
+                let mut failed = false;
+                for (i, letter) in letters.into_iter().enumerate() {
+                    crate::load_state::note_rebuild_volume(i as u32);
+                    if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        info!("停机请求：中止自动重建（剩余卷下次启动继续）");
+                        break;
+                    }
+                    match rebuild_volume(&eng, letter, &idx) {
+                        Ok(()) => info!("自动重建：卷 {letter} 完成"),
+                        Err(e) => {
+                            error!("自动重建：卷 {letter} 失败: {e:#}（保留旧数据，退回逐文件补采）");
+                            failed = true;
+                        }
+                    }
+                }
+                BULK_REBUILD_RUNNING.store(false, Ordering::Release);
+                crate::load_state::note_rebuild_finished();
+                crate::load_state::note_custom_finished();
+                if failed {
+                    crate::backfill::spawn_backfill(Arc::clone(&eng), idx, stop_flag);
+                }
+            });
+        if let Err(e) = spawned {
+            error!("无法启动自动重建线程: {e}；退回逐文件补采");
+            crate::backfill::spawn_backfill(engine.clone(), index.clone(), stop.clone());
+        }
     } else {
         // `spawn_backfill` 自己按 metadata_ready / allocated_ready 两个正交就绪位
         // 决定是否真起线程；调用点不需要重复判断。
@@ -1464,8 +1565,12 @@ fn rebuild_volume(
     let(after_journal,_,_)=findx2_windows::query_journal_state(&vol_str)
         .map_err(|e|anyhow::anyhow!("rebuild post-scan journal unavailable: {e}"))?;
     if after_serial!=serial||after_journal!=usn.journal_id{return Err(anyhow::anyhow!("rebuild identity/journal changed during native scan; old index retained"));}
+    // 扫描本身已经同步填满 size/mtime/allocated；不要再用旧的
+    // `metadata_ready = false` 约定，否则重建完立刻又拉起一轮 7.98M 条的
+    // 逐文件回填（正是这次事故的来源）。
+    let metadata_ready = findx2_windows::metadata_is_complete(&files);
     let fresh = findx2_core::IndexBuilder::new(letter as u8, serial, usn.journal_id, usn.next_usn)
-        .build_from_raw(files, dirs, false)
+        .build_from_raw(files, dirs, metadata_ready)
         .map_err(|e| anyhow::anyhow!("卷 {letter} 索引构建失败: {e}"))?;
     info!(
         "卷 {letter} 重枚举完成：{} 条（旧索引仍在服务，开始离线合并）…",
@@ -1534,9 +1639,11 @@ fn rebuild_volume(
         index_path.to_path_buf(),
         "单卷重建后边车重建",
     );
-    // 合并后 metadata_ready=false（fast 重枚举），必须重新拉起回填；旧 overlay 下标已失效。
-    // 重建线程没有停机标志，传一个永远不会置位的 dummy（与主流程回填语义一致：可中断、可重入）。
-    crate::backfill::spawn_backfill(Arc::clone(engine), index_path.to_path_buf(), Arc::new(AtomicBool::new(false)));
+    // 合并后的元数据状态以扫描结果为准（见上面的 metadata_is_complete）；只有确实
+    // 未就绪时才回填。批量重建期间不在这里单独拉起，避免每卷都启动/中止一次。
+    if !BULK_REBUILD_RUNNING.load(Ordering::Acquire) {
+        crate::backfill::spawn_backfill(Arc::clone(engine), index_path.to_path_buf(), Arc::new(AtomicBool::new(false)));
+    }
     info!("卷 {letter} 重建完成（frozen={frozen}），恢复增量监听");
     Ok(())
 }

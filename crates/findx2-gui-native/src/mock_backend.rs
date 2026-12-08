@@ -189,6 +189,10 @@ fn handle_request(req: IpcRequest) -> IpcResponse {
             metadata_ready: true,
             backfill_done: 0,
             backfill_total: 0,
+
+            backfill_scanned_dirs: None,
+
+            backfill_total_dirs: None,
             loading: false,
             loading_stage: None,
             loading_elapsed_secs: None,

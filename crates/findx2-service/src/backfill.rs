@@ -88,7 +88,43 @@ pub(crate) fn spawn_backfill(engine: Arc<SearchEngine>, index_path: std::path::P
         return;
     }
     let engine_err = engine.clone();
-    let lifecycle=match crate::runtime_lifecycle::reserve(&engine,"backfill") {Ok(v)=>v.map(|p|p.require_result()),Err(_)=>{BACKFILL_RUNNING.store(false,Ordering::SeqCst);return}};
+    // 停滞看门狗：目录批读阶段可能几十分钟不写任何条目，如果连“页/目录推进”
+    // 都停了，就说明线程卡住。60 秒阈值必须放在独立线程里观察，因为主回填
+    // 线程卡住时自己无法报告。
+    let watchdog_stop = Arc::new(AtomicBool::new(false));
+    {
+        let stop_flag = watchdog_stop.clone();
+        let wd_engine = engine.clone();
+        let _ = std::thread::Builder::new()
+            .name("findx2-backfill-stall".into())
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_secs(15));
+                    if stop_flag.load(Ordering::Acquire) { break; }
+                    let Some(age) = wd_engine.backfill_progress_age_secs() else { continue };
+                    let ours = wd_engine
+                        .backfill_error_snapshot()
+                        .is_none_or(|s| s.starts_with("文件信息补全已"));
+                    if age >= 60 && ours {
+                        let (done,total)=wd_engine.backfill_progress_snapshot();
+                        let (scanned,dirs)=wd_engine.backfill_scan_snapshot();
+                        let msg=format!(
+                            "文件信息补全已 {age} 秒无进展（目录 {scanned}/{dirs}，已补全 {done}/{total}）；补采可能卡住，内容索引不再继续等待"
+                        );
+                        tracing::warn!("{msg}");
+                        #[cfg(windows)]
+                        crate::win_service::append_service_log(&msg);
+                        wd_engine.set_backfill_error(Some(msg));
+                    } else if age < 60 && !ours {
+                        // 真实错误保留；只清理看门狗自己的提示。
+                    } else if age < 60 {
+                        wd_engine.set_backfill_error(None);
+                    }
+                }
+            });
+    }
+    let lifecycle=match crate::runtime_lifecycle::reserve(&engine,"backfill") {Ok(v)=>v.map(|p|p.require_result()),Err(_)=>{watchdog_stop.store(true,Ordering::Release);BACKFILL_RUNNING.store(false,Ordering::SeqCst);return}};
+    let watchdog_stop_inner = watchdog_stop.clone();
     if let Err(e) = std::thread::Builder::new()
         .name("findx2-backfill".into())
         .spawn(move || {
@@ -98,6 +134,7 @@ pub(crate) fn spawn_backfill(engine: Arc<SearchEngine>, index_path: std::path::P
             let result = backfill_loop(engine.clone(), index_path, stop);
             #[cfg(unix)]
             let result = backfill_loop(engine.clone(), index_path);
+            watchdog_stop_inner.store(true, Ordering::Release);
             match &result{Ok(())=>crate::runtime_lifecycle::success_optional(&mut lifecycle),Err(e)=>crate::runtime_lifecycle::error_optional(&mut lifecycle,e.to_string())}
             if let Err(e)=result {
                 error!("元数据回填线程退出: {e}");
@@ -105,6 +142,7 @@ pub(crate) fn spawn_backfill(engine: Arc<SearchEngine>, index_path: std::path::P
             }
         })
     {
+        watchdog_stop.store(true, Ordering::Release);
         BACKFILL_RUNNING.store(false, Ordering::SeqCst);
         error!("无法启动回填线程: {e}");
         engine_err.set_backfill_error(Some(format!("无法启动回填线程：{e}")));
@@ -239,6 +277,7 @@ fn backfill_loop(engine: Arc<SearchEngine>, index_path: std::path::PathBuf) -> a
             }
         }
         std::thread::sleep(Duration::from_millis(1));
+        engine.touch_backfill_progress();
         start = end;
     }
 
@@ -495,6 +534,10 @@ fn backfill_loop(engine:Arc<SearchEngine>,index_path:std::path::PathBuf,stop:Arc
     let limits=Limits{workers,..Limits::default()};
     let cancel=stop.clone();
     let dirs=engine.index_store().dirs.len();
+    // 目录批读阶段可能持续几十分钟且 committed 一直为 0（旧库首次补 allocated）。
+    // 单独上报「已扫描目录/目录总数」，让 Status/GUI 能区分“在扫”和“卡死”。
+    engine.set_backfill_scan_total(dirs as u64);
+    let mut last_progress_log=Instant::now();
     let mut reader:Option<(u8,DirMetadataReader)>=None;
     let mut selected_volume=None;let mut failed_volumes=[false;256];
     let mut directory_pages=0usize;let mut directory_committed=0usize;let mut directory_errors=0usize;
@@ -505,6 +548,15 @@ fn backfill_loop(engine:Arc<SearchEngine>,index_path:std::path::PathBuf,stop:Arc
     // directory and resume next start (metadata_ready stays false).
     for di in 0..dirs {
         if cancel.load(Ordering::Acquire){info!("后台回填被停机请求中断，下次启动继续");return Ok(());}
+        // 每批目录刷新一次进度；每 15 秒写一条日志，长跑回填不再完全静默。
+        if di % 256 == 0 {
+            engine.set_backfill_scanned_dirs(di as u64);
+            if last_progress_log.elapsed() >= std::time::Duration::from_secs(15) {
+                let (done,total)=engine.backfill_progress_snapshot();
+                info!(dirs_done=di,dirs_total=dirs,directory_committed,directory_pages,directory_errors,done,total,"后台回填目录扫描进度");
+                last_progress_log=Instant::now();
+            }
+        }
         let Some((volume,frn))=engine.pending_metadata_directory(epoch,di).map_err(anyhow::Error::msg)? else{continue};
         if failed_volumes[volume as usize]{directory_errors+=1;continue;}
         if selected_volume!=Some(volume){
@@ -532,6 +584,9 @@ fn backfill_loop(engine:Arc<SearchEngine>,index_path:std::path::PathBuf,stop:Arc
             match r.read_page(){
                 Ok(Some(records))=>{
                     directory_pages+=1;
+                    // 即使本页无需写入（全部已就绪/已删除），也证明回填在推进；
+                    // 不能让它被停滞看门狗误判。
+                    engine.touch_backfill_progress();
                     let committed = match engine.commit_metadata_observation(volume,stamp,records,limits.directory_bytes) {
                         Ok(c) => c,
                         Err(e) if e.contains("epoch changed") => {
@@ -548,6 +603,7 @@ fn backfill_loop(engine:Arc<SearchEngine>,index_path:std::path::PathBuf,stop:Arc
             std::thread::yield_now();
         }
     }
+    engine.set_backfill_scanned_dirs(dirs as u64);
     let reader_bytes=reader.as_ref().map(|r|r.1.capacity_bytes()).unwrap_or(0);drop(reader);
     let pool=rayon::ThreadPoolBuilder::new().num_threads(limits.workers).thread_name(|i|format!("findx2-backfill-bounded-{i}")).build()?;
     let report=ticket_pass(&engine,epoch,&cancel,limits,|volume,items|{
