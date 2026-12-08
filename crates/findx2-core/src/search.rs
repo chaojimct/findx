@@ -2254,6 +2254,43 @@ impl SearchEngine {
         Ok(())
     }
 
+    /// 「接受残留」收尾：回填已遍历过全库，只剩极少数条目无法验证
+    /// （遍历期间被删除/改名、权限拒绝、或并发变更）。
+    ///
+    /// 与 `set_metadata_ready(true)` 的区别：后者要求**零残留**，否则拒绝。
+    /// 而实际机器上总会有千分之几的残留（实测 27,685 / 4,812,614 = 0.57%），
+    /// 零残留永远达不成 → 每次重启都从零重跑 381 万条元数据：
+    /// 跑满 CPU、占着索引写锁把搜索卡到超时，还会和内容索引构建互相等锁。
+    ///
+    /// 这里把残留条目的「未验证」位清掉（它们保留已有元数据，通常 size=0）
+    /// 然后置 ready，让回填真正结束。0.57% 条目的元数据不精确，
+    /// 换回的是「不再无限重跑」——这个取舍明确写在调用方日志里。
+    pub fn accept_residual_metadata(&self) -> Result<usize> {
+        let cleared = {
+            let mut g = self.store.write();
+            let mut cleared = 0usize;
+            for e in g.entries.iter_mut() {
+                if !e.is_deleted() && !e.is_dir_entry() && e.metadata_unverified() {
+                    e.set_metadata_unverified(false);
+                    cleared += 1;
+                }
+            }
+            cleared
+        };
+        let _drain = self.begin_metadata_drain();
+        let epoch = { let _g = self.store.read(); self.usage.lock().epoch };
+        self.flush_metadata_overlay_for_epoch(Some(epoch))?;
+        {
+            let mut g = self.store.write();
+            if !g.metadata_ready { g.mark_full_resync(); }
+            g.metadata_ready = true;
+        }
+        self.metadata_overlay.clear();
+        self.clear_backfill_progress();
+        self.bump_revision();
+        Ok(cleared)
+    }
+
     /// 物理占用列（`FileEntry::allocated`）采集完成的收尾。
     ///
     /// 与 `set_metadata_ready` 正交：老库（v5/v6）的 size/mtime 已经可信，

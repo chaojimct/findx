@@ -39,6 +39,7 @@ pub use extract::{
 };
 pub use facts::{ContentFlags, DocFacts, DocProps};
 pub use index::{
+    open_reader,
     content_dir_for, doc_count_readonly, doc_key, open_if_exists, open_or_create, schema_mismatch,
     ContentDocFlags, ContentFields, ContentHit, ContentIndex, DocMeta, MatchMode, SCHEMA_VERSION,
 };

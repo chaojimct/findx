@@ -169,12 +169,42 @@ pub enum SettingsEvent {
 }
 impl EventEmitter<SettingsEvent> for SettingsWindow {}
 
+/// 索引页内的二级分栏。原来这一页把「索引范围 / 已索引位置 / 排除策略 / 元数据」
+/// 四张卡和全文索引的五张卡全堆在一条长滚动里（445 行渲染代码），
+/// 用户要滚很久才能找到目标设置。拆成 tab 后每屏只显示一类。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IndexSubTab {
+    Scope,
+    Exclusions,
+    Metadata,
+    Content,
+}
+
+impl IndexSubTab {
+    pub const ALL: [IndexSubTab; 4] = [
+        IndexSubTab::Scope,
+        IndexSubTab::Exclusions,
+        IndexSubTab::Metadata,
+        IndexSubTab::Content,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            IndexSubTab::Scope => "范围",
+            IndexSubTab::Exclusions => "排除策略",
+            IndexSubTab::Metadata => "元数据",
+            IndexSubTab::Content => "全文索引",
+        }
+    }
+}
+
 pub struct SettingsWindow {
     embedded: bool,
     closing_app: bool,
     style: ThemeStyle,
     session: Entity<AppSession>,
     pub tab: SettingsTab,
+    index_sub_tab: IndexSubTab,
     // Live truth: every control writes through to the session and disk
     // immediately. There is no draft/original pair, no save button.
     settings: FindxGuiSettings,
@@ -317,6 +347,7 @@ impl SettingsWindow {
             } else {
                 SettingsTab::Appearance
             },
+            index_sub_tab: IndexSubTab::Scope,
             settings,
             theme,
             material,
@@ -862,7 +893,6 @@ impl Render for SettingsWindow {
             SettingsTab::Search => self.render_search_tab(tokens, cx).into_any_element(),
             SettingsTab::Index => settings_page()
                 .child(self.render_index_tab(&roots, tokens, cx))
-                .child(self.render_content_tab(tokens, cx))
                 .into_any_element(),
             SettingsTab::Service => settings_page()
                 .child(self.render_service_tab(tokens, cx))
@@ -1478,10 +1508,49 @@ impl SettingsWindow {
         tokens: FindxTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let selected = self.settings.drives.clone();
+        let body: AnyElement = match self.index_sub_tab {
+            IndexSubTab::Scope => self.render_index_scope(roots, tokens, cx),
+            IndexSubTab::Exclusions => self.render_index_exclusions(tokens, cx),
+            IndexSubTab::Metadata => self.render_index_meta(tokens, cx),
+            IndexSubTab::Content => self.render_content_tab(tokens, cx).into_any_element(),
+        };
         v_flex()
             .w_full()
             .gap_4()
+            .child(self.render_index_subtabs(tokens, cx))
+            .child(body)
+    }
+
+    /// 索引页的二级 tab 条。
+    fn render_index_subtabs(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = tokens;
+        h_flex()
+            .id("index-subtabs")
+            .w_full()
+            .gap_2()
+            .children(IndexSubTab::ALL.into_iter().map(|tab| {
+                Button::new(SharedString::from(format!("index-subtab-{}", tab.label())))
+                    .ghost()
+                    .h(px(30.))
+                    .px_3()
+                    .accessibility_label(tab.label())
+                    .label(tab.label())
+                    .selected(self.index_sub_tab == tab)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.index_sub_tab = tab;
+                        cx.notify();
+                    }))
+            }))
+    }
+
+    fn render_index_scope(
+        &self,
+        roots: &[String],
+        tokens: FindxTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self.settings.drives.clone();
+        v_flex().w_full().gap_4()
             .child(
                 settings_card(tokens)
                     .child(section_title("索引范围", tokens))
@@ -1544,6 +1613,11 @@ impl SettingsWindow {
                             })
                     }),
             )
+            .into_any_element()
+    }
+
+    fn render_index_exclusions(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
+        v_flex().w_full().gap_4()
             .child(
                 settings_card(tokens)
                     .child(section_title("排除策略", tokens))
@@ -1839,6 +1913,11 @@ impl SettingsWindow {
                     )
                     .child(settings_note(&self.policy_result, tokens)),
             )
+            .into_any_element()
+    }
+
+    fn render_index_meta(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
+        v_flex().w_full().gap_4()
             .child(
                 settings_card(tokens).child(section_title("元数据", tokens))
             .child(
@@ -1916,6 +1995,7 @@ impl SettingsWindow {
                 tokens,
             ))
         )
+            .into_any_element()
     }
 
     fn render_search_tab(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> impl IntoElement {

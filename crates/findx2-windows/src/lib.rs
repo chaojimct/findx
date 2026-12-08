@@ -27,7 +27,7 @@ pub use usn::{
     UsnWatchMsg,
 };
 #[cfg(windows)]
-pub use volumes::{enumerate_local_drive_letters, is_ssd};
+pub use volumes::{enumerate_local_drive_letters, free_bytes, is_ssd};
 
 #[cfg(windows)]
 pub use nt_dir_query::DirMetadataReader;

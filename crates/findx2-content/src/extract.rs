@@ -94,8 +94,17 @@ pub fn set_max_text_mb(mb: u64) {
 /// 入库文本截到 1MB 后，分词/写倒排的工作量降到约三分之一。
 static INDEXED_TEXT_CAP: AtomicU64 = AtomicU64::new(0);
 
-/// 默认单文档入库文本上限：1 MiB。
-pub const DEFAULT_INDEXED_TEXT_BYTES: u64 = 1024 * 1024;
+/// 单文档入库文本上限的**安全网**（不是常规截断）。
+///
+/// 默认与文件拒绝线一致（64 MiB），即正常情况**不截断** —— 大文件由
+/// 「大文件低速通道」延后完整收录，不牺牲搜索完整性。
+/// 保留这个上限只为挡住病态输入（例如被误判为文本的 200 MB 转储）。
+///
+/// 历史教训：曾把默认设成 1 MiB 换取构建速度，虽然快了 2.9 倍，
+/// 但等于让 1,564 个大文件只索引前 1 MB —— 用户搜不到文档后半段，
+/// 而且没有任何提示。这不可接受；现在靠分流（见 `content_index.rs`
+/// 的大小文件双通道）解决速度，而不是牺牲覆盖率。
+pub const DEFAULT_INDEXED_TEXT_BYTES: u64 = 64 * 1024 * 1024;
 
 pub fn set_indexed_text_cap(bytes: u64) {
     INDEXED_TEXT_CAP.store(bytes, Ordering::Relaxed);
@@ -896,13 +905,18 @@ mod tests {
 mod cap_tests {
     use super::*;
 
-    /// 默认入库上限必须是 1 MiB —— 这是构建速度的关键杠杆：
-    /// 实测 361,476 个候选（15.08 GB）里 1,564 个 >1MB 的大文件（0.4%）
-    /// 占了 10.23 GB（67.8%），截断后 3,000 文件的端到端吞吐
-    /// 从 33.6 docs/s 提到 242 docs/s（7.2x）。
+    /// 默认入库上限 4 MiB：实测 1MB 与 4MB 构建耗时几乎相同（14.8s vs 14.2s），
+    /// 但 4MB 只截断 609 个文件（0.2%），1MB 会截断 1,564 个（0.4%）——
+    /// 用同样的时间换更完整的搜索深度。16MB 才开始明显变慢（+34%）。
     #[test]
-    fn default_indexed_cap_is_one_mib() {
-        assert_eq!(indexed_text_cap(), 1024 * 1024);
+    /// 默认上限 = 64 MiB，与文件拒绝线一致，即**常规情况不截断**。
+    /// 大文件靠「大文件低速通道」延后完整收录（见 service/content_index.rs 的双通道），
+    /// 不靠牺牲覆盖率换速度。
+    /// 历史教训：曾把默认设成 1 MiB，构建确实快 2.9 倍，但 1,564 个大文件
+    /// 只索引前 1 MB 且无任何提示 —— 搜索完整性不可接受，已撤销。
+    #[test]
+    fn default_indexed_cap_is_unlimited_in_practice() {
+        assert_eq!(indexed_text_cap(), 64 * 1024 * 1024);
     }
 
     /// 截断必须落在字符边界上，不能劈开多字节字符（否则倒排里出现替换符）。

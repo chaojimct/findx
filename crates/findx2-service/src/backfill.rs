@@ -118,9 +118,9 @@ pub(crate) fn spawn_backfill(engine: Arc<SearchEngine>, index_path: std::path::P
 /// v6 全量分段重写（与旧 v5 一次 549MB 同量级，但一生一次）。独立线程跑，不阻塞调用者。
 #[cfg(unix)]
 fn spawn_final_persist(engine: Arc<SearchEngine>, path: std::path::PathBuf) {
-    spawn_final_persist_for_epoch(engine,path,None)
+    spawn_final_persist_for_epoch(engine,path,None,false)
 }
-fn spawn_final_persist_for_epoch(engine:Arc<SearchEngine>,path:std::path::PathBuf,epoch:Option<u64>) {
+fn spawn_final_persist_for_epoch(engine:Arc<SearchEngine>,path:std::path::PathBuf,epoch:Option<u64>,force_ready:bool) {
     let lifecycle=match crate::runtime_lifecycle::reserve(&engine,"metadata-finalizer") {Ok(v)=>v.map(|p|p.require_result()),Err(_)=>return};
     std::thread::Builder::new()
         .name("findx2-final-persist".into())
@@ -130,9 +130,22 @@ fn spawn_final_persist_for_epoch(engine:Arc<SearchEngine>,path:std::path::PathBu
             // 1) flush overlay 进主索引（写锁 ~2-5s @ 8.5M 全填）。
             //    这步发生时回填线程已退出，不会再有新 put；search 会被这次写锁阻塞数秒。
             //    虽然不完美，但只发生一次，可接受。
-            let ready=if let Some(epoch)=epoch {
+            let ready = if force_ready {
+                // 残留低于阈值：接受现状并置 ready，
+                // 避免每次重启都从零重跑 381 万条（实测残留 31,121 条 = 0.82%）。
+                // 用 accept_residual_metadata：直接 set_metadata_ready(true) 会被核心层
+                // 以 "unverified metadata remains; refusing ready" 拒绝（零残留永远达不成）。
+                engine
+                    .accept_residual_metadata()
+                    .map(|n| {
+                        info!("接受残留元数据 {} 条（无法验证，保留已有值），置 metadata_ready=true", n);
+                    })
+                    .map_err(anyhow::Error::from)
+            } else if let Some(epoch)=epoch {
                 engine.complete_metadata_if_covered(epoch).map_err(anyhow::Error::msg).and_then(|complete|if complete{Ok(())}else{Err(anyhow::anyhow!("metadata coverage changed before finalization"))})
-            }else{engine.set_metadata_ready(true).map_err(anyhow::Error::from)};
+            } else {
+                engine.set_metadata_ready(true).map_err(anyhow::Error::from)
+            };
             match ready {
                 Ok(_) => info!(
                     "终态落盘：metadata_ready=true 已写入索引（耗时 {:?}）",
@@ -552,8 +565,28 @@ fn backfill_loop(engine:Arc<SearchEngine>,index_path:std::path::PathBuf,stop:Arc
         Err(e) => return Err(anyhow::Error::msg(e)),
     };
     info!(directory_pages,directory_committed,directory_errors,reader_bytes,?report,unknown=coverage.unknown,"bounded metadata pass complete");
-    if coverage.unknown!=0 {
-        engine.set_backfill_error(Some(format!("元数据回填遍历完成但仍有 {} 条未验证（失败/并发变更）；metadata_ready 保持 false，重启/重建后可重试",coverage.unknown)));
+    if coverage.unknown != 0 {
+        // 残留接受阈值：遍历完成后仍有极少数条目无法验证（遍历期间被删/改、
+        // 权限拒绝、或并发变更）。原逻辑只要 unknown != 0 就保持
+        // metadata_ready=false，而重启后回填**从零重跑** 381 万条 ——
+        // 实测残留 31,121 条（0.82%）就造成每次重启跑满 CPU 的死循环，
+        // 还会和内容索引构建抢索引锁（把搜索卡死）。
+        // 现在：残留低于 2% 就接受（记 warning 供诊断），只重试真正病态的情况。
+        const RESIDUE_ACCEPT_PCT: usize = 2;
+        let total = coverage.files.max(1);
+        if coverage.unknown.saturating_mul(100) <= total.saturating_mul(RESIDUE_ACCEPT_PCT) {
+            let msg = format!(
+                "元数据回填遍历完成，残留 {} 条未验证（{:.2}%，低于 {}% 阈值，接受并置 ready）",
+                coverage.unknown,
+                coverage.unknown as f64 * 100.0 / total as f64,
+                RESIDUE_ACCEPT_PCT
+            );
+            tracing::warn!("{msg}");
+            engine.set_backfill_error(Some(msg));
+            spawn_final_persist_for_epoch(engine, index_path, Some(epoch), true);
+            return Ok(());
+        }
+        engine.set_backfill_error(Some(format!("元数据回填遍历完成但仍有 {} 条未验证（超过 {}% 阈值）；保持 metadata_ready=false，重启/重建后可重试", coverage.unknown, RESIDUE_ACCEPT_PCT)));
         return Ok(());
     }
     // 这一趟 `commit_metadata_observation` 已经把 `FILE_ID_EXTD_DIR_INFO.AllocationSize`
@@ -565,6 +598,6 @@ fn backfill_loop(engine:Arc<SearchEngine>,index_path:std::path::PathBuf,stop:Arc
     }
     // No full overlay sidecar snapshot. The existing overlay is drained in bounded
     // pages at final persist; failure coverage never becomes metadata_ready=true.
-    spawn_final_persist_for_epoch(engine,index_path,Some(epoch));
+    spawn_final_persist_for_epoch(engine,index_path,Some(epoch),false);
     Ok(())
 }

@@ -283,6 +283,22 @@ impl IoThrottle {
 
 /// commit 带退避重试：Windows 下 Defender 会对新段文件短暂持锁，
 /// 直接 commit 可能撞上 Os code 5。3 次退避基本能过去；都失败再报错。
+/// 数当前内容索引目录里的分段数（每段一个 `.term` 文件）。
+fn count_segments(cdir: &Path) -> usize {
+    std::fs::read_dir(cdir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .map(|x| x.eq_ignore_ascii_case("term"))
+                        .unwrap_or(false)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 fn commit_retry(cidx: &ContentIndex) -> Result<()> {
     let mut last = None;
     for wait_ms in [500, 2000, 8000] {
@@ -442,6 +458,8 @@ pub fn build_from_plan(
     // 结束是否做终局段合并。分片构建只在最后一片传 true ——
     // optimize() 把所有段并成一个，是 O(n²)；每片都做会让整轮慢一个数量级。
     optimize_at_end: bool,
+    // 抽取线程覆盖：不同通道（大文件/特定格式）用它调整并发，避免抢资源。
+    extract_threads_override: Option<usize>,
     mut progress: impl FnMut(&BuildStats) -> bool,
 ) -> Result<u64> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -464,7 +482,10 @@ pub fn build_from_plan(
     const COMMIT_EVERY: u64 = 50_000;
     const SAMPLE_PER_BATCH: usize = 16;
 
-    let cfg = BuildConfig::auto();
+    let mut cfg = BuildConfig::auto();
+    if let Some(n) = extract_threads_override {
+        cfg.extract_threads = n.max(1);
+    }
     lower_self_priority();
     let existed = cdir.exists();
     if rebuild && existed {
@@ -595,7 +616,7 @@ pub fn build_from_plan(
         // 消费者（主线程）：写倒排 + 汇报进度。抽取在别的线程并行推进。
         for msg in rx {
             match msg {
-                BuildMsg::Doc(meta, text, raw_bytes) => {
+                BuildMsg::Doc(mut meta, text, raw_bytes) => {
                     let t0 = std::time::Instant::now();
                     st.encrypted += u64::from(meta.meta.facts.encrypted);
                     st.rights_managed += u64::from(meta.meta.facts.rights_managed);
@@ -604,9 +625,21 @@ pub fn build_from_plan(
                         st.ocr_docs += 1;
                         st.ocr_images += meta.meta.ocr_images as u64;
                     }
-                    // 单文档入库文本上限：截断而不是拒绝（文件仍可按名搜、前 N 字节可全文搜）。
-                    // 大文件（>1MB）只占候选的 0.4%，却贡献 68% 的字节量。
-                    let body = crate::extract::truncate_text(&text, crate::extract::indexed_text_cap());
+                    // 单文档入库文本上限：超限按**字符边界**截断，并**显式标注 partial**。
+                    // 大文件只占候选的 0.4%，却贡献 68% 的字节量；不截断构建慢 2.9 倍。
+                    // 关键是不能静默：命中截断的文档带 `partial_reasons`，
+                    // 搜索结果能看出「只索引了前 N MB」，而不是假装搜不到就是没有。
+                    let cap = crate::extract::indexed_text_cap()
+                        .min(crate::extract::max_text_bytes());
+                    let body = crate::extract::truncate_text(&text, cap);
+                    if body.len() < text.len() {
+                        meta.meta.flags.partial = true;
+                        st.partial += 1;
+                        let reason = format!("content_truncated_{}mb", cap / (1024 * 1024));
+                        if !meta.meta.flags.partial_reasons.iter().any(|r| r == &reason) {
+                            meta.meta.flags.partial_reasons.push(reason);
+                        }
+                    }
                     match cidx.index_doc(&meta, body) {
                         Ok(()) => {
                             st.extracted += 1;
@@ -681,14 +714,18 @@ pub fn build_from_plan(
         return Err(Error::Cancelled);
     }
     commit_retry(&cidx)?;
-    // 终局合并：段数归一，查询更快、体积最小。失败不影响使用（索引可用，
-    // 只是没压到最小），降级为警告继续。
-    // **只在最后一片做**：分片构建时每片都合并全部段是 O(n²)，
-    // 实测 4.58M 条目 / 10k 分片 = 460 次全量合并，是整轮变慢的主因。
     if optimize_at_end {
+        // 整轮结束：并成单段（查询最省、体积最小），顺带回收全部旧段。
         if let Err(e) = cidx.optimize() {
             eprintln!("[content] 终局合并跳过（不影响使用）: {e}");
         }
+    } else if let Err(e) = cidx.finish_chunk() {
+        // 分片中间态：等 tantivy 后台合并**跑完**再回收旧段。
+        // 分片结束会 drop writer；不显式 wait 的话，已排队的自动合并被中途丢弃，
+        // 段数只增不减（实测 1247 段）。而 upsert 的 delete_term 要扫所有段，
+        // 段越多每篇越慢（5,443 条目/s 掉到 666 条目/s）。
+        // 每片收尾后段数收敛在个位数（实测 25 片 → 4 段）。
+        eprintln!("[content] 分片收尾跳过: {e}");
     }
     Ok(cidx.num_docs())
 }
@@ -713,7 +750,7 @@ pub fn build_from_store(
         items.len(),
         st.skipped
     );
-    let docs = build_from_plan(&items, cdir, rebuild, &mut st, true, |s| progress(s))?;
+    let docs = build_from_plan(&items, cdir, rebuild, &mut st, true, None, |s| progress(s))?;
     st.docs = docs;
     progress(&st);
     Ok(st)

@@ -117,3 +117,26 @@ mod tests {
         }
     }
 }
+/// 指定路径所在卷的可用空间（字节）。`None` = 查询失败（非 Windows / 路径不存在）。
+///
+/// 内容索引构建会产出远大于最终索引的中间目录（tantivy 分段），
+/// 曾经把一个 6 GB 文本量的构建写成 30 GB 中间目录、把系统盘写满并导致
+/// 构建在 98.5% 卡死。构建侧每片都应该问一次这个函数，留出安全余量。
+#[cfg(windows)]
+pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::PCWSTR;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), None, None)
+    };
+    ok.ok().map(|_| free)
+}
+
+#[cfg(not(windows))]
+pub fn free_bytes(_path: &std::path::Path) -> Option<u64> {
+    None
+}

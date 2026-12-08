@@ -371,21 +371,26 @@ pub(crate) fn content_opt_with(
     use_ini: bool,
     use_full: bool,
 ) -> Option<Arc<dyn findx2_core::ContentSearch>> {
-    let g = hub().lock().ok()?;
-    if g.state != StateKind::Ready {
-        return None;
+    let (state, index_bin, main, ini, full) = {
+        let g = hub().lock().ok()?;
+        (
+            g.state,
+            g.index_bin.clone(),
+            g.index.clone(),
+            if use_ini { g.aux_ini.clone() } else { None },
+            if use_full { g.aux_full.clone() } else { None },
+        )
+    };
+    if state != StateKind::Ready {
+        // 「边建边搜」：构建中也能搜到**已提交**的部分结果。
+        // 只读句柄不抢 writer 锁，所以不会像以前那样让搜索卡到超时。
+        return partial_content(&index_bin);
     }
-    let main = g.index.clone()?;
-    let ini = if use_ini { g.aux_ini.clone() } else { None };
-    let full = if use_full { g.aux_full.clone() } else { None };
+    let main = main?;
     if ini.is_none() && full.is_none() {
         return Some(main as Arc<dyn findx2_core::ContentSearch>);
     }
-    Some(Arc::new(MergedContentSearch {
-        main,
-        ini,
-        full,
-    }) as Arc<dyn findx2_core::ContentSearch>)
+    Some(Arc::new(MergedContentSearch { main, ini, full }) as Arc<dyn findx2_core::ContentSearch>)
 }
 
 /// 主库 + 拼音辅库合并查询：主库精确命中在前，辅库拼音命中补后（按键去重，截断到 limit）。
@@ -788,6 +793,12 @@ fn start_build_scope(
             return Err("内容索引已过期（文件索引已重建），请点“重建”而不是“构建”".into());
         }
         let engine = g.engine.clone().ok_or("文件名索引尚未加载")?;
+        // 防死锁：元数据回填和内容索引构建都要拿索引写锁，并发会互相等
+        // （实测服务卡在 StopPending 十几分钟、搜索全部超时）。
+        // 回填未完成（metadata_ready=false）时拒绝启动内容构建，让上层提示用户等待。
+        if !engine.metadata_ready() {
+            return Err("正在后台补全文件元数据（metadata_ready=false），请等它完成后再构建内容索引，避免两者争索引锁导致搜索卡死".into());
+        }
         // 构建期间停增量 worker（同一目录不允许两个 writer），job 进 stash。
         stop_incremental_locked(&mut g);
         let prev = g.index.clone();
@@ -1524,11 +1535,67 @@ fn run_build(
     let attempt = resume.as_ref().map(|r| r.attempts + 1).unwrap_or(1);
     let mut first = true;
     let mut result: Result<u64, findx2_content::Error> = Ok(0);
+    // ── 大小文件双通道 ───────────────────────────────────────────────────
+    // 用户要求：不仅要快，而且**不能牺牲收录完整性**。
+    // 大文件（>1 MiB）只占候选的 0.4%，却贡献 68% 的字节量，是构建慢的主因；
+    // 但它们也是「全文搜索真正要覆盖」的内容，不能截断、不能跳过。
+    // 方案：小文件走全速通道先建（分钟级就能搜），大文件进积压队列，
+    // 之后用**低并发**通道补建 —— 不抢 IO/CPU，前台使用不受影响，最终全量收录。
+    const LARGE_FILE_THRESHOLD: u64 = 1024 * 1024;
+    const LARGE_BACKLOG_CAP: usize = 20_000;
+    let extract_threads = findx2_content::BuildConfig::auto().extract_threads;
+    // 大文件通道只用四分之一的抽取线程（至少 2 条），把机器留给用户。
+    let low_threads = (extract_threads / 4).max(2);
+    let mut large_backlog: Vec<findx2_content::PlanItem> = Vec::new();
+        let run = |batch: &[findx2_content::PlanItem],
+                   rebuild_flag: bool,
+                   optimize_at_end: bool,
+                   threads: Option<usize>,
+                   st: &mut findx2_content::BuildStats|
+         -> Result<u64, findx2_content::Error> {
+            let flag = cancel_flag.clone();
+            findx2_content::build_from_plan(
+                batch,
+                &cdir,
+                rebuild_flag,
+                st,
+                optimize_at_end,
+                threads,
+                |s| {
+                    if let Ok(mut g) = hub().lock() {
+                        if let Some(b) = g.build.as_mut() {
+                            b.scanned = s.scanned;
+                            b.extracted = s.extracted;
+                            b.skipped = s.skipped;
+                            b.failed = s.failed;
+                        }
+                    }
+                    !flag.load(Ordering::Acquire)
+                },
+            )
+        };
     let mut start = resume.as_ref().map(|r| r.start).unwrap_or(0);
     while start < entry_len {
         if cancel_flag.load(Ordering::Acquire) {
             result = Err(findx2_content::Error::Cancelled);
             break;
+        }
+        // 磁盘守卫：内容索引的中间目录远大于最终索引（tantivy 分段），
+        // 曾经把一个 6 GB 文本量的构建写成 30 GB、把系统盘写满，
+        // 构建在 98.5% 卡死且服务再无响应。这里每片查一次可用空间，
+        // 留 2 GiB 余量就报错退出（错误信息带路径，用户能自己清盘重试）。
+        if let Some(free) = findx2_windows::free_bytes(&index_bin) {
+            const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+            if free < MIN_FREE_BYTES {
+                result = Err(findx2_content::Error::Io(
+                    cdir.display().to_string(),
+                    std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        format!("磁盘可用空间不足（剩 {:.1} GB，需 ≥2 GB）", free as f64 / 1073741824.0),
+                    ),
+                ));
+                break;
+            }
         }
         let end = (start + PLAN_CHUNK).min(entry_len);
         // 短持锁：纯内存规划，毫秒级。
@@ -1574,22 +1641,31 @@ fn run_build(
         // 续建时目录里已经有已入库文档，绝不能走 `rebuild`（会删目录重来）。
         let rebuild_flag = first && resume.is_none() && (rebuild || use_tmp);
         first = false;
-        let flag = cancel_flag.clone();
-        // 终局段合并只在**最后一片**做：optimize() 是 O(n²)（每片都合并全部段会让整轮慢一个数量级）。
-        let is_last_chunk = end >= entry_len;
-        match findx2_content::build_from_plan(&items, &cdir, rebuild_flag, &mut st, is_last_chunk, |s| {
-            if let Ok(mut g) = hub().lock() {
-                if let Some(b) = g.build.as_mut() {
-                    b.scanned = s.scanned;
-                    b.extracted = s.extracted;
-                    b.skipped = s.skipped;
-                    b.failed = s.failed;
-                }
+
+        // 分流：小于阈值走全速通道，其余进大文件积压队列。
+        let (small, large): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .partition(|i| i.size < LARGE_FILE_THRESHOLD);
+        large_backlog.extend(large);
+
+        // 小文件通道收尾条件：最后一片且积压队列已空，才做终局段合并。
+        let small_is_last = end >= entry_len && large_backlog.is_empty();
+        if !small.is_empty() {
+            if let Err(e) = run(&small, rebuild_flag, small_is_last, None, &mut st) {
+                result = Err(e);
+                break;
             }
-            !flag.load(Ordering::Acquire)
-        }) {
-            Ok(_) => {}
-            Err(e) => {
+        } else if small_is_last {
+            // 本片没有小文件但已是终点：仍要合并段，否则段数不受控。
+            if let Err(e) = run(&[], rebuild_flag, true, None, &mut st) {
+                result = Err(e);
+                break;
+            }
+        }
+        // 积压过多就先清一批（低速通道），控制内存。
+        if large_backlog.len() > LARGE_BACKLOG_CAP {
+            let batch: Vec<_> = large_backlog.drain(..).collect();
+            if let Err(e) = run(&batch, false, false, Some(low_threads), &mut st) {
                 result = Err(e);
                 break;
             }
@@ -1611,6 +1687,16 @@ fn run_build(
                     st: st.clone(),
                 },
             );
+        }
+    }
+    // 大文件低速通道收尾：所有小文件建完后，把积压的大文件全量补建。
+    if result.is_ok() && !large_backlog.is_empty() {
+        // 小文件已全部建完 → 大文件阶段**放开全部线程**（用户要求：不再限制 1/4）。
+        // 按体积升序处理，进度感更平滑；PDF/Office 的重活排在后面。
+        let mut batch: Vec<_> = large_backlog.drain(..).collect();
+        batch.sort_by_key(|i| i.size);
+        if let Err(e) = run(&batch, false, true, None, &mut st) {
+            result = Err(e);
         }
     }
     let docs = match result {
@@ -2285,4 +2371,49 @@ mod merged_search_tests {
         assert!(!orphan.exists(), "orphan build dir should be removed");
         assert!(keep.exists(), "active build dir must be kept");
     }
+}
+/// 「边建边搜」句柄缓存：(构建目录, 只读索引, 上次 reload 时间)。
+static PARTIAL: Mutex<Option<(std::path::PathBuf, Arc<findx2_content::ContentIndex>, std::time::Instant)>> =
+    Mutex::new(None);
+
+/// 构建进行中时，用**只读句柄**打开构建目录里已提交的段，让搜索能立刻出结果。
+///
+/// 为什么不直接复用构建线程的 writer：它持有目录锁，查询侧打不开；而且
+/// `build_from_plan` 每片新建 writer，查询侧抢锁只会把搜索卡到超时。
+/// 只读句柄 + `reload()` 是 tantivy 的标准做法：能看到所有已 commit 的段，
+/// 与 writer 完全解耦。reload 限流 800ms，避免每次查询都扫 meta。
+fn partial_content(index_bin: &std::path::Path) -> Option<Arc<dyn findx2_core::ContentSearch>> {
+    let final_dir = findx2_content::content_dir_for(index_bin);
+    let parent = final_dir.parent()?;
+    let prefix = format!("{}.build-", final_dir.file_name()?.to_string_lossy());
+    let mut newest: Option<(std::path::PathBuf, std::time::SystemTime)> = None;
+    for e in std::fs::read_dir(parent).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let mt = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if newest.as_ref().is_none_or(|(_, t)| mt > *t) {
+            newest = Some((e.path(), mt));
+        }
+    }
+    let dir = newest?.0;
+    let mut slot = PARTIAL.lock().ok()?;
+    let reuse = matches!(slot.as_ref(), Some((p, _, _)) if p == &dir);
+    if !reuse {
+        let ci = findx2_content::open_reader(&dir).ok()?;
+        *slot = Some((dir, Arc::new(ci), std::time::Instant::now()));
+    }
+    let (_, ci, last) = slot.as_mut()?;
+    if last.elapsed().as_millis() >= 800 {
+        let _ = ci.reload();
+        *last = std::time::Instant::now();
+    }
+    if ci.num_docs() == 0 {
+        return None;
+    }
+    Some(ci.clone() as Arc<dyn findx2_core::ContentSearch>)
 }

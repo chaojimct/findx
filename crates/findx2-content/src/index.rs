@@ -633,9 +633,70 @@ impl ContentIndex {
     /// 终局合并：把所有段并成一个（查询更快、体积最小）。
     /// 全量构建结束时调一次（增量构建不调，靠后台自然合并）。
     /// 耗时与体积成正比（GB 级约数分钟），失败也不影响使用（返回 Err 即可忽略）。
+    /// 当前可搜索段数。分片构建用它决定何时合并，防止段数无上限增长
+    /// （实测：460 片不合并会把 6.1 GB 文本膨胀成 30 GB 的中间目录）。
+    pub fn segment_count(&self) -> usize {
+        self.index
+            .searchable_segment_ids()
+            .map(|v| v.len())
+            .unwrap_or(0)
+    }
+
+    /// 分片收尾：让 tantivy 的后台合并策略**跑完**，再回收旧段文件。
+    ///
+    /// 这是段数失控的根因修复：`build_from_plan` 每个分片新建一个 writer，
+    /// 分片结束直接 drop → tantivy 已排入队列的自动合并被中途丢弃，
+    /// 段数只增不减（实测 1247 段）。而 `delete_term` 要扫所有段（upsert 语义），
+    /// 段越多每篇文档入库越慢 —— 速度从 5,443 条目/s 掉到 666 条目/s。
+    /// 所以每片结束必须显式等合并线程结束。
+    pub fn finish_chunk(&self) -> Result<()> {
+        let taken = { self.writer.write().take() };
+        if let Some(w) = taken {
+            // 先把已完成合并留下的孤儿文件收掉……
+            let _ = w.garbage_collect_files().wait();
+            // ……再等后台合并线程全部结束（消费 writer，之后本对象不再持有）。
+            let _ = w.wait_merging_threads();
+        }
+        self.reader.reload().map_err(Error::from)?;
+        Ok(())
+    }
+
+    /// 只回收被合并 / 删除掉的段文件，不做合并。
+    ///
+    /// 分片构建期间用它就够：tantivy 的自动合并策略会负责控制段数，
+    /// 但**不会**删除被合并掉的旧段文件 —— 不回收时旧文件持续堆积累，
+    /// 实测 6 GB 文本写成 30 GB 目录、把系统盘写满。
+    /// 之所以不在每片做全量 `optimize()`：那是把所有段并成一个的 O(n²)，
+    /// 460 个分片下来会把构建拖慢一倍以上。
+    pub fn garbage_collect(&self) -> Result<()> {
+        let w = self.writer.read();
+        if let Some(w) = w.as_ref() {
+            let _ = w.garbage_collect_files().wait();
+        }
+        Ok(())
+    }
+
+    /// 刷新只读句柄，看到最新提交的段（边建边搜用）。
+    pub fn reload(&self) -> Result<()> {
+        self.reader.reload().map_err(Error::from)?;
+        Ok(())
+    }
+
     pub fn optimize(&self) -> Result<()> {
-        let ids = self.index.searchable_segment_ids().map_err(Error::from)?;
-        if ids.len() > 1 {
+        // tantivy 自带后台自动合并，会和我们显式合并抢同一批段
+        // （`merge` 报 "segments ... could not be found in the SegmentManager"）。
+        // 所以：取 id → merge → 失败就重取 id 重试；无论如何都做一次垃圾回收。
+        //
+        // **垃圾回收才是磁盘膨胀的根治**：合并只生成新段，被合并掉的旧段文件
+        // 不会自动消失。实测不回收时 6 GB 文本写成 30 GB 目录、把系统盘写满。
+        for attempt in 0..3 {
+            let ids = match self.index.searchable_segment_ids() {
+                Ok(ids) => ids,
+                Err(_) => break,
+            };
+            if ids.len() <= 1 {
+                break;
+            }
             let fut = {
                 let mut w = self.writer.write();
                 let Some(w) = w.as_mut() else {
@@ -645,9 +706,19 @@ impl ContentIndex {
                 };
                 w.merge(&ids)
             };
-            let _ = fut.wait().map_err(Error::from)?;
+            match fut.wait() {
+                Ok(_) => break,
+                Err(_) if attempt < 2 => continue, // 竞态：重取 id 再试
+                Err(e) => return Err(Error::from(e)),
+            }
         }
-        self.reader.reload()?;
+        {
+            let w = self.writer.read();
+            if let Some(w) = w.as_ref() {
+                let _ = w.garbage_collect_files().wait();
+            }
+        }
+        self.reader.reload().map_err(Error::from)?;
         Ok(())
     }
 
@@ -1622,4 +1693,29 @@ mod tests {
         // 没有 content: 时整串作为词（文件名/拼音查询走不到预览）。
         assert_eq!(content_needles("青松"), vec!["青松"]);
     }
+}
+/// 只读打开一个内容索引目录（**不创建 writer**，不会抢目录锁）。
+///
+/// 用于「边建边搜」：构建线程持有 writer，查询侧另开一个只读句柄 +
+/// `reload()` 就能看到**已提交**的段，不必等整轮建完，也不会互相阻塞。
+pub fn open_reader(dir: &Path) -> Result<ContentIndex> {
+    let (schema, fields) = build_schema();
+    std::fs::create_dir_all(dir).map_err(|e| Error::Io(dir.display().to_string(), e))?;
+    let mmap = tantivy::directory::MmapDirectory::open(dir)
+        .map_err(|e| Error::Index(format!("打开内容索引目录失败: {e}")))?;
+    let index = Index::open_or_create(mmap, schema)?;
+    index
+        .tokenizers()
+        .register(TOKENIZER_JIEBA, HybridTokenizer::new());
+    let reader = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()?;
+    Ok(ContentIndex {
+        index,
+        fields,
+        reader,
+        writer: RwLock::new(None),
+        snippets: crate::snippet::SnippetPool::new(),
+    })
 }
