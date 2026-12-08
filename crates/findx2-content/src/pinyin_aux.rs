@@ -123,7 +123,18 @@ pub fn full_text(chars: &[char]) -> String {
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(plain);
+        // ü 必须归一化成 ASCII 的 v：用户键盘打不出 ü，查询侧 `split_pinyin_query`
+        // 把 "lvzheng" 切成 ["lv","zheng"]。若索引里存 "lü zheng"，
+        // 带 ü 的字（绿/女/吕/律/率/旅/铝…）永远不可能被拼音命中。
+        // 实测 `pinyin_texts("绿证")` 曾返回 "lü zheng"，与查询的 "lv" 不匹配 —— 
+        // 这就是「全拼搜 lvzheng 搜不到绿证」的直接原因。
+        for c in plain.chars() {
+            out.push(match c {
+                'ü' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' => 'v',
+                'Ü' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' => 'V',
+                _ => c,
+            });
+        }
         count += 1;
     }
     out
@@ -648,5 +659,37 @@ mod split_tests {
         assert!(fuzzy_variants("man").contains(&"mang"), "man↔mang");
         assert!(fuzzy_variants("ma").is_empty(), "精确音节无变体");
         assert!(fuzzy_variants("xyz").is_empty(), "非法串无变体");
+    }
+}
+#[cfg(test)]
+mod umlaut_tests {
+    use super::*;
+
+    /// ü 必须归一化成 ASCII 的 v，否则带 ü 的字拼音永远搜不到。
+    ///
+    /// 实测事故：索引侧 `pinyin_texts("绿证")` 返回 "lü zheng"，
+    /// 而查询侧 `split_pinyin_query("lvzheng")` 只能切出 ["lv","zheng"]
+    /// （用户键盘打不出 ü，且查询入口只接受 ASCII）→ 绿/女/吕/律 全族失效。
+    #[test]
+    fn full_pinyin_normalizes_umlaut_to_v() {
+        assert_eq!(pinyin_texts("绿证").1, "lv zheng");
+        assert_eq!(pinyin_texts("女").1, "nv");
+        for text in ["绿", "女", "吕", "律", "率", "旅", "铝", "略"] {
+            let (_, full) = pinyin_texts(text);
+            assert!(
+                full.is_ascii(),
+                "{text} 的拼音 {full:?} 含非 ASCII 字母（ü 未归一化）"
+            );
+        }
+    }
+
+    /// 查询侧与索引侧必须能对上：索引存什么，用户输入什么就能切出什么。
+    #[test]
+    fn query_syllables_match_index_tokens() {
+        let (_, full) = pinyin_texts("绿证");
+        let idx: Vec<&str> = full.split(' ').collect();
+        let (heads, tail) = split_pinyin_query("lvzheng").expect("应能切分");
+        assert_eq!(heads, idx);
+        assert!(tail.is_empty());
     }
 }
