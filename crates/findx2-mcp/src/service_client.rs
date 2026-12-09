@@ -119,6 +119,7 @@ impl ServiceClient {
             IpcResponse::UsageCapabilitiesResult {
                 logical_tree,
                 allocated,
+                ..
             } => Ok((logical_tree, allocated)),
             IpcResponse::Error { message } => Err(message),
             other => Err(format!("意外的响应类型: {other:?}")),

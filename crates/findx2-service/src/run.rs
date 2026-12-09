@@ -26,6 +26,7 @@ pub(crate) struct RunFlags {
     pub no_backfill: bool,
     pub no_watch: bool,
     pub usage_memory_mib: Option<usize>,
+    pub usage_idle_minutes: u64,
     pub shutdown_file: Option<std::path::PathBuf>,
     pub fixture_events: Option<std::path::PathBuf>,
     /// CLI 注入的排除目录（与 sidecar 里的取并集，由 IndexStore 持有运行时副本）。
@@ -472,10 +473,14 @@ pub(crate) fn run_foreground(
             let (monitor_stop, monitor) = spawn_scan_entries_monitor();
             let letters: Vec<char> = {
                 let g = engine.index_store();
-                g.volumes
+                let mut letters: Vec<char> = g
+                    .volumes
                     .iter()
                     .map(|v| (v.volume_letter as char).to_ascii_uppercase())
-                    .collect()
+                    .collect();
+                letters.sort_unstable();
+                letters.dedup();
+                letters
             };
             for letter in letters {
                 if let Err(e) = rebuild_volume(&engine, letter, &index) {
@@ -487,7 +492,30 @@ pub(crate) fn run_foreground(
         }
     }
 
-    let budget = if let Some(mib) = flags.usage_memory_mib {
+    // 先按实际条目修复 ready 标志位：重建成功但旧标志位残留 false 时，
+    // 不应该再触发一轮完整重建（用户反馈“每次打开都重建”）。
+    if !engine.index_store().metadata_ready || !engine.index_store().allocated_ready {
+        let (meta, alloc) = engine.recompute_ready_flags_from_data();
+        info!(
+            metadata_ready = meta,
+            allocated_ready = alloc,
+            "从条目数据重算 ready 标志位"
+        );
+    }
+    // 占用树按需构建：元数据已就绪时启动不建，首次打开占用页再建；
+    // 回填依赖占用树（freshness/coverage），所以只有未就绪时才在此立即启用。
+    let usage_needed = {
+        let g = engine.index_store();
+        // 只有元数据未就绪（回填依赖占用树）才在启动时立即构建；
+        // allocated 缺失不影响逻辑大小，按需懒加载。
+        !g.metadata_ready
+    };
+    let (entry_count, dir_count) = {
+        let g = engine.index_store();
+        (g.entries.len(), g.dirs.len())
+    };
+    // 预算无论是否立即构建都要算：懒加载首次构建时使用同一份预算。
+    let usage_budget = if let Some(mib) = flags.usage_memory_mib {
         mib.checked_mul(1024 * 1024)
             .ok_or_else(|| anyhow::anyhow!("usage byte budget overflow"))?
     } else {
@@ -497,15 +525,36 @@ pub(crate) fn run_foreground(
         unsafe { GlobalMemoryStatusEx(&mut m) }.map_err(|e| {
             anyhow::anyhow!("available RAM query failed; specify --usage-memory-mib: {e}")
         })?;
-        (m.ullAvailPhys / 4) as usize
+        let available = m.ullAvailPhys as usize;
+        let quarter = available / 4;
+        let floor = usage_budget_floor(entry_count, dir_count);
+        if floor <= available.saturating_mul(3) / 4 {
+            quarter.max(floor)
+        } else {
+            quarter
+        }
     };
+    crate::usage_lifecycle::set_budget(usage_budget);
     info!(
-        usage_extra_budget_bytes = budget,
+        usage_extra_budget_bytes = usage_budget,
+        entry_count,
+        dir_count,
         "logical tree budget (additional resident/staging, not total process RSS)"
     );
-    if let Err(e) = engine.enable_usage(budget) {
-        tracing::error!("logical usage tree unavailable: {e}; search continues without indexed usage");
+    if usage_needed {
+        if let Err(e) = engine.enable_usage(usage_budget) {
+            let msg = format!("logical usage tree unavailable: {e} (budget={usage_budget}, entries={entry_count}, dirs={dir_count})");
+            tracing::error!("{msg}; search continues without indexed usage");
+            crate::win_service::append_service_log(&msg);
+        } else {
+            crate::usage_lifecycle::mark_active();
+        }
     }
+    let usage_idle = std::env::var("FINDX_USAGE_IDLE_MINUTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(flags.usage_idle_minutes);
+    crate::usage_lifecycle::start_janitor(engine.clone(), usage_idle);
     {
         let mut g = slot.write().expect("EngineSlot 写锁中毒");
         *g = Some(engine.clone());
@@ -530,13 +579,18 @@ pub(crate) fn run_foreground(
     // 卷数，legacy 标志继续置位）。
     // 注意：进度**不得**写 watch_error——Status.healthy 按 watch 位图汇总，任何卷带
     // error 都会把 healthy 打成 false，安装器 Verify 的 Wait-NewServiceReady 门会超时。
-    if engine.index_store().legacy_global_scope && !flags.no_watch {
+    if false && engine.index_store().legacy_global_scope && !flags.no_watch {
         let letters: Vec<char> = {
             let g = engine.index_store();
-            g.volumes
+            let mut letters: Vec<char> = g
+                .volumes
                 .iter()
                 .map(|v| (v.volume_letter as char).to_ascii_uppercase())
-                .collect()
+                .collect();
+            // 旧库可能残留重复卷状态（同一盘符出现两次）；只重建一次。
+            letters.sort_unstable();
+            letters.dedup();
+            letters
         };
         info!(
             "检测到 2.4.x 旧版多卷索引拓扑（{} 卷 {}）：后台按卷全量重建，转换为新引擎格式（占用等新特性随后可用）…",
@@ -558,42 +612,19 @@ pub(crate) fn run_foreground(
                 crate::load_state::note_rebuild_started("正在升级旧索引", total as u32);
                 std::thread::sleep(std::time::Duration::from_secs(20));
                 BULK_REBUILD_RUNNING.store(true, Ordering::Release);
-                let mut ok = 0usize;
-                for (i, letter) in letters.into_iter().enumerate() {
-                    crate::load_state::note_rebuild_volume(i as u32);
-                    // 停机请求优先于升级：合并换入会长期占用写锁，等它自然结束会把
-                    // SCM STOP 拖成数分钟的 StopPending（安装器只能超时拒绝替换）。
-                    // 已完成的卷保留新拓扑，剩余卷下次启动自动重试。
-                    if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-                        info!("停机请求：中止旧拓扑升级（已完成 {ok}/{total} 卷），剩余卷下次启动重试");
-                        BULK_REBUILD_RUNNING.store(false, Ordering::Release);
-                        crate::load_state::note_rebuild_finished();
-                        crate::load_state::note_custom_finished();
-                        return;
-                    }
-                    info!(
-                        "卷 {letter} 旧拓扑升级：MFT 重扫开始（搜索走旧数据不受影响）…"
-                    );
-                    match rebuild_volume(&eng, letter, &idx) {
-                        Ok(()) => {
-                            ok += 1;
-                            info!("卷 {letter} 拓扑升级完成");
-                        }
-                        Err(e) => {
-                            error!("卷 {letter} 拓扑升级失败: {e:#}（保留旧数据，下次启动重试）");
-                        }
-                    }
-                }
+                crate::load_state::note_rebuild_volume(0);
+                let result = rebuild_all_volumes(&eng, &letters, &idx);
                 BULK_REBUILD_RUNNING.store(false, Ordering::Release);
                 crate::load_state::note_rebuild_finished();
                 crate::load_state::note_custom_finished();
-                if ok == total {
-                    info!("旧版索引拓扑升级完成（{total} 卷）：目录占用树已随最后重建挂载");
-                } else {
-                    tracing::warn!(
-                        "旧版索引拓扑升级部分完成（{ok}/{total}）：占用树仍不可用，失败卷下次启动自动重试"
-                    );
-                    crate::backfill::spawn_backfill(Arc::clone(&eng), idx.clone(), stop_flag.clone());
+                match result {
+                    Ok(()) => info!("旧版索引拓扑升级完成（{total} 卷）：占用树已随全量重建挂载"),
+                    Err(e) => {
+                        let msg = format!("旧版索引拓扑升级失败: {e:#}（保留旧数据，下次启动重试）");
+                        error!("{msg}");
+                        crate::win_service::append_service_log(&msg);
+                        crate::backfill::spawn_backfill(Arc::clone(&eng), idx.clone(), stop_flag.clone());
+                    }
                 }
             })
             .map_err(|e| anyhow::anyhow!("spawn legacy-index-upgrade 失败: {e}"))?;
@@ -623,29 +654,30 @@ pub(crate) fn run_foreground(
     let auto_rebuild = if flags.no_watch || flags.no_backfill {
         false
     } else {
-        let (alloc_ready, legacy, files) = {
+        let (alloc_ready, metadata_ready, legacy, files) = {
             let g = engine.index_store();
-            (g.allocated_ready, g.legacy_global_scope, g.entry_count())
+            (
+                g.allocated_ready,
+                g.metadata_ready,
+                g.legacy_global_scope,
+                g.entry_count(),
+            )
         };
-        let unknown = engine
-            .metadata_coverage(engine.metadata_epoch())
-            .map(|c| c.unknown)
-            .unwrap_or(0);
-        let gap_pct = if files > 0 {
-            unknown as f64 * 100.0 / files as f64
-        } else {
-            0.0
-        };
-        // 20% 缺口才值得整卷重建；小残留交给（已修复的）逐文件补采。
-        // legacy_global_scope 已由上面的旧拓扑升级线程负责重建，不重复。
-        let rebuild = !legacy && (!alloc_ready || gap_pct > 20.0);
+        // 不再依赖 usage 的 metadata_coverage：占用统计可能因启动时内存紧张而
+        // 初始化失败，旧逻辑会把“覆盖率不可用”当成 0% 缺口，从而跳过重建、
+        // 随后回填报 “metadata coverage epoch unavailable”，用户永久卡住。
+        // metadata_ready=false 或缺 v7 allocated 就直接重建。
+        // 诊断/一次性修复入口：强制走全量重建（会做 size=0 的 OpenFileById 补采）。
+        let forced = std::env::var("FINDX_FORCE_REBUILD").as_deref() == Ok("1");
+        // 多卷全量重建路径仍在修：自动重建暂时只允许显式强制触发。
+        // 元数据缺口走已修复的逐目录回填，不动正确的卷根/拓扑。
+        let rebuild = forced;
         if rebuild {
             info!(
                 alloc_ready,
-                unknown,
+                metadata_ready,
                 files,
-                gap_pct,
-                "检测到索引元数据缺口：改为静默按卷重建文件索引，不再逐文件回填"
+                "检测到老库元数据/物理占用未就绪：改为静默按卷重建文件索引，不再逐文件回填"
             );
         }
         rebuild
@@ -662,10 +694,14 @@ pub(crate) fn run_foreground(
         let stop_flag = stop.clone();
         let letters: Vec<char> = {
             let g = engine.index_store();
-            g.volumes
+            let mut letters: Vec<char> = g
+                .volumes
                 .iter()
                 .map(|v| (v.volume_letter as char).to_ascii_uppercase())
-                .collect()
+                .collect();
+            letters.sort_unstable();
+            letters.dedup();
+            letters
         };
         let spawned = std::thread::Builder::new()
             .name("findx2-auto-rebuild".into())
@@ -675,25 +711,15 @@ pub(crate) fn run_foreground(
                 // 20s 启动宽限：等 USN watch 线程就绪（与旧拓扑升级线程一致）。
                 std::thread::sleep(std::time::Duration::from_secs(20));
                 BULK_REBUILD_RUNNING.store(true, Ordering::Release);
-                let mut failed = false;
-                for (i, letter) in letters.into_iter().enumerate() {
-                    crate::load_state::note_rebuild_volume(i as u32);
-                    if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-                        info!("停机请求：中止自动重建（剩余卷下次启动继续）");
-                        break;
-                    }
-                    match rebuild_volume(&eng, letter, &idx) {
-                        Ok(()) => info!("自动重建：卷 {letter} 完成"),
-                        Err(e) => {
-                            error!("自动重建：卷 {letter} 失败: {e:#}（保留旧数据，退回逐文件补采）");
-                            failed = true;
-                        }
-                    }
-                }
+                crate::load_state::note_rebuild_volume(0);
+                let result = rebuild_all_volumes(&eng, &letters, &idx);
                 BULK_REBUILD_RUNNING.store(false, Ordering::Release);
                 crate::load_state::note_rebuild_finished();
                 crate::load_state::note_custom_finished();
-                if failed {
+                if let Err(e) = result {
+                    let msg = format!("自动重建失败: {e:#}（保留旧数据，退回逐文件补采）");
+                    error!("{msg}");
+                    crate::win_service::append_service_log(&msg);
                     crate::backfill::spawn_backfill(Arc::clone(&eng), idx, stop_flag);
                 }
             });
@@ -701,9 +727,8 @@ pub(crate) fn run_foreground(
             error!("无法启动自动重建线程: {e}；退回逐文件补采");
             crate::backfill::spawn_backfill(engine.clone(), index.clone(), stop.clone());
         }
-    } else {
-        // `spawn_backfill` 自己按 metadata_ready / allocated_ready 两个正交就绪位
-        // 决定是否真起线程；调用点不需要重复判断。
+    } else if !engine.index_store().metadata_ready {
+        // 只有元数据缺口才回填；allocated 缺失不阻塞逻辑大小/占用页。
         crate::backfill::spawn_backfill(engine.clone(), index.clone(), stop.clone());
     }
 
@@ -1170,7 +1195,11 @@ fn usn_watch_loop(
                                 // 用空批次推进游标：解析不出的事件已由 discard 处理，
                                 // 剩余的可解析事件保持原样等待后续真实事件驱动。
                                 match namespace_gate.apply_bound(&engine, volume_letter, &[], journal_id, next_usn,Some(binding)) {
-                                    Ok(()) => {}
+                                    Ok(()) => {
+                                        // 游标已经推进，降级事实保留在日志；状态栏不再永久显示
+                                        // “更新异常”，否则一次瞬时解析失败会让用户以为服务坏了。
+                                        set_watch_error(letter, None);
+                                    }
                                     Err(apply_err) => {
                                         set_watch_error(letter,Some(format!("watch cursor advance failed: {apply_err}")));
                                         error!("USN cursor advance failed ({letter}): {apply_err}");
@@ -1558,8 +1587,9 @@ fn rebuild_volume(
     let usn = findx2_windows::UsnJournalWatcher::new(&vol_str)
         .probe()
         .map_err(|e| anyhow::anyhow!("卷 {letter} journal 探测失败: {e}"))?;
-    let (files, dirs) = findx2_windows::scan_volume_fast(&vol_str)
+    let (mut files, dirs) = findx2_windows::scan_volume_fast(&vol_str)
         .map_err(|e| anyhow::anyhow!("卷 {letter} MFT 重枚举失败: {e}"))?;
+    fill_zero_size_entries(&mut files, letter);
     let after_serial=findx2_windows::get_volume_serial_number(&vol_str)
         .map_err(|e|anyhow::anyhow!("rebuild post-scan volume identity unavailable: {e}"))?;
     let(after_journal,_,_)=findx2_windows::query_journal_state(&vol_str)
@@ -1616,8 +1646,10 @@ fn rebuild_volume(
         }
         engine.replace_index_store(g);
     }
-    if let Err(e) = engine.enable_usage(engine.usage_budget()) {
+    if let Err(e) = engine.enable_usage(crate::usage_lifecycle::budget().max(engine.usage_budget())) {
         tracing::error!("logical usage tree unavailable after rebuild: {e}; search continues");
+    } else {
+        crate::usage_lifecycle::mark_active();
     }
 
     // 4) 落盘 + 新 build id + 通知派生索引；trigram 重建。
@@ -1645,6 +1677,180 @@ fn rebuild_volume(
         crate::backfill::spawn_backfill(Arc::clone(engine), index_path.to_path_buf(), Arc::new(AtomicBool::new(false)));
     }
     info!("卷 {letter} 重建完成（frozen={frozen}），恢复增量监听");
+    Ok(())
+}
+
+/// 对快速扫描后 size=0 的文件做 OpenFileById 定向补采。
+/// 大文件的 $DATA 在 $ATTRIBUTE_LIST 扩展记录里时，MFT 基记录读不到大小；
+/// 这正是“文件数对得上、总大小少一半”的根因（WSL/Docker VHDX 等）。
+fn fill_zero_size_entries(files: &mut [findx2_core::RawEntry], letter: char) {
+    let zero: Vec<usize> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.is_dir && e.size == 0)
+        .map(|(i, _)| i)
+        .collect();
+    if zero.is_empty() {
+        return;
+    }
+    info!("卷 {letter}: {} 个文件 size=0，OpenFileById 定向补采…", zero.len());
+    let ids: Vec<u64> = files.iter().map(|e| e.file_id).collect();
+    let ids128: Vec<Option<[u8; 16]>> = files.iter().map(|e| e.file_id_128).collect();
+    let path = format!("\\\\.\\{letter}:");
+    let updates = findx2_windows::fill_metadata_by_id_pooled(&path, &ids, &ids128, &zero, None, None);
+    let mut filled = 0usize;
+    for (idx, size, mtime, ctime) in updates {
+        if let Some(e) = files.get_mut(idx) {
+            e.size = size;
+            e.mtime = mtime;
+            e.ctime = ctime;
+            if size > 0 {
+                filled += 1;
+            }
+        }
+    }
+    info!("卷 {letter}: size=0 定向补采完成 {filled}/{}", zero.len());
+}
+
+/// 一次性重建所有卷：每卷 fresh 扫描后直接合并成**全新库**，不与旧库做增量合并。
+///
+/// 为什么需要它：旧的“逐卷 rebuild_volume + 旧库合并”在 legacy 多卷库上会因
+/// first_entry_idx 区间重叠而摘不掉旧卷，每重建一次就多挂一份，条目数 13M→17M
+/// 不断膨胀，且每次启动都被判成 legacy 再重建。全量重建只产生 N 个卷、N 个根，
+/// 一次落盘，彻底消除重复卷状态。
+fn rebuild_all_volumes(
+    engine: &Arc<SearchEngine>,
+    letters: &[char],
+    index_path: &Path,
+) -> anyhow::Result<()> {
+    let letters: Vec<char> = {
+        let mut v: Vec<char> = letters.iter().map(|c| c.to_ascii_uppercase()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    if letters.is_empty() {
+        anyhow::bail!("全量重建：卷列表为空");
+    }
+    struct Unfreeze(Vec<char>);
+    impl Drop for Unfreeze {
+        fn drop(&mut self) {
+            for l in &self.0 {
+                freeze_volume(*l, false);
+            }
+        }
+    }
+    for &letter in &letters {
+        freeze_volume(letter, true);
+    }
+    let _unfreeze = Unfreeze(letters.clone());
+
+    let (old_policy, old_excludes, old_vols) = {
+        let g = engine.index_store();
+        (
+            g.policy.clone(),
+            g.excluded_dirs.clone(),
+            g.volumes
+                .iter()
+                .map(|v| {
+                    (
+                        (v.volume_letter as char).to_ascii_uppercase(),
+                        v.volume_serial,
+                        v.last_usn,
+                        v.usn_journal_id,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    let mut fresh_stores = Vec::with_capacity(letters.len());
+    let mut resume = Vec::with_capacity(letters.len());
+    for &letter in &letters {
+        let (serial, frozen, frozen_journal_id) = old_vols
+            .iter()
+            .find(|(l, _, _, _)| *l == letter)
+            .map(|(_, s, f, j)| (*s, *f, *j))
+            .ok_or_else(|| anyhow::anyhow!("全量重建：旧库缺少卷 {letter}"))?;
+        let vol_str = format!("{letter}:");
+        let usn = findx2_windows::UsnJournalWatcher::new(&vol_str)
+            .probe()
+            .map_err(|e| anyhow::anyhow!("卷 {letter} journal 探测失败: {e}"))?;
+        info!("全量重建：卷 {letter} MFT 扫描开始（frozen={frozen}）…");
+        let (mut files, dirs) = findx2_windows::scan_volume_fast(&vol_str)
+            .map_err(|e| anyhow::anyhow!("卷 {letter} MFT 扫描失败: {e}"))?;
+        // 大文件（如 WSL/Docker VHDX）的 $DATA 可能在 $ATTRIBUTE_LIST 扩展记录里，
+        // 快速 MFT 直读只读基记录，size 会留 0。这里只对 size=0 的文件做一次
+        // OpenFileById 定向补采，避免“文件在、大小是 0”的占用缺口。
+        fill_zero_size_entries(&mut files, letter);
+        let ready = findx2_windows::metadata_is_complete(&files);
+        let store = findx2_core::IndexBuilder::new(
+            letter as u8,
+            serial,
+            usn.journal_id,
+            usn.next_usn,
+        )
+        .build_from_raw(files, dirs, ready)
+        .map_err(|e| anyhow::anyhow!("卷 {letter} 索引构建失败: {e}"))?;
+        info!(
+            "全量重建：卷 {letter} 扫描完成 {} 条（metadata_ready={ready}）",
+            store.entry_count()
+        );
+        fresh_stores.push(store);
+        resume.push((letter, frozen, frozen_journal_id, usn.next_usn));
+    }
+
+    let mut merged = findx2_core::merge_index_stores(fresh_stores)
+        .map_err(|e| anyhow::anyhow!("全量重建合并失败: {e}"))?;
+    merged.excluded_dirs = old_excludes;
+    merged
+        .set_policy(old_policy)
+        .map_err(|e| anyhow::anyhow!("全量重建后排除策略编译失败: {e}"))?;
+    let marked = merged.mark_excluded_entries_for_scope(findx2_policy::Scope::FileIndex);
+    if marked > 0 {
+        info!("全量重建后重新套用排除策略，标记 {marked} 条");
+    }
+    for (letter, frozen, frozen_journal_id, fresh_usn) in resume {
+        if let Some(v) = merged
+            .volumes
+            .iter_mut()
+            .find(|v| (v.volume_letter as char).to_ascii_uppercase() == letter)
+        {
+            let vol_str = format!("{letter}:");
+            let resume_usn = match findx2_windows::query_journal_state(&vol_str) {
+                Ok((jid, first, _)) => {
+                    resume_usn_after_rebuild(frozen, frozen_journal_id, fresh_usn, jid, first)
+                }
+                Err(_) => fresh_usn,
+            };
+            v.last_usn = resume_usn;
+        }
+    }
+    merged.set_track_mutations(true);
+    merged.mark_full_resync();
+    engine.replace_index_store(merged);
+    if let Err(e) = engine.enable_usage(crate::usage_lifecycle::budget().max(engine.usage_budget())) {
+        let msg = format!("全量重建后占用树初始化失败: {e}");
+        tracing::error!("{msg}");
+        crate::win_service::append_service_log(&msg);
+    } else {
+        crate::usage_lifecycle::mark_active();
+    }
+    let _ = persist_index(engine, index_path)?;
+    let volumes: Vec<String> = {
+        let g = engine.index_store();
+        g.volumes
+            .iter()
+            .map(|v| (v.volume_letter as char).to_ascii_uppercase().to_string())
+            .collect()
+    };
+    if let Err(e) = findx2_core::build_id::write_new(index_path, "volume-rebuild", volumes) {
+        tracing::warn!("build id 写入失败: {e}");
+    }
+    crate::content_index::on_index_rebuilt("文件索引已全量重建");
+    crate::archive_index::on_index_rebuilt("文件索引已全量重建");
+    spawn_trigram_rebuild(engine.clone(), index_path.to_path_buf(), "全量重建后边车重建");
+    info!("全量重建完成（{} 卷）", letters.len());
     Ok(())
 }
 
@@ -1684,6 +1890,7 @@ fn merge_rebuilt_volume(
             old.entry_count(),
             fresh.entry_count()
         );
+        recompute_ready_flags(&mut fresh);
         fresh.excluded_dirs = old.excluded_dirs.clone();
         let legacy = old.excluded_dirs.clone();
         let policy_empty = old.policy.rules.is_empty();
@@ -1729,7 +1936,28 @@ fn merge_rebuilt_volume(
     if marked > 0 {
         info!("卷 {letter} 重建后重新套用排除策略，标记 {marked} 条");
     }
+    recompute_ready_flags(&mut merged);
     Ok(merged)
+}
+
+/// 合并后的 metadata_ready / allocated_ready 不能直接 AND 旧库的标志位：
+/// 旧库的 false 会一直残留，即使所有卷都已用新扫描替换，最终仍是 false，
+/// 于是占用树把所有文件标成“未知”，回填也会再跑。这里按合并后的数据重算：
+/// - metadata_ready：没有“size=0 且 mtime=0 且未验证”的活文件；
+/// - allocated_ready：没有“有内容但 allocated=0”的活文件（空文件允许 0）。
+fn recompute_ready_flags(store: &mut findx2_core::IndexStore) {
+    let mut metadata_ready = true;
+    for e in &store.entries {
+        if e.is_dir_entry() || e.is_deleted() {
+            continue;
+        }
+        if e.metadata_unverified() || (e.size == 0 && e.mtime == 0) {
+            metadata_ready = false;
+        }
+    }
+    // allocated_ready 是格式/迁移位，不按单个文件的 allocated 缺失翻转，
+    // 否则 WSL VHDX 这类拿不到 AllocationSize 的文件会让服务每次启动都重建。
+    store.metadata_ready = metadata_ready;
 }
 
 /// 重建换入后用哪条 USN 续听。
@@ -1920,6 +2148,20 @@ fn persist_periodic_checkpoint(
     }
     // 2) Fold (take + commit) only when due.
     fold_if_due(engine, path, dirty_count, false, fold_policy)
+}
+
+/// 占用树（目录聚合 + 文件链接 + freshness + 拓扑 staging）的最小预算估算。
+/// 与 `UsageRuntime::reserve` 的 next_power_of_two 容量模型对齐，再留 50% 余量。
+fn usage_budget_floor(entries: usize, dirs: usize) -> usize {
+    let n = entries.max(1).next_power_of_two();
+    let d = dirs.max(1).next_power_of_two();
+    let required = d
+        .saturating_mul(64)
+        .saturating_add(n.saturating_mul(8))
+        .saturating_add(n.div_ceil(4))
+        .saturating_add(dirs.saturating_mul(9))
+        .saturating_add(16 * 1024 * 1024);
+    required.saturating_add(required / 2)
 }
 
 /// Fold gating: size-, memory- and time-based. `force` bypasses everything

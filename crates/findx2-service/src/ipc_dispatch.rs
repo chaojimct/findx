@@ -131,12 +131,29 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
         (IpcRequest::UpgradeCapabilities { .. }, _) => IpcResponse::Error {
             message: "unsupported durable-upgrade protocol version; refuse before service stop".into(),
         },
-        (IpcRequest::UsageCapabilities, Some(eng)) if eng.usage_available() => {
-            IpcResponse::UsageCapabilitiesResult { logical_tree: 1, allocated: false }
+        (IpcRequest::UsageCapabilities, Some(eng)) => {
+            match crate::usage_lifecycle::request(&eng) {
+                crate::usage_lifecycle::State::Ready => IpcResponse::UsageCapabilitiesResult {
+                    logical_tree: 1,
+                    allocated: false,
+                    reason: None,
+                },
+                crate::usage_lifecycle::State::Initializing => IpcResponse::UsageCapabilitiesResult {
+                    logical_tree: 0,
+                    allocated: false,
+                    reason: Some("占用统计正在初始化，请稍候…".into()),
+                },
+                crate::usage_lifecycle::State::Unavailable(error) => IpcResponse::UsageCapabilitiesResult {
+                    logical_tree: 0,
+                    allocated: false,
+                    reason: Some(error),
+                },
+            }
         }
-        (IpcRequest::UsageCapabilities, _) => IpcResponse::UsageCapabilitiesResult {
+        (IpcRequest::UsageCapabilities, None) => IpcResponse::UsageCapabilitiesResult {
             logical_tree: 0,
             allocated: false,
+            reason: Some("索引加载中，占用统计尚未初始化".into()),
         },
         (
             IpcRequest::UsageChildren {
@@ -146,7 +163,21 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 max_bytes,
             },
             Some(eng),
-        ) => match eng.usage_page(&path, expected, after, max_bytes) {
+        ) => {
+            if !eng.usage_available() {
+                match crate::usage_lifecycle::request(&eng) {
+                    crate::usage_lifecycle::State::Ready => {}
+                    crate::usage_lifecycle::State::Initializing => {
+                        return IpcResponse::Error {
+                            message: "占用统计正在初始化，请稍候…".into(),
+                        };
+                    }
+                    crate::usage_lifecycle::State::Unavailable(error) => {
+                        return IpcResponse::Error { message: error };
+                    }
+                }
+            }
+            match eng.usage_page(&path, expected, after, max_bytes) {
             Ok(p) => {
                 let item = |n: findx2_core::usage::UsageItem| findx2_ipc::UsageItemDto {
                     id: n.id,
@@ -183,7 +214,8 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 }
             }
             Err(message) => IpcResponse::Error { message },
-        },
+            }
+        }
         (IpcRequest::UsageChildren { .. }, None) => IpcResponse::Error {
             message: "index loading; usage initializing".into(),
         },
@@ -984,7 +1016,8 @@ mod usage_tests {
             process_request(&slot, IpcRequest::UsageCapabilities),
             IpcResponse::UsageCapabilitiesResult {
                 logical_tree: 1,
-                allocated: false
+                allocated: false,
+                ..
             }
         ));
         let req = |expected| IpcRequest::UsageChildren {

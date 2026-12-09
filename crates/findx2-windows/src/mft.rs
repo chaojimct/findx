@@ -497,7 +497,9 @@ mod imp {
         let root_folder = volume_to_folder_root(root);
         if let Some(root_frn) = file_id_from_path(Path::new(&root_folder)) {
             if !dirs.iter().any(|d| d.file_id == root_frn) {
-                dirs.push(RawEntry {
+                // 根必须是 dirs[0]：parent_id==0 的哨兵只有指向 dirs[0] 才是自父根。
+                // 追加到末尾会挂到别的目录下，多卷合并后 C:\ 混入 E: 数据。
+                dirs.insert(0, RawEntry {
                     file_id: root_frn,
                     file_id_128: None,
                     parent_id: 0,

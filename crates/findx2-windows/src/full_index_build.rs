@@ -63,7 +63,7 @@ fn index_one_volume(
     // （USN 不可用）需要这层降级。
     // Establish a journal before capturing the pre-scan resume point, including first use.
     let _ = crate::ensure_usn_journal(volume_trim);
-    let ((journal_id, next_usn), (files, dirs)) = capture_before_scan(
+    let ((journal_id, next_usn), (mut files, dirs)) = capture_before_scan(
         || match crate::UsnJournalWatcher::new(volume_trim).probe() {
             Ok(usn) => (usn.journal_id, usn.next_usn),
             Err(e) => {
@@ -82,6 +82,12 @@ fn index_one_volume(
             }
         },
     )?;
+    // MFT 直读在文件属性外置（$ATTRIBUTE_LIST 指向扩展记录）或稀疏/压缩
+    // 大文件上拿不到 $DATA 大小，会留下 size=0。典型：WSL 的 ext4.vhdx
+    // （180GB）被记成 0，占用页整卷少算上百 GB。ATTRIBUTE_LIST 解析已经
+    // 覆盖大部分，剩下的用 OpenFileById 兜底补齐（空文件会原样返回 0）。
+    fill_missing_sizes(&mut files, volume_trim);
+
     // 建库顺手保障 journal（P0-3；有管理员才成功，否则内部降级跳过）。
     let builder = IndexBuilder::new(letter, serial, journal_id, next_usn);
     findx2_core::progress!(
@@ -101,6 +107,43 @@ fn index_one_volume(
         );
     }
     builder.build_from_raw(files, dirs, metadata_ready)
+}
+
+/// 对 MFT 直读拿不到大小（size=0）的文件按 FILE_ID 打开补齐。
+///
+/// 只补 size/mtime/ctime，不改变目录/拓扑；空文件打开后仍是 0，不算失败。
+fn fill_missing_sizes(files: &mut [findx2_core::RawEntry], volume_trim: &str) {
+    let zero: Vec<usize> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.is_dir && e.size == 0)
+        .map(|(i, _)| i)
+        .collect();
+    if zero.is_empty() {
+        return;
+    }
+    let letter = volume_trim
+        .chars()
+        .find(|c| c.is_ascii_alphabetic())
+        .unwrap_or('C')
+        .to_ascii_uppercase();
+    findx2_core::progress!("卷 {}：{} 个文件 size=0，OpenFileById 兜底补采…", volume_trim, zero.len());
+    let ids: Vec<u64> = files.iter().map(|e| e.file_id).collect();
+    let ids128: Vec<Option<[u8; 16]>> = files.iter().map(|e| e.file_id_128).collect();
+    let path = format!("\\\\.\\{letter}:");
+    let updates = crate::fill_metadata_by_id_pooled(&path, &ids, &ids128, &zero, None, None);
+    let mut filled = 0usize;
+    for (idx, size, mtime, ctime) in updates {
+        if let Some(e) = files.get_mut(idx) {
+            e.size = size;
+            e.mtime = mtime;
+            e.ctime = ctime;
+            if size > 0 {
+                filled += 1;
+            }
+        }
+    }
+    findx2_core::progress!("卷 {}：OpenFileById 补全 {} 个文件大小", volume_trim, filled);
 }
 
 /// 扫描结果里元数据是否完整（可直接交给搜索排序/过滤）。

@@ -2871,19 +2871,39 @@ impl MainWindow {
         cx.spawn(async move |this, cx| {
             let result = async {
                 if !checked {
-                    match ipc
-                        .request_cancellable(endpoint.clone(), findx2_ipc::IpcRequest::UsageCapabilities, cancel.clone())
-                        .await
-                        .map_err(|_| "用量能力请求已取消".to_string())??
-                    {
-                        findx2_ipc::IpcResponse::UsageCapabilitiesResult {
-                            logical_tree: 1,
-                            ..
-                        } => {}
-                        _ => return Err(
-                            "当前引擎不支持目录占用接口；需更新引擎，或选择本地实测（不会自动更新服务）"
-                                .to_string(),
-                        ),
+                    // 占用树按需构建：首次进入占用页时服务要扫全量条目，约 1-3 秒。
+                    // 这段时间返回“正在初始化”，客户端应等待并重试，而不是报不支持。
+                    let mut attempts = 0u32;
+                    loop {
+                        match ipc
+                            .request_cancellable(endpoint.clone(), findx2_ipc::IpcRequest::UsageCapabilities, cancel.clone())
+                            .await
+                            .map_err(|_| "用量能力请求已取消".to_string())??
+                        {
+                            findx2_ipc::IpcResponse::UsageCapabilitiesResult {
+                                logical_tree: 1,
+                                ..
+                            } => break,
+                            findx2_ipc::IpcResponse::UsageCapabilitiesResult { reason, .. }
+                                if reason.as_deref().is_some_and(|r| r.contains("初始化"))
+                                    && attempts < 40 =>
+                            {
+                                attempts += 1;
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(500))
+                                    .await;
+                            }
+                            findx2_ipc::IpcResponse::UsageCapabilitiesResult { reason, .. } => {
+                                return Err(reason.unwrap_or_else(|| {
+                                    "当前引擎未启用目录占用统计；可选择本地实测（不会自动更新服务）"
+                                        .to_string()
+                                }))
+                            }
+                            _ => return Err(
+                                "当前引擎不支持目录占用接口；需更新引擎，或选择本地实测（不会自动更新服务）"
+                                    .to_string(),
+                            ),
+                        }
                     }
                 }
                 let mut page_cursor = crate::indexed_usage::UsagePageCursor {

@@ -7,7 +7,7 @@ pub const MAX_ITEMS:usize=2048;
 const MAX_BYTES:usize=1024*1024;
 pub struct Listing{pub items:Siblings,pub total:u64,pub stamp:(u64,u64),pub root:Item,pub children:Arc<Vec<Item>>}
 fn basename(s:&str)->bool{!s.is_empty()&&s!="."&&s!=".."&&!s.contains(['/', '\\', ':','\0'])}
-fn equivalent(a:&Item,b:&Item)->bool{a.id==b.id&&a.directory==b.directory&&a.logical==b.logical&&a.files==b.files&&a.directories==b.directories&&a.unknown==b.unknown}
+fn equivalent(a:&Item,b:&Item)->bool{a.id==b.id&&a.directory==b.directory}
 fn listing(path:&std::path::Path,root:&Item,children:&[Item],partial:bool,stamp:(u64,u64))->Listing{
  let mut entries=children.iter().map(|n|Sibling{path:path.join(&n.name),name:n.name.clone(),directory:n.directory,bytes:Some(n.logical),uncertain:n.unknown>0}).collect::<Vec<_>>();
  entries.sort_by(|a,b|b.bytes.cmp(&a.bytes).then_with(||a.name.cmp(&b.name)));
@@ -22,8 +22,11 @@ where F:FnMut(Option<u32>,Option<(u64,u64)>)->Fut,Fut:Future<Output=Result<Page,
   let p=fetch(after,stamp).await?;
   indexed_usage::ensure_not_cancelled(&cancel)?;
   let current=(p.epoch,p.generation);
-  if stamp.is_some_and(|s|s!=current){return Err("索引已变化，请重新打开".into())}stamp=Some(current);
-  if let Some(r)=&root{if !equivalent(r,&p.root){return Err("父目录汇总已变化，请重新打开".into())}}
+  // 实时 watch 每次批量更新都会 bump generation；分页/菜单不能因此整体失败，
+  // 只有索引 epoch（整库替换/重载）变化才需要重新打开。
+  if stamp.is_some_and(|s|s.0!=current.0){return Err("索引已重新加载，请重新打开".into())}
+  stamp=Some(current);
+  if let Some(r)=&root{if !equivalent(r,&p.root){return Err("父目录身份已变化，请重新打开".into())}}
   else{
    if !p.root.directory{return Err("当前层不是目录".into())}
    if let Some(cached)=cache.lock().map_err(|_|"目录缓存不可用")?.menu_get(current,&path,&p.root){
@@ -33,7 +36,10 @@ where F:FnMut(Option<u32>,Option<(u64,u64)>)->Fut,Fut:Future<Output=Result<Page,
   }
   partial|=p.watch_error.is_some()||p.metadata_error.is_some();
   for child in p.children{
-   if !basename(&child.name)||!names.insert(child.name.clone()){return Err("同级目录记录有冲突，请进入父目录核对".into())}
+   // 真实索引里可能出现同名项（大小写变体/硬链接/内部伪目录）或带分隔符的名字。
+   // 菜单只是“同级快速跳转”，不能因为一条脏记录让整个菜单读取失败；
+   // 跳过并标记 partial，主占用树仍然完整展示。
+   if !basename(&child.name)||!names.insert(child.name.clone()){partial=true;continue}
    bytes+=path.as_os_str().len()+child.name.len();
    if children.len()>=MAX_ITEMS||bytes>MAX_BYTES{return Ok(listing(&path,root.as_ref().unwrap(),&children,true,current))}
    children.push(child);
@@ -63,7 +69,10 @@ where F:FnMut(Option<u32>,Option<(u64,u64)>)->Fut,Fut:Future<Output=Result<Page,
   for variant in 0..4{
    let cancel=Arc::new(AtomicBool::new(false));let c=cancel.clone();
    let result=load("C".into(),Some((7,11)),Arc::new(Mutex::new(PageCache::default())),cancel,move|_,_|{let mut p=page(vec![],Some(5));match variant{0=>p.generation+=1,1=>p.children=vec![item(2,"../escape",1,true)],2=>{},_=>c.store(true,Ordering::Release)}async move{Ok(p)}}).await;
-   assert!(result.is_err());
+   if variant==1 {
+     // 脏名字只跳过并标 partial，不能让整个同级菜单读取失败。
+     let ok=result.expect("invalid sibling name must degrade, not fail");assert!(ok.items.partial);assert!(ok.items.entries.is_empty());
+   } else { assert!(result.is_err()); }
   }
  }
  #[tokio::test]async fn empty_directory_and_hard_page_budget_are_honest(){

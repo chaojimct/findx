@@ -416,6 +416,11 @@ impl FileEntry {
     pub const ATTR_ARCHIVE: u32 = 1 << 4;
     pub const ATTR_DELETED: u32 = 1 << 5;
     /// 墓碑由“排除规则”造成，而不是文件真的被删除。规则放行时可安全复活。
+    /// 重解析点（junction/symlink）。只能占一个不参与扩展名哈希（bits 8..15）
+    /// 的独立位：早期占用页直接拿 Windows 的 0x400 去测 `attrs`，而目录条目的
+    /// `attrs` 低 8 位里塞的是扩展名哈希，结果约一半目录被随机当成 reparse，
+    /// 占用页把它们的子树挂到祖父/根上，根下出现深层 node_modules 名字。
+    pub const ATTR_REPARSE: u32 = 1 << 30;
     pub const ATTR_POLICY_EXCLUDED: u32 = 1 << 31;
     pub const META_UNVERIFIED: u16 = 1;
     /// bits[8..15] ext_hash_u8
@@ -1361,10 +1366,15 @@ impl IndexStore {
     }
     fn append_file_entry_at(&mut self, raw: &RawEntry, parent: Option<u32>) -> u32 {
         debug_assert!(!raw.is_dir);
+        let di = self.dirs.len() as u32;
         let name_off = self.append_name(raw.name.as_bytes(), true);
         let dir_idx = parent.unwrap_or_else(|| *self.dir_index.get(&raw.parent_id).unwrap_or(&0));
         let eh = hash_ext8(&raw.name);
-        let attrs = FileEntry::pack_attrs_from_windows_file(raw.attrs) | ((eh as u32) << 8);
+        let mut attrs = FileEntry::pack_attrs_from_windows_file(raw.attrs);
+        if raw.attrs & 0x400 != 0 {
+            attrs |= FileEntry::ATTR_REPARSE;
+        }
+        attrs |= (eh as u32) << 8;
         let new_idx = self.entries.len() as u32;
         let entry = FileEntry {
             size: raw.size,
@@ -1749,6 +1759,32 @@ allocated: 0,
     /// `letter`：卷盘符（大小写不敏感）。返回移除的条目数；卷不存在或拒绝时返回 0。
     pub fn remove_volume_entries(&mut self, letter: char) -> usize {
         let up = letter.to_ascii_uppercase();
+        // 非 legacy 多卷库：按条目真实所属卷删除，而不是按 first_entry_idx 区间。
+        // 单卷重建/合并后 first_entry_idx 会重叠（fresh 卷从 0 开始），区间推断
+        // 会把 D/C 的旧数据留下，合并后出现重复卷状态（5 卷对 3 个盘符），
+        // 进而让占用树根目录和 metadata_ready 全部错乱。
+        if !self.legacy_global_scope {
+            let target = up as u8;
+            let mut remove = vec![false; self.entries.len()];
+            let mut removed = 0usize;
+            for i in 0..self.entries.len() {
+                if self.entry_belongs_to_volume(i as u32, target) {
+                    remove[i] = true;
+                    removed += 1;
+                }
+            }
+            if removed == 0 {
+                return 0;
+            }
+            for i in (0..remove.len()).rev() {
+                if remove[i] {
+                    self.delete_entry(i as u32);
+                }
+            }
+            self.volumes.retain(|v| v.volume_letter != target);
+            self.compact_tombstones();
+            return removed;
+        }
         let mut ranges: Vec<(char, u32)> = self
             .volumes
             .iter()
@@ -1821,6 +1857,9 @@ allocated: 0,
         ) {
             return Ok(());
         }
+        // parent_id==0 是“卷根”哨兵：所有顶层条目（根目录及其子项）都用 0。
+        // 必须在 dirs[0] 放卷根伪目录，让 0 指向它；不能把每个顶层目录都设成
+        // 自父（会产生一堆假卷根，C:\ 子项变成随机深层名字）。
         let parent_idx = if let Some(scope) = scope {
             scope.parent
         } else if raw.parent_id == 0 {
@@ -1844,7 +1883,10 @@ allocated: 0,
         self.dir_index.insert_scoped(raw.file_id, di, slot);
 
         let eh = hash_ext8(&raw.name);
-        let attrs = FileEntry::ATTR_IS_DIR | ((eh as u32) << 8);
+        let mut attrs = FileEntry::ATTR_IS_DIR | ((eh as u32) << 8);
+        if raw.attrs & 0x400 != 0 {
+            attrs |= FileEntry::ATTR_REPARSE;
+        }
         let new_idx = self.entries.len() as u32;
         let entry = FileEntry {
             size: 0,
@@ -2599,8 +2641,73 @@ allocated: 0,
     /// unique inside a volume; parent topology (not a global FRN hit) owns scope.
     pub(crate) fn rebuild_scoped_identity_maps(&mut self)->crate::Result<()> {
         if self.volumes.len()<=1{return Ok(());}
+        let d=self.dirs.len();
         let roots:Vec<_>=self.dirs.iter().enumerate().filter(|(i,d)|d.parent_idx as usize==*i).map(|(i,_)|i).collect();
-        if roots.len()!=self.volumes.len(){
+        // 根目录数量不能作为“是否 legacy”的唯一判据：单卷重建后旧卷根可能仍
+        // 留在 dirs 里，与新根并存（数量变多），但拓扑本身已经是逐卷 scoped。
+        // 只要每个卷都能找到一个根，就按新格式处理；重复/孤儿根分配给对应卷即可。
+        // 卷根盘符判定必须由「条目扫描段」推导，不能依赖 dir_index 的 scoped
+        // 映射：每个卷的合成根 FRN 都是 0x0005_0000_0000_0005（NTFS 根目录 FRN
+        // 相同），scoped 表在加载/重建时只能看到同 key 的多个 slot，一旦 slot
+        // 与卷顺序错位，D:/E: 的根就会互换——占用页把 D: 的目录挂到 E: 下，
+        // 还会顺着错误的 dir_on_volume 把目录重新挂到别的父目录（根下出现
+        // video.js/.transforms 这类深层名字）。这里改为：每个卷的条目扫描段
+        // [first_entry_idx, next_first_entry_idx) 任取若干条，沿父链走到自父根，
+        // 得到的根就是该卷的根。
+        let mut root_slots: Vec<(usize,u32)> = Vec::new();
+        let mut covered = vec![false; self.volumes.len()];
+        let mut vol_order: Vec<usize> = (0..self.volumes.len()).collect();
+        vol_order.sort_by_key(|&i| self.volumes[i].first_entry_idx);
+        let mut used_roots: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for (pos, &vi) in vol_order.iter().enumerate() {
+            let start = self.volumes[vi].first_entry_idx as usize;
+            let end = vol_order
+                .get(pos + 1)
+                .map(|&ni| self.volumes[ni].first_entry_idx as usize)
+                .unwrap_or(self.entries.len());
+            if start >= end || start >= self.entries.len() {
+                continue;
+            }
+            // 采样而不是全扫：段内条目都属于同一卷，前 4096 条足够投票。
+            let mut votes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            for idx in start..end.min(start.saturating_add(4096)) {
+                let e = &self.entries[idx];
+                if (e.dir_idx as usize) >= d { continue; }
+                let r = self.dir_root_idx(e.dir_idx) as usize;
+                *votes.entry(r).or_default() += 1;
+            }
+            let Some((root, _)) = votes.into_iter().max_by_key(|(_, n)| *n) else { continue; };
+            if used_roots.contains(&root) || !roots.contains(&root) { continue; }
+            used_roots.insert(root);
+            covered[vi] = true;
+            root_slots.push((root, vi as u32));
+        }
+        if !covered.iter().all(|c| *c) {
+            // dir_index 的 scoped 映射可能漏掉某个 fresh 卷根；按“未使用的根”
+            // 兜底分配（从后往前，merge 时 fresh 卷根在后面）。只要根数量够，
+            // 就不再判成 legacy，避免每次启动都重跑全量升级。
+            let mut used: std::collections::HashSet<usize> =
+                root_slots.iter().map(|(r, _)| *r).collect();
+            let mut missing: Vec<usize> = covered
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !**c)
+                .map(|(i, _)| i)
+                .collect();
+            for &root in roots.iter().rev() {
+                if missing.is_empty() {
+                    break;
+                }
+                if used.contains(&root) {
+                    continue;
+                }
+                let slot = missing.remove(0) as u32;
+                root_slots.push((root, slot));
+                covered[slot as usize] = true;
+                used.insert(root);
+            }
+        }
+        if !covered.iter().all(|c| *c) {
             // 2.4.x 及更早的多卷库没有自父卷根：顶层目录 parent_idx==0 哨兵（0 同时是 dirs[0]
             // 的真实下标，无法与「dirs[0] 的子目录」区分），卷根是建库条目而不在 dirs 表；且
             // 历史卷重建（remove_volume_entries + 追加合并）会让 first_entry_idx 扫描段与目录表
@@ -2618,7 +2725,9 @@ allocated: 0,
         }
         self.legacy_global_scope=false;
         let mut scopes=vec![u32::MAX;self.dirs.len()];
-        for (slot,&root) in roots.iter().enumerate(){scopes[root]=slot as u32;}
+        for &(root,slot) in &root_slots { scopes[root]=slot; }
+        // 重复/孤儿根没有 scoped 映射时归到 slot 0，避免后续祖先传播越界。
+        for &root in &roots { if scopes[root]==u32::MAX { scopes[root]=0; } }
         for start in 0..self.dirs.len(){
             let mut at=start;let mut trail=Vec::new();
             while scopes.get(at).copied()==Some(u32::MAX){
@@ -2968,6 +3077,29 @@ impl IndexBuilder {
 
         // 目录：BFS 拓扑（O(n)）。旧版「轮询 pending」在 USN 乱序时最坏可达 O(n²)，会在 50 万目录量级卡死。
         let frn_set: HashSet<u64> = dirs.iter().map(|d| d.file_id).collect();
+        // 重解析点集合：DirEntry 本身不存属性（固定布局要落盘），这里先摘出来，
+        // 组装目录条目时给 FileEntry 打 ATTR_REPARSE。junction 数量很少。
+        // 只有「没有子目录的 reparse 目录」才当 junction：MFT 枚举不会跨 junction，
+        // 真 junction 在索引里是空目录；而 OneDrive/云占位目录同样带 reparse 位，
+        // 但它们的子项就在下面，绝不能被当成 junction 从占用里剔除（否则整棵
+        // OneDrive 的几十 GB 会凭空消失）。
+        let reparse_candidates: HashSet<u64> = dirs
+            .iter()
+            .filter(|d| d.attrs & 0x400 != 0)
+            .map(|d| d.file_id)
+            .collect();
+        let reparse_dirs: HashSet<u64> = {
+            let parents: HashSet<u64> = dirs
+                .iter()
+                .filter(|d| d.parent_id != 0)
+                .map(|d| d.parent_id)
+                .collect();
+            reparse_candidates
+                .iter()
+                .copied()
+                .filter(|frn| !parents.contains(frn))
+                .collect()
+        };
         let mut children: HashMap<u64, Vec<RawEntry>> = HashMap::new();
         let mut roots: Vec<RawEntry> = Vec::new();
         for d in dirs {
@@ -3046,6 +3178,9 @@ impl IndexBuilder {
             let eh = hash_ext8(&f.name);
             // 文件 attrs：`pack_attrs_from_windows_file` 处理 READONLY/ARCHIVE 与内部位冲突，见 `FileEntry` 上注释。
             let mut attrs = FileEntry::pack_attrs_from_windows_file(f.attrs);
+            if f.attrs & 0x400 != 0 {
+                attrs |= FileEntry::ATTR_REPARSE;
+            }
             attrs |= (eh as u32) << 8;
             entries.push(FileEntry {
                 size: f.size,
@@ -3074,7 +3209,10 @@ impl IndexBuilder {
                 )
                 .unwrap_or(""),
             );
-            let attrs = FileEntry::ATTR_IS_DIR | ((eh as u32) << 8);
+            let mut attrs = FileEntry::ATTR_IS_DIR | ((eh as u32) << 8);
+            if reparse_dirs.contains(&d.frn) {
+                attrs |= FileEntry::ATTR_REPARSE;
+            }
             entries.push(FileEntry {
                 size: 0,
 allocated: 0,

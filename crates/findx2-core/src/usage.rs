@@ -6,12 +6,16 @@ use crate::index::ResolvedMutation;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 const NIL: u32 = u32::MAX;
+/// DirAgg.flags：reparse point/junction 目录，不向父级汇总（避免目标子树重复计数）。
 const ACTIVE: u8 = 1;
-const ROOT_ALIAS: u8 = 2;
+const REPARSE: u8 = 2;
+// 注意：ROOT_ALIAS 必须与 REPARSE 用不同位，否则 `logical_parent()` 会把任意
+// reparse 目录当成根别名，把子项挂到祖父/根上。
+const ROOT_ALIAS: u8 = 4;
 // Capability bits live only on existing volume roots. Keep the runtime/engine
 // layout and directory stride unchanged; no auxiliary parent index is needed.
-const PARENT_SEARCH_VALID: u8 = 4;
-const PARENT_SEARCH_DEEP_VALID: u8 = 8;
+const PARENT_SEARCH_VALID: u8 = 8;
+const PARENT_SEARCH_DEEP_VALID: u8 = 16;
 const CURSOR_SLOTS: usize = 1024;
 const SCAN_WORK_BYTES: usize = 64 * 1024;
 static CURSOR_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -323,19 +327,44 @@ impl UsageRuntime {
         let mut assigned = Vec::new();
         assigned.try_reserve_exact(d).map_err(|_| "usage topology allocation failed")?;
         assigned.resize(d, false);
+        // 按卷盘符收集根目录，而不是假设 `roots.len() == volumes.len()`。
+        // 单卷重建后旧卷的根目录可能仍留在 dirs 拓扑里（已无条目），与新卷根
+        // 并存；旧实现会把根数量对不上当成身份错误，导致整个占用树不可用。
         let mut roots: Vec<usize> = Vec::new();
-        roots.try_reserve(g.volumes.len()).map_err(|_| "usage root staging allocation failed")?;
+        let mut root_by_letter: std::collections::HashMap<u8, usize> =
+            std::collections::HashMap::new();
+        root_by_letter
+            .try_reserve(g.volumes.len())
+            .map_err(|_| "usage root staging allocation failed")?;
         t.roots.try_reserve(g.volumes.len()).map_err(|_| "usage root map allocation failed")?;
         for (i, dir) in g.dirs.iter().enumerate() {
             let p = if (dir.parent_idx as usize) < d { dir.parent_idx } else { i as u32 };
             let parent = if p as usize == i { i as u32 } else { p };
             t.dirs.push(DirAgg::empty(parent, 0));
-            if parent as usize == i { roots.push(i); }
+            if parent as usize == i {
+                roots.push(i);
+                if let Some(letter) = g.volume_letter_u8_for_dir(i as u32) {
+                    // 后出现的根（合并时 fresh 卷在 old 之后）覆盖先出现的旧根。
+                    root_by_letter.insert(letter, i);
+                }
+            }
         }
-        if roots.len() != g.volumes.len() {
-            return Err("usage identity unresolved: directory roots do not match volumes".into());
-        }
-        for (root, v) in roots.iter().copied().zip(g.volumes.iter()) {
+        let mut used_roots: std::collections::HashSet<usize> =
+            root_by_letter.values().copied().collect();
+        for v in g.volumes.iter() {
+            let root = if let Some(&root) = root_by_letter.get(&v.volume_letter) {
+                root
+            } else {
+                // 重建中间态：卷根暂时解析不到盘符（dir_index 尚未重建完）。
+                // 退回到“未使用的根按顺序分配”，至少让占用页可用；
+                // 下一次完整加载会按盘符精确映射。
+                roots
+                    .iter()
+                    .copied()
+                    .find(|r| !used_roots.contains(r))
+                    .ok_or_else(|| "usage identity unresolved: volume root missing".to_string())?
+            };
+            used_roots.insert(root);
             t.roots.insert(v.volume_letter, root as u32);
             t.dirs[root].volume_slot = g.volume_slot_of(v.volume_letter).unwrap_or(0) as u8;
             assigned[root] = true;
@@ -382,7 +411,15 @@ impl UsageRuntime {
                     t.dirs[root as usize].owner_entry=idx as u32;
                     continue;
                 }
+                // reparse point / junction（如 C:\ProgramData\Application Data、
+                // C:\Users\All Users）不向父级汇总：目标子树已经在真实目录里统计过，
+                // 再走一遍会把同一份数据算两次（C: 逻辑总量 959GiB > 卷容量 930GiB）。
+                // 只打 REPARSE 标记，不要置 inactive——否则 junction 的 dir 映射若
+                // 恰好落到根上会把整个 C:\ 变成不可见。
                 t.dirs[di].flags = if e.is_deleted() { 0 } else { ACTIVE };
+                if e.attrs & crate::FileEntry::ATTR_REPARSE != 0 {
+                    t.dirs[di].flags |= REPARSE;
+                }
                 let p = t.logical_parent(e.dir_idx);
                 if (p as usize) < d && p as usize != di {
                     t.dirs[di].parent = p;
@@ -391,7 +428,12 @@ impl UsageRuntime {
         }
         for di in 0..d {
             let p = t.dirs[di].parent;
-            if p as usize != di && t.dirs[di].active() { t.link_dir(di as u32, p); }
+            // junction 在 MFT 枚举里本身就是空目录（内容挂在目标路径下），
+            // 直接计入不会重复；反而 OneDrive/云占位目录同样带 reparse 位但内容
+            // 就在下面，按 reparse 剔除会整块丢失（实测 6 万 GiB 级误删）。
+            if p as usize != di && t.dirs[di].active() {
+                t.link_dir(di as u32, p);
+            }
             if t.dirs[di].active() {
                 let mut tot = t.dirs[di].totals();
                 tot.add(Totals::dir_self());
@@ -430,7 +472,8 @@ impl UsageRuntime {
             seen += 1;
             let p = t.dirs[id as usize].parent;
             if p as usize == id as usize { continue; }
-            let add = if t.dirs[id as usize].active() { t.dirs[id as usize].totals() } else { Totals::default() };
+            let n = t.dirs[id as usize];
+            let add = if n.active() { n.totals() } else { Totals::default() };
             let parent = &mut t.dirs[p as usize];
             let mut tot = parent.totals();
             tot.add(add);
@@ -728,6 +771,18 @@ impl SearchEngine {
     pub fn usage_available(&self) -> bool {
         let r = self.usage.lock();
         r.epoch != 0 && r.error.is_none()
+    }
+    /// 占用统计初始化失败的原因（None = 正常或尚未尝试）。
+    pub fn usage_error_snapshot(&self) -> Option<String> {
+        self.usage.lock().error.clone()
+    }
+
+    /// 释放占用树（保留内存预算）。空闲一段时间后调用，下一次 UsageCapabilities
+    /// 会重新按当前 store 构建；watch 增量在 epoch=0 时自动跳过，不丢数据。
+    pub fn release_usage(&self) {
+        let mut r = self.usage.lock();
+        let budget = r.budget;
+        *r = crate::usage::UsageRuntime { budget, ..Default::default() };
     }
     pub fn enable_usage(&self, budget: usize) -> Result<(), String> {
         let g = self.store.read();

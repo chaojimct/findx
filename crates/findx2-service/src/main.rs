@@ -16,6 +16,7 @@ mod shutdown;
 mod runtime_lifecycle;
 mod stat_queue;
 mod usage_fixture;
+mod usage_lifecycle;
 mod watch_health;
 
 mod backfill;
@@ -163,6 +164,7 @@ fn try_main() -> anyhow::Result<()> {
                 no_backfill: cli.no_backfill,
                 no_watch: cli.no_watch,
                 usage_memory_mib: cli.usage_memory_mib,
+                usage_idle_minutes: cli.usage_idle_minutes,
                 shutdown_file: cli.shutdown_file.clone(),
                 fixture_events: cli.fixture_events.clone(),
                 extra_excluded_dirs: cli.exclude_dir,

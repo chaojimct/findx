@@ -89,7 +89,22 @@ pub async fn pipe_accept_loop(pipe_path: String, slot: EngineSlot) -> anyhow::Re
     // 独立持有 pending 中的监听实例。单 worker 时“接到连接→挂下一条”之间有
     // 调度窗口，GUI 每次击键 cancel+search 背靠背建连、负载稍高就撞窗
     // （客户端 ERROR_PIPE_BUSY 231 → 搜索失败）；多 worker 让窗口恒有后备。
-    let first = create_first_pipe_server(&pipe_path)?;
+    // 升级/重启窗口里旧服务的管道实例可能还没完全释放；首实例创建会撞
+    // ERROR_ACCESS_DENIED。以前这里直接失败，进程继续加载但没有监听者，
+    // GUI 永远连不上。现在给 30 秒退避重试，覆盖旧服务 checkpoint/退出窗口。
+    let first = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match create_first_pipe_server(&pipe_path) {
+                Ok(server) => break server,
+                Err(e) if std::time::Instant::now() < deadline => {
+                    tracing::warn!("命名管道首实例创建失败（{e}），250ms 后重试…");
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
     const ACCEPT_WORKERS: usize = 3;
     let mut set = tokio::task::JoinSet::new();
     set.spawn(accept_worker(pipe_path.clone(), slot.clone(), first));

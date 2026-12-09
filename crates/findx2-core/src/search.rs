@@ -759,6 +759,31 @@ impl SearchEngine {
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// 从条目数据重算 metadata_ready / allocated_ready。
+    /// 用于修复“重建成功但旧标志位残留 false”的库：只要没有未知元数据/物理占用，
+    /// 就直接置 true，避免每次启动都误判需要重建。
+    pub fn recompute_ready_flags_from_data(&self) -> (bool, bool) {
+        let mut g = self.store.write();
+        let mut metadata_ready = true;
+        for e in &g.entries {
+            if e.is_dir_entry() || e.is_deleted() {
+                continue;
+            }
+            if e.metadata_unverified() || (e.size == 0 && e.mtime == 0) {
+                metadata_ready = false;
+            }
+        }
+        let changed = g.metadata_ready != metadata_ready;
+        g.metadata_ready = metadata_ready;
+        // allocated_ready 是“格式/迁移是否完成”的位，不是逐文件完整度：
+        // 个别文件拿不到 AllocationSize 不应导致每次启动都重建。
+        let allocated_ready = g.allocated_ready;
+        if changed {
+            g.mark_full_resync();
+        }
+        (metadata_ready, allocated_ready)
+    }
+
     /// overlay 已回填的条数（仅用于统计/进度，search 路径用不到）。
     pub fn metadata_overlay_len(&self) -> usize {
         self.metadata_overlay.filled_count()

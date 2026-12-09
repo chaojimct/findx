@@ -434,6 +434,10 @@ pub enum IpcResponse {
     UsageCapabilitiesResult {
         logical_tree: u32,
         allocated: bool,
+        /// logical_tree=0 时的原因（老引擎 / 内存预算不足 / 索引加载中）。
+        /// 老 service 不返回；GUI 按“未启用”降级。
+        #[serde(default)]
+        reason: Option<String>,
     },
     UsageChildrenResult {
         page: UsagePageDto,

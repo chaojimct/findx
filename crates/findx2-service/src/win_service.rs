@@ -153,6 +153,7 @@ fn service_main_impl(_arguments: Vec<OsString>) {
         no_backfill: cli.no_backfill,
         no_watch: cli.no_watch,
         usage_memory_mib: cli.usage_memory_mib,
+        usage_idle_minutes: cli.usage_idle_minutes,
         shutdown_file: cli.shutdown_file.clone(),
         fixture_events: None,
         extra_excluded_dirs: cli.exclude_dir.clone(),

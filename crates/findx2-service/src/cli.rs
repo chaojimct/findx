@@ -69,6 +69,10 @@ pub struct Cli {
     /// Additional logical-tree memory budget; default one quarter of currently available physical RAM.
     #[arg(long, global = true)]
     pub usage_memory_mib: Option<usize>,
+
+    /// 占用树空闲多少分钟后释放（0 = 不释放；默认 10）。
+    #[arg(long, default_value_t = 10, global = true)]
+    pub usage_idle_minutes: u64,
     /// Foreground lifecycle stop signal file (fixture harness only).
     #[arg(long, global = true)]
     pub shutdown_file: Option<PathBuf>,

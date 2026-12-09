@@ -748,6 +748,188 @@ mod imp {
     /// 3) bulk 与 tail 按 VCN/FRN 天然不交（corroborated 身份过滤兜底），无需去重；
     /// 4) 返回 (files, dirs, tail_file_idx, tail_dir_idx)：tail 条目 size=0/fast 时间戳，
     ///    由调用方 selective backfill，bulk 条目自带完整元数据。
+    /// 按 FRN 顺序号随机读取一条 MFT 记录（通过 extent 映射），并做 USA 还原。
+    fn read_mft_record_by_ordinal(
+        vol_h: HANDLE,
+        extents: &[(u64, u64, u64)],
+        bytes_per_cluster: u64,
+        record_size: usize,
+        ordinal: u64,
+    ) -> Option<Vec<u8>> {
+        let rec_size = record_size as u64;
+        let byte_off = ordinal.checked_mul(rec_size)?;
+        let vcn = byte_off / bytes_per_cluster;
+        let within = byte_off % bytes_per_cluster;
+        let &(start_vcn, lcn, len) = extents
+            .iter()
+            .find(|(s, _, l)| vcn >= *s && vcn < s.saturating_add(*l))?;
+        let off = (lcn + (vcn - start_vcn))
+            .checked_mul(bytes_per_cluster)?
+            .checked_add(within)?;
+        let mut buf = vec![0u8; record_size];
+        let mut got: u32 = 0;
+        unsafe {
+            SetFilePointerEx(vol_h, off as i64, None, FILE_BEGIN).ok()?;
+            ReadFile(vol_h, Some(buf.as_mut_slice()), Some(&mut got), None).ok()?;
+        }
+        if got as usize != record_size {
+            return None;
+        }
+        if !apply_fixups(&mut buf) {
+            return None;
+        }
+        Some(buf)
+    }
+
+    /// 解析常驻 `$ATTRIBUTE_LIST` 中指向未命名 `$DATA` 的扩展记录 FRN。
+    fn resident_attribute_list_data_refs(record: &[u8]) -> Vec<u64> {
+        let mut out = Vec::new();
+        if record.len() < 0x30 {
+            return out;
+        }
+        let first = u16::from_le_bytes(record[0x14..0x16].try_into().unwrap()) as usize;
+        let mut off = first;
+        while off + 8 <= record.len() {
+            let atype = u32::from_le_bytes(record[off..off + 4].try_into().unwrap());
+            if atype == 0 || atype == 0xFFFF_FFFF {
+                break;
+            }
+            let alen = u32::from_le_bytes(record[off + 4..off + 8].try_into().unwrap()) as usize;
+            if alen < 24 || off + alen > record.len() {
+                break;
+            }
+            let non_res = record[off + 8];
+            if atype == 0x20 && non_res == 0 {
+                let csize =
+                    u32::from_le_bytes(record[off + 16..off + 20].try_into().unwrap()) as usize;
+                let coff =
+                    u16::from_le_bytes(record[off + 20..off + 22].try_into().unwrap()) as usize;
+                let base = off + coff;
+                if csize >= 26 && base + csize <= record.len() {
+                    let data = &record[base..base + csize];
+                    let mut p = 0usize;
+                    while p + 26 <= data.len() {
+                        let typ = u32::from_le_bytes(data[p..p + 4].try_into().unwrap());
+                        let len =
+                            u16::from_le_bytes(data[p + 4..p + 6].try_into().unwrap()) as usize;
+                        let name_len = data[p + 6];
+                        let lowest_vcn =
+                            u64::from_le_bytes(data[p + 8..p + 16].try_into().unwrap());
+                        let fref = u64::from_le_bytes(data[p + 16..p + 24].try_into().unwrap());
+                        if typ == 0x80 && name_len == 0 && lowest_vcn == 0 {
+                            out.push(fref);
+                        }
+                        if len < 26 {
+                            break;
+                        }
+                        p += len;
+                    }
+                }
+            }
+            off += alen;
+        }
+        out
+    }
+
+    /// 从一条 MFT 记录里取未命名 `$DATA` 的 (logical size, allocated)。
+    fn unnamed_data_size(record: &[u8]) -> Option<(u64, u64)> {
+        if record.len() < 0x30 || &record[0..4] != b"FILE" {
+            return None;
+        }
+        let first = u16::from_le_bytes(record[0x14..0x16].try_into().ok()?) as usize;
+        let mut off = first;
+        while off + 8 <= record.len() {
+            let atype = u32::from_le_bytes(record[off..off + 4].try_into().ok()?);
+            if atype == 0 || atype == 0xFFFF_FFFF {
+                break;
+            }
+            let alen = u32::from_le_bytes(record[off + 4..off + 8].try_into().ok()?) as usize;
+            if alen < 24 || off + alen > record.len() {
+                break;
+            }
+            let non_res = record[off + 8];
+            if atype == 0x80 && record[off + 9] == 0 {
+                if non_res == 0 {
+                    let csize =
+                        u32::from_le_bytes(record[off + 16..off + 20].try_into().ok()?) as u64;
+                    return Some((csize, csize));
+                }
+                if alen >= 0x38 {
+                    let allocated =
+                        u64::from_le_bytes(record[off + 0x28..off + 0x30].try_into().ok()?);
+                    let size = u64::from_le_bytes(record[off + 0x30..off + 0x38].try_into().ok()?);
+                    return Some((size, allocated));
+                }
+            }
+            off += alen;
+        }
+        None
+    }
+
+    fn extension_record_matches(record: &[u8], ordinal: u64, sequence: u16) -> bool {
+        record.len() >= 48
+            && &record[0..4] == b"FILE"
+            && u16::from_le_bytes(record[16..18].try_into().unwrap_or([0, 0])) == sequence
+            && u16::from_le_bytes(record[22..24].try_into().unwrap_or([0, 0])) & 1 != 0
+            && u32::from_le_bytes(record[44..48].try_into().unwrap_or([0, 0, 0, 0])) == ordinal as u32
+    }
+
+    /// 第二遍：只对 size=0 且有常驻 `$ATTRIBUTE_LIST` 的文件，按 $DATA 扩展记录补 size。
+    /// 非驻留属性表或解析失败的保留 0，由 service 的 OpenFileById 兜底。
+    fn resolve_attribute_list_sizes(
+        vol_h: HANDLE,
+        extents: &[(u64, u64, u64)],
+        bytes_per_cluster: u64,
+        record_size: usize,
+        files: &mut [RawEntry],
+    ) {
+        let mut resolved = 0usize;
+        for e in files.iter_mut() {
+            if e.size != 0 || e.is_dir {
+                continue;
+            }
+            let ordinal = e.file_id & 0x0000_FFFF_FFFF_FFFF;
+            let Some(rec) = read_mft_record_by_ordinal(
+                vol_h,
+                extents,
+                bytes_per_cluster,
+                record_size,
+                ordinal,
+            ) else {
+                continue;
+            };
+            let refs = resident_attribute_list_data_refs(&rec);
+            if refs.is_empty() {
+                continue;
+            }
+            for fref in refs {
+                let ext_ord = fref & 0x0000_FFFF_FFFF_FFFF;
+                let seq = (fref >> 48) as u16;
+                let Some(ext) = read_mft_record_by_ordinal(
+                    vol_h,
+                    extents,
+                    bytes_per_cluster,
+                    record_size,
+                    ext_ord,
+                ) else {
+                    continue;
+                };
+                if !extension_record_matches(&ext, ext_ord, seq) {
+                    continue;
+                }
+                if let Some((size, allocated)) = unnamed_data_size(&ext) {
+                    e.size = size;
+                    e.allocated = allocated;
+                    resolved += 1;
+                    break;
+                }
+            }
+        }
+        if resolved > 0 {
+            findx2_core::progress!("ATTRIBUTE_LIST 解析：补全 {} 个文件大小", resolved);
+        }
+    }
+
     pub fn scan_volume_extents(
         root: &str,
     ) -> findx2_core::Result<(
@@ -970,6 +1152,7 @@ mod imp {
             );
         }
 
+        resolve_attribute_list_sizes(vol_h, &extents, bytes_per_cluster, record_size, &mut files);
         unsafe {
             let _ = CloseHandle(vol_h);
         }
@@ -1300,6 +1483,59 @@ mod imp {
             let d = synthetic_record(78, 4, true, "mydir", 1, 5, true, 0);
             let de = parse_mft_record_full(&d, 78).expect("应解析");
             assert!(de.is_dir && de.size == 0 && de.attrs == 0x10);
+        }
+
+        fn attr_record_header(ord: u32, seq: u16) -> Vec<u8> {
+            let mut b = vec![0u8; 1024];
+            b[0..4].copy_from_slice(b"FILE");
+            b[16..18].copy_from_slice(&seq.to_le_bytes());
+            b[22..24].copy_from_slice(&1u16.to_le_bytes());
+            b[44..48].copy_from_slice(&ord.to_le_bytes());
+            b[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes());
+            b
+        }
+
+        fn attr_list_record(fref: u64) -> Vec<u8> {
+            let mut b = attr_record_header(10, 3);
+            let off = 0x38usize;
+            b[off..off + 4].copy_from_slice(&0x20u32.to_le_bytes());
+            let alen = 0x18 + 0x20;
+            b[off + 4..off + 6].copy_from_slice(&(alen as u16).to_le_bytes());
+            b[off + 8] = 0;
+            b[off + 16..off + 20].copy_from_slice(&0x20u32.to_le_bytes());
+            b[off + 20..off + 22].copy_from_slice(&0x18u16.to_le_bytes());
+            let c = off + 0x18;
+            b[c..c + 4].copy_from_slice(&0x80u32.to_le_bytes());
+            b[c + 4..c + 6].copy_from_slice(&0x20u16.to_le_bytes());
+            b[c + 6] = 0;
+            b[c + 8..c + 16].copy_from_slice(&0u64.to_le_bytes());
+            b[c + 16..c + 24].copy_from_slice(&fref.to_le_bytes());
+            b[off + alen..off + alen + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            b
+        }
+
+        fn data_ext_record(ord: u32, seq: u16, size: u64, allocated: u64) -> Vec<u8> {
+            let mut b = attr_record_header(ord, seq);
+            let off = 0x38usize;
+            b[off..off + 4].copy_from_slice(&0x80u32.to_le_bytes());
+            b[off + 4..off + 6].copy_from_slice(&0x48u16.to_le_bytes());
+            b[off + 8] = 1;
+            b[off + 9] = 0;
+            b[off + 0x28..off + 0x30].copy_from_slice(&allocated.to_le_bytes());
+            b[off + 0x30..off + 0x38].copy_from_slice(&size.to_le_bytes());
+            b[off + 0x48..off + 0x4C].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            b
+        }
+
+        #[test]
+        fn attribute_list_points_to_extension_data_size() {
+            let fref = (7u64 << 48) | 42;
+            let base = attr_list_record(fref);
+            assert_eq!(resident_attribute_list_data_refs(&base), vec![fref]);
+            let ext = data_ext_record(42, 7, 123_456, 4096);
+            assert_eq!(unnamed_data_size(&ext), Some((123_456, 4096)));
+            assert!(extension_record_matches(&ext, 42, 7));
+            assert!(!extension_record_matches(&ext, 42, 8));
         }
     }
 }
