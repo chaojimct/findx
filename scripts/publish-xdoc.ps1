@@ -82,6 +82,8 @@ foreach ($crate in $order) {
         $hint = ''
         if ($text -match 'verified email address is required') {
             $hint = "  原因：邮箱未验证 —— crates.io 要求先验证邮箱才能发布。处理：打开 https://crates.io/settings/profile 设置并验证邮箱（点邮件里的链接），页面显示 verified 后重跑本脚本。"
+        } elseif ($text -match 'cannot update the lock file') {
+            $hint = "  原因：Cargo.lock 与 manifest 版本不一致（bump 库版本后忘了更新锁）。处理：cargo update -p xdoc-gpui -p xdoc-model -p findx2-pinyin，提交 Cargo.lock 后重跑。"
         } elseif ($text -match 'no matching package named') {
             $hint = "  原因：依赖方还没发到 crates.io（索引延迟或顺序错）。真发模式脚本已内置等待，稍后重跑即可。"
         } elseif ($text -match '403|Forbidden|does not have permission') {
