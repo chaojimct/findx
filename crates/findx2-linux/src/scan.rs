@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use findx2_core::index::unix_secs_to_filetime;
@@ -29,6 +29,10 @@ const SKIP_FS: &[&str] = &[
     "autofs",
     "nfs",
     "nfs4",
+    // WSL 的 /mnt/c、/mnt/wsl 以及其它 9p/drvfs 挂载：属于另一套文件系统，
+    // 扫进去会把 Windows 盘或别的发行版再索引一遍。
+    "9p",
+    "drvfs",
     "fuse.portal",
     "rpc_pipefs",
     "debugfs",
@@ -319,6 +323,7 @@ fn enumerate_dir(
             let mut is_dir = d_type == DT_DIR;
             let mut is_link = d_type == DT_LNK;
             let mut size = 0u64;
+            let mut allocated = 0u64;
             let mut mtime = 0u64;
             let mut ctime = 0u64;
             let need_stat = full_stat || d_type == DT_UNKNOWN;
@@ -328,6 +333,7 @@ fn enumerate_dir(
                     is_link = meta.is_link;
                     if full_stat {
                         size = meta.size;
+                        allocated = meta.allocated;
                         mtime = meta.mtime;
                         ctime = meta.ctime;
                     }
@@ -341,6 +347,7 @@ fn enumerate_dir(
                 parent_id: job.dir_ino,
                 name: name.clone(),
                 size,
+                allocated,
                 mtime,
                 ctime,
                 attrs: if is_dir { 0x10 } else { 0 },
@@ -365,7 +372,8 @@ struct MetaAt {
     is_dir: bool,
     is_link: bool,
     size: u64,
-allocated: 0,
+    /// 物理占用（st_blocks × 512）；statx 不直接给块数时退回 fstatat。
+    allocated: u64,
     mtime: u64,
     ctime: u64,
 }
@@ -403,6 +411,7 @@ fn meta_at(dirfd: i32, name: &str) -> Option<MetaAt> {
         is_dir,
         is_link,
         size: stx.stx_size,
+        allocated: stx.stx_blocks as u64 * 512,
         mtime,
         ctime,
     })
@@ -418,7 +427,7 @@ fn fstatat_fallback(dirfd: i32, name: &CString) -> Option<MetaAt> {
         is_dir: (st.st_mode & libc::S_IFMT) == libc::S_IFDIR,
         is_link: (st.st_mode & libc::S_IFMT) == libc::S_IFLNK,
         size: st.st_size as u64,
-allocated: 0,
+        allocated: st.st_blocks as u64 * 512,
         mtime: unix_secs_to_filetime(st.st_mtime.max(0) as u32),
         ctime: unix_secs_to_filetime(st.st_ctime.max(0) as u32),
     })
@@ -434,6 +443,12 @@ fn open_child_dir(dirfd: i32, name: &str, root_dev: u64) -> Option<DirJob> {
         )
     };
     if fd < 0 {
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EMFILE) {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                progress!("Linux 扫描：文件描述符耗尽（EMFILE），后续目录会被跳过；请提高 ulimit -n");
+            }
+        }
         return None;
     }
     let mut st: libc::stat = unsafe { std::mem::zeroed() };

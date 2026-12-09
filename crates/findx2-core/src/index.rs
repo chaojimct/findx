@@ -284,12 +284,27 @@ pub(crate) fn compose_volume_dir_path(vol: &VolumeState, dir_path: &[u8]) -> Str
         let rel = dir.replace('\\', "/");
         join_unix_prefix(&vol.root_prefix, &rel)
     } else {
-        let letter = if vol.volume_letter == 0 {
-            'C'
+        // WSL 等伪卷的 root_prefix 是 UNC（\\wsl.localhost\\Ubuntu），不是盘符：
+        // 直接拼 root_prefix，绝不能落到 "Ä:\" 这种伪盘符路径上。
+        let prefix = vol.root_prefix.trim_end_matches('\\');
+        let drive_like = vol.root_prefix.len() == 3
+            && vol.root_prefix.as_bytes()[1] == b':'
+            && vol.root_prefix.as_bytes()[0].is_ascii_alphabetic();
+        if !prefix.is_empty() && !drive_like {
+            let rel = dir.trim_matches('\\');
+            if rel.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{prefix}\\{rel}")
+            }
         } else {
-            (vol.volume_letter as char).to_ascii_uppercase()
-        };
-        compose_windows_dir_path(letter, &dir)
+            let letter = if vol.volume_letter == 0 {
+                'C'
+            } else {
+                (vol.volume_letter as char).to_ascii_uppercase()
+            };
+            compose_windows_dir_path(letter, &dir)
+        }
     }
 }
 
@@ -2877,15 +2892,24 @@ allocated: 0,
             if let Some(di) = self.directory_for_display(fr, e.dir_idx) {
                 let pbytes = self.resolve_dir_path_lower(di);
                 if !pbytes.is_empty() {
-                    let p = std::str::from_utf8(pbytes.as_ref())?;
-                    return Ok(compose_windows_dir_path(letter, p));
+                    // 必须走 compose_volume_dir_path：WSL 伪卷的 root_prefix 是
+                    // \\wsl.localhost\\Ubuntu，不能拼成 "À:\\"。
+                    return Ok(match vol {
+                        Some(v) => compose_volume_dir_path(v, pbytes.as_ref()),
+                        None => compose_windows_dir_path(letter, std::str::from_utf8(pbytes.as_ref())?),
+                    });
                 }
             }
-            Ok(format!("{}:\\{}", letter, name))
+            Ok(match vol {
+                Some(v) => compose_volume_dir_path(v, name.as_bytes()),
+                None => format!("{}:\\{}", letter, name),
+            })
         } else {
             let pbytes = self.resolve_dir_path_lower(e.dir_idx);
-            let p = std::str::from_utf8(pbytes.as_ref())?;
-            let mut full = compose_windows_dir_path(letter, p);
+            let mut full = match vol {
+                Some(v) => compose_volume_dir_path(v, pbytes.as_ref()),
+                None => compose_windows_dir_path(letter, std::str::from_utf8(pbytes.as_ref())?),
+            };
             if !full.ends_with('\\') {
                 full.push('\\');
             }

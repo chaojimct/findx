@@ -198,7 +198,6 @@ fn event_from_fd(fd: i32, mask: u64) -> Option<ChangeEvent> {
     Some(ChangeEvent::DataOrMeta {
         file_id: ino,
         size: Some(st.st_size as u64),
-allocated: 0,
         mtime: Some(unix_secs_to_filetime(st.st_mtime.max(0) as u32)),
         ctime: Some(unix_secs_to_filetime(st.st_ctime.max(0) as u32)),
         create_if_missing: Some(findx2_core::CreateIfMissing {
@@ -407,7 +406,6 @@ fn data_or_meta_with_backfill(path: &Path, name: String) -> Option<ChangeEvent> 
     Some(ChangeEvent::DataOrMeta {
         file_id: meta.ino(),
         size: Some(meta.len()),
-allocated: 0,
         mtime: Some(unix_secs_to_filetime(meta.mtime().max(0) as u32)),
         ctime: Some(unix_secs_to_filetime(meta.ctime().max(0) as u32)),
         create_if_missing: Some(CreateIfMissing {

@@ -398,6 +398,24 @@ pub(crate) fn run_foreground(
     stamp_fold_clock();
     store.set_track_mutations(true);
 
+    // WSL 发行版索引：agent 在发行版内部扫描（并行 getdents64），结果以伪卷
+    // 合并，显示根为 \\wsl.localhost\<发行版>。没有 NTFS journal，不参与 USN watch。
+    #[cfg(windows)]
+    {
+        match crate::wsl_import::merge_imports(store, &index) {
+            Ok((merged, imported)) => {
+                store = merged;
+                if imported > 0 {
+                    info!("WSL 索引已合并：{imported} 个发行版");
+                    if let Err(e) = v6_save_full(&v6, &store) {
+                        tracing::warn!("WSL 索引落盘失败（本次仍可用，下次启动会重试）: {e}");
+                    }
+                }
+            }
+            Err(e) => return Err(e.context("WSL 索引导入")),
+        }
+    }
+
     // 老库补 build id（compact / v5→v6 不改命名空间，保留已有值）。
     {
         let volumes: Vec<String> = store
@@ -585,6 +603,13 @@ pub(crate) fn run_foreground(
             let mut letters: Vec<char> = g
                 .volumes
                 .iter()
+                // 只重建真实盘符卷：WSL/Docker 伪卷没有 USN，不参与 Windows 侧扫描。
+                .filter(|v| {
+                    let c = v.volume_letter.to_ascii_uppercase();
+                    (b'A'..=b'Z').contains(&c)
+                        && v.root_prefix.len() == 3
+                        && v.root_prefix.as_bytes()[1] == b':'
+                })
                 .map(|v| (v.volume_letter as char).to_ascii_uppercase())
                 .collect();
             // 旧库可能残留重复卷状态（同一盘符出现两次）；只重建一次。
@@ -746,6 +771,13 @@ pub(crate) fn run_foreground(
         } else {
             g.volumes
                 .iter()
+                // WSL/Docker 伪卷（0xC0+ 保留盘符、root_prefix 不是盘符）没有 USN journal。
+                .filter(|v| {
+                    let c = v.volume_letter.to_ascii_uppercase();
+                    (b'A'..=b'Z').contains(&c)
+                        && v.root_prefix.len() == 3
+                        && v.root_prefix.as_bytes()[1] == b':'
+                })
                 .map(|v| {
                     let ch = (v.volume_letter as char).to_ascii_uppercase();
                     (format!("{}:", ch), ch as u8)

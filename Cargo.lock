@@ -2414,6 +2414,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "findx2-wsl-agent"
+version = "2.7.3"
+dependencies = [
+ "findx2-core",
+ "findx2-linux",
+ "findx2-policy",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

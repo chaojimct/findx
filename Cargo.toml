@@ -5,6 +5,7 @@ members = [
     "crates/findx2-windows",
     "crates/findx2-cli",
     "crates/findx2-linux",
+    "crates/findx2-wsl-agent",
     "crates/findx2-macos",
     "crates/findx2-ipc",
     "crates/findx2-service",

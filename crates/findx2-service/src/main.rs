@@ -18,6 +18,8 @@ mod stat_queue;
 mod usage_fixture;
 mod usage_lifecycle;
 mod watch_health;
+#[cfg(windows)]
+mod wsl_import;
 
 mod backfill;
 mod metadata_pipeline;

@@ -238,6 +238,59 @@ pub fn save_settings(settings: &FindxGuiSettings) -> Result<(), String> {
 }
 
 /// 在后台线程枚举可能存在的盘符/根路径，供设置页勾选。失败时返回空列表。
+/// 已安装的 WSL 发行版（UTF-16LE 输出），返回 `\\wsl.localhost\<名字>`。
+#[cfg(windows)]
+fn wsl_distro_roots() -> Vec<String> {
+    use std::process::Command;
+    let Ok(out) = Command::new("wsl.exe").args(["-l", "-q"]).output() else {
+        return Vec::new();
+    };
+    let text = if out.stdout.len() % 2 == 0 && out.stdout.contains(&0) {
+        let units: Vec<u16> = out
+            .stdout
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    text.lines()
+        .map(|l| l.trim().trim_matches('\u{feff}').trim_end_matches('\0').trim())
+        .filter(|l| !l.is_empty())
+        .map(|d| format!("\\\\wsl.localhost\\{d}"))
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn wsl_distro_roots() -> Vec<String> {
+    Vec::new()
+}
+
+/// 服务把 WSL 索引放在 `<ProgramData>\FindX\wsl\<发行版>.index.bin`。
+/// 返回 None 表示无法判断（例如非管理员读不到 ProgramData），此时不做过滤。
+#[cfg(windows)]
+fn wsl_index_marker(distro_root: &str) -> Option<String> {
+    let name = distro_root.rsplit('\\').next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let program_data = std::env::var_os("ProgramData")?;
+    Some(
+        std::path::Path::new(&program_data)
+            .join("FindX")
+            .join("wsl")
+            .join(format!("{name}.index.bin"))
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+#[cfg(not(windows))]
+fn wsl_index_marker(_distro_root: &str) -> Option<String> {
+    None
+}
+
 pub fn list_available_roots() -> Vec<String> {
     #[cfg(windows)]
     {
@@ -246,6 +299,14 @@ pub fn list_available_roots() -> Vec<String> {
             let root = format!("{}:\\", letter as char);
             if std::path::Path::new(&root).exists() {
                 out.push(root);
+            }
+        }
+        // WSL 发行版也作为“此电脑”里的一个卷根。只列出装了 FindX WSL 索引的
+        // 发行版（服务已合并进索引），避免对没索引的发行版发无意义请求。
+        for distro in wsl_distro_roots() {
+            let marker = wsl_index_marker(&distro);
+            if marker.is_none() || marker.as_deref().is_some_and(|p| std::path::Path::new(p).exists()) {
+                out.push(distro);
             }
         }
         out
