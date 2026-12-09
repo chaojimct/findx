@@ -61,6 +61,11 @@ jobs:
         # 串行：并行跑时 temp 目录 + 超时类测试相互抖动（本地已验证：串行全绿，并行随机红）。
         run: cargo test --workspace --locked --exclude findx2-gui-native -- --test-threads=1
 
+      - name: xdoc 可复用库发布前校验（元数据/依赖链/发布顺序/gpui-kit pin）
+        run: python3 scripts/check_xdoc_publish.py
+
+      - name: xdoc-gpui 示例可编译（证明库可被独立项目复用）
+        run: cargo check --locked -p xdoc-gpui --examples
       - name: 编译 GUI
         run: cargo check --locked -p findx2-gui-native
 

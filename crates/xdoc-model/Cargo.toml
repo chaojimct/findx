@@ -7,6 +7,8 @@ description = "文档格式解析与版式模型：docx/doc/xlsx/xls/pptx/ppt/ma
 license = "MIT"
 repository = "https://github.com/chaojimct/findx"
 readme = "README.md"
+keywords = ["docx", "xlsx", "pptx", "markdown", "document"]
+categories = ["text-processing", "parser-implementations"]
 
 [features]
 default = ["docx", "xlsx", "pptx", "markdown", "csv", "odf", "msg", "text", "pinyin", "pdf"]
@@ -33,7 +35,7 @@ rdocx = { version = "0.17", optional = true }
 rdocx-oxml = { version = "0.17", optional = true }
 rwml = { version = "0.1.5", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
-findx2-pinyin = { path = "../findx2-pinyin", optional = true }
+findx2-pinyin = { version = "2.7.1", path = "../findx2-pinyin", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

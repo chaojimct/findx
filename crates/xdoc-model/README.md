@@ -108,3 +108,13 @@ let text = extract::load_text(std::path::Path::new("letter.rtf"), "rtf")?;
 
 各模块文档里写明了实测口径（什么还原、什么降级）。改动解析器时请同步更新那一段，
 并在 `tests/` 里留公开 fixture——否则「看起来支持」会变成长期错觉。
+## 发布
+
+本 crate 是发布链的中间环节：`findx2-pinyin → xdoc-model → xdoc-gpui`。
+发布请用仓库根目录的脚本（含静态校验与顺序保障）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/publish-xdoc.ps1 -DryRun
+```
+
+细节见 `crates/xdoc-gpui/README.md` 的「发布流程」一节。

@@ -151,3 +151,46 @@ pub trait ImageProvider {
 抽出时**一行布局代码都没改**，只把两个宿主依赖换成注入：`FindxTokens → DocTheme`、
 `async_image → ImageProvider`。FindX 侧现在只剩 130 行薄壳（主题映射 + 图片转发），
 对外签名保持不变，调用点零改动。
+
+## 发布流程（crates.io）
+
+三个可复用 crate 构成**发布链**，必须按依赖顺序发：
+
+```text
+findx2-pinyin  →  xdoc-model  →  xdoc-gpui
+（字母表）        （解析/命中）     （GPUI 渲染）
+```
+
+`crates.io` 只按 `version` 解析依赖，所以被依赖方必须先存在，否则后一个会报
+`no matching package named ...`。
+
+### 一条命令搞定
+
+```powershell
+# 演练（不真发）
+powershell -ExecutionPolicy Bypass -File scripts/publish-xdoc.ps1 -DryRun
+
+# 真发（需要先 cargo login / 设置 CARGO_REGISTRY_TOKEN）
+powershell -ExecutionPolicy Bypass -File scripts/publish-xdoc.ps1
+```
+
+脚本会先跑 `scripts/check_xdoc_publish.py`（不联网的静态校验：清单字段、内部依赖
+是否带 `version`、发布顺序、gpui-kit 精确 pin 与源码常量是否一致、渲染器是否
+误引宿主 crate），再按顺序 `cargo package --list` + `cargo publish`。
+
+### 发布前 checklist
+
+1. bump `[workspace.package].version`（三个 crate 都继承它）
+2. `python scripts/check_xdoc_publish.py` 必须退出码 0
+3. 更新本 README 的兼容矩阵（版本列）
+4. 发完打 tag：`xdoc-v<version>` 并推送
+5. 通知下游 FindX 同步升级——**gpui-kit 的 pin 必须一致**
+
+### CI 里的门禁
+
+`ci.yml` 已加两步（Linux job）：
+
+- `python3 scripts/check_xdoc_publish.py` —— 挡元数据/依赖链/版本 pin 回归
+- `cargo check --locked -p xdoc-gpui --examples` —— 挡"库能编译但示例挂了"
+
+> 真正的 `cargo publish` 不在 CI 自动执行（需要 crates.io token），由上面的脚本手动触发。
