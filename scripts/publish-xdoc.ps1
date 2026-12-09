@@ -76,7 +76,16 @@ foreach ($crate in $order) {
             Write-Host "   [DryRun] 跳过：依赖 $($missing -join ', ') 尚未发布到 crates.io（真发时按顺序即可）" -ForegroundColor Yellow
             continue
         }
-        throw "${crate}: cargo publish 失败（见上方输出）。若报 'no matching package named ...'，说明依赖方还没发出来——按顺序重试"
+        # 按 crates.io 的常见拒绝原因给可操作提示（否则只会看到"失败"）
+        $hint = ''
+        if ($text -match 'verified email address is required') {
+            $hint = "  原因：邮箱未验证 —— crates.io 要求先验证邮箱才能发布。处理：打开 https://crates.io/settings/profile 设置并验证邮箱（点邮件里的链接），页面显示 verified 后重跑本脚本。"
+        } elseif ($text -match 'no matching package named') {
+            $hint = "  原因：依赖方还没发到 crates.io（索引延迟或顺序错）。真发模式脚本已内置等待，稍后重跑即可。"
+        } elseif ($text -match '403|Forbidden|does not have permission') {
+            $hint = "  原因：token 权限不足。scope 需含 publish-new（首次发布）+ publish-update，且覆盖这三个 crate。"
+        }
+        throw "${crate}: cargo publish 失败。`n$hint`n（完整输出见上方）"
     }
     if (-not $DryRun) {
         Wait-CrateIndex -name $crate -version $version | Out-Null
