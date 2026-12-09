@@ -24,6 +24,26 @@ Set-Location $root
 
 $order = @('findx2-pinyin', 'xdoc-model', 'xdoc-gpui')
 
+# crates.io 发布后索引约需 30~90 秒才对新请求可见；不等就会在下一个 crate 上
+# 报 `no matching package named ...`。真发模式必须逐个等。
+function Wait-CrateIndex([string]$name, [string]$version, [int]$timeoutSec = 180) {
+    $uri = "https://crates.io/api/v1/crates/$name/$version"
+    $deadline = (Get-Date).AddSeconds($timeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $r = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 15 `
+                -Headers @{ 'User-Agent' = 'findx-publish-script' }
+            if ($r.StatusCode -eq 200) {
+                Write-Host "   索引已可见: $name $version" -ForegroundColor Green
+                return $true
+            }
+        } catch { Start-Sleep -Seconds 5; continue }
+        Start-Sleep -Seconds 5
+    }
+    Write-Host "   [warn] 等待 $name $version 索引超时（${timeoutSec}s），后续 crate 可能报依赖解析失败" -ForegroundColor Yellow
+    return $false
+}
+
 Write-Host '== 1/3 发布前校验 ==' -ForegroundColor Cyan
 python scripts/check_xdoc_publish.py
 if ($LASTEXITCODE -ne 0) { throw '发布前校验未通过，已中止' }
@@ -57,6 +77,9 @@ foreach ($crate in $order) {
             continue
         }
         throw "${crate}: cargo publish 失败（见上方输出）。若报 'no matching package named ...'，说明依赖方还没发出来——按顺序重试"
+    }
+    if (-not $DryRun) {
+        Wait-CrateIndex -name $crate -version $version | Out-Null
     }
 }
 

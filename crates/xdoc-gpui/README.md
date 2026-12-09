@@ -40,11 +40,33 @@ xdoc-gpui = "0.1"
 
 > 版本约束与升级流程见下方 **兼容矩阵与升级流程**。
 
+## GitHub 直接复用（无需发布，现在就能用）
+
+仓库是公开的，所以**别人现在就能用 git 依赖拉这两个 crate**，不需要等 crates.io：
+
+```toml
+[dependencies]
+# 按 tag 固定（推荐）：可复现，不受 main 后续改动影响
+xdoc-model = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v2.7.1", package = "xdoc-model" }
+xdoc-gpui  = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v2.7.1", package = "xdoc-gpui" }
+```
+
+```toml
+# 或者按 commit 固定（最严格）
+xdoc-gpui = { git = "https://github.com/chaojimct/findx", rev = "<commit-sha>", package = "xdoc-gpui" }
+```
+
+Cargo 会在该仓库的 workspace 里按名字找到这两个成员；`xdoc-gpui` 对 `xdoc-model`、
+`findx2-pinyin` 的 path 依赖会在**同一个 checkout 内**解析，所以照常工作。
+
+> 注意：git 依赖会拉取整个仓库快照（含 FindX 应用本体），首次构建会稍慢；
+> 这也是最终建议发 crates.io 的原因——发布后用户只下载两个 crate。
+> 两种方式可以并存，互不影响。
 ## 兼容矩阵与升级流程
 
 | xdoc-gpui | gpui-kit | xdoc-model | 使用方 |
 |---|---|---|---|
-| `2.7.x` | **`=0.9.1`** | `2.7.x` | FindX 2.7.1（当前） |
+| `2.7.x` | **`=0.9.1`** | `2.7.x` | FindX 2.7.1；GitHub tag `xdoc-v2.7.1` |
 
 ### 为什么精确锁版本
 
