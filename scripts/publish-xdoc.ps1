@@ -17,7 +17,8 @@ param(
     [switch]$AllowDirty
 )
 
-$ErrorActionPreference = 'Stop'
+# cargo 把进度写到 stderr；Stop 会把它当异常，所以用 Continue + 显式 $LASTEXITCODE 检查
+$ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
