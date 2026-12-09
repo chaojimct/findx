@@ -169,6 +169,30 @@ service 启动时若加载到的索引 `metadata_ready=false`，后台线程按*
 
 > 历史上还实现过"一次顺序读 `\\?\\X:\\$MFT` 建立 FRN→meta 表"（FindX C++ `LoadNtfsMftMetaMap` 同思路），实测在 Win10/11 用户态 100% 被 `ERROR_ACCESS_DENIED(5)` 拒访（即便管理员），已在 commit 中删除。
 
+## 可复用库（xdoc-model / xdoc-gpui / findx2-pinyin）
+
+预览与搜索的**通用能力**已抽成三个可独立复用的 crate，不依赖 FindX 的业务/IPC：
+
+| crate | 版本 | 内容 | 依赖 |
+|---|---|---|---|
+| [`findx2-pinyin`](crates/findx2-pinyin) | `0.1.0` | 拼音字母表唯一实现（ü→v 归一化、音节切分） | `pinyin` |
+| [`xdoc-model`](crates/xdoc-model) | `0.1.0` | 文档解析与版式模型（docx/doc/xlsx/xls/pptx/ppt/md/csv/odf/msg/rtf/pdf） | 各格式解析库 |
+| [`xdoc-gpui`](crates/xdoc-gpui) | `0.1.0` | GPUI 文档渲染组件（配色与图片解码由宿主注入） | `gpui-kit =0.9.1` |
+
+```toml
+# crates.io
+xdoc-gpui = "0.1"
+
+# 或 git（按 tag 固定）
+xdoc-gpui = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.1.0", package = "xdoc-gpui" }
+
+# 或同仓 path
+xdoc-gpui = { path = "../findx/crates/xdoc-gpui" }
+```
+
+- 用法与 API：[`crates/xdoc-gpui/README.md`](crates/xdoc-gpui/README.md)
+- **发版 / 升级 gpui-kit / 版本策略 / 失败处置**：[`docs/XDOC-RELEASE-RUNBOOK.md`](docs/XDOC-RELEASE-RUNBOOK.md)
+- 库版本独立于 App 版本（库 `0.1.x`，App `2.7.x`）
 ## 工作区
 
 ```

@@ -193,39 +193,18 @@ pub trait ImageProvider {
 
 ```text
 findx2-pinyin  →  xdoc-model  →  xdoc-gpui
-（字母表）        （解析/命中）     （GPUI 渲染）
 ```
 
-`crates.io` 只按 `version` 解析依赖，所以被依赖方必须先存在，否则后一个会报
-`no matching package named ...`。
-
-### 一条命令搞定
+`crates.io` 只按 `version` 解析依赖，被依赖方必须先存在。一条命令：
 
 ```powershell
-# 演练（不真发）
-powershell -ExecutionPolicy Bypass -File scripts/publish-xdoc.ps1 -DryRun
-
-# 真发（需要先 cargo login / 设置 CARGO_REGISTRY_TOKEN）
-powershell -ExecutionPolicy Bypass -File scripts/publish-xdoc.ps1
+powershell -File scripts/publish-xdoc.ps1 -DryRun   # 演练
+powershell -File scripts/publish-xdoc.ps1           # 真发（按序 + 自动等索引）
 ```
 
-脚本会先跑 `scripts/check_xdoc_publish.py`（不联网的静态校验：清单字段、内部依赖
-是否带 `version`、发布顺序、gpui-kit 精确 pin 与源码常量是否一致、渲染器是否
-误引宿主 crate），再按顺序 `cargo package --list` + `cargo publish`。
+**完整发版手册（步骤 / 版本策略 / 失败处置 / gpui-kit 升级 / 验收）见
+[`docs/XDOC-RELEASE-RUNBOOK.md`](../../docs/XDOC-RELEASE-RUNBOOK.md)。**
+那是对 AI 与维护者都适用的唯一权威流程，本 README 只保留摘要。
 
-### 发布前 checklist
-
-1. bump **库版本**：三个 manifest 的 `version` + 内部依赖的 `version` 一起改（`check_xdoc_publish.py` 会校验一致性）
-2. `python scripts/check_xdoc_publish.py` 必须退出码 0
-3. 更新本 README 的兼容矩阵（版本列）
-4. 发完打 tag：`xdoc-v<libversion>`（如 `xdoc-v0.1.0`）并推送
-5. 通知下游 FindX 同步升级——**gpui-kit 的 pin 必须一致**
-
-### CI 里的门禁
-
-`ci.yml` 已加两步（Linux job）：
-
-- `python3 scripts/check_xdoc_publish.py` —— 挡元数据/依赖链/版本 pin 回归
-- `cargo check --locked -p xdoc-gpui --examples` —— 挡"库能编译但示例挂了"
-
-> 真正的 `cargo publish` 不在 CI 自动执行（需要 crates.io token），由上面的脚本手动触发。
+要点：库版本独立于 App（当前库 `0.1.0`、App `2.7.3`）；bump 时三个 manifest
+的 `version` 与内部依赖 `version` 必须同步；发完打 tag `xdoc-v<libversion>`。

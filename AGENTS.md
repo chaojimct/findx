@@ -15,3 +15,19 @@ C 盘曾被 `target/` 下几十个历史任务 staging 目录塞满（192GB，�
    `git worktree list` 已注册的 worktree。
 4. **红线**：不删生产数据（`C:\ProgramData\FindX`、系统服务）、不删他人已注册
    worktree、不删 `gui/`（未跟踪但有用，见 .gitignore 约定）。
+
+## 可复用库发版（xdoc-model / xdoc-gpui / findx2-pinyin）
+
+**发版、升级 gpui-kit、版本策略、失败处置，一律照**
+`docs/XDOC-RELEASE-RUNBOOK.md` **执行**（AI 可直接按步骤做）。
+
+必须记住的硬约束（校验器会拦）：
+
+- 发布顺序：`findx2-pinyin → xdoc-model → xdoc-gpui`
+- 三个库版本**显式 semver 且三者一致**，禁止 `version.workspace = true`
+  （库版本独立于 App 版本）
+- 内部依赖的 `version` 必须等于库版本，且同时写 `path`
+- `xdoc-gpui` 的 `gpui-kit` 必须精确 pin，并与 `src/lib.rs::GPUI_KIT_VERSION` 一致
+- 发布前跑：`python scripts/check_xdoc_publish.py` +
+  `powershell -File scripts/publish-xdoc.ps1 -DryRun`
+- 发布后再打 tag：`git tag xdoc-v<libversion>`
