@@ -35,7 +35,7 @@ rdocx = { version = "0.17", optional = true }
 rdocx-oxml = { version = "0.17", optional = true }
 rwml = { version = "0.1.5", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
-findx2-pinyin = { version = "2.7.1", path = "../findx2-pinyin", optional = true }
+findx2-pinyin = { version = "2.7.3", path = "../findx2-pinyin", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

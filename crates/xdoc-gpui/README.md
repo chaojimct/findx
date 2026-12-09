@@ -47,8 +47,8 @@ xdoc-gpui = "0.1"
 ```toml
 [dependencies]
 # 按 tag 固定（推荐）：可复现，不受 main 后续改动影响
-xdoc-model = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v2.7.1", package = "xdoc-model" }
-xdoc-gpui  = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v2.7.1", package = "xdoc-gpui" }
+xdoc-model = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v2.7.3", package = "xdoc-model" }
+xdoc-gpui  = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v2.7.3", package = "xdoc-gpui" }
 ```
 
 ```toml
@@ -66,7 +66,7 @@ Cargo 会在该仓库的 workspace 里按名字找到这两个成员；`xdoc-gpu
 
 | xdoc-gpui | gpui-kit | xdoc-model | 使用方 |
 |---|---|---|---|
-| `2.7.x` | **`=0.9.1`** | `2.7.x` | FindX 2.7.1；GitHub tag `xdoc-v2.7.1` |
+| `2.7.3` | **`=0.9.1`** | `2.7.3` | FindX 2.7.3；GitHub tag `xdoc-v2.7.3` |
 
 ### 为什么精确锁版本
 

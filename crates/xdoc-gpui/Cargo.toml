@@ -13,4 +13,4 @@ categories = ["gui", "text-processing"]
 [dependencies]
 # 必须与宿主一致：gpui-kit 的 Hsla / IntoElement / ScrollHandle 类型要能互通。
 gpui-kit = "=0.9.1"
-xdoc-model = { path = "../xdoc-model", version = "2.7.1" }
+xdoc-model = { path = "../xdoc-model", version = "2.7.3" }

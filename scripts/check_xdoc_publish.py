@@ -95,6 +95,13 @@ def main() -> int:
             if dep is None:
                 errors.append(f"{name}: 缺少内部依赖 {dep_name}")
                 continue
+            # 内部依赖版本必须与 workspace 版本一致：workspace bump 后忘了改这里，
+            # 发布出去的 xdoc-model 会依赖旧版本，下游解析到错误的 crate 版本。
+            if isinstance(dep, dict) and dep.get("version") and dep["version"] != ws_version:
+                errors.append(
+                    f"{name}: 内部依赖 {dep_name} 的 version ({dep['version']}) "
+                    f"与 workspace version ({ws_version}) 不一致——bump 版本时同步改这里"
+                )
             if not isinstance(dep, dict) or not dep.get("version"):
                 errors.append(
                     f"{name}: 内部依赖 {dep_name} 必须同时写 version 和 path（发布后 path 失效）"
