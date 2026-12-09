@@ -2164,7 +2164,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "findx2-actions"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2173,7 +2173,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-archive"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "abxml",
  "encoding_rs",
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-cli"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "chrono",
  "clap",
@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-content"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "calamine",
  "cfb",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-core"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-gui-native"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "encoding_rs",
  "findx2-actions",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-ipc"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "findx2-policy",
  "serde",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-linux"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "findx2-core",
  "findx2-policy",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-macos"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "findx2-core",
  "findx2-policy",
@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-mcp"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "findx2-actions",
  "findx2-ipc",
@@ -2341,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-notify"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2350,14 +2350,14 @@ dependencies = [
 
 [[package]]
 name = "findx2-pinyin"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "pinyin",
 ]
 
 [[package]]
 name = "findx2-policy"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "globset",
  "ignore",
@@ -2368,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-service"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-windows"
-version = "2.7.2"
+version = "2.7.3"
 dependencies = [
  "findx2-core",
  "findx2-policy",
@@ -10529,7 +10529,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xdoc-gpui"
-version = "2.7.1"
+version = "2.7.3"
 dependencies = [
  "gpui-kit",
  "xdoc-model",
@@ -10537,7 +10537,7 @@ dependencies = [
 
 [[package]]
 name = "xdoc-model"
-version = "2.7.1"
+version = "2.7.3"
 dependencies = [
  "calamine",
  "cfb",
