@@ -9,12 +9,14 @@ repository = "https://github.com/chaojimct/findx"
 readme = "README.md"
 
 [features]
-default = ["docx", "xlsx", "pptx", "markdown", "csv", "text", "pinyin", "pdf"]
+default = ["docx", "xlsx", "pptx", "markdown", "csv", "odf", "msg", "text", "pinyin", "pdf"]
 docx = ["dep:rdocx", "dep:rdocx-oxml", "dep:rwml", "dep:zip", "dep:image"]
 xlsx = ["dep:calamine", "dep:zip"]
 pptx = ["dep:zip", "dep:image", "dep:cfb"]
 markdown = ["dep:pulldown-cmark"]
 csv = ["xlsx"]
+odf = ["dep:zip"]
+msg = ["dep:cfb"]
 text = []
 pinyin = ["dep:findx2-pinyin"]
 pdf = ["dep:pdfium-render"]

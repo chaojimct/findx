@@ -1656,11 +1656,9 @@ impl MainWindow {
         cx.spawn(async move |this, cx| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
-                let r = if legacy_ppt {
-                    crate::pptx_blocks::parse_ppt(&path)
-                } else {
-                    crate::pptx_blocks::parse(&path)
-                };
+                // 统一入口：pptx / ppt(legacy) / odp / otp
+                let _ = legacy_ppt;
+                let r = xdoc_model::parse_deck_any(std::path::Path::new(&path));
                 let _ = tx.send(r);
             });
             let parsed = rx.await;
@@ -1719,12 +1717,18 @@ impl MainWindow {
         // 阶段二：后台全量（大表十几秒），把整张表补全（不截断）。
         let model_gen_at_req = self.model_gen;
         // 老式 .xls（BIFF8）：calamine 一次读完，直接进同一套表格视图。
-        if path.to_ascii_lowercase().ends_with(".xls") {
+        let ext_l = path
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        // 单次全读类表格：xls(BIFF8) / ods / ots —— 一次 parse_sheet_any 直接出模型
+        if matches!(ext_l.as_str(), "xls" | "ods" | "ots") {
             let path_xls = path.clone();
             cx.spawn(async move |this, cx| {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send(crate::xlsx_blocks::parse_xls(&path_xls));
+                    let _ = tx.send(xdoc_model::parse_sheet_any(std::path::Path::new(&path_xls)));
                 });
                 let parsed = rx.await;
                 let _ = this.update(cx, |this, cx| {
@@ -2297,11 +2301,10 @@ impl MainWindow {
         cx.spawn(async move |this, cx| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
-                let r = if legacy_doc {
-                    crate::docx_blocks::parse_legacy_doc(&path)
-                } else {
-                    crate::docx_blocks::parse(&path)
-                };
+                // 统一入口：docx / doc(legacy) / odt / ott / msg 都产出块模型，
+                // 预览侧只认 DocxDoc，不必为每种格式再写一套渲染器。
+                let _ = legacy_doc;
+                let r = xdoc_model::parse_docx_any(std::path::Path::new(&path));
                 let _ = tx.send(r);
             });
             let parsed = rx.await;

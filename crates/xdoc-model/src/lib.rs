@@ -41,6 +41,10 @@ pub mod extract;
 pub mod image;
 #[cfg(feature = "markdown")]
 pub mod markdown;
+#[cfg(feature = "msg")]
+pub mod msg;
+#[cfg(feature = "odf")]
+pub mod odf;
 #[cfg(feature = "pptx")]
 pub mod pptx;
 pub mod text;
@@ -53,15 +57,17 @@ pub use image::{image_key, is_metafile_bytes};
 ///
 /// 返回 `None` = 该扩展名没有结构化模型（或解析失败），调用方可退回
 /// [`extract::load_text`] 拿纯文本；FindX 就是这样降级到「文字摘录」的。
-#[cfg(any(feature = "docx", feature = "xlsx", feature = "pptx", feature = "markdown"))]
-/// 统一入口：按扩展名解析成结构化模型。
-///
-/// 返回 `None` = 该扩展名没有结构化模型（或解析失败），调用方可退回
-/// [`extract::load_text`] 拿纯文本；FindX 就是这样降级到「文字摘录」的。
 ///
 /// 注意：`markdown` 的解析器收的是**文本**而不是路径，这里统一按路径读文件
 /// 并走 [`text::decode_bytes`]（与预览/索引同一套编码判定）。
-#[cfg(any(feature = "docx", feature = "xlsx", feature = "pptx", feature = "markdown"))]
+#[cfg(any(
+    feature = "docx",
+    feature = "xlsx",
+    feature = "pptx",
+    feature = "markdown",
+    feature = "csv",
+    feature = "odf"
+))]
 pub fn parse_structured(path: &std::path::Path) -> Option<ParsedDoc> {
     let p = path.to_str()?;
     let ext = path
@@ -96,8 +102,70 @@ pub fn parse_structured(path: &std::path::Path) -> Option<ParsedDoc> {
         "xls" => xlsx::parse_xls(p).ok().map(ParsedDoc::Xlsx),
         #[cfg(feature = "csv")]
         "csv" | "tsv" => csv::load(p).ok().map(|t| ParsedDoc::Xlsx(t.into_workbook())),
+        // ODF 复用既有三套模型：odt→Docx、ods→Xlsx、odp→Pptx。
+        // 这样调用方的渲染/命中逻辑与 Office 完全共用，不必为 ODF 再写一套 UI。
+        #[cfg(feature = "odf")]
+        "odt" | "ott" | "ods" | "ots" | "odp" | "otp" => match odf::parse(path).ok()? {
+            odf::ParsedOdf::Text(d) => Some(ParsedDoc::Docx(std::sync::Arc::new(d))),
+            odf::ParsedOdf::Sheet(w) => Some(ParsedDoc::Xlsx(w)),
+            odf::ParsedOdf::Deck(d) => Some(ParsedDoc::Pptx(std::sync::Arc::new(d))),
+        },
         _ => None,
     }
+}
+
+/// 「块文档」类格式，统一解析成 [`docx::DocxDoc`]：
+/// `docx` / `doc`（legacy）/ `odt` / `ott` / `msg`（邮件转段落）。
+///
+/// 预览侧只需要这一类入口：拿到块模型就能复用同一套渲染与命中逻辑，
+/// 不必在每个调用点枚举格式。
+#[cfg(feature = "docx")]
+pub fn parse_docx_any(path: &std::path::Path) -> Result<docx::DocxDoc, String> {
+    let p = path.to_str().ok_or("路径不是有效 UTF-8")?;
+    let ext = ext_of(path);
+    match ext.as_str() {
+        "doc" => docx::parse_legacy_doc(p),
+        #[cfg(feature = "odf")]
+        "odt" | "ott" => odf::parse_odt(path),
+        #[cfg(feature = "msg")]
+        "msg" => msg::parse(path).map(|m| m.to_docx()),
+        _ => docx::parse(p),
+    }
+}
+
+/// 「表格」类格式 → [`xlsx::Workbook`]：`xlsx` / `xlsm` / `xls` / `ods` / `ots` / `csv` / `tsv`。
+#[cfg(feature = "xlsx")]
+pub fn parse_sheet_any(path: &std::path::Path) -> Result<xlsx::Workbook, String> {
+    let p = path.to_str().ok_or("路径不是有效 UTF-8")?;
+    let ext = ext_of(path);
+    match ext.as_str() {
+        "xls" => xlsx::parse_xls(p),
+        #[cfg(feature = "odf")]
+        "ods" | "ots" => odf::parse_ods(path),
+        #[cfg(feature = "csv")]
+        "csv" | "tsv" => crate::csv::load(p).map(|t| t.into_workbook()),
+        _ => xlsx::parse_full(p),
+    }
+}
+
+/// 「幻灯片」类格式 → [`pptx::Deck`]：`pptx` / `ppt` / `odp` / `otp`。
+#[cfg(feature = "pptx")]
+pub fn parse_deck_any(path: &std::path::Path) -> Result<pptx::Deck, String> {
+    let p = path.to_str().ok_or("路径不是有效 UTF-8")?;
+    let ext = ext_of(path);
+    match ext.as_str() {
+        "ppt" => pptx::parse_ppt(p),
+        #[cfg(feature = "odf")]
+        "odp" | "otp" => odf::parse_odp(path),
+        _ => pptx::parse(p),
+    }
+}
+
+fn ext_of(path: &std::path::Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
 
 /// 按扩展名分派的结构化文档。
@@ -117,7 +185,14 @@ pub enum ParsedDoc {
 }
 
 /// 本库能解析成结构化模型的扩展名（不含仅支持文本抽取的格式）。
-#[cfg(any(feature = "docx", feature = "xlsx", feature = "pptx", feature = "markdown", feature = "csv"))]
+#[cfg(any(
+    feature = "docx",
+    feature = "xlsx",
+    feature = "pptx",
+    feature = "markdown",
+    feature = "csv",
+    feature = "odf"
+))]
 pub fn structured_extensions() -> &'static [&'static str] {
     &[
         #[cfg(feature = "docx")]
@@ -142,5 +217,17 @@ pub fn structured_extensions() -> &'static [&'static str] {
         "csv",
         #[cfg(feature = "csv")]
         "tsv",
+        #[cfg(feature = "odf")]
+        "odt",
+        #[cfg(feature = "odf")]
+        "ott",
+        #[cfg(feature = "odf")]
+        "ods",
+        #[cfg(feature = "odf")]
+        "ots",
+        #[cfg(feature = "odf")]
+        "odp",
+        #[cfg(feature = "odf")]
+        "otp",
     ]
 }

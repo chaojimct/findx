@@ -1273,15 +1273,19 @@ impl MainWindow {
             self.fetch_full_text(hit.entry_idx, cx);
             self.fetch_snippet_list(hit.entry_idx, cx);
             // docx / md：纯 Rust 块解析 → 命中上下文自绘真版式（零外部进程）。
-            if ext_l == "docx" || ext_l == "doc" {
+            // 块文档：docx/doc(legacy) + ODF 文本(odt/ott) + 邮件(msg，转段落)
+            // 三者都产出同一个 DocxDoc，复用同一条渲染/命中链路。
+            if matches!(ext_l.as_str(), "docx" | "doc" | "odt" | "ott" | "msg") {
                 self.fetch_docx_blocks(hit.path.clone(), cx);
             } else if matches!(ext_l.as_str(), "md" | "markdown") {
                 self.fetch_md_blocks(hit.path.clone(), cx);
-            } else if matches!(ext_l.as_str(), "xlsx" | "xlsm" | "xls") {
+            // 表格：xlsx/xlsm/xls + ODF 表格(ods/ots)
+            } else if matches!(ext_l.as_str(), "xlsx" | "xlsm" | "xls" | "ods" | "ots") {
                 self.fetch_sheet(hit.path.clone(), cx);
             } else if matches!(ext_l.as_str(), "csv" | "tsv") {
                 self.fetch_csv_table(hit.path.clone(), cx);
-            } else if matches!(ext_l.as_str(), "pptx" | "ppt") {
+            // 幻灯片：pptx/ppt + ODF 演示(odp/otp)
+            } else if matches!(ext_l.as_str(), "pptx" | "ppt" | "odp" | "otp") {
                 self.fetch_deck(hit.path.clone(), cx);
             }
         }

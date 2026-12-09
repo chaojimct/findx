@@ -31,11 +31,15 @@
 | `ppt`（legacy） | ✅ | — | CFB + 二进制解析 |
 | `md` / `markdown` | ✅ | — | 块模型 |
 | `csv` / `tsv` | ✅ | — | → 统一成 `Workbook` 表格模型 |
+| `odt` / `ott` | ✅ | — | ODF 文本 → `DocxDoc`（标题层级/列表/表格/行内样式） |
+| `ods` / `ots` | ✅ | — | ODF 表格 → `Workbook`（合并区、列/行重复夹取） |
+| `odp` / `otp` | ✅ | — | ODF 演示 → `Deck`（绝对坐标文本框） |
+| `msg` | ✅ | — | Outlook 邮件 → `MailDoc`（主题/发件人/收件人/时间/正文/附件名） |
 | `rtf` | — | ✅ | 文本摘录（跳过 `\pict` 等对象） |
 | `pdf` | — | ✅ | **仅页面光栅** + 首屏快照；文本请用索引管线 |
 
-本库**不做**：分页/文本绕排、图表/SmartArt/公式/动画、ODF、epub、邮件、
-压缩包内嵌（另有 archive 库）、OCR。
+本库**不做**：分页/文本绕排、图表/SmartArt/公式/动画、epub、压缩包内嵌（另有 archive 库）、OCR；
+邮件的 RTF 压缩正文（LZFu）也只取纯文本/HTML 兜底，不解压。
 
 > 文本摘录层刻意**不收** `docx/xlsx/pptx`：它们已经有结构化模型，
 > 再写一套 zip+XML 抽取就是第二实现，两套解析对同一文件可能给出不同文本，
@@ -55,6 +59,8 @@ xdoc-model = { version = "*", default-features = false, features = ["docx", "pin
 | `pptx`（默认） | zip / image / cfb | pptx + legacy ppt |
 | `markdown`（默认） | pulldown-cmark | md |
 | `csv`（默认） | —（复用 `xlsx` 的模型） | csv/tsv |
+| `odf`（默认） | zip | odt/ods/odp（复用三套模型） |
+| `msg`（默认） | cfb | Outlook .msg |
 | `text`（默认） | — | RTF 文本摘录 |
 | `pdf`（默认） | pdfium-render | PDF 光栅（运行时需要 libpdfium） |
 | `pinyin`（默认） | findx2-pinyin | 拼音命中定位 |
@@ -78,6 +84,7 @@ if let Some(doc) = parse_structured(std::path::Path::new("report.docx")) {
         ParsedDoc::Xlsx(book) => { /* sheets → rows → cells */ }
         ParsedDoc::Pptx(deck)  => { /* slides → shapes */ }
         ParsedDoc::Markdown(md) => { /* blocks */ }
+        ParsedDoc::Mail(mail)     => { /* 主题/发件人/正文；mail.to_docx() 可复用块渲染 */ }
     }
 }
 
