@@ -1,4 +1,4 @@
-# 按依赖顺序发布可复用库到 crates.io。
+﻿# 按依赖顺序发布可复用库到 crates.io。
 #
 #   powershell -ExecutionPolicy Bypass -File scripts/publish-xdoc.ps1 -DryRun     # 只演练，不真发
 #   powershell -ExecutionPolicy Bypass -File scripts/publish-xdoc.ps1            # 真发
