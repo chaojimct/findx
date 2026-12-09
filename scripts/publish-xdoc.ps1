@@ -40,7 +40,7 @@ foreach ($crate in $order) {
     Write-Host "`n== $crate ==" -ForegroundColor Cyan
     # 先确认包内容/清单可生成（--list 不依赖 registry 解析）
     $list = cargo package -p $crate --list --allow-dirty 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "$crate: cargo package --list 失败`n$list" }
+    if ($LASTEXITCODE -ne 0) { throw "${crate}: cargo package --list 失败`n$list" }
     $count = ($list | Measure-Object).Count
     Write-Host "   包内文件数: $count"
 
@@ -58,7 +58,7 @@ foreach ($crate in $order) {
             Write-Host "   [DryRun] 跳过：依赖 $($missing -join ', ') 尚未发布到 crates.io（真发时按顺序即可）" -ForegroundColor Yellow
             continue
         }
-        throw "$crate: cargo publish 失败（见上方输出）。若报 'no matching package named ...'，说明依赖方还没发出来——按顺序重试"
+        throw "${crate}: cargo publish 失败（见上方输出）。若报 'no matching package named ...'，说明依赖方还没发出来——按顺序重试"
     }
 }
 
