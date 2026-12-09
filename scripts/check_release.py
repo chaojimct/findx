@@ -7,9 +7,22 @@ def validate(root=ROOT, expected=None, require_ready=False):
     workspace=tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))
     version=workspace['workspace']['package']['version']
     if expected and expected != version: errors.append(f'tag/input {expected} != workspace {version}')
+    # 可复用库（findx2-pinyin / xdoc-model / xdoc-gpui）按自己的语义版本走
+    # （0.1.0 起步），不跟 App 版本绑定；其余成员必须继承 workspace 版本。
+    LIB_CRATES={'findx2-pinyin','xdoc-model','xdoc-gpui'}
+    lib_versions=set()
     for member in workspace['workspace']['members']:
         data=tomllib.loads((root/member/'Cargo.toml').read_text(encoding='utf8'))
-        if data['package']['version'] != {'workspace':True}: errors.append(f'{member}: must inherit workspace version')
+        pkg=data['package']
+        if pkg['name'] in LIB_CRATES:
+            v=pkg.get('version')
+            if not isinstance(v,str) or not re.fullmatch(r'\d+\.\d+\.\d+',v):
+                errors.append(f'{member}: library crate must use explicit semver version, got {v!r}')
+            else:
+                lib_versions.add(v)
+            continue
+        if pkg['version'] != {'workspace':True}: errors.append(f'{member}: must inherit workspace version')
+    if len(lib_versions)>1: errors.append(f'library crates disagree on version: {sorted(lib_versions)}')
     # Tauri removed in 2.5.9 (gui/ deleted): version truth is workspace
     # Cargo.toml + installer iss default only.
     iss=(root/'installer/FindX.iss').read_text(encoding='utf8')

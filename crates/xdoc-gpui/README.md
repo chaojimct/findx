@@ -47,8 +47,8 @@ xdoc-gpui = "0.1"
 ```toml
 [dependencies]
 # 按 tag 固定（推荐）：可复现，不受 main 后续改动影响
-xdoc-model = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v2.7.3", package = "xdoc-model" }
-xdoc-gpui  = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v2.7.3", package = "xdoc-gpui" }
+xdoc-model = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.1.0", package = "xdoc-model" }
+xdoc-gpui  = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.1.0", package = "xdoc-gpui" }
 ```
 
 ```toml
@@ -66,8 +66,21 @@ Cargo 会在该仓库的 workspace 里按名字找到这两个成员；`xdoc-gpu
 
 | xdoc-gpui | gpui-kit | xdoc-model | 使用方 |
 |---|---|---|---|
-| `2.7.3` | **`=0.9.1`** | `2.7.3` | FindX 2.7.3；GitHub tag `xdoc-v2.7.3` |
+| `0.1.0` | **`=0.9.1`** | `0.1.0` | FindX 2.7.3（App 与库版本**独立**）；GitHub tag `xdoc-v0.1.0` |
 
+### 版本策略：库版本独立于 App 版本
+
+可复用库按**自己的语义版本**发布，从 `0.1.0` 起步，不跟 FindX App 的版本号绑定：
+
+| | 版本 | 说明 |
+|---|---|---|
+| FindX App | `2.7.3` | 安装包/服务版本，bump 频率高 |
+| `xdoc-*` / `findx2-pinyin` | `0.1.0` | 库的公共 API 版本；`0.x` 期间 minor 变更可能有破坏性 |
+
+为什么要分开：App 每次发版都会 bump 版本，但库的公共 API 没变；
+混在一起会让下游每次无意义地升级依赖，也让"库是否兼容"无从判断。
+bump 库版本时同步改三个 manifest（内部依赖的 `version` 也要跟着改，
+`check_xdoc_publish.py` 会拦版本漂移）。
 ### 为什么精确锁版本
 
 公开 API 直接暴露 gpui 类型（`Hsla` / `RenderImage` / `ScrollHandle` /
@@ -202,10 +215,10 @@ powershell -ExecutionPolicy Bypass -File scripts/publish-xdoc.ps1
 
 ### 发布前 checklist
 
-1. bump `[workspace.package].version`（三个 crate 都继承它）
+1. bump **库版本**：三个 manifest 的 `version` + 内部依赖的 `version` 一起改（`check_xdoc_publish.py` 会校验一致性）
 2. `python scripts/check_xdoc_publish.py` 必须退出码 0
 3. 更新本 README 的兼容矩阵（版本列）
-4. 发完打 tag：`xdoc-v<version>` 并推送
+4. 发完打 tag：`xdoc-v<libversion>`（如 `xdoc-v0.1.0`）并推送
 5. 通知下游 FindX 同步升级——**gpui-kit 的 pin 必须一致**
 
 ### CI 里的门禁

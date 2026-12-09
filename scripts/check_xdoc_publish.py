@@ -59,16 +59,26 @@ def main() -> int:
         raise SystemExit(f"找不到 workspace 成员: {name}")
 
     manifests: dict[str, dict] = {}
+    lib_versions: dict[str, str | None] = {}
     for name in PUBLISH_ORDER:
         crate_dir = member_path(name)
         data = load_manifest(crate_dir / "Cargo.toml")
         manifests[name] = data
         pkg = data["package"]
 
-        # 版本：成员必须继承 workspace（唯一真相）
+        # 库版本必须**独立于 App**（显式 x.y.z），且三个库彼此一致：
+        # 库按自己的语义版本走（0.1.0 起步），不跟 App 的 2.7.x 发布节奏绑定。
         version = pkg.get("version")
-        if version != {"workspace": True}:
-            errors.append(f"{name}: package.version 必须写成 version.workspace = true（当前 {version!r}）")
+        if version == {"workspace": True}:
+            errors.append(
+                f"{name}: 库版本不能继承 workspace（会跟 App 版本绑死），请显式写 version = \"x.y.z\""
+            )
+            lib_versions[name] = None
+        elif not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            errors.append(f"{name}: package.version 必须是显式 semver（当前 {version!r}）")
+            lib_versions[name] = None
+        else:
+            lib_versions[name] = version
 
         # 必需字段
         for field in REQUIRED_FIELDS:
@@ -95,19 +105,31 @@ def main() -> int:
             if dep is None:
                 errors.append(f"{name}: 缺少内部依赖 {dep_name}")
                 continue
-            # 内部依赖版本必须与 workspace 版本一致：workspace bump 后忘了改这里，
-            # 发布出去的 xdoc-model 会依赖旧版本，下游解析到错误的 crate 版本。
-            if isinstance(dep, dict) and dep.get("version") and dep["version"] != ws_version:
-                errors.append(
-                    f"{name}: 内部依赖 {dep_name} 的 version ({dep['version']}) "
-                    f"与 workspace version ({ws_version}) 不一致——bump 版本时同步改这里"
-                )
             if not isinstance(dep, dict) or not dep.get("version"):
                 errors.append(
                     f"{name}: 内部依赖 {dep_name} 必须同时写 version 和 path（发布后 path 失效）"
                 )
             if not dep.get("path"):
                 errors.append(f"{name}: 内部依赖 {dep_name} 缺 path（本地开发会解析不到）")
+
+    known = [v for v in lib_versions.values() if v]
+    lib_version = known[0] if known else None
+    if len(set(known)) > 1:
+        errors.append(f"三个库版本必须一致，当前: {lib_versions}")
+    if lib_version is None:
+        errors.append("无法确定库版本（三个库都没有显式 semver version）")
+        lib_version = "?"
+
+    # 内部依赖版本必须等于库版本（bump 时忘了改 = 发布事故：xdoc-model 会依赖旧版本）
+    for name in PUBLISH_ORDER:
+        deps = manifests[name].get("dependencies", {})
+        for dep_name in EXPECTED_INTERNAL_DEPS[name]:
+            dep = deps.get(dep_name)
+            if isinstance(dep, dict) and dep.get("version") and dep["version"] != lib_version:
+                errors.append(
+                    f"{name}: 内部依赖 {dep_name} 的 version ({dep['version']}) "
+                    f"与库版本 ({lib_version}) 不一致——bump 库版本时同步改这里"
+                )
 
     # 发布顺序：反向依赖不能出现（xdoc-gpui 不能被更早的 crate 依赖）
     for name in PUBLISH_ORDER:
@@ -138,7 +160,9 @@ def main() -> int:
             if "findx2-gui-native" in text or "findx2-service" in text:
                 errors.append(f"{name}: {rs.relative_to(root)} 里引用了宿主 crate（应保持零业务依赖）")
 
-    print(f"workspace version = {ws_version}")
+
+    print(f"app version       = {ws_version}（库版本独立，不继承）")
+    print(f"lib version       = {lib_version}")
     print("publish order     = " + " -> ".join(PUBLISH_ORDER))
     if errors:
         print("\nfailures:")

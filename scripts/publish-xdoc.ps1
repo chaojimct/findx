@@ -53,8 +53,10 @@ if (-not $AllowDirty) {
     if ($dirty) { throw "工作区不干净，先提交再发布（或加 -AllowDirty）：`n$dirty" }
 }
 
-$version = (Select-String -Path 'Cargo.toml' -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-Write-Host "== 2/3 版本 $version，顺序 $($order -join ' -> ') ==" -ForegroundColor Cyan
+# 库版本独立于 App：取 xdoc-gpui 的显式 version（三个库必须一致，由校验脚本保证）
+$version = (Select-String -Path 'crates/xdoc-gpui/Cargo.toml' -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+$appVersion = (Select-String -Path 'Cargo.toml' -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+Write-Host "== 2/3 库版本 $version（App $appVersion），顺序 $($order -join ' -> ') ==" -ForegroundColor Cyan
 if ($DryRun) { Write-Host '   [DryRun] 只演练，不会真发' -ForegroundColor Yellow }
 
 foreach ($crate in $order) {
@@ -98,6 +100,6 @@ if ($DryRun) {
 } else {
     Write-Host "   已发布 $version。别忘了：" -ForegroundColor Green
     Write-Host '   - 更新 xdoc-gpui README 的兼容矩阵（使用方/版本列）'
-    Write-Host '   - git tag（如 xdoc-v<version>）并推送'
+    Write-Host ''   - git tag xdoc-v$version 并推送''
     Write-Host '   - 通知另一个 FindX 同步版本（gpui-kit pin 必须一致）'
 }
