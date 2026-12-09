@@ -38,10 +38,50 @@ xdoc-gpui = { git = "https://github.com/chaojimct/findx", rev = "<commit>" }
 xdoc-gpui = "0.1"
 ```
 
-> **版本硬约束**：本库把 `gpui-kit` 精确锁在 `=0.9.1`。
-> 宿主的 `gpui-kit` 必须**同版本**，否则 `Hsla` / `AnyElement` / `ScrollHandle`
-> 会因版本不同被 Rust 视为不同类型，无法混用。
+> 版本约束与升级流程见下方 **兼容矩阵与升级流程**。
 
+## 兼容矩阵与升级流程
+
+| xdoc-gpui | gpui-kit | xdoc-model | 使用方 |
+|---|---|---|---|
+| `2.7.x` | **`=0.9.1`** | `2.7.x` | FindX 2.7.1（当前） |
+
+### 为什么精确锁版本
+
+公开 API 直接暴露 gpui 类型（`Hsla` / `RenderImage` / `ScrollHandle` /
+`UniformListScrollHandle` / `App`）。Rust 把不同版本的同一个类型视为不同类型，
+所以版本错开不是"运行期怪问题"，而是**编译错误**：
+
+```
+error[E0308]: mismatched types
+  expected `Hsla` (gpui-kit 0.9.1)，found `Hsla` (gpui-kit 0.10.0)
+```
+
+这是有意设计的 **fail-fast**——比静默画错强。
+
+### 单点适配（升级只改一处）
+
+用到的 gpui 类型集中在 `src/lib.rs` 的 `gpui_compat` 模块里再导出，
+渲染器与宿主都只认这一层。宿主的两种写法都安全：
+
+```rust
+use xdoc_gpui::gpui_kit::*;            // 直接拿到同一个 gpui-kit crate 实例
+use xdoc_gpui::gpui_compat::{Hsla, RenderImage};
+assert_eq!(xdoc_gpui::GPUI_KIT_VERSION, "0.9.1");   // 启动时可自检/打日志
+```
+
+### 升级 gpui-kit 的清单
+
+1. 改 `crates/xdoc-gpui/Cargo.toml` 的 `gpui-kit = "=X.Y.Z"`（继续精确 pin）
+2. 只动 `src/lib.rs::gpui_compat`——类型改名/新增/签名变化都收口在这里
+3. `cargo check -p xdoc-gpui --examples`；渲染器内部若有 API 变更（滚动、图片、
+   文本高亮）再逐处修
+4. **视觉回归**：docx 长文 / 表格 / 幻灯片 / markdown 各截一张图比对新旧
+5. bump `xdoc-gpui` 版本（gpui 类型变了就算 breaking，记 major/minor），
+   更新上表，通知下游 FindX 同步升级
+
+> 下游想换版本（比如升 0.10）时：`xdoc-gpui` 需跟着发一版；两边的 pin 必须落到同一个
+> 版本，否则类型不互通。
 ## API
 
 | 函数 | 说明 |

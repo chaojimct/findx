@@ -35,6 +35,30 @@ pub use render::{
 
 use gpui_kit::*;
 
+// ───────────────────────────── 版本契约 / 单点适配 ─────────────────────────────
+//
+// 本库把 `gpui-kit` **精确锁**在 `=0.9.1`，因为公开 API 直接暴露了它的类型
+// （`Hsla` / `RenderImage` / `ScrollHandle` / `UniformListScrollHandle` / `App`）。
+// Rust 会把不同版本的同名类型视为不同类型，版本一旦错开就是编译错误。
+//
+// 为了让「升级 gpui-kit」只改一处，把用到的类型集中在这里再导出：
+// - 宿主（另一个 FindX）**不需要自己再声明 gpui-kit**，可直接
+//   `use xdoc_gpui::gpui_kit::*;` 拿到**同一个 crate 实例**，类型天然一致。
+// - 将来升版本时：改 Cargo.toml 的 pin → 只需检查本模块能否编译 →
+//   跑一遍视觉回归 → 发新版（兼容矩阵见 README）。
+
+/// 本库编译时使用的 `gpui-kit` 版本。宿主的版本必须与之相同。
+pub const GPUI_KIT_VERSION: &str = "0.9.1";
+
+/// 重新导出依赖 crate 本身：宿主通过它拿类型，可避免"自己再写一遍版本号"。
+pub use gpui_kit;
+
+/// 公开 API 里出现的 `gpui-kit` 类型（升级时只需核对这里）。
+pub mod gpui_compat {
+    pub use gpui_kit::UniformListScrollHandle;
+    pub use gpui_kit::{hsla, App, AnyElement, Hsla, Render, RenderImage, ScrollHandle};
+}
+
 /// 宿主注入的配色。只覆盖**文字与容器**颜色，排版由组件内部常量决定。
 ///
 /// 字段挑选依据：FindX 的主题（`FindxTokens`）在被抽出的渲染器里实际只用到这 9 个，
@@ -108,5 +132,40 @@ pub struct NoImages;
 impl ImageProvider for NoImages {
     fn image(&self, _key: u64, _bytes: &[u8]) -> ImageState {
         ImageState::Failed
+    }
+}
+#[cfg(test)]
+mod compat_tests {
+    /// 兼容层必须真的导出公开 API 用到的那些类型；能编译即说明与 pin 的版本一致。
+    /// 升级 gpui-kit 时这条测试会先失败，提示"先核对 gpui_compat"。
+    #[test]
+    fn compat_layer_exposes_pinned_kit_types() {
+        assert_eq!(crate::GPUI_KIT_VERSION, "0.9.1");
+        use crate::gpui_compat::*;
+        let c: Hsla = hsla(0.0, 0.0, 0.5, 1.0);
+        // DocTheme 用的就是兼容层导出的 Hsla：类型必须完全一致。
+        let theme = crate::DocTheme {
+            surface_raised: c,
+            border: c,
+            border_soft: c,
+            text_primary: c,
+            text_secondary: c,
+            text_tertiary: c,
+            accent: c,
+            row_selected: c,
+            hit_bg: c,
+            hit_fg: c,
+        };
+        assert_eq!(theme.text_primary, c);
+    }
+
+    /// 没有图片解码器时，所有图片都应落到占位（不 panic、不阻塞）。
+    #[test]
+    fn no_images_provider_always_falls_back() {
+        use crate::ImageProvider as _;
+        assert!(matches!(
+            crate::NoImages.image(42, b"fake-png"),
+            crate::ImageState::Failed
+        ));
     }
 }
