@@ -52,8 +52,21 @@ impl Tray {
     }
     pub fn ready(&self)->bool { self.state.ready.get() }
     /// 最近一次 `Shell_NotifyIcon` 失败时的 Win32 错误码（0 = 成功）。
-    /// 5 = ERROR_ACCESS_DENIED：进程提权时 Windows 不允许加托盘图标。
+    /// 5 = ERROR_ACCESS_DENIED：进程没有权限操作通知区域（见下方 retry 的说明）。
     pub fn last_error(&self)->u32 { self.state.err.get() }
+    /// 重新尝试注册图标。
+    ///
+    /// 为什么需要：`Shell_NotifyIcon(NIM_ADD)` 会在 Explorer 刚重启、通知区域
+    /// 短暂忙、或图标槽位残留时失败，但窗口本身是好的——这时把图标补回去，
+    /// 用户就不必重启程序。同一 `hWnd`+`uID` 重复 NIM_ADD 是原地更新，幂等。
+    pub fn retry(&self)->bool {
+        unsafe {
+            let added=Shell_NotifyIconW(NIM_ADD,&self.state.data).as_bool();
+            self.state.ready.set(added);
+            self.state.err.set(if added {0} else {windows::Win32::Foundation::GetLastError().0});
+            added
+        }
+    }
     pub fn event(&self)->Option<Event>{self.rx.try_recv().ok()}
     pub fn hide(&self){unsafe{let _=ShowWindow(self.hwnd,SW_HIDE);}}
     pub fn show(&self){unsafe{let _=ShowWindow(self.hwnd,if IsIconic(self.hwnd).as_bool(){SW_RESTORE}else{SW_SHOW});let _=SetForegroundWindow(self.hwnd);}}
@@ -100,14 +113,18 @@ unsafe extern "system" fn callback_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// 托盘：子类化 + 事件路由在任何环境都必须成立；
-    /// 系统图标只在「非提权 + Explorer 在跑」时可用。
+    /// 托盘：子类化 + 事件路由在任何环境都必须成立；系统图标是否可用取决于环境。
     ///
-    /// 实测：在提权终端里跑测试，`Shell_NotifyIcon(NIM_ADD)` 返回 FALSE 且
-    /// `GetLastError()==5`（ERROR_ACCESS_DENIED）——Windows 的 UIPI 规定高完整性
-    /// 进程不能往通知区域加图标。这不是本模块的缺陷，所以测试按环境分流：
-    /// 有图标就验证「图标丢失 → TaskbarCreated 重建」；没图标就验证**降级路径**
-    /// （窗口必须恢复显示、退出消息必须可达），后者才是提权/无托盘时救命的逻辑。
+    /// 实测（2026-12，本机）：从自动化 harness 的 shell 直接运行、或经计划任务
+    /// 以当前用户运行，`Shell_NotifyIcon(NIM_ADD)` 都返回 FALSE 且
+    /// `GetLastError()==5`（ERROR_ACCESS_DENIED）；而以 High 完整性运行则成功；
+    /// 由 Explorer 正常启动的 FindX 托盘图标确实存在（用户截图确认）。
+    /// 所以这是**进程创建上下文**导致的环境差异，不是本模块缺陷——
+    /// 测试不能断言「必须有图标」，否则在受限上下文里必然假失败。
+    ///
+    /// 按环境分流：有图标就验证「图标丢失 → TaskbarCreated 重建」；
+    /// 没图标就验证降级路径（窗口必须恢复显示、退出消息必须可达），
+    /// 后者才是图标任何原因注册失败时真正救命的逻辑。
     #[test]
     fn tray_subclass_events_and_icon_fallback() {
         unsafe {

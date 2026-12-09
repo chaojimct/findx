@@ -1219,11 +1219,51 @@ impl MainWindow {
                 "FindX — isolated native candidate"
             };
             this.tray = crate::native_tray::Tray::new(window, title);
+            // 托盘图标注册可能失败（Windows 会拒绝来自某些进程上下文的
+            // `Shell_NotifyIcon`，返回 ERROR_ACCESS_DENIED=5，例如被某个受限的
+            // 父进程/作业对象创建时）。这不是致命错误：窗口仍可见，退出消息也
+            // 仍然可达（见 native_tray 的降级逻辑），但必须留下可查的痕迹，
+            // 否则「托盘图标不见了」会变成无法定位的玄学问题。
+            if let Some(tray) = this.tray.as_ref() {
+                if !tray.ready() {
+                    eprintln!(
+                        "[tray] 通知区域图标注册失败（Win32 错误 {}）；窗口与退出仍可用",
+                        tray.last_error()
+                    );
+                }
+            }
             if this.tray.is_some() {
                 let handle = window.window_handle();
                 cx.spawn(async move |this,cx| {
+                    // 图标补注册的预算：最初 10 次机会（每秒一次，共 10 秒）。
+                    let mut retry_left: u32 = 10;
+                    let mut retry_tick: u32 = 0;
                     loop {
                         cx.background_executor().timer(Duration::from_millis(100)).await;
+                        // 图标注册可能因 Explorer 重启 / 通知区域暂时忙而失败，
+                        // 但窗口是好的：最初 10 秒每秒重试一次，成功后停止。
+                        retry_tick += 1;
+                        if retry_left > 0 && retry_tick % 10 == 0 {
+                            let r = this.update(cx, |this, _| match this.tray.as_ref() {
+                                Some(t) if !t.ready() => Some(t.retry()),
+                                _ => None,
+                            });
+                            match r {
+                                Ok(Some(true)) => retry_left = 0,
+                                Ok(Some(false)) => {
+                                    retry_left -= 1;
+                                    if retry_left == 0 {
+                                        let err = this
+                                            .update(cx, |this, _| this.tray.as_ref().map(|t| t.last_error()))
+                                            .ok()
+                                            .flatten()
+                                            .unwrap_or(0);
+                                        eprintln!("[tray] 图标重试放弃（Win32 错误 {err}）；窗口与退出仍可用");
+                                    }
+                                }
+                                _ => retry_left = 0,
+                            }
+                        }
                         let Ok(event)=this.update(cx,|this,_|this.tray.as_ref().and_then(|t|t.event())) else {break};
                         if let Some(event)=event {
                             let _=handle.update(cx,|_,window,cx|{
