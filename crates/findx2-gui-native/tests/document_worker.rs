@@ -62,16 +62,55 @@ fn multi_page_pdf_has_distinct_pages_and_clamps_out_of_range() {
     assert_eq!(pages[2], pages[3]);
 }
 #[test]
-fn public_ooxml_rtf_text_fallback_is_useful() {
-    for ext in ["docx", "xlsx", "rtf"] {
-        let Output::Text(text) = worker(Request::Text {
-            path: fixture(&format!("findx-public-layout.{ext}")),
+fn rtf_text_fallback_still_useful() {
+    // RTF 没有结构化模型，文本摘录是唯一路径 —— 这条必须继续可用。
+    let Output::Text(text) = worker(Request::Text {
+        path: fixture("findx-public-layout.rtf"),
+        ext: "rtf".into(),
+    })
+    .unwrap()
+    else {
+        panic!("not text")
+    };
+    assert!(text.len() > 20);
+}
+
+#[test]
+fn ooxml_is_no_longer_handled_by_text_fallback() {
+    // 做减法后的契约：docx/xlsx/pptx 只走结构化模型（xdoc-model），
+    // 文本摘录层必须**明确报错**，而不是给出第二套解析结果。
+    // 双实现会让同一文件出现两份文本 → 「预览看得到、搜索搜不到」。
+    for (ext, name) in [
+        ("docx", "findx-public-layout.docx"),
+        ("xlsx", "findx-public-layout.xlsx"),
+    ] {
+        let err = worker(Request::Text {
+            path: fixture(name),
             ext: ext.into(),
         })
-        .unwrap() else {
-            panic!("not text")
-        };
-        assert!(text.len() > 20);
+        .unwrap_err();
+        assert!(
+            err.contains("结构化解析"),
+            "{ext} 的文本摘录应指出正确路径，实际: {err}"
+        );
+    }
+}
+
+#[test]
+fn ooxml_structured_parsers_still_cover_the_fixtures() {
+    // 摘录层删掉后，结构化模型必须确实接住了这些格式（覆盖没退化）。
+    for (ext, name) in [
+        ("docx", "findx-public-layout.docx"),
+        ("xlsx", "findx-public-layout.xlsx"),
+    ] {
+        let path = std::path::PathBuf::from(fixture(name));
+        let parsed = xdoc_model::parse_structured(&path)
+            .unwrap_or_else(|| panic!("{ext} 应能被结构化解析"));
+        match parsed {
+            xdoc_model::ParsedDoc::Docx(doc) => assert!(!doc.plain.is_empty()),
+            xdoc_model::ParsedDoc::Xlsx(wb) => assert!(!wb.sheets.is_empty()),
+            other => panic!("{ext} 解析成了意外类型: {other:?}"),
+        }
     }
 }
 #[test]

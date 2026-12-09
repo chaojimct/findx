@@ -1169,26 +1169,9 @@ pub fn looks_binary(bytes: &[u8]) -> bool {
     sample.contains(&0)
 }
 
+/// 字节 → 文本 + 编码判定（库内实现，见 `xdoc_model::text::decode_bytes`）。
 pub fn decode_text_bytes(bytes: &[u8]) -> (String, &'static str) {
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return (String::from_utf8_lossy(&bytes[3..]).into_owned(), "UTF-8");
-    }
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        let (cow, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
-        return (cow.into_owned(), "UTF-16 LE");
-    }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        let (cow, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
-        return (cow.into_owned(), "UTF-16 BE");
-    }
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return (s.to_string(), "UTF-8");
-    }
-    let (cow, _, had_errors) = encoding_rs::GBK.decode(bytes);
-    if !had_errors {
-        return (cow.into_owned(), "GBK");
-    }
-    (String::from_utf8_lossy(bytes).into_owned(), "UTF-8（替换）")
+    xdoc_model::text::decode_bytes(bytes)
 }
 
 

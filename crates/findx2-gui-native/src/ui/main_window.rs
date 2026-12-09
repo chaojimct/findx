@@ -3789,7 +3789,10 @@ async fn load_archive_entry_content(
     }
     let ext = findx2_archive::extension_of(std::path::Path::new(&entry.name));
     let office = matches!(ext.as_str(), "doc" | "xls" | "ppt");
-    if !crate::document_preview::supported(&ext) && !office {
+    // 三层准入：文本摘录层（rtf/pdf）、结构化模型层（docx/xlsx/pptx/md/csv）、
+    // 旧二进制 Office（doc/xls/ppt → 系统预览或结构化 legacy 解析）。
+    let structured = xdoc_model::structured_extensions().contains(&ext.as_str());
+    if !crate::document_preview::supported(&ext) && !office && !structured {
         return ArchiveEntryContent::Message {
             text: "此条目的格式暂不支持预览".into(),
             unsupported: true,

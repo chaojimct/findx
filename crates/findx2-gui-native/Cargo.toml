@@ -19,16 +19,13 @@ default = ["pinyin"]
 pinyin = ["dep:ib-matcher"]
 
 [dependencies]
+xdoc-model = { path = "../xdoc-model" }
 findx2-pinyin = { path = "../findx2-pinyin" }
 ib-matcher = { version = "0.4", optional = true, features = ["pinyin"] }
 encoding_rs = "0.8"
 rusty-leveldb = "=4.0.2"
 raw-window-handle = "0.6"
-rwml = "0.1.5"
-cfb = "0.10"
-calamine = "0.38"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-quick-xml = "0.42"
 tar = "0.4"
 flate2 = "1"
 findx2-ipc = { path = "../findx2-ipc" }
@@ -41,7 +38,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # md 富文本渲染：pulldown-cmark 解析 → GPUI 原生绘制（标题/段落/列表/表格）。
-pulldown-cmark = "0.13"
 semver = "1"
 sha2 = "0.10"
 ureq = "2.9"
@@ -50,15 +46,11 @@ rustc-hash = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync"] }
 # docx 富文本自绘与拼音对齐是纯 Rust，Unix 上的 service-preferences fixture
 # 也需要编译这些模块。
-rdocx = "0.17"
-rdocx-oxml = "0.17"
 pinyin = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61.3", features = ["Data_Pdf", "Storage", "Storage_Streams", "Foundation", "Media_Core", "Media_Playback", "Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
 # PDF 真文档渲染：pdfium 光栅（RGBA 直传）+ 字符层，与索引侧同引擎保证坐标同源。
-pdfium-render = "0.9"
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

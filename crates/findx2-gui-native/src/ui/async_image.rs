@@ -350,28 +350,12 @@ fn apply_image_xform(mut img: image::DynamicImage, xform: ImageXform) -> image::
     img
 }
 
-/// EMF/WMF 魔数粗检（预览占位 / 可选转 PNG 用）。
+/// 是否是 WMF/EMF 图元。
+///
+/// 判定逻辑已收敛到 `xdoc-model::image::is_metafile_bytes`（它是格式知识，不是 UI 细节），
+/// 这里只转发，避免再出现两份签名表。
 pub fn is_metafile_bytes(bytes: &[u8]) -> bool {
-    if bytes.len() < 4 {
-        return false;
-    }
-    // Placeable WMF
-    if bytes.starts_with(&[0xD7, 0xCD, 0xC6, 0x9A]) {
-        return true;
-    }
-    // 标准 WMF（memory metafile）
-    if bytes.starts_with(&[0x01, 0x00, 0x09, 0x00]) || bytes.starts_with(&[0x02, 0x00, 0x09, 0x00])
-    {
-        return true;
-    }
-    // EMF：record type 1 + " EMF" 签名在偏移 40
-    if bytes.starts_with(&[0x01, 0x00, 0x00, 0x00])
-        && bytes.len() >= 44
-        && &bytes[40..44] == b" EMF"
-    {
-        return true;
-    }
-    false
+    xdoc_model::image::is_metafile_bytes(bytes)
 }
 
 /// Windows 上把 EMF 栅格化成 PNG；其它平台 / 失败返回 None。
