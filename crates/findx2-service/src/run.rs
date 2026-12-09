@@ -480,6 +480,12 @@ pub(crate) fn run_foreground(
 
     let engine = Arc::new(SearchEngine::new(store));
     let lifecycle=crate::runtime_lifecycle::Owner::attach(engine.clone(),index.clone(),stop.clone()).map_err(anyhow::Error::msg)?;
+    // WSL 增量：agent 在发行版里把 inotify 事件追加到 wsl/<distro>.events.jsonl，
+    // 这里按偏移 tail 并复用 USN 的 apply_volume_change 路径。
+    #[cfg(windows)]
+    if !flags.no_watch {
+        crate::wsl_events::spawn(engine.clone(), index.clone(), stop.clone());
+    }
 
     // 2.5.14/15 的 MFT extent 扫描在部分卷上产生 phantom 根目录与异常 size
     // （如 C:\amd64_~1.701\x.js = 55 PiB）。2.5.16 默认回到 ENUM，并对已落盘

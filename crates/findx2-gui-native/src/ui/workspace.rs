@@ -101,6 +101,23 @@ pub(super) fn display_path(p: &Path) -> String {
         s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
     }
 }
+/// 侧栏/树里给卷根用的短标签：WSL 伪卷不显示完整 UNC。
+/// `\\wsl.localhost\Ubuntu` -> `WSL\Ubuntu`；其它盘符原样。
+pub(super) fn friendly_root_label(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    for prefix in ["\\\\wsl.localhost\\", "\\\\wsl$\\"] {
+        if trimmed.len() >= prefix.len()
+            && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let name = &trimmed[prefix.len()..];
+            if !name.is_empty() {
+                return format!("WSL\\{name}");
+            }
+        }
+    }
+    path.to_string()
+}
+
 pub(super) fn key(p: &Path) -> String {
     display_path(p)
         .replace('/', "\\")

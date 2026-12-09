@@ -15,8 +15,12 @@ $data = Join-Path $env:ProgramData 'FindX'
 $wslDir = Join-Path $data 'wsl'
 $null = New-Item -ItemType Directory -Force -Path $wslDir
 if (-not $Agent) {
-  $Agent = Join-Path $repo 'dist\findx2-wsl-agent'
-  if (-not (Test-Path $Agent)) { $Agent = Join-Path $repo 'target\release\findx2-wsl-agent.exe' }
+  $candidates = @(
+    (Join-Path $repo 'dist\findx2-wsl-agent'),
+    (Join-Path $env:ProgramFiles 'FindX\findx2-wsl-agent'),
+    (Join-Path $wslDir 'findx2-wsl-agent')
+  )
+  $Agent = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 }
 if (-not (Test-Path $Agent)) {
   throw "找不到 agent：$Agent。请在 WSL 里用 cargo build --release --target x86_64-unknown-linux-musl -p findx2-wsl-agent 构建后拷到 dist\findx2-wsl-agent"
@@ -44,6 +48,8 @@ if (-not $distros) { throw '没有检测到 WSL 发行版（wsl -l -q 为空）'
 $winAgent = To-WslPath $stagedAgent
 foreach ($d in $distros) {
   $winOut = Join-Path $wslDir ("$d.index.bin")
+  # 全量重建后事件历史作废：清掉旧 events，避免服务把旧事件重放到新索引上。
+  Remove-Item -Force (Join-Path $wslDir "$d.events.jsonl") -ErrorAction SilentlyContinue
   $wslOut = To-WslPath $winOut
   Write-Host "==> 扫描 $d $Root"
   $cmd = "mkdir -p /root/.findx2 && cp '$winAgent' /root/.findx2/findx2-wsl-agent && chmod +x /root/.findx2/findx2-wsl-agent && /root/.findx2/findx2-wsl-agent scan --output '$wslOut' --root '$Root' --full-stat --threads 16"

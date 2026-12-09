@@ -63,13 +63,17 @@ fn resized_scene_draws(
         let (name, unknown) = match tile.key {
             TileKey::Node(i) => {
                 let n = &scan.nodes[i];
-                (
+                let full = display_path(&n.path);
+                let name = if tile.depth == 0 {
+                    // 卷根（“此电脑”总览）：WSL 伪卷显示 WSL\Ubuntu，不铺完整 UNC。
+                    friendly_root_label(&full)
+                } else {
                     n.path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| display_path(&n.path)),
-                    n.uncertain,
-                )
+                        .unwrap_or(full)
+                };
+                (name, n.uncertain)
             }
             TileKey::Other(_) => ("其他小项".into(), false),
         };

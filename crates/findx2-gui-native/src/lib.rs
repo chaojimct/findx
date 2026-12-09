@@ -24,6 +24,7 @@ pub mod status_logic;
 pub mod theme;
 pub mod ui;
 pub mod update_logic;
+pub mod wsl_watch_boot;
 
 pub mod window_material;
 

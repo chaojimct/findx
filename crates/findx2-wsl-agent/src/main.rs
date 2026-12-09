@@ -172,14 +172,75 @@ fn watch(_args: &[String]) {
 }
 
 #[cfg(target_os = "linux")]
+/// 默认监听根：与扫描器一致，只取根文件系统上同设备的顶层目录，
+/// 再加 /proc/self/mounts 里本地挂载。绝不能把 "/" 整个交给 notify：
+/// 它的递归注册会走进 /mnt/c（9p 的 Windows 盘，千万级文件），
+/// 注册永远跑不完，/root、/home 一个 watch 都挂不上（实测事件恒为 0）。
+#[cfg(target_os = "linux")]
+fn default_watch_roots() -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    let root_dev = std::fs::metadata("/").map(|m| m.dev()).unwrap_or(0);
+    if let Ok(rd) = std::fs::read_dir("/") {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if matches!(name.as_str(), "mnt" | "proc" | "sys" | "dev" | "run" | "tmp" | "boot") {
+                continue;
+            }
+            let path = ent.path();
+            if std::fs::symlink_metadata(&path).map(|m| m.is_dir()).unwrap_or(false)
+                && std::fs::metadata(&path).map(|m| m.dev() == root_dev).unwrap_or(false)
+            {
+                out.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    // 单独挂载的本地文件系统（例如把 /data 放在另一块盘）。
+    if let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") {
+        for line in mounts.lines() {
+            let mut it = line.split_whitespace();
+            let _spec = it.next();
+            let Some(dir) = it.next() else { continue };
+            let Some(fstype) = it.next() else { continue };
+            if matches!(
+                fstype,
+                "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "cgroup" | "cgroup2"
+                    | "overlay" | "squashfs" | "9p" | "drvfs" | "nfs" | "nfs4" | "fuse.portal"
+                    | "rpc_pipefs" | "debugfs" | "tracefs" | "securityfs" | "pstore" | "bpf"
+                    | "configfs" | "nsfs" | "autofs"
+            ) {
+                continue;
+            }
+            if dir == "/" || dir.starts_with("/mnt") || dir.starts_with("/proc") || dir.starts_with("/sys")
+                || dir.starts_with("/dev") || dir.starts_with("/run")
+            {
+                continue;
+            }
+            if std::fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false) {
+                out.push(dir.to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_watch_roots() -> Vec<String> {
+    vec!["/".into()]
+}
+
+#[cfg(target_os = "linux")]
 fn watch(args: &[String]) {
     let Some(output) = arg_value(args, "--output") else {
         usage();
     };
     let mut roots = arg_values(args, "--root");
     if roots.is_empty() {
-        roots.push("/".into());
+        roots = default_watch_roots();
     }
+    eprintln!("watch roots: {}", roots.join(", "));
     let file = match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -192,14 +253,38 @@ fn watch(args: &[String]) {
         }
     };
     let mut file = std::io::BufWriter::new(file);
-    let (tx, rx) = mpsc::channel::<ChangeEvent>();
-    let watcher_roots = roots.clone();
-    std::thread::spawn(move || {
-        let watcher = LinuxChangeWatcher::new(watcher_roots, WatchCursor::default());
-        if let Err(e) = watcher.watch(tx) {
-            eprintln!("watch stopped: {e}");
+    // 每个根一个独立监听线程：notify 的递归注册是串行的，把整棵 /home 和大目录
+    // 串在一个 watcher 里时，/root 的 watch 要等几分钟才挂上（实测事件恒为 0）。
+    // 同时跳过 immutable squashfs（/snap）和只读系统树，先挂用户最关心的目录。
+    const SKIP_WATCH: &[&str] = &["/snap", "/boot", "/lost+found"];
+    let mut priority = vec![
+        "/home".to_string(),
+        "/root".to_string(),
+        "/data".to_string(),
+        "/www".to_string(),
+        "/etc".to_string(),
+        "/opt".to_string(),
+        "/var".to_string(),
+        "/srv".to_string(),
+    ];
+    priority.retain(|p| roots.iter().any(|r| r == p));
+    let mut ordered = priority;
+    for r in &roots {
+        if !ordered.contains(r) && !SKIP_WATCH.iter().any(|s| r == s || r.starts_with(&format!("{s}/"))) {
+            ordered.push(r.clone());
         }
-    });
+    }
+    let (tx, rx) = mpsc::channel::<ChangeEvent>();
+    for root in ordered {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            eprintln!("watch: registering {root}");
+            let roots_one = vec![root];
+            if let Err(e) = findx2_linux::watch_loop_no_prime(&roots_one, tx) {
+                eprintln!("watch thread stopped: {e}");
+            }
+        });
+    }
     let mut written = 0u64;
     for ev in rx {
         let line = event_json(&ev).to_string();

@@ -1585,7 +1585,9 @@ impl MainWindow {
         let roots = { self.session.read(cx).available_roots.clone() };
         let mut items = vec![("主目录".to_string(), "house".to_string(), home)];
         for drive in roots {
-            items.push((drive.clone(), "hard-drive".to_string(), PathBuf::from(drive)));
+            // 侧栏显示短标签（WSL\Ubuntu），导航仍用完整 UNC 根。
+            let label = friendly_root_label(&drive);
+            items.push((label, "hard-drive".to_string(), PathBuf::from(drive)));
         }
         let mut rows: Vec<AnyElement> = Vec::new();
         for (label, icon, path) in items {

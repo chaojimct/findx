@@ -76,7 +76,7 @@ pub fn watch_loop(
         "Linux：fanotify 不可用（无 CAP_SYS_ADMIN），降级 inotify（非整盘实时）"
     );
     set_watch_note("无 CAP_SYS_ADMIN，增量已降级为 inotify（非整盘实时；重启可能漏事件）");
-    watch_inotify(roots, tx)?;
+    watch_inotify(roots, tx, true)?;
     Ok(WatchCursor {
         watch_gen: cursor.watch_gen.saturating_add(1).max(1),
         watch_cursor: 0,
@@ -219,7 +219,17 @@ fn readlink_fd(fd: i32) -> Option<String> {
 /// 路径到 inode 的缓存，用于在删除事件时查找已删除文件的 inode
 type PathInodeCache = Arc<Mutex<HashMap<PathBuf, u64>>>;
 
-fn watch_inotify(roots: &[String], tx: Sender<ChangeEvent>) -> Result<()> {
+/// 不做启动期 priming 的 inotify 监听（调用方已持有全量索引，只需要后续事件）。
+/// 每个根单独调用一次；多根时请各占一个线程，避免一个巨大目录树阻塞其它根。
+pub fn watch_loop_no_prime(roots: &[String], tx: Sender<ChangeEvent>) -> Result<()> {
+    if try_fanotify(roots, &tx)? {
+        return Ok(());
+    }
+    findx2_core::progress!("Linux：fanotify 不可用，降级 inotify（no-prime）");
+    watch_inotify(roots, tx, false)
+}
+
+fn watch_inotify(roots: &[String], tx: Sender<ChangeEvent>, prime: bool) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let tx2 = tx.clone();
@@ -281,8 +291,10 @@ fn watch_inotify(roots: &[String], tx: Sender<ChangeEvent>) -> Result<()> {
     // Prime the same bounded catch-up cache after watch registration, so a
     // pre-existing file's removal still has an inode after its path disappears.
     // The existing 50k catch-up cap is reported via watch health, never hidden.
-    for root in roots {
-        catch_up_tree(Path::new(root), &tx, &cache);
+    if prime {
+        for root in roots {
+            catch_up_tree(Path::new(root), &tx, &cache);
+        }
     }
     // 阻塞：把 watcher 钉在本线程直到通道断开。
     loop {

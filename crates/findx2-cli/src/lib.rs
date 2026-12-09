@@ -202,6 +202,19 @@ enum Commands {
         #[arg(long, default_value_t = 30)]
         save_interval_secs: u64,
     },
+    /// 在 WSL 发行版里常驻 inotify 采集，事件写入 wsl/<发行版>.events.jsonl
+    #[command(name = "wsl-watch")]
+    WslWatch {
+        /// 指定发行版（可重复）；省略时处理全部已安装发行版
+        #[arg(long)]
+        distro: Vec<String>,
+        /// 监听根（可重复）；省略时由 agent 自动选取根文件系统上的本地目录
+        #[arg(long)]
+        root: Option<String>,
+        /// agent 路径；默认 C:\ProgramData\FindX\wsl\findx2-wsl-agent 或 exe 同目录
+        #[arg(long)]
+        agent: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -221,6 +234,9 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
 }
 
 /// 初始化 CLI 终端日志。两个 bin 薄壳都调它，避免各自复制一遍 subscriber 配置。
+#[cfg(windows)]
+pub mod wsl_watch;
+
 pub fn init_logging() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -619,6 +635,21 @@ pub fn run() -> Result<()> {
             );
         }
         #[cfg(windows)]
+        Commands::WslWatch {
+            distro,
+            root,
+            agent,
+        } => {
+            #[cfg(windows)]
+            {
+                wsl_watch::run(distro, root, agent).map_err(findx2_core::Error::Platform)?;
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (distro, root, agent);
+                return Err(findx2_core::Error::Platform("wsl-watch 仅 Windows 可用".into()));
+            }
+        }
         Commands::Watch {
             index,
             volume,

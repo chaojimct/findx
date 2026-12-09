@@ -119,6 +119,7 @@ Source: "{#PublishDir}\findx2.exe"; DestDir: "{app}"; Flags: ignoreversion; Comp
 Source: "{#PublishDir}\fx.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: main
 Source: "{#PublishDir}\findx2-service.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: main
 Source: "{#PublishDir}\pdf-worker.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: main
+Source: "{#PublishDir}\findx2-wsl-agent"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist; Components: main
 Source: "{#PublishDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist; Components: main
 
 [Icons]

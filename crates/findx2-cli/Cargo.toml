@@ -42,6 +42,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 findx2-windows = { path = "../findx2-windows" }
 findx2-mcp = { path = "../findx2-mcp" }
 rayon = "1"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }
 tokio = { version = "1", features = ["rt", "io-util", "net", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

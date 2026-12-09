@@ -83,6 +83,7 @@ pub fn start(opts: LaunchOptions) {
                 let roots = cx
                     .background_spawn(async { crate::prefs::list_available_roots() })
                     .await;
+                crate::wsl_watch_boot::spawn_if_needed(&roots);
                 let _ = roots_session.update(cx, |session, cx| {
                     session.available_roots = roots;
                     cx.notify();

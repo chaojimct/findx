@@ -34,6 +34,11 @@ foreach ($name in @('findx2.exe','fx.exe','findx2-service.exe','pdf-worker.exe')
   if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing companion in SAME build directory: $file" }
   $files+=@{source=$file;name=$name}
 }
+# WSL agent（musl 静态二进制）是可选的：只在发行版里执行，Windows 侧不运行。
+# 构建方式见 docs/WSL-INDEXING.md；没有产物时安装包照常工作（wsl-watch 会报缺 agent）。
+foreach ($cand in @((Join-Path $rel 'findx2-wsl-agent'), (Join-Path $RepoRoot 'dist\findx2-wsl-agent'))) {
+  if (Test-Path -LiteralPath $cand -PathType Leaf) { $files+=@{source=$cand;name='findx2-wsl-agent'}; break }
+}
 Get-ChildItem -LiteralPath $rel -Filter '*.dll' -File | ForEach-Object { $files+=@{source=$_.FullName;name=$_.Name} }
 # Preview workers re-exec FindX.exe; preserve any explicitly generated resources.
 $res=Join-Path $rel 'resources'

@@ -20,6 +20,8 @@ mod usage_lifecycle;
 mod watch_health;
 #[cfg(windows)]
 mod wsl_import;
+#[cfg(windows)]
+mod wsl_events;
 
 mod backfill;
 mod metadata_pipeline;
