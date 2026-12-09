@@ -2292,6 +2292,7 @@ dependencies = [
  "tokio",
  "ureq",
  "windows 0.61.3",
+ "xdoc-gpui",
  "xdoc-model",
  "zip",
 ]
@@ -10525,6 +10526,14 @@ name = "xcursor"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
+
+[[package]]
+name = "xdoc-gpui"
+version = "2.7.1"
+dependencies = [
+ "gpui-kit",
+ "xdoc-model",
+]
 
 [[package]]
 name = "xdoc-model"
