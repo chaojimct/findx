@@ -39,11 +39,8 @@ if ($DryRun) { Write-Host '   [DryRun] 只演练，不会真发' -ForegroundColo
 
 foreach ($crate in $order) {
     Write-Host "`n== $crate ==" -ForegroundColor Cyan
-    # 先确认包内容/清单可生成（--list 不依赖 registry 解析）
-    $list = cargo package -p $crate --list --allow-dirty 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "${crate}: cargo package --list 失败`n$list" }
-    $count = ($list | Measure-Object).Count
-    Write-Host "   包内文件数: $count"
+    # 注意：不做 `cargo package --list` 前置——它同样要解析依赖版本，
+    # 依赖未发布时必然失败（和 publish 一样）。清单字段由 check_xdoc_publish.py 静态把关。
 
     $args = @('publish', '-p', $crate, '--locked')
     if ($DryRun) { $args += '--dry-run' }
