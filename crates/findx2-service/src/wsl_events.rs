@@ -170,89 +170,119 @@ fn run(engine: Arc<SearchEngine>, index: PathBuf, stop: Arc<AtomicBool>) {
             continue;
         };
         for entry in rd.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let Some(distro) = name.strip_suffix(".events.jsonl") else {
-                continue;
-            };
-            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            let off = offsets.entry(distro.to_string()).or_insert(len);
-            // 重新全量扫描会截断/重写事件文件：从头开始。
-            if *off > len {
-                *off = 0;
-            }
-            if *off == len {
-                continue;
-            }
-            let Ok(mut f) = std::fs::File::open(&path) else {
-                continue;
-            };
-            if f.seek(SeekFrom::Start(*off)).is_err() {
-                continue;
-            }
-            let mut buf = String::new();
-            if f.read_to_string(&mut buf).is_err() {
-                continue;
-            }
-            let mut consumed = *off;
-            let mut batch: Vec<ChangeEvent> = Vec::new();
-            for line in buf.split_inclusive('\n') {
-                if !line.ends_with('\n') {
-                    break; // 半行：等下一轮
-                }
-                consumed += line.len() as u64;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<EventDto>(line.trim_end()) {
-                    Ok(dto) => batch.push(dto.into_change()),
-                    Err(e) => {
-                        if last_error_log.elapsed() > Duration::from_secs(60) {
-                            tracing::warn!("WSL 事件解析失败（{distro}）: {e}");
-                            last_error_log = std::time::Instant::now();
-                        }
-                    }
-                }
-            }
-            *off = consumed;
-            if batch.is_empty() {
-                continue;
-            }
-            let volume_id = format!("wsl:{distro}");
-            let letter = {
-                let g = engine.index_store();
-                g.volumes
-                    .iter()
-                    .find(|v| v.volume_id == volume_id)
-                    .map(|v| v.volume_letter)
-            };
-            let Some(letter) = letter else {
-                continue;
-            };
-            let mut failed = 0usize;
-            for ev in &batch {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if let Err(e) = engine.apply_volume_change(letter, ev) {
-                    failed += 1;
-                    if last_error_log.elapsed() > Duration::from_secs(60) {
-                        tracing::warn!("WSL 事件应用失败（{distro}）: {e}");
-                        last_error_log = std::time::Instant::now();
-                    }
-                }
-            }
-            applied_total += (batch.len() - failed) as u64;
-            if applied_total % 5000 < batch.len() as u64 {
-                tracing::info!(
-                    applied_total,
-                    failed,
-                    distro,
-                    "WSL 增量事件已应用（累计）"
+            // 单条坏数据/极端事件不应把整个 tail 线程带走（否则增量永久静默，
+            // 只能重启服务）。catch_unwind 后继续下一条。
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                process_entry(
+                    &engine,
+                    &mut offsets,
+                    &mut applied_total,
+                    &mut last_error_log,
+                    &entry,
+                    &stop,
                 );
+            }));
+            if result.is_err() {
+                tracing::warn!("WSL 事件处理线程捕获 panic，已跳过该文件本轮");
             }
         }
+    }
+}
+
+fn process_entry(
+    engine: &Arc<SearchEngine>,
+    offsets: &mut HashMap<String, u64>,
+    applied_total: &mut u64,
+    last_error_log: &mut std::time::Instant,
+    entry: &std::fs::DirEntry,
+    stop: &AtomicBool,
+) {
+    let path = entry.path();
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let Some(distro) = name.strip_suffix(".events.jsonl") else {
+        return;
+    };
+    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+    let off = offsets.entry(distro.to_string()).or_insert(len);
+    // 重新全量扫描会截断/重写事件文件：从头开始。
+    if *off > len {
+        *off = 0;
+    }
+    if *off == len {
+        return;
+    }
+    let Ok(mut f) = std::fs::File::open(&path) else {
+        return;
+    };
+    if f.seek(SeekFrom::Start(*off)).is_err() {
+        return;
+    }
+    let mut buf = String::new();
+    if f.read_to_string(&mut buf).is_err() {
+        return;
+    }
+    let mut consumed = *off;
+    let mut batch: Vec<ChangeEvent> = Vec::new();
+    // 单次最多 4000 条：积压时逐秒推进，避免长时间持有 store 写锁。
+    const MAX_BATCH: usize = 4000;
+    for line in buf.split_inclusive('\n') {
+        if batch.len() >= MAX_BATCH {
+            break;
+        }
+        if !line.ends_with('\n') {
+            break; // 半行：等下一轮
+        }
+        consumed += line.len() as u64;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<EventDto>(line.trim_end()) {
+            Ok(dto) => batch.push(dto.into_change()),
+            Err(e) => {
+                if last_error_log.elapsed() > Duration::from_secs(60) {
+                    tracing::warn!("WSL 事件解析失败（{distro}）: {e}");
+                    *last_error_log = std::time::Instant::now();
+                }
+            }
+        }
+    }
+    *off = consumed;
+    if batch.is_empty() {
+        return;
+    }
+    let volume_id = format!("wsl:{distro}");
+    let letter = {
+        let g = engine.index_store();
+        g.volumes
+            .iter()
+            .find(|v| v.volume_id == volume_id)
+            .map(|v| v.volume_letter)
+    };
+    let Some(letter) = letter else {
+        return;
+    };
+    let mut failed = 0usize;
+    for ev in &batch {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Err(e) = engine.apply_volume_change(letter, ev) {
+            failed += 1;
+            if last_error_log.elapsed() > Duration::from_secs(60) {
+                tracing::warn!("WSL 事件应用失败（{distro}）: {e}");
+                *last_error_log = std::time::Instant::now();
+            }
+        }
+    }
+    *applied_total += (batch.len() - failed) as u64;
+    if *applied_total % 5000 < batch.len() as u64 {
+        tracing::info!(
+            applied_total = *applied_total,
+            failed,
+            distro,
+            "WSL 增量事件已应用（累计）"
+        );
     }
 }

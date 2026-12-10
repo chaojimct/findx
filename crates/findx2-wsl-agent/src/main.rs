@@ -178,53 +178,16 @@ fn watch(_args: &[String]) {
 /// 注册永远跑不完，/root、/home 一个 watch 都挂不上（实测事件恒为 0）。
 #[cfg(target_os = "linux")]
 fn default_watch_roots() -> Vec<String> {
-    use std::os::unix::fs::MetadataExt;
-    let mut out = Vec::new();
-    let root_dev = std::fs::metadata("/").map(|m| m.dev()).unwrap_or(0);
-    if let Ok(rd) = std::fs::read_dir("/") {
-        for ent in rd.flatten() {
-            let name = ent.file_name().to_string_lossy().into_owned();
-            if matches!(name.as_str(), "mnt" | "proc" | "sys" | "dev" | "run" | "tmp" | "boot") {
-                continue;
-            }
-            let path = ent.path();
-            if std::fs::symlink_metadata(&path).map(|m| m.is_dir()).unwrap_or(false)
-                && std::fs::metadata(&path).map(|m| m.dev() == root_dev).unwrap_or(false)
-            {
-                out.push(path.to_string_lossy().into_owned());
-            }
-        }
-    }
-    // 单独挂载的本地文件系统（例如把 /data 放在另一块盘）。
-    if let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") {
-        for line in mounts.lines() {
-            let mut it = line.split_whitespace();
-            let _spec = it.next();
-            let Some(dir) = it.next() else { continue };
-            let Some(fstype) = it.next() else { continue };
-            if matches!(
-                fstype,
-                "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "cgroup" | "cgroup2"
-                    | "overlay" | "squashfs" | "9p" | "drvfs" | "nfs" | "nfs4" | "fuse.portal"
-                    | "rpc_pipefs" | "debugfs" | "tracefs" | "securityfs" | "pstore" | "bpf"
-                    | "configfs" | "nsfs" | "autofs"
-            ) {
-                continue;
-            }
-            if dir == "/" || dir.starts_with("/mnt") || dir.starts_with("/proc") || dir.starts_with("/sys")
-                || dir.starts_with("/dev") || dir.starts_with("/run")
-            {
-                continue;
-            }
-            if std::fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false) {
-                out.push(dir.to_string());
-            }
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
+    // 增量只盯“用户会改”的目录。/usr、/var 有大量系统日志/缓存写入，
+    // 全量扫一遍就够，实时事件纯属噪音（实测 39MB 事件积压、服务回放几分钟）。
+    const CANDIDATES: &[&str] = &["/home", "/root", "/data", "/www", "/etc", "/opt", "/srv", "/home_back"];
+    CANDIDATES
+        .iter()
+        .filter(|p| std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false))
+        .map(|p| p.to_string())
+        .collect()
 }
+
 
 #[cfg(not(target_os = "linux"))]
 fn default_watch_roots() -> Vec<String> {
