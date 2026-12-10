@@ -1,4 +1,4 @@
-﻿# Shared by the OFFICIAL transaction, native CI and no other privileged fallback.
+# Shared by the OFFICIAL transaction, native CI and no other privileged fallback.
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'stop-mode.ps1')
@@ -94,7 +94,8 @@ function Test-FxTxCoherentGeneration([string]$Index,[string]$Label){
   if(-not (Test-Path -LiteralPath $legacy)){throw ($Label+'没有已发布的索引代，已拒绝。本次未替换。')}
   if((Get-Item -LiteralPath $legacy).Length -gt 1048576){throw ($Label+'legacy manifest 超出上限，已拒绝。本次未替换。')}
   $m=Get-Content -LiteralPath $legacy -Raw -Encoding UTF8|ConvertFrom-Json
-  if($m.version -ne 6 -or [uint64]$m.generation -lt 1){throw ($Label+'legacy manifest 不是完整 v6，已拒绝。本次未替换。')}
+  // 2.7.2 起索引段格式版本为 7（新增物理占用字段），仍属于 v6 分段布局。
+  if(($m.version -ne 6 -and $m.version -ne 7) -or [uint64]$m.generation -lt 1){throw ($Label+'legacy manifest 不是完整 v6，已拒绝。本次未替换。')}
   $entries=[uint64]$m.entry_count;$dirs=[uint64]$m.dir_count;$names=[uint64]$m.names_len;$paths=[uint64]$m.dir_paths_len
   $expect=@{'entries.dat'=($entries*32);'frns.dat'=($entries*8);'dirs.dat'=($dirs*24);'ranges.dat'=($dirs*8);'names.dat'=$names;'dirpaths.dat'=$paths}
   foreach($name in @($expect.Keys|Sort-Object)){
@@ -108,7 +109,7 @@ function Test-FxTxCoherentGeneration([string]$Index,[string]$Label){
  }
  if((Get-Item -LiteralPath $pointerPath).Length -gt 1048576){throw ($Label+'published.json 超出上限，已拒绝。本次未替换。')}
  $pointer=Get-Content -LiteralPath $pointerPath -Raw -Encoding UTF8|ConvertFrom-Json
- if($pointer.format -ne 'v6-gen' -or $pointer.manifest.version -ne 6 -or [decimal]$pointer.manifest.generation -lt 1){throw ($Label+'published.json 不是完整 v6 代，已拒绝。本次未替换。')}
+ if($pointer.format -ne 'v6-gen' -or ($pointer.manifest.version -ne 6 -and $pointer.manifest.version -ne 7) -or [decimal]$pointer.manifest.generation -lt 1){throw ($Label+'published.json 不是完整 v6 代，已拒绝。本次未替换。')}
  $gen=[uint64]$pointer.manifest.generation
  $dir=Join-Path (Join-Path $v6 'gen') ([string]$gen)
  $manifestPath=Join-Path $dir 'manifest.json'
