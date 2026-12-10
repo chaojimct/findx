@@ -27,37 +27,6 @@ pub fn wsl_dir(index: &Path) -> PathBuf {
 ///
 /// 已经导入过的发行版（`volume_id == wsl:<distro>`）会跳过，重复启动不会重复合并。
 /// 单个发行版失败只记日志，不影响其它卷。
-fn signature_path(dir: &Path, distro: &str) -> PathBuf {
-    dir.join(format!("{distro}.imported.json"))
-}
-
-fn file_signature(path: &Path) -> Option<(u64, u64)> {
-    let m = std::fs::metadata(path).ok()?;
-    let mtime = m
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    Some((mtime, m.len()))
-}
-
-fn signature_matches(sig_path: &Path, sig: (u64, u64)) -> bool {
-    let Ok(text) = std::fs::read_to_string(sig_path) else {
-        return false;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    v.get("mtime").and_then(|x| x.as_u64()) == Some(sig.0)
-        && v.get("length").and_then(|x| x.as_u64()) == Some(sig.1)
-}
-
-fn write_signature(sig_path: &Path, sig: (u64, u64)) {
-    let body = format!("{{\"mtime\":{},\"length\":{}}}", sig.0, sig.1);
-    let _ = std::fs::write(sig_path, body);
-}
-
 pub fn merge_imports(store: IndexStore, index: &Path) -> anyhow::Result<(IndexStore, usize)> {
     let dir = wsl_dir(index);
     let mut files: Vec<PathBuf> = match std::fs::read_dir(&dir) {
@@ -77,7 +46,8 @@ pub fn merge_imports(store: IndexStore, index: &Path) -> anyhow::Result<(IndexSt
         return Ok((store, 0));
     }
 
-    let mut store = store;
+    let existing: std::collections::HashSet<String> =
+        store.volumes.iter().map(|v| v.volume_id.clone()).collect();
     let mut stores: Vec<IndexStore> = Vec::with_capacity(files.len() + 1);
     let mut imported = 0usize;
     let mut pending = Vec::new();
@@ -91,28 +61,11 @@ pub fn merge_imports(store: IndexStore, index: &Path) -> anyhow::Result<(IndexSt
             continue;
         }
         let volume_id = format!("wsl:{distro}");
-        let Some(sig) = file_signature(&path) else {
+        if existing.contains(&volume_id) {
             continue;
-        };
-        let sig_path = signature_path(&dir, &distro);
-        let already = store.volumes.iter().any(|v| v.volume_id == volume_id);
-        if already && signature_matches(&sig_path, sig) {
-            continue;
-        }
-        if already {
-            // 发行版重新全量扫描过（或旧版本服务写坏了 WSL 段）：先摘掉旧伪卷再合并。
-            if let Some(letter) = store
-                .volumes
-                .iter()
-                .find(|v| v.volume_id == volume_id)
-                .map(|v| v.volume_letter)
-            {
-                let removed = store.remove_volume_entries(letter as char);
-                tracing::info!("WSL 刷新：{} 移除旧段 {} 条", distro, removed);
-            }
         }
         match findx2_core::load_store_auto(&path) {
-            Ok(extra) => pending.push((distro, volume_id, extra, sig, sig_path)),
+            Ok(extra) => pending.push((distro, volume_id, extra)),
             Err(e) => tracing::warn!("WSL 索引导入失败 {}: {e:#}", path.display()),
         }
     }
@@ -120,9 +73,7 @@ pub fn merge_imports(store: IndexStore, index: &Path) -> anyhow::Result<(IndexSt
         return Ok((store, 0));
     }
     stores.push(store);
-    let mut sigs_written: Vec<(PathBuf, (u64, u64))> = Vec::new();
-    for (distro, volume_id, mut extra, sig, sig_path) in pending {
-        sigs_written.push((sig_path, sig));
+    for (distro, volume_id, mut extra) in pending {
         let count = extra.volumes.len().max(1) as u32;
         let root_prefix = format!("\\\\wsl.localhost\\{distro}");
         for (i, v) in extra.volumes.iter_mut().enumerate() {
@@ -150,8 +101,5 @@ pub fn merge_imports(store: IndexStore, index: &Path) -> anyhow::Result<(IndexSt
     }
     let merged = merge_index_stores(stores)
         .map_err(|e| anyhow::anyhow!("WSL 索引合并失败（可删除 C:\\ProgramData\\FindX\\wsl 下的 .index.bin 后重试）: {e}"))?;
-    for (path, sig) in sigs_written {
-        write_signature(&path, sig);
-    }
     Ok((merged, imported))
 }

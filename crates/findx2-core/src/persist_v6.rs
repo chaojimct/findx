@@ -96,7 +96,11 @@ pub struct V6Volume {
     pub journal_id: u64,
     pub last_usn: u64,
     pub first_entry_idx: u32,
+    /// 旧代（2.7.1 及更早的某些构建）没有这两个字段：缺省时按盘符补全，
+    /// 否则新 CLI 读旧 v6 会 "missing field root_prefix" 直接回退 v5。
+    #[serde(default)]
     pub root_prefix: String,
+    #[serde(default)]
     pub volume_id: String,
 }
 
@@ -116,7 +120,7 @@ impl From<&VolumeState> for V6Volume {
 
 impl From<&V6Volume> for VolumeState {
     fn from(v: &V6Volume) -> Self {
-        Self {
+        let mut out = Self {
             volume_letter: v.letter,
             volume_serial: v.serial,
             usn_journal_id: v.journal_id,
@@ -124,7 +128,10 @@ impl From<&V6Volume> for VolumeState {
             first_entry_idx: v.first_entry_idx,
             root_prefix: v.root_prefix.clone(),
             volume_id: v.volume_id.clone(),
-        }
+        };
+        // 旧 manifest 缺正文字段：按盘符补 root_prefix/volume_id。
+        out.infer_legacy_windows_identity();
+        out
     }
 }
 

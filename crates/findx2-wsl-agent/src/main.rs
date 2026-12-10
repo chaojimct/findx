@@ -61,9 +61,25 @@ fn raise_fd_limit() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn raise_inotify_limits() {
+    // 递归注册 40 万目录要 2~3 分钟，这期间内核事件队列默认只有 16384，
+    // 队列溢出会直接丢事件（删除/改名丢了之后，新文件复用 inode 会撞上旧身份，
+    // create 就永远挂不上父目录）。先尽量把队列和 watch 上限拉大。
+    for (path, value) in [
+        ("/proc/sys/fs/inotify/max_queued_events", "1048576"),
+        ("/proc/sys/fs/inotify/max_user_watches", "1048576"),
+        ("/proc/sys/fs/inotify/max_user_instances", "8192"),
+    ] {
+        let _ = std::fs::write(path, value);
+    }
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     raise_fd_limit();
+    #[cfg(target_os = "linux")]
+    raise_inotify_limits();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("scan") => scan(&args[1..]),
