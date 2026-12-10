@@ -2652,6 +2652,59 @@ allocated: 0,
         })
     }
 
+    /// 按「条目扫描段」为每个卷推导它的根目录（不依赖 dir_index 的 scoped 映射）。
+    /// 返回与 `self.volumes` 同序的根下标。
+    fn roots_by_entry_segment(&self) -> Vec<Option<u32>> {
+        let d = self.dirs.len();
+        let mut out = vec![None; self.volumes.len()];
+        let mut order: Vec<usize> = (0..self.volumes.len()).collect();
+        order.sort_by_key(|&i| self.volumes[i].first_entry_idx);
+        for (pos, &vi) in order.iter().enumerate() {
+            let start = self.volumes[vi].first_entry_idx as usize;
+            let end = order
+                .get(pos + 1)
+                .map(|&ni| self.volumes[ni].first_entry_idx as usize)
+                .unwrap_or(self.entries.len());
+            if start >= end || start >= self.entries.len() {
+                continue;
+            }
+            let mut votes: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+            for idx in start..end.min(start.saturating_add(4096)) {
+                let e = &self.entries[idx];
+                if (e.dir_idx as usize) >= d {
+                    continue;
+                }
+                let r = self.dir_root_idx(e.dir_idx);
+                *votes.entry(r).or_default() += 1;
+            }
+            if let Some((root, _)) = votes.into_iter().max_by_key(|(_, n)| *n) {
+                out[vi] = Some(root);
+            }
+        }
+        out
+    }
+
+    /// scoped 身份表是否仍满足「每个卷的根→自己的盘符」。
+    /// 伪卷（WSL）增量 apply 曾经把这张表写乱，占用页就会出现盘符错位。
+    pub fn scoped_maps_consistent(&self) -> bool {
+        if self.legacy_global_scope {
+            return true;
+        }
+        let roots = self.roots_by_entry_segment();
+        roots.iter().enumerate().all(|(i, r)| {
+            r.is_some_and(|r| {
+                self.volume_letter_u8_for_dir(r) == Some(self.volumes[i].volume_letter)
+            })
+        })
+    }
+
+    /// 用拓扑重新推导并重建 scoped 身份表（与加载时同一套逻辑）。
+    pub fn repair_scoped_maps(&mut self) {
+        self.dir_index = FrnIdxMap::with_capacity(self.dirs.len());
+        self.frn_to_entry = FrnIdxMap::with_capacity(self.frns.len());
+        let _ = self.rebuild_scoped_identity_maps();
+    }
+
     /// Rebuild ephemeral identity maps, never persisted bytes. FRNs are only
     /// unique inside a volume; parent topology (not a global FRN hit) owns scope.
     pub(crate) fn rebuild_scoped_identity_maps(&mut self)->crate::Result<()> {

@@ -966,6 +966,17 @@ impl SearchEngine {
         r.apply_file_delta(parent, old, Totals::file(size, true), true, true);
         r.invalidate_ticket(idx);
     }
+    /// 伪卷事件应用后自检 scoped 身份表；发现盘符错位就用拓扑重建一次。
+    /// 返回 true = 自检通过；false = 已执行修复。
+    pub fn ensure_scoped_maps(&self) -> bool {
+        let mut g = self.store.write();
+        if g.scoped_maps_consistent() {
+            return true;
+        }
+        crate::progress!("scoped 身份表与卷根不一致（伪卷事件导致），已按拓扑重建一次");
+        g.repair_scoped_maps();
+        g.scoped_maps_consistent()
+    }
     pub fn apply_volume_change(&self, volume: u8, ev: &ChangeEvent) -> Result<(), String> {
         self.apply_volume_events(volume, std::slice::from_ref(ev), None, None).map(|_| ())
     }

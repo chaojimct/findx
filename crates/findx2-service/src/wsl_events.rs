@@ -277,6 +277,9 @@ fn process_entry(
         }
     }
     *applied_total += (batch.len() - failed) as u64;
+    if failed == 0 {
+        let _ = engine.ensure_scoped_maps();
+    }
     if *applied_total % 5000 < batch.len() as u64 {
         tracing::info!(
             applied_total = *applied_total,
