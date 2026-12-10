@@ -1,4 +1,4 @@
-﻿; FindX native Windows Inno Setup (publication blocked until upgrade gates pass)
+; FindX native Windows Inno Setup (publication blocked until upgrade gates pass)
 ; 构建: 1) cargo build --release -p findx2-gui-native -p findx2-service -p findx2-cli
 ;          （GUI 为原生 GPUI 实现 crates/findx2-gui-native，不再经过 Tauri）
 ;       2) powershell -File installer\stage-inno.ps1
@@ -14,7 +14,7 @@
 #endif
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.7.5"
+  #define MyAppVersion "2.7.6"
 #endif
 
 #define MyAppName      "FindX"
