@@ -51,6 +51,13 @@ Windows 只能通过 9P 访问 WSL（`\\wsl.localhost\<发行版>`）。实测�
 
 3. 打开 GUI → 占用/浏览的“此电脑”，会多出一个 WSL 卷。
 
+## 增量状态（2.7.5）
+
+- `findx2 wsl-watch` 默认**不启动**（GUI 也不再自启）：实测把 WSL 事件应用到伪卷会
+  破坏卷 scope，占用页出现盘符错位（C: 显示 E: 内容）。重启服务即恢复。
+- 需要试验时设置环境变量 `FINDX_WSL_INCREMENTAL=1` 再启动 GUI。
+- WSL 内容变化后目前用「重扫 + 干净重建」刷新（见下）。
+
 ## 限制 / 后续
 
 - 增量：agent `watch` 已能把 inotify 事件写成 JSON Lines（`create/delete/rename/data`），

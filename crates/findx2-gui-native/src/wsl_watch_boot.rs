@@ -6,6 +6,12 @@
 pub fn spawn_if_needed(roots: &[String]) {
     #[cfg(windows)]
     {
+        // 2.7.5 的 WSL 增量应用会破坏伪卷的 scope 映射（占用页盘符错位），
+        // 默认关闭；修好 apply_volume_change 的伪卷身份后再打开。
+        // 需要试验时设置 FINDX_WSL_INCREMENTAL=1。
+        if std::env::var("FINDX_WSL_INCREMENTAL").as_deref() != Ok("1") {
+            return;
+        }
         let has_wsl = roots.iter().any(|r| {
             let l = r.to_ascii_lowercase();
             l.starts_with("\\\\wsl.localhost\\") || l.starts_with("\\\\wsl$\\")
