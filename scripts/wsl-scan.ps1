@@ -1,4 +1,4 @@
-﻿# 在 WSL 发行版内建库，并把索引交给 Windows 服务合并（显示为 \\wsl.localhost\<发行版>）。
+# 在 WSL 发行版内建库，并把索引交给 Windows 服务合并（显示为 \\wsl.localhost\<发行版>）。
 #
 # 前提：发行版里可执行静态 musl agent（本脚本会拷进去）。agent 由
 #   cargo build --release --target x86_64-unknown-linux-musl -p findx2-wsl-agent
@@ -55,6 +55,29 @@ foreach ($d in $distros) {
   $cmd = "mkdir -p /root/.findx2 && cp '$winAgent' /root/.findx2/findx2-wsl-agent && chmod +x /root/.findx2/findx2-wsl-agent && /root/.findx2/findx2-wsl-agent scan --output '$wslOut' --root '$Root' --full-stat --threads 16"
   & wsl.exe -d $d -u root -e sh -c $cmd
   if ($LASTEXITCODE -ne 0) { throw "发行版 $d 扫描失败（exit $LASTEXITCODE）" }
+}
+# 常驻增量：systemd 服务随发行版启动，应用/GUI 重启不再重新注册 inotify。
+$unitTemplate = @"
+[Unit]
+Description=FindX WSL incremental watch (__DISTRO__)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'mkdir -p /root/.findx2 && cp /mnt/c/ProgramData/FindX/wsl/findx2-wsl-agent /root/.findx2/findx2-wsl-agent.new && chmod +x /root/.findx2/findx2-wsl-agent.new && mv -f /root/.findx2/findx2-wsl-agent.new /root/.findx2/findx2-wsl-agent'
+ExecStart=/root/.findx2/findx2-wsl-agent watch --output /mnt/c/ProgramData/FindX/wsl/__DISTRO__.events.jsonl
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+"@
+foreach ($d in $distros) {
+  $unit = $unitTemplate.Replace('__DISTRO__', $d)
+  $unitWin = Join-Path $wslDir ("findx2-wsl-watch-$d.service")
+  Set-Content -LiteralPath $unitWin -Value $unit -Encoding utf8
+  $wslUnit = To-WslPath $unitWin
+  & wsl.exe -d $d -u root -e sh -c "install -m644 '$wslUnit' /etc/systemd/system/findx2-wsl-watch.service && systemctl daemon-reload && systemctl enable --now findx2-wsl-watch.service" 2>&1 | Out-Null
 }
 if ($RestartService) {
   Restart-Service FindX2Search -Force

@@ -127,6 +127,10 @@ fn supervise(distro: String, root: Option<String>, agent: PathBuf) -> Result<(),
             .args(["-d", &distro, "-u", "root", "-e", "sh", "-c", &cmd])
             .status();
         match status {
+            Ok(s) if s.code() == Some(10) => {
+                eprintln!("wsl-watch: {distro} 已有常驻 agent（systemd），本进程退出");
+                return Ok(());
+            }
             Ok(s) => eprintln!("wsl-watch: {distro} agent 退出（{s}），5 秒后重启"),
             Err(e) => eprintln!("wsl-watch: {distro} 启动失败（{e}），5 秒后重试"),
         }

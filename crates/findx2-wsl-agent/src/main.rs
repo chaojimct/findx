@@ -211,6 +211,27 @@ fn default_watch_roots() -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn acquire_single_instance() -> bool {
+    use std::os::unix::io::AsRawFd;
+    let dir = std::path::Path::new("/root/.findx2");
+    let _ = std::fs::create_dir_all(dir);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(dir.join("watch.lock"))
+    else {
+        return true;
+    };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        std::mem::forget(file);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn watch(args: &[String]) {
     let Some(output) = arg_value(args, "--output") else {
         usage();
@@ -232,6 +253,8 @@ fn watch(args: &[String]) {
         }
     };
     let mut file = std::io::BufWriter::new(file);
+    let mut bytes_written: u64 = 0;
+    const MAX_EVENT_BYTES: u64 = 64 * 1024 * 1024;
     // 每个根一个独立监听线程：notify 的递归注册是串行的，把整棵 /home 和大目录
     // 串在一个 watcher 里时，/root 的 watch 要等几分钟才挂上（实测事件恒为 0）。
     // 同时跳过 immutable squashfs（/snap）和只读系统树，先挂用户最关心的目录。
@@ -253,13 +276,47 @@ fn watch(args: &[String]) {
             ordered.push(r.clone());
         }
     }
+    if !acquire_single_instance() {
+        eprintln!("watch: 另一个 agent 已在运行，退出");
+        std::process::exit(10);
+    }
+    // 分片注册：根目录用 shallow（只收直接子项），一级子目录各自递归并行注册。
+    // 37 万目录串行注册要 2~3 分钟，分片后通常几十秒；窗口只在发行版启动时出现。
     let (tx, rx) = mpsc::channel::<ChangeEvent>();
+    let mut shards: Vec<(String, bool)> = Vec::new();
+    const MAX_CHILDREN: usize = 128;
     for root in ordered {
+        shards.push((root.clone(), false));
+        let children: Vec<String> = std::fs::read_dir(&root)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        (is_dir && !name.starts_with('.') && name != "lost+found")
+                            .then(|| p.to_string_lossy().into_owned())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if children.len() <= MAX_CHILDREN {
+            for c in children {
+                shards.push((c, true));
+            }
+        } else {
+            // 子目录太多：退回对整根递归注册（单线程，但只影响这一棵树）。
+            eprintln!("watch: {root} 一级子目录 {} 个，改为整根递归", children.len());
+            shards.pop();
+            shards.push((root, true));
+        }
+    }
+    eprintln!("watch: {} 个分片", shards.len());
+    for (root, recursive) in shards {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            eprintln!("watch: registering {root}");
             let roots_one = vec![root];
-            if let Err(e) = findx2_linux::watch_loop_no_prime(&roots_one, tx) {
+            if let Err(e) = findx2_linux::watch_loop_no_prime_mode(&roots_one, tx, recursive) {
                 eprintln!("watch thread stopped: {e}");
             }
         });
@@ -269,6 +326,12 @@ fn watch(args: &[String]) {
         let line = event_json(&ev).to_string();
         if writeln!(file, "{line}").is_err() || file.flush().is_err() {
             break;
+        }
+        bytes_written = bytes_written.saturating_add(line.len() as u64 + 1);
+        if bytes_written > MAX_EVENT_BYTES {
+            let _ = file.flush();
+            let _ = file.get_mut().set_len(0);
+            bytes_written = 0;
         }
         written += 1;
         if written % 2000 == 0 {

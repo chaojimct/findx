@@ -16,7 +16,7 @@ pub use scan::{
     LinuxVolumeScanner,
 };
 #[cfg(target_os = "linux")]
-pub use watch::{take_watch_note, watch_loop, watch_loop_no_prime, LinuxChangeWatcher};
+pub use watch::{take_watch_note, watch_loop, watch_loop_no_prime, watch_loop_no_prime_mode, LinuxChangeWatcher};
 
 #[cfg(not(target_os = "linux"))]
 pub struct LinuxVolumeScanner;

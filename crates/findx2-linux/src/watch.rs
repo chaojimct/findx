@@ -222,14 +222,33 @@ type PathInodeCache = Arc<Mutex<HashMap<PathBuf, u64>>>;
 /// 不做启动期 priming 的 inotify 监听（调用方已持有全量索引，只需要后续事件）。
 /// 每个根单独调用一次；多根时请各占一个线程，避免一个巨大目录树阻塞其它根。
 pub fn watch_loop_no_prime(roots: &[String], tx: Sender<ChangeEvent>) -> Result<()> {
+    watch_loop_no_prime_mode(roots, tx, true)
+}
+
+/// 同上，可指定是否递归。分片注册时：根目录用 `recursive=false` 只收直接子项，
+/// 一级子目录各自递归；这样 37 万目录可以并行注册，而不是一个根串行跑几分钟。
+pub fn watch_loop_no_prime_mode(
+    roots: &[String],
+    tx: Sender<ChangeEvent>,
+    recursive: bool,
+) -> Result<()> {
     if try_fanotify(roots, &tx)? {
         return Ok(());
     }
-    findx2_core::progress!("Linux：fanotify 不可用，降级 inotify（no-prime）");
-    watch_inotify(roots, tx, false)
+    findx2_core::progress!("Linux：fanotify 不可用，降级 inotify（no-prime{}）", if recursive { "" } else { " shallow" });
+    watch_inotify_mode(roots, tx, false, recursive)
 }
 
 fn watch_inotify(roots: &[String], tx: Sender<ChangeEvent>, prime: bool) -> Result<()> {
+    watch_inotify_mode(roots, tx, prime, true)
+}
+
+fn watch_inotify_mode(
+    roots: &[String],
+    tx: Sender<ChangeEvent>,
+    prime: bool,
+    recursive: bool,
+) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let tx2 = tx.clone();
@@ -285,8 +304,13 @@ fn watch_inotify(roots: &[String], tx: Sender<ChangeEvent>, prime: bool) -> Resu
         Config::default().with_poll_interval(Duration::from_secs(2)),
     )
     .map_err(|e| findx2_core::Error::Platform(format!("inotify: {e}")))?;
+    let mode = if recursive {
+        RecursiveMode::Recursive
+    } else {
+        RecursiveMode::NonRecursive
+    };
     for r in roots {
-        let _ = watcher.watch(Path::new(r), RecursiveMode::Recursive);
+        let _ = watcher.watch(Path::new(r), mode);
     }
     // Prime the same bounded catch-up cache after watch registration, so a
     // pre-existing file's removal still has an inode after its path disappears.
@@ -325,7 +349,7 @@ fn notify_to_changes(path: &Path, kind: EventKind, cache: &PathInodeCache) -> Ve
         return Vec::new();
     };
     let name = name_os.to_string_lossy().into_owned();
-    if crate::scan::should_skip_name(&name) {
+    if crate::scan::should_skip_name(&name) || is_noise_path(path, &name) {
         return Vec::new();
     }
     match kind {
@@ -403,6 +427,50 @@ fn notify_to_changes(path: &Path, kind: EventKind, cache: &PathInodeCache) -> Ve
             out
         }
     }
+}
+
+/// 数据库/缓存的重型写文件（InnoDB 等）每秒产生上千条事件，索引价值极低。
+/// 只过滤已知噪声名字，不碰用户文件；全量扫描仍然收录它们。
+fn is_noise_path(path: &Path, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("#ib_")
+        || lower.starts_with("ibdata")
+        || lower.starts_with("ib_logfile")
+        || lower.starts_with("binlog.")
+        || lower.starts_with("relay-bin.")
+        || lower.starts_with("mysql-bin.")
+    {
+        return true;
+    }
+    for suffix in [
+        ".ibd",
+        ".dblwr",
+        ".ibd.tmp",
+        ".ibt",
+        ".isl",
+        ".db",
+        ".db-wal",
+        ".db-shm",
+        ".db-journal",
+        ".sqlite",
+        ".sqlite3",
+        ".sqlite-wal",
+        ".sqlite-shm",
+        ".ldb",
+        ".sst",
+        // 应用日志每秒追加，事件量占全部流量的九成；全量扫描仍收录，增量只忽略。
+        ".log",
+    ] {
+        if lower.ends_with(suffix) {
+            return true;
+        }
+    }
+    // 只对明显的数据库目录做整树静音，避免误伤普通 .log/.db 文件。
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    s.contains("/var/lib/mysql/")
+        || s.contains("/var/lib/mariadb/")
+        || s.contains("/var/lib/postgresql/")
+        || s.contains("/usr/local/mysql/data/")
 }
 
 fn data_or_meta_with_backfill(path: &Path, name: String) -> Option<ChangeEvent> {
