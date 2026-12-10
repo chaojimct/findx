@@ -1,4 +1,4 @@
-# Stage only; never installs, stops processes, or changes services.
+﻿# Stage only; never installs, stops processes, or changes services.
 param(
   [string] $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
   [string] $ReleaseDir = "",

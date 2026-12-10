@@ -1,4 +1,4 @@
-# Shared by the OFFICIAL transaction, native CI and no other privileged fallback.
+﻿# Shared by the OFFICIAL transaction, native CI and no other privileged fallback.
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'stop-mode.ps1')
@@ -91,10 +91,18 @@ function Test-FxTxCoherentGeneration([string]$Index,[string]$Label){
   # 语义一致），不写任何文件。此分支服务于「运行中的 2.4.x 旧服务」停机前后的
   # 代数核对——否则 accepted-partial 停机会对 legacy 库永远误拒。
   $legacy=Join-Path $v6 'manifest.json'
-  if(-not (Test-Path -LiteralPath $legacy)){throw ($Label+'没有已发布的索引代，已拒绝。本次未替换。')}
+  if(-not (Test-Path -LiteralPath $legacy)){
+   # 2.7.1 及更早安装目录里可能只有 v5 平铺 index.bin（没有任何 .v6 元数据）。
+   # 这种库由 v5 加载器直接读，属于合法旧代；离线 status 校验已在别处做过。
+   $anchor=Get-Item -LiteralPath $Index -ErrorAction SilentlyContinue
+   if($null -ne $anchor -and $anchor.Length -gt 0){
+    return [pscustomobject]@{generation=[uint64]0;metadataReady=$false;files=0;directory=$v6;legacyFlat=$true;legacyV5=$true}
+   }
+   throw ($Label+'没有已发布的索引代，已拒绝。本次未替换。')
+  }
   if((Get-Item -LiteralPath $legacy).Length -gt 1048576){throw ($Label+'legacy manifest 超出上限，已拒绝。本次未替换。')}
   $m=Get-Content -LiteralPath $legacy -Raw -Encoding UTF8|ConvertFrom-Json
-  // 2.7.2 起索引段格式版本为 7（新增物理占用字段），仍属于 v6 分段布局。
+  # 2.7.2 起索引段格式版本为 7（新增物理占用字段），仍属于 v6 分段布局。
   if(($m.version -ne 6 -and $m.version -ne 7) -or [uint64]$m.generation -lt 1){throw ($Label+'legacy manifest 不是完整 v6，已拒绝。本次未替换。')}
   $entries=[uint64]$m.entry_count;$dirs=[uint64]$m.dir_count;$names=[uint64]$m.names_len;$paths=[uint64]$m.dir_paths_len
   $expect=@{'entries.dat'=($entries*32);'frns.dat'=($entries*8);'dirs.dat'=($dirs*24);'ranges.dat'=($dirs*8);'names.dat'=$names;'dirpaths.dat'=$paths}

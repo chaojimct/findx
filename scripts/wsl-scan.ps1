@@ -1,4 +1,4 @@
-# 在 WSL 发行版内建库，并把索引交给 Windows 服务合并（显示为 \\wsl.localhost\<发行版>）。
+﻿# 在 WSL 发行版内建库，并把索引交给 Windows 服务合并（显示为 \\wsl.localhost\<发行版>）。
 #
 # 前提：发行版里可执行静态 musl agent（本脚本会拷进去）。agent 由
 #   cargo build --release --target x86_64-unknown-linux-musl -p findx2-wsl-agent
