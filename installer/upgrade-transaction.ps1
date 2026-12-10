@@ -152,7 +152,23 @@ function Get-MenuActivationKeys([int]$Index){
 }
 function Enter-InstallerLease {
  $leasePath=Join-Path $script:leaseStore 'active.json'
- $guard=Open-ExclusiveFile (Join-Path $script:leaseStore 'active.lock')
+ $lockPath=Join-Path $script:leaseStore 'active.lock'
+ $guard=Open-ExclusiveFile $lockPath
+ if(-not $guard){
+  # 上次安装被取消/崩溃会留下 active.lock。owner 进程已不存在时自动清理重试；
+  # live 事务照旧拒绝。
+  $stale=$true
+  try {
+   if([IO.File]::Exists($leasePath)){
+    $l=Get-Content -LiteralPath $leasePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $stale = -not (Test-InstallerOwnerAlive $l.owner)
+   }
+  } catch { $stale=$true }
+  if($stale){
+   Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
+   $guard=Open-ExclusiveFile $lockPath
+  }
+ }
  if(-not $guard){ Set-LeaseReason 'refuse-lock-held'; throw (Get-LeaseRefusalMessage 'refuse-lock-held') }
  try {
   $me=Get-InstallerOwner
