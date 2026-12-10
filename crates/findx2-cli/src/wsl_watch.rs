@@ -92,15 +92,40 @@ fn ensure_single_instance() -> Result<(), String> {
     Ok(())
 }
 
+fn systemd_unit_active(distro: &str) -> bool {
+    std::process::Command::new("wsl.exe")
+        .args([
+            "-d",
+            distro,
+            "-u",
+            "root",
+            "-e",
+            "systemctl",
+            "is-active",
+            "findx2-wsl-watch.service",
+        ])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
+        .unwrap_or(false)
+}
+
 fn supervise(distro: String, root: Option<String>, agent: PathBuf) -> Result<(), String> {
     let events = wsl_dir().join(format!("{distro}.events.jsonl"));
     let agent_host = wsl_dir().join("findx2-wsl-agent");
     let _ = std::fs::create_dir_all(wsl_dir());
     if agent != agent_host {
-        std::fs::copy(&agent, &agent_host).map_err(|e| format!("拷贝 agent 失败: {e}"))?;
+        let tmp = agent_host.with_extension("new");
+        std::fs::copy(&agent, &tmp).map_err(|e| format!("拷贝 agent 失败: {e}"))?;
+        std::fs::rename(&tmp, &agent_host).map_err(|e| format!("替换 agent 失败: {e}"))?;
     }
     let wsl_agent = to_wsl_path(&agent_host)?;
     let wsl_events = to_wsl_path(&events)?;
+    // 发行版里已启用 systemd 常驻服务时，CLI 只做探测，绝不再拷贝/拉起一份：
+    // 否则 cp 会撞上正在运行的 agent（Text file busy），退出码不是 10，CLI 会每 5 秒重试。
+    if systemd_unit_active(&distro) {
+        eprintln!("wsl-watch: {distro} 已由 systemd 常驻，跳过 CLI 拉起");
+        return Ok(());
+    }
     // docker-desktop 这类系统发行版没有 drvfs（/mnt/c 不存在），事件文件写不出来。
     let probe = std::process::Command::new("wsl.exe")
         .args(["-d", &distro, "-e", "sh", "-c", "test -d /mnt/c"])
