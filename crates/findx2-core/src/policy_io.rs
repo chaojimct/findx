@@ -112,6 +112,16 @@ pub fn load_or_migrate(index: &Path, extra_dirs: &[String]) -> IndexPolicy {
     let mut policy = load(index)
         .or_else(|| migrate_legacy(index))
         .unwrap_or_else(IndexPolicy::with_defaults);
+    // 空规则边车几乎都是「早期版本写出默认空策略」的产物（实测服务把
+    // `{"rules":[]}` 落盘后，node_modules/`.git` 全部进了内容索引规划，
+    // 4 百多万文件白扫）。规则为空时补回自动基线，保留用户对 gitignore 等
+    // 非规则字段的改动。
+    if policy.rules.is_empty() {
+        policy = IndexPolicy {
+            rules: IndexPolicy::with_defaults().rules,
+            ..policy
+        };
+    }
     for dir in extra_dirs {
         if dir.trim().is_empty() {
             continue;
@@ -151,6 +161,29 @@ mod tests {
         with_bom.extend(bytes);
         std::fs::write(policy_sidecar_path(&index), with_bom).unwrap();
         assert!(load(&index).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_rule_sidecar_falls_back_to_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "findx-policy-empty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("index.bin");
+        // 实机现场：服务把默认空策略（rules: []）落盘，node_modules 再也没被排除。
+        save(&index, &IndexPolicy::default()).unwrap();
+        let p = load_or_migrate(&index, &[]);
+        assert!(!p.rules.is_empty(), "空规则边车必须补回自动基线");
+        assert!(
+            p.rules.iter().any(|r| r.id == "auto:node-modules"),
+            "缺 node_modules 排除"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

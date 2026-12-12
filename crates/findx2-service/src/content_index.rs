@@ -1305,11 +1305,33 @@ struct BuildResume {
     build_id: String,
     schema: u32,
     scope: String,
+    /// 构建阶段（0 = 文档优先，1 = 代码/数据）。旧断点无该字段时按 0 继续。
+    phase: u8,
     start: usize,
     entry_total: usize,
     attempts: u32,
     tmp: String,
     st: findx2_content::BuildStats,
+}
+
+/// 内容索引位置的边车文件路径（content_dir_for 读它）。
+fn content_dir_pointer_path(index_bin: &std::path::Path) -> PathBuf {
+    let mut p = index_bin.as_os_str().to_owned();
+    p.push(".content-dir");
+    PathBuf::from(p)
+}
+
+/// 内容索引目标卷的可用空间（目录可能还没建，向上找到已存在的祖先）。
+fn free_bytes_for(p: &Path) -> Option<u64> {
+    for a in p.ancestors() {
+        if a.as_os_str().is_empty() {
+            break;
+        }
+        if a.exists() {
+            return findx2_windows::free_bytes(a);
+        }
+    }
+    None
 }
 
 fn resume_path(final_cdir: &Path) -> PathBuf {
@@ -1336,10 +1358,11 @@ fn read_build_id(index_bin: &Path) -> String {
 fn save_resume(final_cdir: &Path, r: &BuildResume) {
     let st = &r.st;
     let body = format!(
-        "build_id={}\nschema={}\nscope={}\nstart={}\nentry_total={}\nattempts={}\ntmp={}\nscanned={}\nextracted={}\nskipped={}\nfailed={}\nbytes={}\ndocs={}\nencrypted={}\nrights_managed={}\nneeds_ocr={}\ntoo_large={}\ndamaged={}\npartial={}\nocr_docs={}\nocr_images={}\n",
+        "build_id={}\nschema={}\nscope={}\nphase={}\nstart={}\nentry_total={}\nattempts={}\ntmp={}\nscanned={}\nextracted={}\nskipped={}\nfailed={}\nbytes={}\ndocs={}\nencrypted={}\nrights_managed={}\nneeds_ocr={}\ntoo_large={}\ndamaged={}\npartial={}\nocr_docs={}\nocr_images={}\n",
         r.build_id,
         r.schema,
         r.scope,
+        r.phase,
         r.start,
         r.entry_total,
         r.attempts,
@@ -1398,6 +1421,7 @@ fn load_resume(final_cdir: &Path) -> Option<BuildResume> {
         build_id: map.get("build_id")?.to_string(),
         schema: num("schema") as u32,
         scope: map.get("scope")?.to_string(),
+        phase: num("phase").min(1) as u8,
         start: num("start") as usize,
         entry_total: num("entry_total") as usize,
         attempts: num("attempts") as u32,
@@ -1524,7 +1548,8 @@ fn run_build(
             return;
         }
         if let Some(b) = g.build.as_mut() {
-            b.entry_total = entry_len as u64;
+            b.entry_total =
+                entry_len as u64 * (if scope == BuildScope::All { 2 } else { 1 });
         }
     }
     let (vols, policy) = {
@@ -1584,130 +1609,158 @@ fn run_build(
                 },
             )
         };
+    let mut phase: u8 = if scope == BuildScope::All {
+        resume.as_ref().map(|r| r.phase).unwrap_or(0)
+    } else {
+        0
+    };
+    let last_phase: u8 = if scope == BuildScope::All { 1 } else { 0 };
     let mut start = resume.as_ref().map(|r| r.start).unwrap_or(0);
-    while start < entry_len {
-        if cancel_flag.load(Ordering::Acquire) {
-            result = Err(findx2_content::Error::Cancelled);
-            break;
-        }
-        // 磁盘守卫：内容索引的中间目录远大于最终索引（tantivy 分段），
-        // 曾经把一个 6 GB 文本量的构建写成 30 GB、把系统盘写满，
-        // 构建在 98.5% 卡死且服务再无响应。这里每片查一次可用空间，
-        // 留 2 GiB 余量就报错退出（错误信息带路径，用户能自己清盘重试）。
-        if let Some(free) = findx2_windows::free_bytes(&index_bin) {
-            const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-            if free < MIN_FREE_BYTES {
-                result = Err(findx2_content::Error::Io(
-                    cdir.display().to_string(),
-                    std::io::Error::new(
-                        std::io::ErrorKind::StorageFull,
-                        format!("磁盘可用空间不足（剩 {:.1} GB，需 ≥2 GB）", free as f64 / 1073741824.0),
-                    ),
-                ));
+    'phases: loop {
+        while start < entry_len {
+            if cancel_flag.load(Ordering::Acquire) {
+                result = Err(findx2_content::Error::Cancelled);
                 break;
             }
-        }
-        let end = (start + PLAN_CHUNK).min(entry_len);
-        // 短持锁：纯内存规划，毫秒级。
-        let items = {
-            let g = engine.index_store();
-            let mut tmp_st = findx2_content::BuildStats::default();
-            let items = findx2_content::plan_range_from_store(
-                &g,
-                &vols,
-                start,
-                end,
-                &mut tmp_st,
-                &policy,
-            );
-            st.scanned += tmp_st.scanned;
-            st.failed += tmp_st.failed;
-            if scope == BuildScope::Ocr {
-                // 诊断/测试用：只回填指定目录（正常发布不设置该变量）。
-                let only = std::env::var("FINDX_OCR_SCOPE_DIR")
-                    .ok()
-                    .map(|d| d.to_lowercase());
-                items
-                    .into_iter()
-                    .filter(|i| {
-                        let eligible = findx2_content::ocr::ocr_eligible_path(Path::new(&i.path));
-                        eligible
-                            && only
-                                .as_ref()
-                                .is_none_or(|d| i.path.to_lowercase().starts_with(d))
-                    })
-                    .collect()
-            } else {
-                items
+            // 磁盘守卫：内容索引的中间目录远大于最终索引（tantivy 分段），
+            // 曾经把一个 6 GB 文本量的构建写成 30 GB、把系统盘写满，
+            // 构建在 98.5% 卡死且服务再无响应。这里每片查一次可用空间，
+            // 留 2 GiB 余量就报错退出（错误信息带路径，用户能自己清盘重试）。
+            if let Some(free) = free_bytes_for(&final_cdir) {
+                const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+                if free < MIN_FREE_BYTES {
+                    result = Err(findx2_content::Error::Io(
+                        cdir.display().to_string(),
+                        std::io::Error::new(
+                            std::io::ErrorKind::StorageFull,
+                            format!(
+                                "磁盘可用空间不足（{} 剩 {:.1} GB，需 ≥2 GB）。可把全文索引换到其他盘：在 {} 写入目标目录（如 E:\\FindX\\content）后重建",
+                                cdir.display(),
+                                free as f64 / 1073741824.0,
+                                content_dir_pointer_path(&index_bin).display(),
+                            ),
+                        ),
+                    ));
+                    break;
+                }
             }
-        };
-        // 规划完成即上报“已扫描”，避免首批抽取较慢时状态栏长时间停在 0。
-        if let Ok(mut g) = hub().lock() {
-            if let Some(b) = g.build.as_mut() {
-                b.scanned = st.scanned;
-                b.failed = st.failed;
-            }
-        }
-        // 续建时目录里已经有已入库文档，绝不能走 `rebuild`（会删目录重来）。
-        let rebuild_flag = first && resume.is_none() && (rebuild || use_tmp);
-        first = false;
-
-        // 分流：小于阈值走全速通道，其余进大文件积压队列。
-        let (small, large): (Vec<_>, Vec<_>) = items
-            .into_iter()
-            .partition(|i| i.size < LARGE_FILE_THRESHOLD);
-        large_backlog.extend(large);
-
-        // 小文件通道收尾条件：最后一片且积压队列已空，才做终局段合并。
-        let small_is_last = end >= entry_len && large_backlog.is_empty();
-        if !small.is_empty() {
-            if let Err(e) = run(&small, rebuild_flag, small_is_last, None, &mut st) {
-                result = Err(e);
-                break;
-            }
-        } else if small_is_last {
-            // 本片没有小文件但已是终点：仍要合并段，否则段数不受控。
-            if let Err(e) = run(&[], rebuild_flag, true, None, &mut st) {
-                result = Err(e);
-                break;
-            }
-        }
-        // 积压过多就先清一批（低速通道），控制内存。
-        if large_backlog.len() > LARGE_BACKLOG_CAP {
-            let batch: Vec<_> = large_backlog.drain(..).collect();
-            if let Err(e) = run(&batch, false, false, Some(low_threads), &mut st) {
-                result = Err(e);
-                break;
-            }
-        }
-        start = end;
-        // 分片完成（build_from_plan 返回前已 commit）→ 落断点。
-        // 崩溃最多让当前分片重做，不会把之前几十分钟的进度全丢。
-        if use_tmp {
-            save_resume(
-                &final_cdir,
-                &BuildResume {
-                    build_id: read_build_id(&index_bin),
-                    schema: SCHEMA_VERSION,
-                    scope: scope_name(scope).to_string(),
+            let end = (start + PLAN_CHUNK).min(entry_len);
+            // 短持锁：纯内存规划，毫秒级。
+            let mut items = {
+                let g = engine.index_store();
+                let mut tmp_st = findx2_content::BuildStats::default();
+                let items = findx2_content::plan_range_from_store(
+                    &g,
+                    &vols,
                     start,
-                    entry_total: entry_len,
-                    attempts: attempt,
-                    tmp: cdir.to_string_lossy().to_string(),
-                    st: st.clone(),
-                },
-            );
+                    end,
+                    &mut tmp_st,
+                    &policy,
+                );
+                st.scanned += tmp_st.scanned;
+                st.failed += tmp_st.failed;
+                if scope == BuildScope::Ocr {
+                    // 诊断/测试用：只回填指定目录（正常发布不设置该变量）。
+                    let only = std::env::var("FINDX_OCR_SCOPE_DIR")
+                        .ok()
+                        .map(|d| d.to_lowercase());
+                    items
+                        .into_iter()
+                        .filter(|i| {
+                            let eligible = findx2_content::ocr::ocr_eligible_path(Path::new(&i.path));
+                            eligible
+                                && only
+                                    .as_ref()
+                                    .is_none_or(|d| i.path.to_lowercase().starts_with(d))
+                        })
+                        .collect()
+                } else {
+                    items
+                }
+            };
+            // 文档优先：阶段 0 只建文档，阶段 1 才建代码/数据（最终收录范围不变）。
+            if scope == BuildScope::All {
+                items.retain(|i| findx2_content::plan_class(&i.path) == phase);
+            }
+            // 规划完成即上报“已扫描”，避免首批抽取较慢时状态栏长时间停在 0。
+            if let Ok(mut g) = hub().lock() {
+                if let Some(b) = g.build.as_mut() {
+                    b.scanned = st.scanned;
+                    b.failed = st.failed;
+                }
+            }
+            // 续建时目录里已经有已入库文档，绝不能走 `rebuild`（会删目录重来）。
+            let rebuild_flag = first && resume.is_none() && (rebuild || use_tmp);
+            first = false;
+    
+            // 分流：小于阈值走全速通道，其余进大文件积压队列。
+            let (small, large): (Vec<_>, Vec<_>) = items
+                .into_iter()
+                .partition(|i| i.size < LARGE_FILE_THRESHOLD);
+            large_backlog.extend(large);
+    
+            // 小文件通道收尾条件：最后一片且积压队列已空，才做终局段合并。
+            let small_is_last =
+                end >= entry_len && phase == last_phase && large_backlog.is_empty();
+            if !small.is_empty() {
+                if let Err(e) = run(&small, rebuild_flag, small_is_last, None, &mut st) {
+                    result = Err(e);
+                    break;
+                }
+            } else if rebuild_flag && phase == 0 {
+                // 首片没有文档项时也要把目标目录建出来（rebuild 的删除在这步）。
+                if let Err(e) = run(&[], rebuild_flag, false, None, &mut st) {
+                    result = Err(e);
+                    break;
+                }
+            } else if small_is_last {
+                // 本片没有小文件但已是终点：仍要合并段，否则段数不受控。
+                if let Err(e) = run(&[], rebuild_flag, true, None, &mut st) {
+                    result = Err(e);
+                    break;
+                }
+            }
+            // 积压过多就先清一批（低速通道），控制内存。
+            if large_backlog.len() > LARGE_BACKLOG_CAP {
+                let batch: Vec<_> = large_backlog.drain(..).collect();
+                if let Err(e) = run(&batch, false, false, Some(low_threads), &mut st) {
+                    result = Err(e);
+                    break;
+                }
+            }
+            start = end;
+            // 分片完成（build_from_plan 返回前已 commit）→ 落断点。
+            // 崩溃最多让当前分片重做，不会把之前几十分钟的进度全丢。
+            if use_tmp {
+                save_resume(
+                    &final_cdir,
+                    &BuildResume {
+                        build_id: read_build_id(&index_bin),
+                        schema: SCHEMA_VERSION,
+                        scope: scope_name(scope).to_string(),
+                        phase,
+                        start,
+                        entry_total: entry_len,
+                        attempts: attempt,
+                        tmp: cdir.to_string_lossy().to_string(),
+                        st: st.clone(),
+                    },
+                );
+            }
         }
-    }
-    // 大文件低速通道收尾：所有小文件建完后，把积压的大文件全量补建。
-    if result.is_ok() && !large_backlog.is_empty() {
-        // 小文件已全部建完 → 大文件阶段**放开全部线程**（用户要求：不再限制 1/4）。
-        // 按体积升序处理，进度感更平滑；PDF/Office 的重活排在后面。
-        let mut batch: Vec<_> = large_backlog.drain(..).collect();
-        batch.sort_by_key(|i| i.size);
-        if let Err(e) = run(&batch, false, true, None, &mut st) {
-            result = Err(e);
+        // 阶段收尾：本阶段的积压大文件先补建，避免跨阶段堆积。
+        if result.is_ok() && !large_backlog.is_empty() {
+            let mut batch: Vec<_> = large_backlog.drain(..).collect();
+            batch.sort_by_key(|i| i.size);
+            if let Err(e) = run(&batch, false, phase == last_phase, None, &mut st) {
+                result = Err(e);
+            }
         }
+        if result.is_err() || phase >= last_phase {
+            break 'phases;
+        }
+        phase += 1;
+        start = 0;
     }
     let docs = match result {
         Err(findx2_content::Error::Cancelled) => {
@@ -2342,6 +2395,7 @@ mod merged_search_tests {
                 build_id: "4a5253a01cef9f4af4034346060bc2c3".into(),
                 schema: SCHEMA_VERSION,
                 scope: "all".into(),
+                phase: 1,
                 start: 40_000,
                 entry_total: 2_379_882,
                 attempts: 2,
@@ -2354,6 +2408,7 @@ mod merged_search_tests {
         assert_eq!(back.entry_total, 2_379_882);
         assert_eq!(back.schema, SCHEMA_VERSION);
         assert_eq!(back.scope, "all");
+        assert_eq!(back.phase, 1);
         assert_eq!(back.attempts, 2);
         assert_eq!(back.build_id, "4a5253a01cef9f4af4034346060bc2c3");
         assert_eq!(back.st.scanned, 561_796);

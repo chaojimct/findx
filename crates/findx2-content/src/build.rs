@@ -190,10 +190,16 @@ impl BuildConfig {
                 heap_bytes: 1536 << 20,
                 batch: 1024,
                 read_mbps: 0,
-                extract_threads: cpus.saturating_sub(4).clamp(8, 14),
+                extract_threads: cpus.saturating_sub(4).clamp(8, 12),
                 queue: 256,
             }
         };
+        if let Some(v) = std::env::var("FINDX_EXTRACT_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            cfg.extract_threads = v.max(1);
+        }
         if let Some(v) = std::env::var("FINDX_INDEX_THREADS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -360,6 +366,85 @@ pub fn compiled_policy_for_store(store: &IndexStore) -> findx2_core::policy::Com
 /// 注意：体积不在规划阶段过滤——store 的 size 可能是陈旧值（0 不代表真空），
 /// 超限/空文件由执行阶段 `should_extract` 实测 stat 后判定。
 /// 小写文件名的锁文件判断：Office `~$name.ext`，LibreOffice `.~lock.name#`。
+/// 依赖/构建缓存目录：内容抽取读它们没有任何检索价值，却占实机候选的六成。
+const DEP_DIR_SEGMENTS: &[&str] = &[
+    "node_modules",
+    ".git",
+    ".svn",
+    ".hg",
+    "__pycache__",
+    "site-packages",
+    "dist-packages",
+    ".venv",
+    "venv",
+    ".tox",
+    "bower_components",
+    ".gradle",
+    ".cargo",
+    ".rustup",
+    ".nuget",
+    ".m2",
+    ".pnpm-store",
+    ".yarn",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".parcel-cache",
+    ".turbo",
+    ".cache",
+    ".idea",
+    ".vs",
+    "obj",
+];
+
+/// 路径（小写）是否落在依赖/缓存目录里。按段精确匹配，避免误伤
+/// `my-venv-notes`、`objects` 这类正常目录。
+fn is_dep_or_cache_path(lower: &str) -> bool {
+    lower.split('\\').any(|seg| DEP_DIR_SEGMENTS.contains(&seg))
+}
+
+/// 生成物/存根：内容检索价值极低但数量巨大（实机 .pyi 一份就 10.9 万个，
+/// 压缩后的 .min.js 更是全无检索语义）。只影响全文索引，文件名索引照旧。
+fn is_generated_noise(lower: &[u8]) -> bool {
+    const SUFFIXES: &[&[u8]] = &[
+        b".min.js", b".min.css", b".min.mjs", b".bundle.js", b".map",
+        b".pyi", b".pyc", b".d.ts.map", b".js.map", b".css.map",
+    ];
+    SUFFIXES.iter().any(|e| lower.ends_with(e))
+}
+
+/// 虚拟磁盘/镜像：不是文本，抽取只会把整盘读一遍。
+fn is_disk_image_name(lower: &[u8]) -> bool {
+    const EXTS: &[&[u8]] = &[
+        b".vhd", b".vhdx", b".vmdk", b".vdi", b".qcow2", b".iso", b".img", b".wim", b".esd",
+        b".dmg", b".ova", b".ovf", b".vmem", b".avhdx",
+    ];
+    EXTS.iter().any(|e| lower.ends_with(e))
+}
+
+/// 内容构建优先级：0 = 文档（PDF/Office/纯文本），1 = 代码/配置/数据。
+/// HDD 上单文件冷读 10~30 ms，先把文档建完，用户一小时内就能全文搜；
+/// 代码随后在后台补齐，最终收录范围不变。
+pub fn plan_class(path: &str) -> u8 {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" | "doc" | "docx" | "docm" | "dotx" | "dotm" | "xls" | "xlsx" | "xlsm" | "xlsb"
+        | "xltx" | "xltm" | "ppt" | "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" | "odt"
+        | "ods" | "odp" | "otp" | "rtf" | "msg" | "txt" | "md" | "markdown" | "csv" | "log"
+        | "text" => 0,
+        _ => 1,
+    }
+}
+
+/// 按「文档优先」重排规划项（稳定排序，保留原有的目录局部性）。
+pub fn prioritize_plan(items: &mut [PlanItem]) {
+    items.sort_by_key(|i| plan_class(&i.path));
+}
+
 fn is_office_lock_name(lower: &[u8]) -> bool {
     lower.starts_with(b"~$") || lower.starts_with(b".~lock.")
 }
@@ -395,6 +480,16 @@ pub fn plan_range_from_store(
             st.skipped += 1;
             continue;
         }
+        // 虚拟磁盘/光盘镜像：扩展名曾在白名单里（.vhd 等被当文本），
+        // 实机上把几十 GB 的 ext4.vhdx 当文档扫了一遍，纯浪费 IO。
+        if is_disk_image_name(&lower) {
+            st.skipped += 1;
+            continue;
+        }
+        if is_generated_noise(&lower) {
+            st.skipped += 1;
+            continue;
+        }
         let p = match store.entry_display_path(idx) {
             Ok(p) => p,
             Err(_) => {
@@ -403,7 +498,13 @@ pub fn plan_range_from_store(
             }
         };
         let pl = p.to_lowercase();
-        // 2) 统一策略的全文作用域（AppData 等可只排全文、保留文件名）。
+        // 2) 依赖/缓存目录：策略之外的最后一道闸。策略边车被写空过，
+        //    实测 node_modules 一个目录就占 244 万候选文件。
+        if is_dep_or_cache_path(&pl) {
+            st.skipped += 1;
+            continue;
+        }
+        // 3) 统一策略的全文作用域（AppData 等可只排全文、保留文件名）。
         if policy.is_excluded(&p, findx2_core::policy::Scope::Content) {
             st.skipped += 1;
             continue;
@@ -418,6 +519,12 @@ pub fn plan_range_from_store(
         }
         if slot >= vols.len() {
             st.failed += 1;
+            continue;
+        }
+        // UNC 卷（WSL 9P 共享、网络盘）单文件冷读要几百毫秒，全量建库会拖成
+        // 几十小时；WSL 的内容索引由发行版内 agent 负责，桌面侧只收文件名。
+        if vols[slot].0.starts_with("\\\\") {
+            st.skipped += 1;
             continue;
         }
         let frn = store.frns.get(idx).copied().unwrap_or(0);
@@ -479,7 +586,8 @@ pub fn build_from_plan(
         },
     }
 
-    const COMMIT_EVERY: u64 = 50_000;
+    // 5k 一提交：构建途中搜索结果就能看到已建部分（50k 在 HDD 上是 20 分钟盲区）。
+    const COMMIT_EVERY: u64 = 5_000;
     const SAMPLE_PER_BATCH: usize = 16;
 
     let mut cfg = BuildConfig::auto();
@@ -744,7 +852,8 @@ pub fn build_from_store(
     let vols = build_vols(store);
     let policy = compiled_policy_for_store(store);
     let mut st = BuildStats::default();
-    let items = plan_range_from_store(store, &vols, 0, store.entries.len(), &mut st, &policy);
+    let mut items = plan_range_from_store(store, &vols, 0, store.entries.len(), &mut st, &policy);
+    prioritize_plan(&mut items);
     eprintln!(
         "[content] plan done candidates={} skipped={}",
         items.len(),
@@ -759,6 +868,43 @@ pub fn build_from_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dep_and_cache_dirs_are_skipped_by_segments() {
+        assert!(is_dep_or_cache_path(r"d:\proj\node_modules\pkg\index.js"));
+        assert!(is_dep_or_cache_path(r"c:\users\m\proj\.venv\lib\a.py"));
+        assert!(is_dep_or_cache_path(r"e:\work\site-packages\a.py"));
+        // 只按整段匹配，不能误伤名字里带 venv 的正常目录
+        assert!(!is_dep_or_cache_path(r"d:\proj\my-venv-notes\a.txt"));
+        assert!(!is_dep_or_cache_path(r"d:\proj\objects\a.txt"));
+    }
+
+    #[test]
+    fn generated_noise_is_not_content() {
+        assert!(is_generated_noise(b"jquery.min.js"));
+        assert!(is_generated_noise(b"app.js.map"));
+        assert!(is_generated_noise(b"typing.pyi"));
+        assert!(!is_generated_noise(b"main.js"));
+        assert!(!is_generated_noise(b"minify.txt"));
+    }
+
+    #[test]
+    fn disk_images_are_not_content() {
+        assert!(is_disk_image_name(b"ext4.vhdx"));
+        assert!(is_disk_image_name(b"disk.vhd"));
+        assert!(is_disk_image_name(b"win11.iso"));
+        assert!(!is_disk_image_name(b"readme.txt"));
+        assert!(!is_disk_image_name(b"vhd"));
+    }
+
+    #[test]
+    fn documents_come_before_code() {
+        assert_eq!(plan_class(r"c:\a\b.pdf"), 0);
+        assert_eq!(plan_class(r"c:\a\b.docx"), 0);
+        assert_eq!(plan_class(r"c:\a\b.md"), 0);
+        assert_eq!(plan_class(r"d:\a\b.rs"), 1);
+        assert_eq!(plan_class(r"d:\a\b.js"), 1);
+    }
 
     #[test]
     fn office_lock_files_are_not_documents() {

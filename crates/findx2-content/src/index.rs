@@ -453,8 +453,20 @@ pub struct ContentIndex {
     snippets: crate::snippet::SnippetPool,
 }
 
-/// 内容索引目录定位：`index.bin` → `<index>.content/`（与 `.bin.v6/` 并列）。
+/// 内容索引目录定位：默认 `<index>.content/`（与 `.bin.v6/` 并列）。
+///
+/// 全文索引体积可达文本量的 40%（实测 62 GB 文本 ≈ 20 GB+ 索引），系统盘
+/// 常常只剩十几 GB。允许用边车文件 `<index>.content-dir`（首行写绝对路径）
+/// 把内容索引放到数据盘；文件不存在时行为完全不变。
 pub fn content_dir_for(index_bin: &Path) -> std::path::PathBuf {
+    let mut side = index_bin.as_os_str().to_owned();
+    side.push(".content-dir");
+    if let Ok(txt) = std::fs::read_to_string(std::path::PathBuf::from(side)) {
+        let txt = txt.trim().trim_start_matches('\u{feff}');
+        if !txt.is_empty() {
+            return std::path::PathBuf::from(txt);
+        }
+    }
     let mut dir = index_bin.as_os_str().to_owned();
     dir.push(".content");
     std::path::PathBuf::from(dir)
@@ -1424,6 +1436,31 @@ mod tests {
             out.push(stream.token().text.clone());
         }
         out
+    }
+
+    #[test]
+    fn content_dir_honours_sidecar_override() {
+        let dir = std::env::temp_dir().join(format!(
+            "findx-content-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("index.bin");
+        assert!(content_dir_for(&index)
+            .to_string_lossy()
+            .ends_with("index.bin.content"));
+        let mut side = index.as_os_str().to_owned();
+        side.push(".content-dir");
+        std::fs::write(std::path::PathBuf::from(side), "E:\\FindX\\content\r\n").unwrap();
+        assert_eq!(
+            content_dir_for(&index),
+            std::path::PathBuf::from("E:\\FindX\\content")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
