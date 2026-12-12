@@ -16,8 +16,17 @@ const PDFIUM_URL: &str =
     "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8179/pdfium-win-x64.tgz";
 
 fn profile_dir() -> Option<PathBuf> {
-    // OUT_DIR = <target>/<profile>/build/<crate>-<hash>/out → 上浮 3 级即 profile 目录。
+    // OUT_DIR = <target>/<profile>/build/<crate>-<hash>/out。
+    // 不能按固定层级上浮：不同 cargo 布局下会落到 `<profile>/build`（实测 2.7.7
+    // 就是把 pdfium.dll 放在 build/ 里，安装包只收 <profile>/*.dll，最终 PDF 全部
+    // 回退到 pdf-extract，中文 PDF 直接 panic）。这里找名为 `build` 的祖先，取其上
+    // 一级；找不到才退回固定层级。
     let out = PathBuf::from(std::env::var("OUT_DIR").ok()?);
+    for a in out.ancestors() {
+        if a.file_name().map(|n| n == "build").unwrap_or(false) {
+            return a.parent().map(|p| p.to_path_buf());
+        }
+    }
     out.ancestors().nth(3).map(|p| p.to_path_buf())
 }
 
@@ -42,6 +51,13 @@ fn main() {
     if dll.is_file()
         && std::fs::read_to_string(&marker).ok().as_deref() == Some(want.as_str())
     {
+        return;
+    }
+    // 旧布局把 dll 放在 <profile>/build/：直接搬过来，省一次 7 MB 下载。
+    let stale = dir.join("build").join("pdfium.dll");
+    if stale.is_file() && std::fs::copy(&stale, &dll).is_ok() {
+        let _ = std::fs::write(&marker, want);
+        println!("cargo:warning=findx2-content: pdfium.dll 复用 {}", dll.display());
         return;
     }
     let tmp = std::env::temp_dir().join("findx2-pdfium-win-x64.tgz");

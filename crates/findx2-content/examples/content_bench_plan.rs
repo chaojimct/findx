@@ -185,6 +185,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         junk_bytes += b;
     }
     println!("junk-ish total: {junk_files} files, {:.2}GB", junk_bytes as f64 / 1073741824.0);
+    println!("\n=== phase1 (code) size buckets ===");
+    for limit in [256u64, 512, 1024, 2048, 4096, 8192, 16384] {
+        let n = items
+            .iter()
+            .filter(|i| findx2_content::plan_class(&i.path) == 1 && i.size < limit)
+            .count();
+        let b: u64 = items
+            .iter()
+            .filter(|i| findx2_content::plan_class(&i.path) == 1 && i.size < limit)
+            .map(|i| i.size)
+            .sum();
+        println!("code <{limit:>6}B: {n:8} files  {:.2}GB", b as f64 / 1073741824.0);
+    }
     println!("\n=== size buckets ===");
     for (k, (n, b)) in &buckets {
         println!("{k:10} {n:9} files  {:8.2}GB", b / 1073741824);

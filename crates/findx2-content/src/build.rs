@@ -445,6 +445,22 @@ pub fn prioritize_plan(items: &mut [PlanItem]) {
     items.sort_by_key(|i| plan_class(&i.path));
 }
 
+/// 代码/数据类（phase 1）全文抽取的大小下限，默认 4KB；`FINDX_CONTENT_MIN_CODE_BYTES=0` 关闭。
+///
+/// 实机（913k 代码文件 / 20.7GB）：<4KB 的条目占 67%，却只贡献 4% 的字节。
+/// 机械盘上每篇都是一次随机读（约 7ms/次），1M 次随机读就是两个多小时。
+/// 跳过它们把代码阶段从 2.2 小时压到 40 分钟；文件名检索不受任何影响。
+pub fn min_code_bytes() -> u64 {
+    std::env::var("FINDX_CONTENT_MIN_CODE_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4096)
+}
+
+fn below_size_floor(size: u64, path: &str, floor: u64) -> bool {
+    floor > 0 && size < floor && plan_class(path) == 1
+}
+
 fn is_office_lock_name(lower: &[u8]) -> bool {
     lower.starts_with(b"~$") || lower.starts_with(b".~lock.")
 }
@@ -506,6 +522,11 @@ pub fn plan_range_from_store(
         }
         // 3) 统一策略的全文作用域（AppData 等可只排全文、保留文件名）。
         if policy.is_excluded(&p, findx2_core::policy::Scope::Content) {
+            st.skipped += 1;
+            continue;
+        }
+        // 4) 代码/数据类小文件的大小下限（默认 4KB，见 `min_code_bytes`）。
+        if below_size_floor(e.size as u64, &pl, min_code_bytes()) {
             st.skipped += 1;
             continue;
         }
@@ -895,6 +916,18 @@ mod tests {
         assert!(is_disk_image_name(b"win11.iso"));
         assert!(!is_disk_image_name(b"readme.txt"));
         assert!(!is_disk_image_name(b"vhd"));
+    }
+
+    #[test]
+    fn tiny_code_files_fall_below_size_floor() {
+        assert!(below_size_floor(100, r"d:\p\a.rs", 4096));
+        assert!(below_size_floor(4095, r"d:\p\a.json", 4096));
+        assert!(!below_size_floor(4096, r"d:\p\a.rs", 4096));
+        // 文档类（phase 0）不受下限影响：一页 txt/md 也要收
+        assert!(!below_size_floor(100, r"d:\p\a.pdf", 4096));
+        assert!(!below_size_floor(100, r"d:\p\a.txt", 4096));
+        // 0 = 关闭过滤
+        assert!(!below_size_floor(1, r"d:\p\a.rs", 0));
     }
 
     #[test]

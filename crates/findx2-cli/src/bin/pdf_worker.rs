@@ -185,6 +185,17 @@ struct BoxesReply {
     page_h: f32,
 }
 
+/// 读成字节再交给 pdfium：`FPDF_LoadDocument` 在 Windows 上不接受非 ASCII 路径
+/// （实测中文文件名一律加载失败，最终回退 `pdf-extract` → GBK 编码 panic）。
+/// 走内存加载绕开路径编码，顺带不受 MAX_PATH 限制。
+fn load_doc<'a>(
+    pdfium: &'a pdfium_render::prelude::Pdfium,
+    path: &str,
+) -> Option<pdfium_render::prelude::PdfDocument<'a>> {
+    let bytes = std::fs::read(path).ok()?;
+    pdfium.load_pdf_from_byte_vec(bytes, None).ok()
+}
+
 /// 单页命中框：逐字重建文本（保证字↔框 1:1，不依赖 `all()` 的 rect 抽取顺序），
 /// 命中 spans 复用 `snippet::match_spans`（字面优先 + 拼音对齐，与摘要高亮同口径），
 /// 合并重叠命中后取并框；单页上限 2000 框（交互 sanity）。
@@ -195,7 +206,7 @@ fn page_ends_one(
     path: &str,
 ) -> Option<Vec<u64>> {
     use pdfium_render::prelude::*;
-    let document = pdfium.load_pdf_from_file(path, None).ok()?;
+    let document = load_doc(pdfium, path)?;
     let mut ends: Vec<u64> = Vec::new();
     let mut acc: u64 = 0;
     for page in document.pages().iter() {
@@ -218,7 +229,7 @@ fn boxes_one(
     if job.page > 100_000 || job.needles.iter().all(|s| s.is_empty()) {
         return None;
     }
-    let document = pdfium.load_pdf_from_file(&job.path, None).ok()?;
+    let document = load_doc(pdfium, &job.path)?;
     let page = document.pages().get(job.page as PdfPageIndex).ok()?;
     let (page_w, page_h) = (page.width().value, page.height().value);
     if !(page_w > 0.0 && page_h > 0.0) {
@@ -312,7 +323,7 @@ fn bind() -> Option<pdfium_render::prelude::Pdfium> {
 fn extract_one(pdfium: &pdfium_render::prelude::Pdfium, raw_path: &[u8]) -> Option<String> {
     use pdfium_render::prelude::*;
     let path = std::str::from_utf8(raw_path).ok()?;
-    let document = pdfium.load_pdf_from_file(path, None).ok()?;
+    let document = load_doc(pdfium, path)?;
     let mut out = String::new();
     let ocr = findx2_content::ocr::enabled();
     for page in document.pages().iter() {
