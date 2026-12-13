@@ -1238,7 +1238,7 @@ fn compact_survivor_count_drops_unmarked_children_of_deleted_dir() {
 /// `remove_volume_entries` **必须拒绝执行**（返回 0 且不动任何条目），
 /// 而不是把整库当旧卷摘掉。
 #[test]
-fn remove_volume_entries_refuses_when_volume_range_covers_whole_index() {
+fn legacy_range_remove_volume_entries_refuses_when_it_covers_whole_index() {
     let dirs = vec![RawEntry {
         file_id: 10,
         file_id_128: None,
@@ -1278,6 +1278,9 @@ fn remove_volume_entries_refuses_when_volume_range_covers_whole_index() {
         store.volumes[0].first_entry_idx, 0,
         "本用例要求卷区间起点为 0（即区间覆盖整库）"
     );
+    // 走区间推算法的前提是 legacy 全局表语义；新格式库按条目真实所属卷删除（见下一个用例）。
+    // 这里显式置位，保证测的是**区间算法**的安全阀，而不是被新分支绕过。
+    store.legacy_global_scope = true;
     let n_before = store.entry_count();
     assert!(n_before > 0);
 
@@ -1292,6 +1295,49 @@ fn remove_volume_entries_refuses_when_volume_range_covers_whole_index() {
     assert_eq!(store.deleted.len(), 0, "拒绝后不该留下墓碑");
     assert_eq!(store.dirs.len(), 1, "拒绝后目录区不得变化");
     assert!(!store.volumes.is_empty(), "拒绝后卷表不得被清掉");
+}
+
+/// 新格式（每卷自父根 + 逐条 scoped 判卷）单卷库：摘卷是**精确**的。
+///
+/// 和上一个用例的区别：区间算法靠 `first_entry_idx` 推断区间，单卷时退化成「整库」所以必须拒绝；
+/// 新格式按条目真实所属卷删除，不存在推断错误。服务侧 `rebuild_volume` 先扫描建新库、再在克隆
+/// 出的快照上摘旧卷合并，失败时旧索引原样保留，因此这里允许清空是安全的。
+#[test]
+fn new_format_single_volume_removal_is_exact_not_refused() {
+    let dirs = vec![RawEntry {
+        file_id: 10,
+        file_id_128: None,
+        parent_id: 0,
+        name: "Users".into(),
+        size: 0,
+        allocated: 0,
+        mtime: 0,
+        ctime: 0,
+        attrs: 0x10,
+        is_dir: true,
+    }];
+    let mk = |id: u64, name: &str| RawEntry {
+        file_id: id,
+        file_id_128: None,
+        parent_id: 10,
+        name: name.into(),
+        size: 100,
+        allocated: 0,
+        mtime: 1,
+        ctime: 1,
+        attrs: 0,
+        is_dir: false,
+    };
+    let files = vec![mk(1, "a.txt"), mk(2, "b.txt")];
+    let mut store = IndexBuilder::new(b'C', 1, 2, 3)
+        .build_from_raw(files, dirs, true)
+        .unwrap();
+    assert!(!store.legacy_global_scope, "IndexBuilder 产物必须是新格式拓扑");
+    let n_before = store.entry_count();
+    let removed = store.remove_volume_entries('C');
+    assert_eq!(removed, n_before, "新格式按条目所属卷精确摘除");
+    assert_eq!(store.entry_count(), 0, "该卷条目应全部物理摘除");
+    assert!(store.volumes.is_empty(), "卷表应摘掉该卷");
 }
 
 /// `path:` **两段式过滤**的等价性回归。

@@ -1746,6 +1746,12 @@ allocated: 0,
         // 由上层重建（`build_trigram_sidecar`），期间搜索回退全表扫描（正确性不受影响）。
         self.trigram = None;
 
+        // 上面两个映射表是按 `push_unsorted` 重建的，即全部落在 slot 0。多卷库若不
+        // 立刻按拓扑重新分配每卷 scope，后续 `volume_for_dir_idx` 会把所有条目算成
+        // 第一卷：实测 legacy 逐卷升级时，摘完 D: 的压缩把 E: 的根也压进 slot 0，
+        // 接着摘 C: 就把 E:/D: 的新数据一起删了。这里按扫描段投票重建 scoped 表。
+        let _ = self.rebuild_scoped_identity_maps();
+
         n_old - n_new
     }
 
@@ -3437,6 +3443,8 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
         return Ok(stores.into_iter().next().expect("len checked"));
     }
 
+    // 是否还有 2.4.x 旧拓扑参与：drain 之前取，用于决定合并后是否继续置 legacy。
+    let stores_had_legacy = stores.iter().any(|s| s.legacy_global_scope);
     let metadata_ready = stores.iter().all(|s| s.metadata_ready);
     // 物理占用就绪位同样取 AND：任一卷没有 allocated 就不能说整库有。
     let allocated_ready = stores.iter().all(|s| s.allocated_ready);
@@ -3551,6 +3559,17 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
     dir_index.finalize_build();
     frn_to_entry.finalize_build();
 
+    // 新格式每卷恰好一个自父根；根数少于卷数说明还有 legacy 目录坍缩在
+    // dirs[0] 的「下标巧合根」下。此时必须继续置 legacy_global_scope，否则
+    // remove_volume_entries 走父链判卷——旧卷条目全坍缩到同一个根，摘 D: 时
+    // 会把 C: 的旧数据一起删光（实测：三卷 legacy 库逐卷升级，第二卷摘空第三卷）。
+    let self_parent_roots = merged_dirs
+        .iter()
+        .enumerate()
+        .filter(|(i, d)| d.parent_idx as usize == *i)
+        .count();
+    let legacy_global_scope = stores_had_legacy && self_parent_roots < merged_volumes.len();
+
     let mut store = IndexStore {
         names_buf: merged_names,
         entries: merged_entries,
@@ -3572,7 +3591,7 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
         policy: findx2_policy::IndexPolicy::default(),
         matcher: None,
         mutation_log: None,
-        legacy_global_scope: false,
+        legacy_global_scope,
          allocated_ready,
     };
     store.rebuild_cjk_bitmap();

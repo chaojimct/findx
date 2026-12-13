@@ -12,6 +12,12 @@
 
 ### 修复
 
+- **修复多卷索引「逐卷升级」删错盘的数据**：`merge_index_stores` 不再无条件清 `legacy_global_scope`
+  （合并后自父根数少于卷数时继续保持 legacy 语义），`compact_tombstones` 结束后按扫描段投票重建
+  每卷 scoped 身份表（此前压缩会把所有目录压进 slot 0）。实测三卷 legacy 库按 E→D→C 升级，
+  摘 D: 时会把 C: 的旧条目一起删光。门禁用例已转绿。
+- **修好 Linux/macOS 构建**：`findx2-cli` 的 `watch` 分支按平台隔离，不再在非 Windows 上引用
+  Windows-only 的 `findx2_windows`（此前 CI 三平台全红）。
 - **CLI 全文构建不再与服务抢同一个索引**：服务在跑时 `findx2 content-index` 直接拒绝执行。
   实机用 CLI `--rebuild` 且服务同时持有 writer 时，抽取 1,056,274 篇只落盘 831,386 篇
   （丢 21%），且部分文档的 (volume, frn) 键与主索引对不上。正确入口是 GUI「重建」。

@@ -650,6 +650,9 @@ pub fn run() -> Result<()> {
                 return Err(findx2_core::Error::Platform("wsl-watch 仅 Windows 可用".into()));
             }
         }
+        // USN 实时监听只有 Windows 有：非 Windows 下本臂整段编译掉，
+        // 否则 findx2_windows（target-specific 依赖）在 Linux/macOS 缺失，CI 全红。
+        #[cfg(windows)]
         Commands::Watch {
             index,
             volume,
@@ -774,6 +777,12 @@ pub fn run() -> Result<()> {
                 }
             }
             v6_commit_store(&v6, &mut store)?;
+        }
+        #[cfg(not(windows))]
+        Commands::Watch { .. } => {
+            return Err(findx2_core::Error::Platform(
+                "watch（USN 实时监听）仅 Windows 可用".into(),
+            ));
         }
     }
     Ok(())
