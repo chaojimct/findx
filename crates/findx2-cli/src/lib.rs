@@ -884,6 +884,19 @@ fn open_content_opt(index: &std::path::Path) -> Option<Arc<dyn ContentSearch>> {
 /// 全量构建 `<index>.content/`（循环逻辑在 findx2-content::build_from_store，CLI 只管打日志）。
 fn build_content_index(index: &std::path::Path, rebuild: bool) -> Result<()> {
     use findx2_content::{build_from_store, content_dir_for};
+    // 内容索引只允许一个写者。service 在跑时它自己也持有 writer，两个进程对
+    // 同一个 tantivy 目录交叉写会静默丢文档（实机：1,056,274 篇抽取只落盘
+    // 831,386 篇，部分文档的 (volume, frn) 键还与主索引对不上）。
+    // 要 CLI 构建就先停服务；日常请用 GUI「设置 → 全文索引 → 重建」（服务内部单写者）。
+    if std::env::var_os("FINDX_ALLOW_CONCURRENT_CONTENT_BUILD").is_none()
+        && crate::remote::service_alive("findx2")
+    {
+        return Err(findx2_core::Error::Platform(
+            "findx2-service 正在运行并持有内容索引的写者；此时用 CLI 构建会与它交叉写、静默丢文档。\
+请先在 GUI「设置 → 全文索引」点「重建」（服务自己构建，安全），或先停掉服务再跑 content-index。"
+                .into(),
+        ));
+    }
     let t0 = std::time::Instant::now();
     let mut store = load_store_auto(index)?;
     let policy = findx2_core::policy_io::load_or_migrate(index, &[]);

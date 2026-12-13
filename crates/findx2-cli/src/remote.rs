@@ -141,3 +141,35 @@ async fn remote_policy_set(
         other => Err(Error::Platform(format!("未预期的响应：{other:?}"))),
     }
 }
+/// service 是否在跑（能连上命名管道并回一行就算在跑）。
+///
+/// 内容索引同一个目录只允许一个写者：service 自己跑着时也持有 writer，
+/// CLI 再对它 --rebuild 会两边交叉写同一个 tantivy 目录——实机实测
+/// 1,056,274 篇抽取只有 831,386 篇落盘，且部分文档的 (volume, frn) 键
+/// 与主索引对不上（内容搜得到，增量更新接不上）。
+pub(crate) fn service_alive(pipe: &str) -> bool {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    rt.block_on(async {
+        let path = normalize_pipe_path(pipe);
+        let Ok(mut client) = ClientOptions::new().open(path) else {
+            return false;
+        };
+        if client.write_all(b"{\"type\":\"status\"}\n").await.is_err() {
+            return false;
+        }
+        if client.flush().await.is_err() {
+            return false;
+        }
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await,
+            Ok(Ok(n)) if n > 0
+        )
+    })
+}

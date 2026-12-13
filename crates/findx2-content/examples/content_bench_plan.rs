@@ -17,6 +17,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let items = findx2_content::plan_range_from_store(&store, &vols, 0, store.entries.len(), &mut st, &compiled);
 
     if let Some(pos) = std::env::args().position(|a| a == "--build") {
+        let vol_filter: Option<String> = std::env::args()
+            .position(|a| a == "--vol")
+            .and_then(|p| std::env::args().nth(p + 1));
         let n: usize = std::env::args().nth(pos + 1).and_then(|v| v.parse().ok()).unwrap_or(1500);
         let out = std::env::args().nth(pos + 2).unwrap_or_else(|| "bench-content-docs".into());
         let klass: u8 = std::env::args()
@@ -27,8 +30,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut docs: Vec<_> = items
             .iter()
             .filter(|i| findx2_content::plan_class(&i.path) == klass)
+            .filter(|i| match &vol_filter {
+                Some(v) => i.path.to_ascii_lowercase().starts_with(&v.to_ascii_lowercase()),
+                None => true,
+            })
             .cloned()
             .collect();
+        println!("[build] vol_filter={:?} matching={}", vol_filter, docs.len());
         let step = (docs.len() / n).max(1);
         let shift: usize = std::env::args()
             .position(|a| a == "--shift")
@@ -76,6 +84,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 / 1048576.0
         );
     }
+    if std::env::args().any(|a| a == "--dups") {
+        use std::collections::HashMap;
+        let mut by_key: HashMap<(&str, u64), Vec<&str>> = HashMap::new();
+        let mut by_path: HashMap<&str, usize> = HashMap::new();
+        let mut zero_frn = 0u64;
+        for it in &items {
+            if it.frn == 0 {
+                zero_frn += 1;
+            }
+            let g = by_key
+                .entry((it.volume_key.as_str(), it.frn))
+                .or_default();
+            if g.len() < 4 {
+                g.push(it.path.as_str());
+            }
+            *by_path.entry(it.path.as_str()).or_insert(0) += 1;
+        }
+        let extra_key: u64 = items.len() as u64 - by_key.len() as u64;
+        let extra_path: u64 = items.len() as u64 - by_path.len() as u64;
+        println!(
+            "dup by (vol,frn): extra={} keys={} zero_frn={} | dup by path: extra={} paths={}",
+            extra_key,
+            by_key.len(),
+            zero_frn,
+            extra_path,
+            by_path.len()
+        );
+        let mut shown = 0;
+        for ((vol, frn), paths) in &by_key {
+            if paths.len() > 1 && shown < 6 {
+                println!("  key {}:{} -> {:?}", vol, frn, paths);
+                shown += 1;
+            }
+        }
+    }
+
     let total_bytes: u64 = items.iter().map(|i| i.size).sum();
     println!(
         "entries={} candidates={} skipped={} failed={} bytes={:.1}GB",
