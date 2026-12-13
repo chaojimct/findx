@@ -445,16 +445,17 @@ pub fn prioritize_plan(items: &mut [PlanItem]) {
     items.sort_by_key(|i| plan_class(&i.path));
 }
 
-/// 代码/数据类（phase 1）全文抽取的大小下限，默认 4KB；`FINDX_CONTENT_MIN_CODE_BYTES=0` 关闭。
+/// 代码/数据类（phase 1）全文抽取的大小下限，单位字节；默认 **0 = 全收**。
 ///
-/// 实机（913k 代码文件 / 20.7GB）：<4KB 的条目占 67%，却只贡献 4% 的字节。
-/// 机械盘上每篇都是一次随机读（约 7ms/次），1M 次随机读就是两个多小时。
-/// 跳过它们把代码阶段从 2.2 小时压到 40 分钟；文件名检索不受任何影响。
+/// 这个口子只留给「盘太慢、愿意用覆盖率换时间」的人：实机 913k 代码文件里有
+/// 613k 是 <4KB（占 67% 条目、只占 4% 字节），机械盘上每篇一次随机读，
+/// 设成 4096 大约能省 1.5 小时。默认不做任何静默丢弃——名字能搜到的文件，
+/// 内容也要能搜到。
 pub fn min_code_bytes() -> u64 {
     std::env::var("FINDX_CONTENT_MIN_CODE_BYTES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(4096)
+        .unwrap_or(0)
 }
 
 fn below_size_floor(size: u64, path: &str, floor: u64) -> bool {
@@ -919,7 +920,10 @@ mod tests {
     }
 
     #[test]
-    fn tiny_code_files_fall_below_size_floor() {
+    fn size_floor_is_opt_in_and_docs_are_never_filtered() {
+        // 默认 0：不设下限时，小代码文件照样收
+        assert_eq!(min_code_bytes(), 0);
+        assert!(!below_size_floor(100, r"d:\p\a.rs", min_code_bytes()));
         assert!(below_size_floor(100, r"d:\p\a.rs", 4096));
         assert!(below_size_floor(4095, r"d:\p\a.json", 4096));
         assert!(!below_size_floor(4096, r"d:\p\a.rs", 4096));
