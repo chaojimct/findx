@@ -640,29 +640,104 @@ pub fn plan_range_from_store(
     out
 }
 
-/// 无锁执行：抽取 + tantivy 入库，可跨分片追加到同一 `cdir`
-///（`open_or_create` 打开已有多批的分片目录继续写）。
-/// `progress` 每 ~1024 文件回调一次，返回 false 即中止
-///（`Err(Error::Cancelled)`；`fresh` 目录会被删掉）。
-/// `st` 跨分片累加（调用方持有）。返回最终 `docs` 数。
+/// 长生命周期构建器：**一个 writer 贯穿整轮构建**。
 ///
-/// 流水线：自适应子批次 × rayon 并行抽取（stat + 解码 + Office/PDF 解析，
-/// IO 与 CPU 混合主导）→ 同批 rayon 并行入库（ASCII 快道/结巴分词/写入，
-/// 纯 CPU 主导，tantivy 多线程 writer）。子批次定界内存；入库顺序不保证
-///（doc id 仅内部使用，搜索按分排序）。低配机自动降线程/堆/读盘速率，
-/// 并把进程降为后台优先级。
-pub fn build_from_plan(
-    items: &[PlanItem],
-    cdir: &Path,
-    rebuild: bool,
-    st: &mut BuildStats,
-    // 结束是否做终局段合并。分片构建只在最后一片传 true ——
-    // optimize() 把所有段并成一个，是 O(n²)；每片都做会让整轮慢一个数量级。
-    optimize_at_end: bool,
-    // 抽取线程覆盖：不同通道（大文件/特定格式）用它调整并发，避免抢资源。
-    extract_threads_override: Option<usize>,
-    mut progress: impl FnMut(&BuildStats) -> bool,
-) -> Result<u64> {
+/// 为什么需要它：旧实现每片都 `open_or_create` → 写入 → commit →
+/// `finish_chunk`（等段合并）→ drop writer。实机测（13.5M 条目 / 831k 篇 /
+/// 内容索引在 E: 机械盘）每片的固定成本是 **commit 5.5–8s + 段合并收尾 1–2s**，
+/// 而一片里真正抽取的常常只有几十篇。10k 一片时 1350 片，光固定开销就是 2 小时；
+/// 即使把片调到 100k，commit 仍占墙钟 55–67%。
+///
+/// 所以真正的解法是**别每片开关一次**：
+/// - writer、抽取线程池、配置只建一次（`open`）；
+/// - 中途 commit 由「条数 或 时间」节流，不再每片一次；
+/// - 段合并交给 tantivy 后台线程边跑边合并，只在 `finish` 时等一次收敛；
+/// - `drop(writer)` 也只有一次。
+///
+/// 搜索侧不受影响：构建期间的可见性本来就靠 `partial_content` 的只读快照
+/// （它只看到已 commit 的段），所以「少 commit」只影响搜索能看到多少新文档，
+/// 不影响正确性。
+pub struct ContentBuilder {
+    cidx: ContentIndex,
+    cfg: BuildConfig,
+    pool: rayon::ThreadPool,
+    pool_threads: usize,
+    cdir: std::path::PathBuf,
+    /// 目录是本轮新建的（`rebuild` 或原本不存在）：出错时可以整目录删掉。
+    fresh: bool,
+    since_commit: std::cell::Cell<u64>,
+    last_commit: std::cell::Cell<std::time::Instant>,
+}
+
+/// 中途 commit 阈值：入库篇数到这个数就提交一次。
+/// 这只是「搜索能看到多少新东西」的粒度，和正确性无关；数据在 writer 内存段里，
+/// 正常收尾的 `finish` 一定会提交，崩溃时最多丢这一段（下次增量会补）。
+const COMMIT_DOCS: u64 = 100_000;
+/// 中途 commit 节流：距上次提交超过这么多秒、且确实写了新东西，才提交。
+/// 实测本机一次 commit 要 5.5–8s（4.3GB 索引 + 机械盘），所以绝不能频繁提交。
+const COMMIT_SECS: u64 = 60;
+
+impl ContentBuilder {
+    /// 打开（或按 `rebuild` 重建）构建目录，建好 writer 与抽取线程池。
+    /// 开库耗时记进 `st.open_us`，方便和 commit / 抽取对比。
+    pub fn open(cdir: &Path, rebuild: bool, st: &mut BuildStats) -> Result<Self> {
+        let existed = cdir.exists();
+        if rebuild && existed {
+            std::fs::remove_dir_all(cdir)
+                .map_err(|e| Error::Io(cdir.display().to_string(), e))?;
+        }
+        let fresh = rebuild || !existed;
+        lower_self_priority();
+        let t_open = std::time::Instant::now();
+        let cidx = open_or_create(cdir)?;
+        st.open_us += t_open.elapsed().as_micros() as u64;
+        let cfg = BuildConfig::auto();
+        let pool_threads = cfg.extract_threads.max(1);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(pool_threads)
+            .thread_name(|i| format!("findx-extract-{i}"))
+            .build()
+            .map_err(|e| Error::Index(format!("抽取线程池创建失败: {e}")))?;
+        Ok(Self {
+            cidx,
+            cfg,
+            pool,
+            pool_threads,
+            cdir: cdir.to_path_buf(),
+            fresh,
+            since_commit: std::cell::Cell::new(0),
+            last_commit: std::cell::Cell::new(std::time::Instant::now()),
+        })
+    }
+
+    pub fn cdir(&self) -> &Path {
+        &self.cdir
+    }
+
+    pub fn is_fresh(&self) -> bool {
+        self.fresh
+    }
+
+    /// 中途 commit 的时机：够多篇，或者够久且确实有新东西。
+    fn should_commit(&self) -> bool {
+        let n = self.since_commit.get();
+        n >= COMMIT_DOCS
+            || (n > 0 && self.last_commit.get().elapsed().as_secs() >= COMMIT_SECS)
+    }
+
+    /// 跑一片：抽取 + 入库。**不** commit、**不**等段合并、**不**关 writer，
+    /// 所以同一片之后可以继续跑下一片，固定开销只在 `open` / `finish` 各付一次。
+    ///
+    /// `progress` 每 ~1024 文件回调一次，返回 false 即中止（`Err(Error::Cancelled)`）。
+    /// `st` 跨分片累加（调用方持有）。
+    pub fn run(
+        &self,
+        items: &[PlanItem],
+        st: &mut BuildStats,
+        // 抽取线程覆盖：不同通道（大文件/特定格式）用它调整并发，避免抢资源。
+        extract_threads_override: Option<usize>,
+        mut progress: impl FnMut(&BuildStats) -> bool,
+    ) -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
@@ -697,38 +772,30 @@ pub fn build_from_plan(
         volume: String,
     }
 
-    // 5k 一提交：构建途中搜索结果就能看到已建部分（50k 在 HDD 上是 20 分钟盲区）。
-    const COMMIT_EVERY: u64 = 5_000;
     const SAMPLE_PER_BATCH: usize = 16;
 
-    let mut cfg = BuildConfig::auto();
-    if let Some(n) = extract_threads_override {
-        cfg.extract_threads = n.max(1);
-    }
-    lower_self_priority();
+    let cfg = self.cfg;
     // 墙钟基准：各阶段计时是**线程累计**（12 个抽取线程各记各的），
     // 不加这行就会把 271s 的线程累计当成 23s 的实际耗时来读。
     let t_build = std::time::Instant::now();
-    let existed = cdir.exists();
-    if rebuild && existed {
-        std::fs::remove_dir_all(cdir).map_err(|e| Error::Io(cdir.display().to_string(), e))?;
-    }
-    let fresh = rebuild || !existed;
-    // 开库成本单独计时：`open_or_create` 会建 8 线程 writer + 1.5GB 堆，
-    // 分片构建里这属于**每片固定开销**，和片里只有几十篇文档的活完全不匹配。
-    let t_open = std::time::Instant::now();
-    let cidx = open_or_create(cdir)?;
-    st.open_us += t_open.elapsed().as_micros() as u64;
-    let mut since_commit = 0u64;
+    let cidx = &self.cidx;
     let mut cancelled = false;
     let mut fatal: Option<Error> = None;
 
-    // 抽取专用线程池：与 tantivy 写入线程分开，IO/解析 与 倒排写入重叠。
-    let extract_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.extract_threads.max(1))
-        .thread_name(|i| format!("findx-extract-{i}"))
-        .build()
-        .map_err(|e| Error::Index(format!("抽取线程池创建失败: {e}")))?;
+    // 抽取线程池：常态复用 `open` 建好的那个（避免每片重建 12 条线程），
+    // 只有低并发通道（大文件）传入不同线程数时才临时建一个。
+    let tmp_pool;
+    let extract_pool: &rayon::ThreadPool = match extract_threads_override {
+        Some(n) if n.max(1) != self.pool_threads => {
+            tmp_pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n.max(1))
+                .thread_name(|i| format!("findx-extract-low-{i}"))
+                .build()
+                .map_err(|e| Error::Index(format!("抽取线程池创建失败: {e}")))?;
+            &tmp_pool
+        }
+        _ => &self.pool,
+    };
 
     let cancel = AtomicBool::new(false);
     // 有界队列：抽取快于入库时阻塞生产者（背压），不会把整盘文本堆内存。
@@ -926,17 +993,18 @@ pub fn build_from_plan(
                     if dt.as_secs() >= 10 {
                         eprintln!("[content] slow index {:?} {}", dt, meta.path);
                     }
-                    since_commit += 1;
-                    if since_commit >= COMMIT_EVERY {
+                    self.since_commit.set(self.since_commit.get() + 1);
+                    if self.should_commit() {
                         let t_commit = std::time::Instant::now();
-                        let committed = commit_retry(&cidx);
+                        let committed = commit_retry(cidx);
                         st.commit_us += t_commit.elapsed().as_micros() as u64;
+                        self.last_commit.set(std::time::Instant::now());
+                        self.since_commit.set(0);
                         if let Err(e) = committed {
                             fatal = Some(e);
                             cancel.store(true, Ordering::Relaxed);
                             break;
                         }
-                        since_commit = 0;
                     }
                 }
                 BuildMsg::Batch {
@@ -1013,50 +1081,83 @@ pub fn build_from_plan(
         }
     }
 
+    // 出错/取消：不在这里 commit，也不删目录——交给调用方决定。
+    // 目录是本轮新建的（`fresh`）时可以整目录丢掉（wrapper / 服务各自处理）。
     if let Some(e) = fatal {
-        drop(cidx);
-        if fresh {
-            let _ = std::fs::remove_dir_all(cdir);
-        }
         return Err(e);
     }
     if cancelled {
-        drop(cidx);
-        if fresh {
-            let _ = std::fs::remove_dir_all(cdir);
-        }
         return Err(Error::Cancelled);
     }
-    // 收尾段整体计时：这一块（最终 commit + 段合并等待 + 落盘 + drop writer）
-    // 在分片构建里是**每片固定成本**，和本片抽了多少篇无关。开库测得只有
-    // 0.08s，但每片墙钟有 4–8s 对不上账，缺的部分就在这里。
-    let t_tail = std::time::Instant::now();
-    let t_commit = std::time::Instant::now();
-    commit_retry(&cidx)?;
-    st.commit_us += t_commit.elapsed().as_micros() as u64;
-    if optimize_at_end {
-        // 整轮结束：并成单段（查询最省、体积最小），顺带回收全部旧段。
-        if let Err(e) = cidx.optimize() {
-            eprintln!("[content] 终局合并跳过（不影响使用）: {e}");
+    Ok(())
+}
+
+    /// 收尾：最后一次 commit + （可选）终局合并 / 等后台合并收敛 + 关 writer。
+    ///
+    /// `optimize = true` 把所有段并成单段（查询最省、体积最小，但 O(n²) 很贵，
+    /// 只该在整轮最后一刻用一次）；否则只等后台合并把段数收敛到个位数。
+    pub fn finish(self, optimize: bool, st: &mut BuildStats) -> Result<u64> {
+        let t_tail = std::time::Instant::now();
+        let t_commit = std::time::Instant::now();
+        let committed = commit_retry(&self.cidx);
+        st.commit_us += t_commit.elapsed().as_micros() as u64;
+        committed?;
+        if optimize {
+            if let Err(e) = self.cidx.optimize() {
+                eprintln!("[content] 终局合并跳过（不影响使用）: {e}");
+            }
+        } else {
+            // 等 tantivy 后台合并**跑完**：不显式 wait 的话，一个 writer 被 drop 时
+            // 已排队的自动合并会被丢掉，段数只增不减（实测 1247 段）。
+            // 段越多 upsert 的 delete_term 越慢（5,443 条目/s 掉到 666 条目/s）。
+            let t_finish = std::time::Instant::now();
+            if let Err(e) = self.cidx.finish_chunk() {
+                eprintln!("[content] 分片收尾跳过: {e}");
+            }
+            st.finish_us += t_finish.elapsed().as_micros() as u64;
         }
-    } else {
-        // 分片中间态：等 tantivy 后台合并**跑完**再回收旧段。
-        // 分片结束会 drop writer；不显式 wait 的话，已排队的自动合并被中途丢弃，
-        // 段数只增不减（实测 1247 段）。而 upsert 的 delete_term 要扫所有段，
-        // 段越多每篇越慢（5,443 条目/s 掉到 666 条目/s）。
-        // 每片收尾后段数收敛在个位数（实测 25 片 → 4 段）。
-        let t_finish = std::time::Instant::now();
-        if let Err(e) = cidx.finish_chunk() {
-            eprintln!("[content] 分片收尾跳过: {e}");
-        }
-        st.finish_us += t_finish.elapsed().as_micros() as u64;
+        let docs = self.cidx.num_docs();
+        // 显式 drop 并计时：writer 析构会等后台线程收摊，这段耗时否则会
+        // 落在「墙钟和计数对不上账」的黑洞里。
+        let Self { cidx, .. } = self;
+        drop(cidx);
+        st.tail_us += t_tail.elapsed().as_micros() as u64;
+        Ok(docs)
     }
-    let docs = cidx.num_docs();
-    // 显式 drop 并计时：tantivy 的 writer 析构会等后台线程收摊，
-    // 在分片模式下这同样是每片一笔固定支出。
-    drop(cidx);
-    st.tail_us += t_tail.elapsed().as_micros() as u64;
-    Ok(docs)
+}
+
+/// 一次性构建（CLI / 测试 / 单片调用）：开 → 跑 → 收尾。
+///
+/// 服务侧的**分片**构建不要用它——那样每片都要重开 writer、重 commit、重等合并，
+/// 实测每片固定成本 6–8s。服务请用 [`ContentBuilder`] 贯穿整轮。
+///
+/// 流水线：自适应子批次 × rayon 并行抽取（stat + 解码 + Office/PDF 解析，
+/// IO 与 CPU 混合主导）→ 同批并行入库（ASCII 快道/结巴分词/写入，纯 CPU 主导，
+/// tantivy 多线程 writer）。子批次定界内存；入库顺序不保证（doc id 仅内部使用，
+/// 搜索按分排序）。低配机自动降线程/堆/读盘速率，并把进程降为后台优先级。
+pub fn build_from_plan(
+    items: &[PlanItem],
+    cdir: &Path,
+    rebuild: bool,
+    st: &mut BuildStats,
+    // 结束是否做终局段合并（O(n²)，只该在整轮最后一片传 true）。
+    optimize_at_end: bool,
+    extract_threads_override: Option<usize>,
+    progress: impl FnMut(&BuildStats) -> bool,
+) -> Result<u64> {
+    let b = ContentBuilder::open(cdir, rebuild, st)?;
+    let fresh = b.is_fresh();
+    match b.run(items, st, extract_threads_override, progress) {
+        Ok(()) => b.finish(optimize_at_end, st),
+        Err(e) => {
+            // 未 commit 的半成品段不会被下次打开看见，但文件会占盘。
+            drop(b);
+            if fresh {
+                let _ = std::fs::remove_dir_all(cdir);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// CLI 独占路径：规划 + 执行一遍（持锁全程，调用方保证无并发写）。

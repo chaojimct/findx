@@ -1602,7 +1602,8 @@ fn run_build(
         .map(|r| r.st.clone())
         .unwrap_or_default();
     let attempt = resume.as_ref().map(|r| r.attempts + 1).unwrap_or(1);
-    let mut first = true;
+    // 整轮最后一刻是否做终局段合并（把所有段并成一段，查询最省）。
+    let mut want_optimize = false;
     let mut result: Result<u64, findx2_content::Error> = Ok(0);
     // ── 大小文件双通道 ───────────────────────────────────────────────────
     // 用户要求：不仅要快，而且**不能牺牲收录完整性**。
@@ -1620,16 +1621,27 @@ fn run_build(
     // 大文件通道只用四分之一的抽取线程（至少 2 条），把机器留给用户。
     let low_threads = (extract_threads / 4).max(2);
     let mut large_backlog: Vec<findx2_content::PlanItem> = Vec::new();
-        let run = |batch: &[findx2_content::PlanItem],
-                   rebuild_flag: bool,
-                   optimize_at_end: bool,
+        // 整轮构建共用一个 `ContentBuilder`：writer、抽取线程池只建一次，
+        // 中途按「条数或时间」节流 commit，段合并交给后台线程。
+        // 旧写法每片都 `build_from_plan`，等于每片重开 writer + commit + 等合并，
+        // 实测每片固定成本 6–8s（commit 5.5–8s + 收尾 1–2s），1350 片就是 2 小时。
+        let need_rebuild = resume.is_none() && (rebuild || use_tmp);
+        let mut builder = match findx2_content::ContentBuilder::open(&cdir, need_rebuild, &mut st) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                result = Err(e);
+                None
+            }
+        };
+        let run = |b: &findx2_content::ContentBuilder,
+                   batch: &[findx2_content::PlanItem],
                    threads: Option<usize>,
                    st: &mut findx2_content::BuildStats|
-         -> Result<u64, findx2_content::Error> {
+         -> Result<(), findx2_content::Error> {
             // 服务的 stderr 没有接收方（关键节点走 `svc_log`），`progress!` 的输出
             // 在这里会凭空蒸发——耗时数据必须自己落文件，否则一轮几十分钟的构建
             // 跑完什么证据都不剩（实机验证过：日志里 grep 不到任何 content 行）。
-            fn log_stage_summary(st: &findx2_content::BuildStats, docs: u64) {
+            fn log_stage_summary(st: &findx2_content::BuildStats) {
                 let Ok(pd) = std::env::var("ProgramData") else {
                     return;
                 };
@@ -1638,9 +1650,8 @@ fn run_build(
                     .join("content-timing.log");
                 let s = |us: u64| us as f64 / 1e6;
                 let line = format!(
-                    "[{}] 已入库 {} 篇 | 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}\n",
+                    "[{}] 累计 | 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}\n",
                     chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
-                    docs,
                     s(st.extract_us),
                     s(st.stat_us),
                     s(st.send_us),
@@ -1660,27 +1671,19 @@ fn run_build(
                     .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
             }
             let flag = cancel_flag.clone();
-            let out = findx2_content::build_from_plan(
-                batch,
-                &cdir,
-                rebuild_flag,
-                st,
-                optimize_at_end,
-                threads,
-                |s| {
-                    if let Ok(mut g) = hub().lock() {
-                        if let Some(b) = g.build.as_mut() {
-                            b.scanned = s.scanned;
-                            b.extracted = s.extracted;
-                            b.skipped = s.skipped;
-                            b.failed = s.failed;
-                        }
+            let out = b.run(batch, st, threads, |s| {
+                if let Ok(mut g) = hub().lock() {
+                    if let Some(b) = g.build.as_mut() {
+                        b.scanned = s.scanned;
+                        b.extracted = s.extracted;
+                        b.skipped = s.skipped;
+                        b.failed = s.failed;
                     }
-                    !flag.load(Ordering::Acquire)
-                },
-            );
-            if let Ok(docs) = &out {
-                log_stage_summary(st, *docs);
+                }
+                !flag.load(Ordering::Acquire)
+            });
+            if out.is_ok() {
+                log_stage_summary(st);
             }
             out
         };
@@ -1776,8 +1779,7 @@ fn run_build(
                 }
             }
             // 续建时目录里已经有已入库文档，绝不能走 `rebuild`（会删目录重来）。
-            let rebuild_flag = first && resume.is_none() && (rebuild || use_tmp);
-            first = false;
+            // 现在这一步在 `ContentBuilder::open` 里做，循环内不再判断。
     
             // 分流：小于阈值走全速通道，其余进大文件积压队列。
             let cand = items.len();
@@ -1798,33 +1800,26 @@ fn run_build(
                 large_backlog.len(),
             ));
     
-            // 小文件通道收尾条件：最后一片且积压队列已空，才做终局段合并。
+            // 最后一片且积压队列已空 → 整轮结束时做终局段合并（只做一次）。
             let small_is_last =
                 end >= entry_len && phase == last_phase && large_backlog.is_empty();
+            want_optimize = small_is_last;
             if !small.is_empty() {
-                if let Err(e) = run(&small, rebuild_flag, small_is_last, None, &mut st) {
-                    result = Err(e);
-                    break;
-                }
-            } else if rebuild_flag && phase == 0 {
-                // 首片没有文档项时也要把目标目录建出来（rebuild 的删除在这步）。
-                if let Err(e) = run(&[], rebuild_flag, false, None, &mut st) {
-                    result = Err(e);
-                    break;
-                }
-            } else if small_is_last {
-                // 本片没有小文件但已是终点：仍要合并段，否则段数不受控。
-                if let Err(e) = run(&[], rebuild_flag, true, None, &mut st) {
-                    result = Err(e);
-                    break;
+                if let Some(b) = builder.as_ref() {
+                    if let Err(e) = run(b, &small, None, &mut st) {
+                        result = Err(e);
+                        break;
+                    }
                 }
             }
             // 积压过多就先清一批（低速通道），控制内存。
             if large_backlog.len() > LARGE_BACKLOG_CAP {
                 let batch: Vec<_> = large_backlog.drain(..).collect();
-                if let Err(e) = run(&batch, false, false, Some(low_threads), &mut st) {
-                    result = Err(e);
-                    break;
+                if let Some(b) = builder.as_ref() {
+                    if let Err(e) = run(b, &batch, Some(low_threads), &mut st) {
+                        result = Err(e);
+                        break;
+                    }
                 }
             }
             start = end;
@@ -1851,8 +1846,10 @@ fn run_build(
         if result.is_ok() && !large_backlog.is_empty() {
             let mut batch: Vec<_> = large_backlog.drain(..).collect();
             batch.sort_by_key(|i| i.size);
-            if let Err(e) = run(&batch, false, phase == last_phase, None, &mut st) {
-                result = Err(e);
+            if let Some(b) = builder.as_ref() {
+                if let Err(e) = run(b, &batch, None, &mut st) {
+                    result = Err(e);
+                }
             }
         }
         if result.is_err() || phase >= last_phase {
@@ -1860,6 +1857,29 @@ fn run_build(
         }
         phase += 1;
         start = 0;
+    }
+    // 收尾：最后一次 commit + 段合并收敛（终局合并只在整轮最后做一次）。
+    // 这一段以前是**每片**都要付一次的固定成本，现在整轮只付一次。
+    let mut final_docs: Option<u64> = None;
+    if result.is_ok() {
+        if let Some(b) = builder.take() {
+            let t_fin = std::time::Instant::now();
+            match b.finish(want_optimize, &mut st) {
+                Ok(d) => {
+                    append_content_timing(&format!(
+                        "[{}] 收尾完成：入库 {} 篇 · 用时 {:.1}s（commit {:.1}s · 收尾 {:.1}s · 尾段 {:.1}s）\n",
+                        chrono::Local::now().format("%H:%M:%S%.3f"),
+                        d,
+                        t_fin.elapsed().as_secs_f64(),
+                        st.commit_us as f64 / 1e6,
+                        st.finish_us as f64 / 1e6,
+                        st.tail_us as f64 / 1e6,
+                    ));
+                    final_docs = Some(d);
+                }
+                Err(e) => result = Err(e),
+            }
+        }
     }
     let docs = match result {
         Err(findx2_content::Error::Cancelled) => {
@@ -1946,7 +1966,7 @@ fn run_build(
             tracing::warn!("内容索引构建失败：{e}");
             return;
         }
-        Ok(d) => d,
+        Ok(_) => final_docs.unwrap_or(0),
     };
     // 成功：promote（tmp 路径）→ 重开 → 指纹 → stash 应用 → 恢复增量。
     if !hub()
