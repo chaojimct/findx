@@ -698,6 +698,9 @@ pub fn build_from_plan(
         cfg.extract_threads = n.max(1);
     }
     lower_self_priority();
+    // 墙钟基准：各阶段计时是**线程累计**（12 个抽取线程各记各的），
+    // 不加这行就会把 271s 的线程累计当成 23s 的实际耗时来读。
+    let t_build = std::time::Instant::now();
     let existed = cdir.exists();
     if rebuild && existed {
         std::fs::remove_dir_all(cdir).map_err(|e| Error::Io(cdir.display().to_string(), e))?;
@@ -969,17 +972,16 @@ pub fn build_from_plan(
     });
 
     // 阶段耗时汇总：调并发 / 批大小 / 排序顺序之前先看这两行，别再盲调。
-    let total_us = st.stat_us + st.extract_us + st.send_us + st.index_us + st.commit_us;
-    if total_us > 0 {
+    if st.stat_us + st.extract_us + st.send_us + st.index_us + st.commit_us > 0 {
         let s = |us: u64| us as f64 / 1e6;
         findx2_core::progress!(
-            "内容索引耗时：stat {:.1}s · 抽取 {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 合计 {:.1}s（成功 {} 篇）",
-            s(st.stat_us),
+            "内容索引阶段（墙钟 {:.1}s，抽取/入库为线程累计）：抽取 {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s（成功 {} 篇）",
+            t_build.elapsed().as_secs_f64(),
             s(st.extract_us),
+            s(st.stat_us),
             s(st.send_us),
             s(st.index_us),
             s(st.commit_us),
-            s(total_us),
             st.extracted
         );
         if !vol_time.is_empty() {
