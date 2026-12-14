@@ -1614,9 +1614,16 @@ fn run_build(
     const LARGE_FILE_THRESHOLD: u64 = 1024 * 1024;
     const LARGE_BACKLOG_CAP: usize = 20_000;
     let mut extract_threads = findx2_content::BuildConfig::auto().extract_threads;
-    // 元数据补全同时进行时给回填/搜索让路：减半抽取线程。
+    // 元数据补全**确实在跑**时才给回填让路（抽取线程减半）。
+    // 只看 `metadata_ready()` 是错的：本机 metadata_ready=false 且回填进度停在
+    // 0/1083 万条不动，于是内容构建永远只拿一半线程（12 → 6）。实测抽取线程
+    // 是满负荷的（线程累计 6839s vs 6 线程理论上限 6510s），等于长期白丢一半
+    // 算力。改用「距最近一次回填进度变化多少秒」判断是否真在跑。
     if !engine.metadata_ready() {
-        extract_threads = (extract_threads / 2).max(2);
+        let backfill_running = matches!(engine.backfill_progress_age_secs(), Some(age) if age <= 120);
+        if backfill_running {
+            extract_threads = (extract_threads / 2).max(2);
+        }
     }
     // 大文件通道只用四分之一的抽取线程（至少 2 条），把机器留给用户。
     let low_threads = (extract_threads / 4).max(2);
