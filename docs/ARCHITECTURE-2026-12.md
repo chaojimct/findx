@@ -365,7 +365,7 @@ undo  → { undo_id } → 逆操作 → { ok }
 | **P1** | `findx mcp` + 注册表 + 只读工具 + 审计 | Claude/Cursor 连上，真实提问可用 | 低 | ✅ 4 个只读工具；握手/审计实测 |
 | **P2** | `findx2-actions` 抽离（organizer/rename/tags/recycle/paths）+ GUI 改薄封装 | GUI 行为零变化，但代码走共享 crate | **中**（改动大，必须 GUI 回归） | ✅ GUI 569 测试全绿 |
 | **P3** | 审批队列 + L1 写操作（整理）+ `tag:` 进 core | 一次真实整理全流程可回滚，每步有通知 | 中 | ✅ 审批闭环真机验证 |
-| **P4** | 物理占用对外（`allocated` 契约）+ 分页排序修复 | 数字口径明确；分页无重复 | 低 | ⚠️ 契约已加，service 暂填 `None` |
+| **P4** | 物理占用对外（`allocated` 契约）+ 分页排序修复 | 数字口径明确；分页无重复 | 低 | ✅ 2.7.0 起 v7 索引带 `allocated`，服务端 IPC 已填充（`ipc_dispatch.rs`），老库由 `allocated_ready` 触发一次 MFT 补采；分页已改全序 |
 | **P5** | IPC 按能力分区重构（纯 Rust 侧） | 线格式不变，测试全绿 | 低（但工作量大） | 待做 |
 | **P6** | HTTP/OpenAPI + WinRT Toast + 安装器 AUMID | 端口可关；Toast 原生显示 | 低 | 待做 |
 
@@ -429,12 +429,17 @@ undo  → { undo_id } → 逆操作 → { ok }
    > **实际结果**：26 个测试在 `findx2-actions` 通过（20 搬移 + 6 新增 paths），
    > GUI 569 全绿，比预估还顺。
 
-**已知限制**（与 `API-AI-DESIGN.md` §11 一致）：
+**已知限制**（2026-12-14 按代码逐条复核，原表 5 条里 4 条已在前几版修掉）：
 
-| # | 限制 | 影响 | 后续 |
+| # | 限制 | 影响 | 状态 |
 |---|---|---|---|
-| 1 | service 侧内容索引 `tags` 恒空 | 全文检索不能按标签过滤 | 需 service 能定位交互用户 profile（多用户有歧义），独立课题 |
-| 2 | `allocated` service 不填充 | 占用数字是逻辑大小 | 需先抽 `disktree`，契约已备好 |
-| 3 | L2 高危阈值未实施 | `organize_apply` 无条目/字节上限 | 接 L2 时加 |
-| 4 | GUI 审批窗口 GPUI 渲染未做 | 用户暂时只能手动处理队列文件 | 状态层与后端已就绪 |
-| 5 | `tag_apply` / `rename_apply` 未注册 | AI 还不能打标签/批量改名 | 能力层已就绪，只差工具壳 |
+| 1 | service 侧内容索引 `tags` 读不到交互用户快照 | 全文检索不能按标签过滤 | **仍在**。`build.rs::tags_json_path` 读 `%APPDATA%\FindX\tags.json`，服务跑 `LocalSystem` 时该路径指向 `systemprofile`，永远为空。已加 `FINDX_TAGS_JSON` 覆盖项（可指向服务可读的用户侧快照）+ 读不到时只 warning 一次不再静默；根治仍需「服务如何定位交互用户 profile」的多用户方案 |
+| 2 | `allocated` service 不填充 | 占用数字是逻辑大小 | **已解决**：2.7.0 起 v7 索引带 `AllocationSize`，`ipc_dispatch.rs` 填 `allocated: n.allocated`；老库 `allocated_ready=false` 触发一次只补该列的 MFT 重读 |
+| 3 | L2 高危阈值未实施 | `organize_apply` 无条目/字节上限 | **已解决**：`tools_write.rs` 已有 L2 闸门（超过条目/字节阈值需额外确认） |
+| 4 | GUI 审批窗口 GPUI 渲染未做 | 用户只能手动处理队列文件 | **已解决**：`ui/approval_window.rs` 已有 `render()`，启动时按需开窗 |
+| 5 | `tag_apply` / `rename_apply` 未注册 | AI 不能打标签/批量改名 | **已解决**：`tools_meta.rs` 注册，工具面共 10 个 |
+
+仍未做（P5 / P6，不是缺陷而是排期）：
+
+- **IPC 仍是单个大枚举**（约 28 个请求变体在 `findx2-ipc/src/lib.rs`），按能力分区的重构没做——线格式不变、纯 Rust 侧，收益是可读性。
+- **HTTP/OpenAPI 外壳**未做；**WinRT Toast** 未做（当前主通道是 `NIF_INFO` 托盘气泡，不需要 AUMID）。
