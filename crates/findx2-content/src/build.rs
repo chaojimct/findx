@@ -37,6 +37,17 @@ pub struct BuildStats {
     pub partial: u64,
     pub ocr_docs: u64,
     pub ocr_images: u64,
+    // —— 阶段计时（微秒，仅诊断用，不进断点文件）——
+    //
+    // 以前只有「单条 >10s」的日志，调 `FINDX_EXTRACT_THREADS` / 批大小 / 排序都靠猜。
+    // 有这五个数就能直接归因：`stat` 大 → 预过滤的元数据调用太贵；`extract` 大 → IO 或解析；
+    // `send` 大 → 入库侧背压（消费跟不上）；`index` 大 → tantivy 写入饱和；
+    // `commit` 大 → fsync / 段合并太重。
+    pub stat_us: u64,
+    pub extract_us: u64,
+    pub send_us: u64,
+    pub index_us: u64,
+    pub commit_us: u64,
     /// 前 100 个失败样本（路径 + 原因），供诊断失败构成用；多了不存。
     pub failed_samples: Vec<String>,
 }
@@ -472,9 +483,30 @@ pub fn plan_class(path: &str) -> u8 {
     }
 }
 
-/// 按「文档优先」重排规划项（稳定排序，保留原有的目录局部性）。
+/// 按「文档优先」重排规划项，同类内部保持「卷 → 路径」聚拢。
+///
+/// 两步都是稳定排序：先按卷/路径排好局部性，再稳定按类别分层，
+/// 于是文档段内部、代码段内部各自仍是相邻目录连续读。
 pub fn prioritize_plan(items: &mut [PlanItem]) {
+    sort_plan_for_locality(items);
     items.sort_by_key(|i| plan_class(&i.path));
+}
+
+/// 把规划项按「卷 → 路径字节序」排序，让相邻目录的文件连续读。
+///
+/// 为什么值得排：本机实测（3 TB 机械盘、400 个冷文件一组）随机顺序每篇 **40–41 ms**，
+/// 16 并发也只到 62 篇/秒（32 并发反而更慢），而同一块盘顺序读有 **177 MB/s**；
+/// SSD 上每篇只要 0.2–0.9 ms，瓶颈根本不在 IO。所以机械盘那部分唯一有效的方向是
+/// 「把随机读变成准顺序读」。同一目录的条目在 NTFS 上通常相邻，按路径排序是最便宜、
+/// 零风险的局部性近似；真正按物理位置（$MFT 里 $DATA 的首个 LCN）排序是后续工作。
+///
+/// 先按卷分组还有一个副作用：SSD 卷的条目不会和机械盘条目交替，读队列不会被慢盘带乱。
+pub fn sort_plan_for_locality(items: &mut [PlanItem]) {
+    items.sort_by(|a, b| {
+        a.volume_key
+            .cmp(&b.volume_key)
+            .then_with(|| a.path.as_bytes().cmp(b.path.as_bytes()))
+    });
 }
 
 /// 代码/数据类（phase 1）全文抽取的大小下限，单位字节；默认 **0 = 全收**。
@@ -637,7 +669,24 @@ pub fn build_from_plan(
             needs_ocr: u64,
             too_large: u64,
             damaged: u64,
+            /// 本批阶段计时（微秒）：预过滤 stat、抽取、阻塞在入队上的等待。
+            stat_us: u64,
+            extract_us: u64,
+            send_us: u64,
+            /// 本批按卷汇总：`(卷键, 尝试数, 抽取微秒)`。
+            per_volume: Vec<(String, u64, u64)>,
         },
+    }
+
+    /// 单项抽取结果 + 该项自己的阶段计时。
+    ///
+    /// 计时随结果一起回传，汇总统一在单线程消费者侧做——抽取跑在 12 个 rayon 线程上，
+    /// 百万级条目用原子/锁累加反而会污染测量本身。
+    struct ExtractOutcome {
+        outcome: Option<std::result::Result<(DocMeta, String, u64), Error>>,
+        stat_us: u64,
+        extract_us: u64,
+        volume: String,
     }
 
     // 5k 一提交：构建途中搜索结果就能看到已建部分（50k 在 HDD 上是 20 分钟盲区）。
@@ -669,6 +718,10 @@ pub fn build_from_plan(
     let cancel = AtomicBool::new(false);
     // 有界队列：抽取快于入库时阻塞生产者（背压），不会把整盘文本堆内存。
     let (tx, rx) = mpsc::sync_channel::<BuildMsg>(cfg.queue.max(16));
+    // 按卷累计：(尝试数, 抽取微秒, 入库微秒)。生产者在抽取侧只带回单批数据，
+    // 汇总一律在单线程消费者做——机械盘与 SSD 的差距要靠这个拆开看。
+    let mut vol_time: std::collections::HashMap<String, (u64, u64, u64)> =
+        std::collections::HashMap::new();
 
     // 启动即回调一次，让调用方（service）第一时间看到状态、也让“取消”在抽取前生效。
     if !progress(st) {
@@ -687,36 +740,50 @@ pub fn build_from_plan(
                 if cancel_ref.load(Ordering::Relaxed) {
                     break;
                 }
-                let extracted: Vec<Option<std::result::Result<(DocMeta, String, u64), Error>>> =
+                let extracted: Vec<ExtractOutcome> =
                     extract_pool.install(|| {
                         batch
                             .par_iter()
                             .map(|item| {
                                 let path = Path::new(&item.path);
-                                if should_extract(path).is_none() {
-                                    return None;
+                                let t_stat = std::time::Instant::now();
+                                let eligible = should_extract(path).is_some();
+                                let stat_us = t_stat.elapsed().as_micros() as u64;
+                                if !eligible {
+                                    return ExtractOutcome {
+                                        outcome: None,
+                                        stat_us,
+                                        extract_us: 0,
+                                        volume: item.volume_key.clone(),
+                                    };
                                 }
                                 let t0 = std::time::Instant::now();
                                 let r = extract_text(path);
                                 let dt = t0.elapsed();
+                                let extract_us = dt.as_micros() as u64;
                                 if dt.as_secs() >= 10 {
                                     eprintln!("[content] slow extract {:?} {}", dt, item.path);
                                 }
-                                match r {
-                                    Ok(t) => Some(Ok((
-                                        DocMeta {
-                                            frn: item.frn,
-                                            volume_id: item.volume_key.clone(),
-                                            path: item.path.clone(),
-                                            mtime: item.mtime,
-                                            size: item.size,
-                                            meta: t.meta.clone(),
-                                            tags: item.tags.clone(),
-                                        },
-                                        t.text,
-                                        t.raw_bytes,
-                                    ))),
-                                    Err(e) => Some(Err(e)),
+                                ExtractOutcome {
+                                    outcome: match r {
+                                        Ok(t) => Some(Ok((
+                                            DocMeta {
+                                                frn: item.frn,
+                                                volume_id: item.volume_key.clone(),
+                                                path: item.path.clone(),
+                                                mtime: item.mtime,
+                                                size: item.size,
+                                                meta: t.meta.clone(),
+                                                tags: item.tags.clone(),
+                                            },
+                                            t.text,
+                                            t.raw_bytes,
+                                        ))),
+                                        Err(e) => Some(Err(e)),
+                                    },
+                                    stat_us,
+                                    extract_us,
+                                    volume: item.volume_key.clone(),
                                 }
                             })
                             .collect()
@@ -730,8 +797,17 @@ pub fn build_from_plan(
                 let mut too_large = 0u64;
                 let mut damaged = 0u64;
                 let mut samples: Vec<String> = Vec::new();
-                for slot in extracted {
-                    match slot {
+                // 本批计时：随 Batch 消息回传，消费者单线程累加进 BuildStats。
+                let (mut stat_us, mut extract_us, mut send_us) = (0u64, 0u64, 0u64);
+                let mut per_volume: std::collections::HashMap<String, (u64, u64)> =
+                    std::collections::HashMap::new();
+                for item in extracted {
+                    stat_us += item.stat_us;
+                    extract_us += item.extract_us;
+                    let vol = per_volume.entry(item.volume).or_default();
+                    vol.0 += 1;
+                    vol.1 += item.extract_us;
+                    match item.outcome {
                         None => skipped += 1,
                         Some(Err(e)) => {
                             failed += 1;
@@ -751,7 +827,11 @@ pub fn build_from_plan(
                         }
                         Some(Ok((meta, text, raw_bytes))) => {
                             throttle.add(raw_bytes);
-                            if tx.send(BuildMsg::Doc(meta, text, raw_bytes)).is_err() {
+                            // 阻塞在这里 = 入库侧跟不上（队列满），这正是要量出来的背压。
+                            let t_send = std::time::Instant::now();
+                            let sent = tx.send(BuildMsg::Doc(meta, text, raw_bytes));
+                            send_us += t_send.elapsed().as_micros() as u64;
+                            if sent.is_err() {
                                 return; // 消费者已退出（取消）
                             }
                         }
@@ -767,6 +847,13 @@ pub fn build_from_plan(
                         needs_ocr,
                         too_large,
                         damaged,
+                        stat_us,
+                        extract_us,
+                        send_us,
+                        per_volume: per_volume
+                            .into_iter()
+                            .map(|(k, (n, us))| (k, n, us))
+                            .collect(),
                     })
                     .is_err()
                 {
@@ -802,7 +889,12 @@ pub fn build_from_plan(
                             meta.meta.flags.partial_reasons.push(reason);
                         }
                     }
-                    match cidx.index_doc(&meta, body) {
+                    let t_index = std::time::Instant::now();
+                    let indexed = cidx.index_doc(&meta, body);
+                    let index_us = t_index.elapsed().as_micros() as u64;
+                    st.index_us += index_us;
+                    vol_time.entry(meta.volume_id.clone()).or_default().2 += index_us;
+                    match indexed {
                         Ok(()) => {
                             st.extracted += 1;
                             st.bytes += raw_bytes;
@@ -821,7 +913,10 @@ pub fn build_from_plan(
                     }
                     since_commit += 1;
                     if since_commit >= COMMIT_EVERY {
-                        if let Err(e) = commit_retry(&cidx) {
+                        let t_commit = std::time::Instant::now();
+                        let committed = commit_retry(&cidx);
+                        st.commit_us += t_commit.elapsed().as_micros() as u64;
+                        if let Err(e) = committed {
                             fatal = Some(e);
                             cancel.store(true, Ordering::Relaxed);
                             break;
@@ -838,7 +933,19 @@ pub fn build_from_plan(
                     needs_ocr,
                     too_large,
                     damaged,
+                    stat_us,
+                    extract_us,
+                    send_us,
+                    per_volume,
                 } => {
+                    st.stat_us += stat_us;
+                    st.extract_us += extract_us;
+                    st.send_us += send_us;
+                    for (vol, attempts, us) in per_volume {
+                        let e = vol_time.entry(vol).or_default();
+                        e.0 += attempts;
+                        e.1 += us;
+                    }
                     st.skipped += skipped;
                     st.failed += failed;
                     st.encrypted += encrypted;
@@ -860,6 +967,34 @@ pub fn build_from_plan(
         // 主线程退出接收（正常结束/取消/致命错误）→ 生产者 send 失败并退出。
         let _ = producer.join();
     });
+
+    // 阶段耗时汇总：调并发 / 批大小 / 排序顺序之前先看这两行，别再盲调。
+    let total_us = st.stat_us + st.extract_us + st.send_us + st.index_us + st.commit_us;
+    if total_us > 0 {
+        let s = |us: u64| us as f64 / 1e6;
+        findx2_core::progress!(
+            "内容索引耗时：stat {:.1}s · 抽取 {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 合计 {:.1}s（成功 {} 篇）",
+            s(st.stat_us),
+            s(st.extract_us),
+            s(st.send_us),
+            s(st.index_us),
+            s(st.commit_us),
+            s(total_us),
+            st.extracted
+        );
+        if !vol_time.is_empty() {
+            let mut rows: Vec<(&String, &(u64, u64, u64))> = vol_time.iter().collect();
+            rows.sort_by_key(|(_, (_, ex, _))| std::cmp::Reverse(*ex));
+            let line = rows
+                .iter()
+                .map(|(vol, (n, ex, ix))| {
+                    format!("{}: {} 条目/抽取 {:.1}s/入库 {:.1}s", vol, n, s(*ex), s(*ix))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            findx2_core::progress!("内容索引按卷：{line}");
+        }
+    }
 
     if let Some(e) = fatal {
         drop(cidx);
@@ -922,6 +1057,77 @@ pub fn build_from_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_item(volume: &str, path: &str) -> PlanItem {
+        PlanItem {
+            frn: 0,
+            volume_key: volume.to_string(),
+            path: path.to_string(),
+            mtime: 0,
+            size: 0,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn locality_sort_groups_by_volume_then_path() {
+        let mut items = vec![
+            plan_item(r"\\?\Volume{d}\", r"d:\zzz\b.pdf"),
+            plan_item(r"\\?\Volume{c}\", r"c:\b\a.pdf"),
+            plan_item(r"\\?\Volume{d}\", r"d:\aaa\c.pdf"),
+            plan_item(r"\\?\Volume{c}\", r"c:\a\z.pdf"),
+        ];
+        sort_plan_for_locality(&mut items);
+        let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+        // 卷内相邻目录聚在一起，卷间不交叉（机械盘上少来回寻道）
+        assert_eq!(
+            paths,
+            vec![r"c:\a\z.pdf", r"c:\b\a.pdf", r"d:\aaa\c.pdf", r"d:\zzz\b.pdf"]
+        );
+    }
+
+    #[test]
+    fn prioritize_keeps_locality_inside_each_phase() {
+        let mut items = vec![
+            plan_item("d", r"d:\zzz\a.rs"),
+            plan_item("d", r"d:\aaa\b.ps1"),
+            plan_item("d", r"d:\zzz\c.pdf"),
+            plan_item("d", r"d:\aaa\d.docx"),
+        ];
+        prioritize_plan(&mut items);
+        let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+        // 文档段（pdf/docx）在前，代码段在后，且两段内部各自按路径聚拢
+        assert_eq!(
+            paths,
+            vec![r"d:\aaa\d.docx", r"d:\zzz\c.pdf", r"d:\aaa\b.ps1", r"d:\zzz\a.rs"]
+        );
+    }
+
+    #[test]
+    fn build_stats_default_has_zero_timings() {
+        let st = BuildStats::default();
+        assert_eq!(st.stat_us + st.extract_us + st.send_us + st.index_us + st.commit_us, 0);
+    }
+
+    #[test]
+    fn build_from_plan_records_stage_timings() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut items = Vec::new();
+        for i in 0..3 {
+            let p = src.join(format!("a{i}.txt"));
+            std::fs::write(&p, format!("stage timing sample {i}\n")).unwrap();
+            items.push(plan_item("c", &p.display().to_string()));
+        }
+        let cdir = dir.path().join("c.content");
+        let mut st = BuildStats::default();
+        build_from_plan(&items, &cdir, true, &mut st, false, Some(2), |_| true).unwrap();
+        assert_eq!(st.extracted, 3, "三篇 txt 都应入库");
+        // 真正跑完一轮构建，抽取与入库必须计到时间（断点续建才归零）。
+        assert!(st.extract_us > 0, "抽取阶段没计到时间：{}", st.extract_us);
+        assert!(st.index_us > 0, "入库阶段没计到时间：{}", st.index_us);
+    }
 
     #[test]
     fn dep_and_cache_dirs_are_skipped_by_segments() {

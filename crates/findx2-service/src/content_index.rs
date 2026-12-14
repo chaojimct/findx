@@ -1416,6 +1416,8 @@ fn load_resume(final_cdir: &Path) -> Option<BuildResume> {
         ocr_docs: num("ocr_docs"),
         ocr_images: num("ocr_images"),
         failed_samples: Vec::new(),
+        // 阶段计时不进断点文件：它们是本次运行的诊断数据，续建后重新累计即可。
+        ..Default::default()
     };
     Some(BuildResume {
         build_id: map.get("build_id")?.to_string(),
@@ -1682,6 +1684,10 @@ fn run_build(
             if scope == BuildScope::All {
                 items.retain(|i| findx2_content::plan_class(&i.path) == phase);
             }
+            // 同一阶段内部按「卷 → 路径」聚拢：机械盘上把每篇一次随机读变成相邻目录连续读。
+            // 本机实测随机序 40–41 ms/篇（16 并发也只到 62 篇/秒），大文件顺序读可达 177 MB/s。
+            // 只改处理顺序：收录范围、断点、upsert 语义都与顺序无关。
+            findx2_content::sort_plan_for_locality(&mut items);
             // 规划完成即上报“已扫描”，避免首批抽取较慢时状态栏长时间停在 0。
             if let Ok(mut g) = hub().lock() {
                 if let Some(b) = g.build.as_mut() {
@@ -2388,6 +2394,7 @@ mod merged_search_tests {
             ocr_docs: 4,
             ocr_images: 21,
             failed_samples: vec!["ignored".into()],
+            ..Default::default()
         };
         save_resume(
             &final_cdir,
