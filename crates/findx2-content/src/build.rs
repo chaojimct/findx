@@ -48,6 +48,14 @@ pub struct BuildStats {
     pub send_us: u64,
     pub index_us: u64,
     pub commit_us: u64,
+    /// 开库（`open_or_create`：建 tantivy writer + 堆）耗时，微秒。
+    /// 分片构建里这是**每片固定成本**，与片内文档数无关。
+    pub open_us: u64,
+    /// 分片收尾（`finish_chunk`：等后台合并跑完）耗时，微秒。
+    pub finish_us: u64,
+    /// 收尾段总耗时（最终 commit + 段合并等待 + drop writer），微秒。
+    /// 里面已单独计过 `commit_us` / `finish_us`，剩下的差值是 drop 成本。
+    pub tail_us: u64,
     /// 前 100 个失败样本（路径 + 原因），供诊断失败构成用；多了不存。
     pub failed_samples: Vec<String>,
 }
@@ -706,7 +714,11 @@ pub fn build_from_plan(
         std::fs::remove_dir_all(cdir).map_err(|e| Error::Io(cdir.display().to_string(), e))?;
     }
     let fresh = rebuild || !existed;
+    // 开库成本单独计时：`open_or_create` 会建 8 线程 writer + 1.5GB 堆，
+    // 分片构建里这属于**每片固定开销**，和片里只有几十篇文档的活完全不匹配。
+    let t_open = std::time::Instant::now();
     let cidx = open_or_create(cdir)?;
+    st.open_us += t_open.elapsed().as_micros() as u64;
     let mut since_commit = 0u64;
     let mut cancelled = false;
     let mut fatal: Option<Error> = None;
@@ -972,16 +984,19 @@ pub fn build_from_plan(
     });
 
     // 阶段耗时汇总：调并发 / 批大小 / 排序顺序之前先看这两行，别再盲调。
-    if st.stat_us + st.extract_us + st.send_us + st.index_us + st.commit_us > 0 {
+    if st.stat_us + st.extract_us + st.send_us + st.index_us + st.commit_us + st.open_us > 0 {
         let s = |us: u64| us as f64 / 1e6;
         findx2_core::progress!(
-            "内容索引阶段（墙钟 {:.1}s，抽取/入库为线程累计）：抽取 {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s（成功 {} 篇）",
+            "内容索引阶段（墙钟 {:.1}s，抽取/入库为线程累计）：抽取 {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.1}s · 收尾 {:.1}s · 尾段 {:.1}s（成功 {} 篇）",
             t_build.elapsed().as_secs_f64(),
             s(st.extract_us),
             s(st.stat_us),
             s(st.send_us),
             s(st.index_us),
             s(st.commit_us),
+            s(st.open_us),
+            s(st.finish_us),
+            s(st.tail_us),
             st.extracted
         );
         if !vol_time.is_empty() {
@@ -1012,21 +1027,36 @@ pub fn build_from_plan(
         }
         return Err(Error::Cancelled);
     }
+    // 收尾段整体计时：这一块（最终 commit + 段合并等待 + 落盘 + drop writer）
+    // 在分片构建里是**每片固定成本**，和本片抽了多少篇无关。开库测得只有
+    // 0.08s，但每片墙钟有 4–8s 对不上账，缺的部分就在这里。
+    let t_tail = std::time::Instant::now();
+    let t_commit = std::time::Instant::now();
     commit_retry(&cidx)?;
+    st.commit_us += t_commit.elapsed().as_micros() as u64;
     if optimize_at_end {
         // 整轮结束：并成单段（查询最省、体积最小），顺带回收全部旧段。
         if let Err(e) = cidx.optimize() {
             eprintln!("[content] 终局合并跳过（不影响使用）: {e}");
         }
-    } else if let Err(e) = cidx.finish_chunk() {
+    } else {
         // 分片中间态：等 tantivy 后台合并**跑完**再回收旧段。
         // 分片结束会 drop writer；不显式 wait 的话，已排队的自动合并被中途丢弃，
         // 段数只增不减（实测 1247 段）。而 upsert 的 delete_term 要扫所有段，
         // 段越多每篇越慢（5,443 条目/s 掉到 666 条目/s）。
         // 每片收尾后段数收敛在个位数（实测 25 片 → 4 段）。
-        eprintln!("[content] 分片收尾跳过: {e}");
+        let t_finish = std::time::Instant::now();
+        if let Err(e) = cidx.finish_chunk() {
+            eprintln!("[content] 分片收尾跳过: {e}");
+        }
+        st.finish_us += t_finish.elapsed().as_micros() as u64;
     }
-    Ok(cidx.num_docs())
+    let docs = cidx.num_docs();
+    // 显式 drop 并计时：tantivy 的 writer 析构会等后台线程收摊，
+    // 在分片模式下这同样是每片一笔固定支出。
+    drop(cidx);
+    st.tail_us += t_tail.elapsed().as_micros() as u64;
+    Ok(docs)
 }
 
 /// CLI 独占路径：规划 + 执行一遍（持锁全程，调用方保证无并发写）。

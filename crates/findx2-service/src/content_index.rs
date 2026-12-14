@@ -24,8 +24,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use findx2_content::SCHEMA_VERSION;
 use findx2_core::{volume_key_for, ChangeEvent, SearchEngine};
 
-/// 构建分片大小：每片持读锁只做纯内存规划（毫秒级），解锁后再抽取入库。
-const PLAN_CHUNK: usize = 10_000;
+/// 构建分片大小：每片持读锁只做纯内存规划，解锁后再抽取入库。
+///
+/// 这个值原本是 10_000，理由是「锁只持几十毫秒」。实机测出来真正的账不在这里：
+/// 一片的固定成本是 **commit 约 5.5s + 段合并收尾约 1.0s**（13.5M 条目 × 10k
+/// = 1350 片 → 光固定开销就要 2 个多小时），而一片里真正抽取的往往只有几十篇。
+/// 所以片越大越省，上限只受两件事约束：
+/// - 持锁时间 ≈ 条目数 × 1.4µs（实测 `plan_range_from_store` 1.4µs/条）：
+///   10 万条 ≈ 140ms，构建期间偶发一次可接受；50 万条 ≈ 0.7s 就影响搜索手感了。
+/// - 崩溃重做上限 = 一片（含抽取），10 万条对应的抽取量是分钟级。
+/// 可用 `FINDX_PLAN_CHUNK` 覆盖，方便不重编译做 A/B。
+fn plan_chunk() -> usize {
+    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        std::env::var("FINDX_PLAN_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|v| *v >= 1_000)
+            .unwrap_or(100_000)
+    })
+}
 /// 构建期间暂存增量上限，超了计数丢弃（构建完是全量快照，丢的只是重复 upsert）。
 const STASH_CAP: usize = 100_000;
 /// snippet 每页填充上限（tantivy 按 doc 生成，有界成本）。
@@ -1296,7 +1314,7 @@ fn tmp_build_dir(final_cdir: &Path) -> PathBuf {
 
 /// 重建断点：每完成一个规划分片（`build_from_plan` 返回时内部已 commit）
 /// 就落盘一次。进程被杀 / 断电 / 服务崩溃后，下次重建直接从该分片继续，
-/// 最多重做 `PLAN_CHUNK` 条（10k）规划项，而不是从 0 再扫 200 多万条。
+/// 最多重做 `plan_chunk()` 条规划项，而不是从 0 再扫 200 多万条。
 ///
 /// 只有文件索引 build id、schema 版本、条目数、scope 全部一致时才复用；
 /// 连续失败 3 次也丢弃断点，避免卡死在同一个坏分片。
@@ -1389,6 +1407,24 @@ fn save_resume(final_cdir: &Path, r: &BuildResume) {
     if std::fs::write(&tmp, body).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
+}
+
+/// 内容索引耗时日志（`ProgramData\FindX\content-timing.log`）。
+///
+/// 服务的 stderr 没有接收方（关键节点走 `svc_log`），`progress!` 输出会凭空蒸发；
+/// 一轮几十分钟的构建跑完不留证据，就只能靠猜。这个文件是构建性能的唯一账本。
+fn append_content_timing(line: &str) {
+    let Ok(pd) = std::env::var("ProgramData") else {
+        return;
+    };
+    let path = std::path::Path::new(&pd)
+        .join("FindX")
+        .join("content-timing.log");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
 }
 
 fn load_resume(final_cdir: &Path) -> Option<BuildResume> {
@@ -1590,8 +1626,41 @@ fn run_build(
                    threads: Option<usize>,
                    st: &mut findx2_content::BuildStats|
          -> Result<u64, findx2_content::Error> {
+            // 服务的 stderr 没有接收方（关键节点走 `svc_log`），`progress!` 的输出
+            // 在这里会凭空蒸发——耗时数据必须自己落文件，否则一轮几十分钟的构建
+            // 跑完什么证据都不剩（实机验证过：日志里 grep 不到任何 content 行）。
+            fn log_stage_summary(st: &findx2_content::BuildStats, docs: u64) {
+                let Ok(pd) = std::env::var("ProgramData") else {
+                    return;
+                };
+                let path = std::path::Path::new(&pd)
+                    .join("FindX")
+                    .join("content-timing.log");
+                let s = |us: u64| us as f64 / 1e6;
+                let line = format!(
+                    "[{}] 已入库 {} 篇 | 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}\n",
+                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                    docs,
+                    s(st.extract_us),
+                    s(st.stat_us),
+                    s(st.send_us),
+                    s(st.index_us),
+                    s(st.commit_us),
+                    s(st.open_us),
+                    s(st.finish_us),
+                    s(st.tail_us),
+                    st.extracted,
+                    st.failed,
+                    st.skipped,
+                );
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+            }
             let flag = cancel_flag.clone();
-            findx2_content::build_from_plan(
+            let out = findx2_content::build_from_plan(
                 batch,
                 &cdir,
                 rebuild_flag,
@@ -1609,7 +1678,11 @@ fn run_build(
                     }
                     !flag.load(Ordering::Acquire)
                 },
-            )
+            );
+            if let Ok(docs) = &out {
+                log_stage_summary(st, *docs);
+            }
+            out
         };
     let mut phase: u8 = if scope == BuildScope::All {
         resume.as_ref().map(|r| r.phase).unwrap_or(0)
@@ -1646,10 +1719,17 @@ fn run_build(
                     break;
                 }
             }
-            let end = (start + PLAN_CHUNK).min(entry_len);
+            let end = (start + plan_chunk()).min(entry_len);
             // 短持锁：纯内存规划，毫秒级。
+            // 但「毫秒级」是假设——真机上要验证：拿锁等了多久、规划本身多久、
+            // 真正抽取多久。三者一分开，慢在哪一目了然（实测 CLI 侧规划 52 万条/s，
+            // 服务侧却只有 18 篇/s，中间差的那十几秒必须落在锁或调度上）。
+            let t_chunk = std::time::Instant::now();
+            let mut t_lock_ms = 0f64;
             let mut items = {
+                let t_lock = std::time::Instant::now();
                 let g = engine.index_store();
+                t_lock_ms = t_lock.elapsed().as_secs_f64() * 1000.0;
                 let mut tmp_st = findx2_content::BuildStats::default();
                 let items = findx2_content::plan_range_from_store(
                     &g,
@@ -1700,10 +1780,23 @@ fn run_build(
             first = false;
     
             // 分流：小于阈值走全速通道，其余进大文件积压队列。
+            let cand = items.len();
             let (small, large): (Vec<_>, Vec<_>) = items
                 .into_iter()
                 .partition(|i| i.size < LARGE_FILE_THRESHOLD);
             large_backlog.extend(large);
+            append_content_timing(&format!(
+                "[{}] 片 {}..{} 阶段{}: 锁等待 {:.0}ms · 规划 {:.0}ms · 候选 {} 条（小 {} / 积压 {}）\n",
+                chrono::Local::now().format("%H:%M:%S%.3f"),
+                start,
+                end,
+                phase,
+                t_lock_ms,
+                t_chunk.elapsed().as_secs_f64() * 1000.0,
+                cand,
+                small.len(),
+                large_backlog.len(),
+            ));
     
             // 小文件通道收尾条件：最后一片且积压队列已空，才做终局段合并。
             let small_is_last =
