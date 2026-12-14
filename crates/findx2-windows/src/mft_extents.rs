@@ -930,6 +930,215 @@ mod imp {
         }
     }
 
+    /// 建一张「文件引用号 → 未命名 `$DATA` 的首个物理簇（LCN）」表。
+    ///
+    /// 用途：内容索引构建时按**物理顺序**读源文件。机械盘上同一目录相邻的文件
+    /// 在 LCN 上未必相邻，按路径序只能拿到一半的顺序读收益；按 LCN 排才是真正的
+    /// 顺序读（实测 E: 随机序 55 MB/s、路径序 85 MB/s、纯顺序可达 177 MB/s）。
+    ///
+    /// 代价：整卷 `$MFT` 顺序读一遍（每记录 1KB，百万级记录 = 1–2GB），只解析
+    /// `$DATA` 的 runlist 首项，不碰文件名/时间戳，因此比全量扫描便宜。
+    /// 需要卷句柄（管理员/SYSTEM）；用户态调用会 `拒绝访问`。
+    pub fn file_lcn_map(root: &str) -> findx2_core::Result<Vec<(u64, u64)>> {
+        let vol_h = open_volume(root)?;
+        let (bytes_per_cluster, record_size, mft_offset) = unsafe {
+            let mut buf = vec![0u8; size_of::<NTFS_VOLUME_DATA_BUFFER>() + 256];
+            let mut ret: u32 = 0;
+            let r = DeviceIoControl(
+                vol_h,
+                FSCTL_GET_NTFS_VOLUME_DATA,
+                None,
+                0,
+                Some(buf.as_mut_ptr() as _),
+                buf.len() as u32,
+                Some(&mut ret),
+                None,
+            );
+            if r.is_err() {
+                let _ = CloseHandle(vol_h);
+                return Err(findx2_core::Error::Platform(
+                    "FSCTL_GET_NTFS_VOLUME_DATA 失败".to_string(),
+                ));
+            }
+            let vd = &*(buf.as_ptr() as *const NTFS_VOLUME_DATA_BUFFER);
+            let bps = vd.BytesPerCluster as u64;
+            let mft_off = vd.MftStartLcn as u64 * bps;
+            // record_size 探测：读首记录的 0x1C（分配大小），钳制到 512..4096。
+            let mut np: i64 = 0;
+            SetFilePointerEx(vol_h, mft_off as i64, Some(&mut np), FILE_BEGIN)
+                .map_err(w2e("lcn 建表 record_size seek"))?;
+            let mut probe = vec![0u8; 4096];
+            let mut got: u32 = 0;
+            ReadFile(vol_h, Some(probe.as_mut_slice()), Some(&mut got), None)
+                .map_err(w2e("lcn 建表 record_size 读"))?;
+            let alloc = u32::from_le_bytes(probe[0x1C..0x20].try_into().unwrap()) as usize;
+            let rs = if (MIN_RECORD_SIZE..=MAX_RECORD_SIZE).contains(&alloc) {
+                alloc
+            } else {
+                1024
+            };
+            (bps, rs, mft_off)
+        };
+        let records_per_cluster = (bytes_per_cluster / record_size as u64).max(1);
+
+        let (extents, via) = match open_mft(vol_h, root) {
+            Ok(mft_h) => {
+                let e = retrieval_extents(mft_h)?;
+                unsafe {
+                    let _ = CloseHandle(mft_h);
+                }
+                (e, "retrieval")
+            }
+            Err(e) => {
+                progress!("$MFT 句柄不可用（{e}），改用 record0 runlist 解析…");
+                (
+                    read_extents_record0(vol_h, mft_offset, bytes_per_cluster)?,
+                    "record0",
+                )
+            }
+        };
+        let mut extents = extents;
+        extents.sort_by_key(|r| r.0);
+        let total_bytes: u64 = extents.iter().map(|&(_, _, n)| n * bytes_per_cluster).sum();
+        progress!(
+            "LCN 建表（{via}）：{} 个 extent，共 {}MB，record_size={} …",
+            extents.len(),
+            total_bytes / (1024 * 1024),
+            record_size
+        );
+
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        let mut buf = vec![0u8; READ_BUF_SIZE];
+        for &(start_vcn, lcn, len_clusters) in &extents {
+            let ext_offset = lcn * bytes_per_cluster;
+            let mut remaining = len_clusters * bytes_per_cluster;
+            unsafe {
+                let mut np: i64 = 0;
+                SetFilePointerEx(vol_h, ext_offset as i64, Some(&mut np), FILE_BEGIN)
+                    .map_err(w2e("lcn 建表 extent seek"))?;
+            }
+            let mut vcn = start_vcn;
+            while remaining > 0 {
+                let to_read = std::cmp::min(buf.len() as u64, remaining) as usize;
+                if to_read == 0 {
+                    break;
+                }
+                if buf.len() != to_read {
+                    buf.resize(to_read, 0);
+                }
+                let mut got: u32 = 0;
+                unsafe {
+                    ReadFile(vol_h, Some(buf.as_mut_slice()), Some(&mut got), None)
+                        .map_err(w2e("lcn 建表 extent 读"))?;
+                }
+                let got = got as usize;
+                remaining -= got as u64;
+                if got < record_size {
+                    break;
+                }
+                let usable = got / record_size * record_size;
+                let base = vcn * records_per_cluster;
+                // 并行解析：记录间无依赖，纯 CPU（实测串行时 C: 236 万条要 260s，
+                // 瓶颈是逐记录解析而不是读盘）。每块返回自己的小 Vec 再由主线程拼接，
+                // 避免共享 Vec 加锁。
+                let parts: Vec<Vec<(u64, u64)>> = buf[..usable]
+                    .par_chunks_exact_mut(record_size)
+                    .enumerate()
+                    .map(|(i, rec)| {
+                        let ord = base + i as u64;
+                        if ord == 0 {
+                            return Vec::new();
+                        }
+                        // 跨扇区记录必须先还原 USA，否则属性里的 LCN 会被 USN 污染。
+                        if !apply_fixups(rec) {
+                            return Vec::new();
+                        }
+                        match first_data_lcn(rec) {
+                            Some(l) => {
+                                let seq = u16::from_le_bytes([rec[0x10], rec[0x11]]) as u64;
+                                vec![(ord | (seq << 48), l)]
+                            }
+                            None => Vec::new(),
+                        }
+                    })
+                    .collect();
+                for mut p in parts {
+                    out.append(&mut p);
+                }
+                vcn += usable as u64 / bytes_per_cluster.max(1);
+                if got < to_read {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(vol_h);
+        }
+        out.sort_unstable();
+        out.dedup_by_key(|e| e.0);
+        progress!("LCN 建表完成：{} 个文件有物理位置", out.len());
+        Ok(out)
+    }
+
+    /// 一条（已还原 USA 的）MFT 记录里未命名 `$DATA` 的首个物理簇。
+    ///
+    /// - 常驻 `$DATA`（小文件）没有 LCN → `None`（这些文件本来就读得快）。
+    /// - 首个 run 是稀疏/空洞（`offset_bytes == 0`）→ `None`（没有物理起点可排）。
+    fn first_data_lcn(rec: &[u8]) -> Option<u64> {
+        if rec.len() < 0x30 || &rec[0..4] != b"FILE" {
+            return None;
+        }
+        // 0x16: flags，bit0 = 记录在用。
+        if u16::from_le_bytes(rec[0x16..0x18].try_into().ok()?) & 1 == 0 {
+            return None;
+        }
+        let mut off = u16::from_le_bytes(rec[0x14..0x16].try_into().ok()?) as usize;
+        while off + 8 <= rec.len() {
+            let atype = u32::from_le_bytes(rec[off..off + 4].try_into().ok()?);
+            if atype == 0 || atype == 0xFFFF_FFFF {
+                break;
+            }
+            let alen = u32::from_le_bytes(rec[off + 4..off + 8].try_into().ok()?) as usize;
+            if alen < 24 || off + alen > rec.len() {
+                break;
+            }
+            // 0x80=$DATA，off+8=非驻留标志，off+9=名字长度（0=未命名主流）。
+            if atype == 0x80 && rec[off + 8] == 1 && rec[off + 9] == 0 {
+                let lowest_vcn = u64::from_le_bytes(rec[off + 0x10..off + 0x18].try_into().ok()?);
+                if lowest_vcn == 0 && alen >= 0x40 {
+                    let run_off =
+                        u16::from_le_bytes(rec[off + 0x20..off + 0x22].try_into().ok()?) as usize;
+                    let mut p = off + run_off;
+                    if p >= off + alen {
+                        return None;
+                    }
+                    let head = rec[p];
+                    let len_bytes = (head & 0x0F) as usize;
+                    let off_bytes = (head >> 4) as usize;
+                    if len_bytes == 0 || off_bytes == 0 || off_bytes > 8 {
+                        return None; // 空 run 或稀疏 run
+                    }
+                    p += 1 + len_bytes;
+                    if p + off_bytes > rec.len() {
+                        return None;
+                    }
+                    // 首个 run 的偏移是绝对值（相对 0），带符号小端。
+                    let mut v: i64 = 0;
+                    for k in 0..off_bytes {
+                        v |= (rec[p + k] as i64) << (8 * k);
+                    }
+                    if off_bytes < 8 && (rec[p + off_bytes - 1] & 0x80) != 0 {
+                        v |= !0i64 << (8 * off_bytes);
+                    }
+                    return if v > 0 { Some(v as u64) } else { None };
+                }
+                return None;
+            }
+            off += alen;
+        }
+        None
+    }
+
     pub fn scan_volume_extents(
         root: &str,
     ) -> findx2_core::Result<(
@@ -1542,6 +1751,13 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::*;
+
+#[cfg(not(windows))]
+pub fn file_lcn_map(_root: &str) -> findx2_core::Result<Vec<(u64, u64)>> {
+    Err(findx2_core::Error::Platform(
+        "findx2-windows 仅在 Windows 上可用".into(),
+    ))
+}
 
 #[cfg(not(windows))]
 pub fn scan_volume_extents(

@@ -27,8 +27,8 @@ pub use pinyin_aux::{
 
 pub use build::{
     build_from_plan, build_from_store, build_vols, compiled_policy_for_store, doc_tag_names,
-    plan_class, plan_range_from_store, prioritize_plan, sort_plan_for_locality, BuildConfig,
-    BuildStats, ContentBuilder, PlanItem,
+    plan_class, plan_range_from_store, prioritize_plan, sort_plan_by_lcn,
+    sort_plan_for_locality, BuildConfig, BuildStats, ContentBuilder, PlanItem,
 };
 pub use error::{Error, ExtractReason};
 pub use extract::{

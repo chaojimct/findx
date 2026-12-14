@@ -1604,7 +1604,52 @@ fn run_build(
     let attempt = resume.as_ref().map(|r| r.attempts + 1).unwrap_or(1);
     // 整轮最后一刻是否做终局段合并（把所有段并成一段，查询最省）。
     let mut want_optimize = false;
+    let mut lcn_hit_logged = false;
     let mut result: Result<u64, findx2_content::Error> = Ok(0);
+    // ── 物理顺序（LCN）排序表 ─────────────────────────────────────────────
+    // 机械盘上按路径序只能拿到一半的顺序读收益（E: 随机 55 MB/s / 路径序 85 /
+    // 纯顺序 177），按「卷内首个簇序号」排才是真顺序读。建表要整卷顺序读一遍
+    // $MFT（E: 约 1.1GB / 8 个 extent），失败（无卷句柄、非 NTFS）就整卷退回路径序。
+    // 关掉：设置 FINDX_NO_LCN_ORDER=1。
+    // 全量/重建才建 LCN 表：建表要把整卷 $MFT 读一遍（三卷合计约 6–8GB），
+    // 只有「整轮要读几十万篇」时才摊得回来；增量构建只读变更文件，按路径序就够。
+    let want_disk_order = resume.is_none() && (rebuild || use_tmp);
+    let lcn_tables: std::collections::HashMap<u8, std::collections::HashMap<u64, u64>> = {
+        let mut m: std::collections::HashMap<u8, std::collections::HashMap<u64, u64>> =
+            std::collections::HashMap::new();
+        if want_disk_order && std::env::var("FINDX_NO_LCN_ORDER").is_err() {
+            let mut seen = std::collections::HashSet::new();
+            for (root, _key) in &vols {
+                let Some(c) = root.chars().next() else { continue };
+                let letter = c.to_ascii_uppercase() as u8;
+                if !seen.insert(letter) {
+                    continue;
+                }
+                let root_s = format!("{}:\\", letter as char);
+                let t0 = std::time::Instant::now();
+                match findx2_windows::file_lcn_map(&root_s) {
+                    Ok(v) => {
+                        let mut h = std::collections::HashMap::with_capacity(v.len());
+                        for (frn, lcn) in v {
+                            h.insert(frn, lcn);
+                        }
+                        append_content_timing(&format!(
+                            "[{}] LCN 建表 {root_s}: {} 个文件有物理位置 · {:.1}s\n",
+                            chrono::Local::now().format("%H:%M:%S%.3f"),
+                            h.len(),
+                            t0.elapsed().as_secs_f64(),
+                        ));
+                        m.insert(letter, h);
+                    }
+                    Err(e) => append_content_timing(&format!(
+                        "[{}] LCN 建表 {root_s} 跳过（{e}），该卷按路径序\n",
+                        chrono::Local::now().format("%H:%M:%S%.3f"),
+                    )),
+                }
+            }
+        }
+        m
+    };
     // ── 大小文件双通道 ───────────────────────────────────────────────────
     // 用户要求：不仅要快，而且**不能牺牲收录完整性**。
     // 大文件（>1 MiB）只占候选的 0.4%，却贡献 68% 的字节量，是构建慢的主因；
@@ -1774,10 +1819,42 @@ fn run_build(
             if scope == BuildScope::All {
                 items.retain(|i| findx2_content::plan_class(&i.path) == phase);
             }
-            // 同一阶段内部按「卷 → 路径」聚拢：机械盘上把每篇一次随机读变成相邻目录连续读。
-            // 本机实测随机序 40–41 ms/篇（16 并发也只到 62 篇/秒），大文件顺序读可达 177 MB/s。
+            // 同一阶段内部按物理位置聚拢：机械盘上把每篇一次随机读变成相邻簇连续读。
+            // 本机实测随机序 40–41 ms/篇（16 并发也只到 62 篇/秒），纯顺序读可达 177 MB/s。
+            // 有 LCN 表就按 LCN 排（真顺序），没有就退回「卷 → 路径」序（次优但零成本）。
             // 只改处理顺序：收录范围、断点、upsert 语义都与顺序无关。
-            findx2_content::sort_plan_for_locality(&mut items);
+            if lcn_tables.is_empty() {
+                findx2_content::sort_plan_for_locality(&mut items);
+            } else {
+                findx2_content::sort_plan_by_lcn(&mut items, &lcn_tables);
+                // 只记一次命中率：LCN 表是按 MFT 文件引用号建的，若索引里的 frn
+                // 语义不同（少序列号/多卷前缀），命中率会很低——那样排序等于退化成路径序。
+                if !lcn_hit_logged && !items.is_empty() {
+                    lcn_hit_logged = true;
+                    let hit = items
+                        .iter()
+                        .filter(|i| {
+                            let l = i
+                                .path
+                                .as_bytes()
+                                .first()
+                                .map(|c| c.to_ascii_uppercase())
+                                .unwrap_or(0);
+                            lcn_tables
+                                .get(&l)
+                                .map(|m| m.contains_key(&i.frn))
+                                .unwrap_or(false)
+                        })
+                        .count();
+                    append_content_timing(&format!(
+                        "[{}] LCN 命中率：本片 {} 条里 {} 条命中（{:.1}%）\n",
+                        chrono::Local::now().format("%H:%M:%S%.3f"),
+                        items.len(),
+                        hit,
+                        hit as f64 * 100.0 / items.len() as f64,
+                    ));
+                }
+            }
             // 规划完成即上报“已扫描”，避免首批抽取较慢时状态栏长时间停在 0。
             if let Ok(mut g) = hub().lock() {
                 if let Some(b) = g.build.as_mut() {

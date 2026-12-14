@@ -517,6 +517,47 @@ pub fn sort_plan_for_locality(items: &mut [PlanItem]) {
     });
 }
 
+/// 按**物理位置（LCN）**排序：同卷内按文件首个簇的卷内序号从小到大读。
+///
+/// 为什么比路径序更值：机械盘上「同一目录里的相邻文件」在 LCN 上未必相邻
+/// （交叉写入/碎片），路径序只能拿到一半的顺序读收益。实测 E: 冷读
+/// 随机序 55 MB/s、路径序 85 MB/s、纯顺序可达 177 MB/s —— 按 LCN 排才吃满后一半。
+///
+/// `by_volume`：卷首字母（大写 ASCII）→ `frn → LCN`。取不到的条目（常驻小文件、
+/// 稀疏文件、表里没命中）排在该卷末尾，内部按路径序——它们本来就读得快，不影响收益。
+pub fn sort_plan_by_lcn(
+    items: &mut [PlanItem],
+    by_volume: &std::collections::HashMap<u8, std::collections::HashMap<u64, u64>>,
+) {
+    let vol_of = |p: &str| -> u8 {
+        p.as_bytes()
+            .first()
+            .map(|c| c.to_ascii_uppercase())
+            .unwrap_or(0)
+    };
+    items.sort_by(|a, b| {
+        let va = vol_of(&a.path);
+        let vb = vol_of(&b.path);
+        va.cmp(&vb).then_with(|| {
+            let ka = by_volume
+                .get(&va)
+                .and_then(|m| m.get(&a.frn))
+                .copied();
+            let kb = by_volume
+                .get(&vb)
+                .and_then(|m| m.get(&b.frn))
+                .copied();
+            match (ka, kb) {
+                (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.path.cmp(&b.path)),
+                // 有物理位置的优先（这些才是顺序读收益的来源）。
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.path.as_bytes().cmp(b.path.as_bytes()),
+            }
+        })
+    });
+}
+
 /// 代码/数据类（phase 1）全文抽取的大小下限，单位字节；默认 **0 = 全收**。
 ///
 /// 这个口子只留给「盘太慢、愿意用覆盖率换时间」的人：实机 913k 代码文件里有
