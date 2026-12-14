@@ -50,3 +50,6 @@ findx2-macos = { path = "../findx2-macos" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 findx2-linux = { path = "../findx2-linux" }
+
+[dev-dependencies]
+tempfile = "3"

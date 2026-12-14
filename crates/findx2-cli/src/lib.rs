@@ -1013,6 +1013,30 @@ fn dir_size(dir: &std::path::Path) -> u64 {
     total
 }
 
+/// 表头文案（顺序与 `--columns` 一致）。
+fn header_cells(cols: &[OutColumn]) -> Vec<&'static str> {
+    cols.iter()
+        .map(|c| match c {
+            OutColumn::Name => "Name",
+            OutColumn::Path => "Path",
+            OutColumn::Size => "Size",
+            OutColumn::Modified => "Date Modified",
+        })
+        .collect()
+}
+
+/// 单行单元格（顺序与 `--columns` 一致）。
+fn row_cells(hit: &findx2_core::SearchHit, cols: &[OutColumn]) -> Vec<String> {
+    cols.iter()
+        .map(|c| match c {
+            OutColumn::Name => hit.name.clone(),
+            OutColumn::Path => hit.path.clone(),
+            OutColumn::Size => format_size(hit.size),
+            OutColumn::Modified => format_filetime_local(hit.mtime),
+        })
+        .collect()
+}
+
 fn print_table(hits: &[findx2_core::SearchHit], cols: &[OutColumn]) {
     if hits.is_empty() {
         return;
@@ -1023,30 +1047,9 @@ fn print_table(hits: &[findx2_core::SearchHit], cols: &[OutColumn]) {
         .unwrap_or(80);
     let sep: String = std::iter::repeat('—').take(term_w.min(120)).collect();
     println!("{}", sep);
-
-    let mut headers: Vec<&str> = Vec::new();
-    for c in cols {
-        headers.push(match c {
-            OutColumn::Name => "Name",
-            OutColumn::Path => "Path",
-            OutColumn::Size => "Size",
-            OutColumn::Modified => "Date Modified",
-        });
-    }
-    println!("{}", headers.join("\t"));
-
+    println!("{}", header_cells(cols).join("\t"));
     for h in hits {
-        let mut cells: Vec<String> = Vec::new();
-        for c in cols {
-            let cell = match c {
-                OutColumn::Name => h.name.clone(),
-                OutColumn::Path => h.path.clone(),
-                OutColumn::Size => format_size(h.size),
-                OutColumn::Modified => format_filetime_local(h.mtime),
-            };
-            cells.push(cell);
-        }
-        println!("{}", cells.join("\t"));
+        println!("{}", row_cells(h, cols).join("\t"));
     }
 }
 
@@ -1125,4 +1128,159 @@ fn run_mcp(
         .map_err(|e| findx2_core::Error::Platform(format!("MCP stdio 循环失败: {e}")))?;
     eprintln!("FindX MCP 服务退出（处理 {handled} 条请求）");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::ValueEnum;
+
+    fn hit(name: &str, path: &str, size: u64, mtime: u64) -> findx2_core::SearchHit {
+        findx2_core::SearchHit {
+            entry_idx: 0,
+            is_directory: false,
+            name: name.to_string(),
+            path: path.to_string(),
+            size,
+            mtime,
+            name_highlight: Vec::new(),
+            volume_serial: 0,
+            frn: 0,
+        }
+    }
+
+    // —— 建库排除策略：默认 / --exclude-dir 合并 / --policy JSON ——
+
+    #[test]
+    fn build_index_policy_without_args_keeps_user_paths_searchable() {
+        let policy = build_index_policy(None, &[]).expect("默认策略应可直接构造");
+        let compiled =
+            findx2_core::policy::CompiledPolicy::compile(&policy, &[r"C:\".to_string()], None)
+                .expect("默认策略应可编译");
+        assert!(!compiled.is_excluded(
+            r"c:\users\alice\docs\report.docx",
+            findx2_core::policy::Scope::FileIndex
+        ));
+    }
+
+    #[test]
+    fn build_index_policy_merges_extra_dirs_across_all_scopes() {
+        let extra = vec![r"C:\proj\scratch".to_string()];
+        let policy = build_index_policy(None, &extra).expect("应接受额外排除目录");
+        let compiled =
+            findx2_core::policy::CompiledPolicy::compile(&policy, &[r"C:\".to_string()], None)
+                .unwrap();
+        for scope in [
+            findx2_core::policy::Scope::FileIndex,
+            findx2_core::policy::Scope::Content,
+            findx2_core::policy::Scope::Archive,
+        ] {
+            assert!(
+                compiled.is_excluded(r"c:\proj\scratch\a.txt", scope),
+                "--exclude-dir 应作用于 {scope:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_index_policy_reads_policy_json_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.bin.policy.json");
+        let mut policy = findx2_core::policy::IndexPolicy::with_defaults();
+        policy.add_user_dir(r"D:\only-me".to_string(), findx2_core::policy::Scopes::ALL);
+        std::fs::write(&path, serde_json::to_vec(&policy).unwrap()).unwrap();
+
+        let loaded = build_index_policy(Some(&path), &[]).expect("策略 JSON 应可加载");
+        let compiled =
+            findx2_core::policy::CompiledPolicy::compile(&loaded, &[r"D:\".to_string()], None)
+                .unwrap();
+        assert!(compiled.is_excluded(
+            r"d:\only-me\x.txt",
+            findx2_core::policy::Scope::FileIndex
+        ));
+    }
+
+    #[test]
+    fn build_index_policy_rejects_broken_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.json");
+        std::fs::write(&path, br#"{"rules": [ { oops"#).unwrap();
+        let err = build_index_policy(Some(&path), &[]).expect_err("坏 JSON 必须报错，不能静默用默认策略");
+        let msg = err.to_string();
+        assert!(msg.contains("排除策略"), "错误信息应指明是排除策略，实际：{msg}");
+    }
+
+    // —— 输出列与格式化 ——
+
+    #[test]
+    fn format_size_switches_units_at_1024_boundaries() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1024), "1.00 KB");
+        assert_eq!(format_size(1024 * 1024), "1.00 MB");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024 / 2), "1.50 GB");
+    }
+
+    #[test]
+    fn format_filetime_local_has_minute_resolution() {
+        const FT_UNIX_EPOCH: u64 = 11_644_473_600 * 10_000_000;
+        let base = FT_UNIX_EPOCH + 1_700_000_000 * 10_000_000;
+        let same_second = format_filetime_local(base + 9_999_999);
+        let next_minute = format_filetime_local(base + 60 * 10_000_000);
+
+        let a = format_filetime_local(base);
+        assert_eq!(a, same_second, "不足 1 秒的差异不应改变分钟级显示");
+        assert_ne!(a, next_minute, "跨分钟必须不同");
+        assert_eq!(a.len(), 16, "格式应为 YYYY-MM-DD HH:MM，实际 {a}");
+        // 早于 unix epoch 的 FILETIME（含 0）不 panic
+        assert_eq!(format_filetime_local(0).len(), 16);
+    }
+
+    #[test]
+    fn table_cells_follow_requested_column_order() {
+        let h = hit("a.txt", r"C:\docs\a.txt", 2048, 11_644_473_600 * 10_000_000);
+        let cols = [OutColumn::Path, OutColumn::Name, OutColumn::Size];
+        assert_eq!(header_cells(&cols), vec!["Path", "Name", "Size"]);
+        assert_eq!(
+            row_cells(&h, &cols),
+            vec![
+                r"C:\docs\a.txt".to_string(),
+                "a.txt".to_string(),
+                "2.00 KB".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn out_column_accepts_documented_names() {
+        assert!(matches!(
+            OutColumn::from_str("name", false),
+            Ok(OutColumn::Name)
+        ));
+        assert!(matches!(
+            OutColumn::from_str("path", false),
+            Ok(OutColumn::Path)
+        ));
+        assert!(matches!(
+            OutColumn::from_str("size", false),
+            Ok(OutColumn::Size)
+        ));
+        assert!(matches!(
+            OutColumn::from_str("modified", false),
+            Ok(OutColumn::Modified)
+        ));
+        assert!(OutColumn::from_str("bogus", false).is_err());
+    }
+
+    #[test]
+    fn dir_size_sums_nested_files_and_tolerates_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.bin"), vec![0u8; 100]).unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("b.bin"), vec![0u8; 250]).unwrap();
+
+        assert_eq!(dir_size(dir.path()), 350);
+        assert_eq!(dir_size(&dir.path().join("missing")), 0);
+    }
 }
