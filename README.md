@@ -42,6 +42,10 @@
 - **索引与增量**：MFT 首建 + USN 续跑，支持多卷、checkpoint 与元数据后台回填（详见下文「建索引与元数据回填」）。
 - **多入口**：`findx2` CLI 本地搜 / 建库；`findx2-service` 做命名管道与 Everything 兼容；**FindX**（原生 GPUI）托盘与搜索 UI，可选服务模式或单进程提权模式。
 - **查询语法**：顶层 `|` OR、多词 AND、排除 `!`、各类 `func:` 与时间/大小/路径修饰符等（详见下文「查询语法」）。
+- **全文与内容检索**：tantivy 倒排 + jieba 分词，覆盖 Office / PDF / 代码 / 纯文本，可选 OCR；拼音辅库让中文名能按拼音命中。
+- **AI 接口（MCP）**：`findx mcp` 暴露 10 个工具，写操作必须走 `plan → 用户审批 → apply`，可 `undo`，全程审计。
+- **WSL 索引**：在发行版内部跑静态 agent，把 Linux 文件作为伪卷挂进「此电脑」。
+- **通知**：索引建库完成、服务异常、AI 待审批统一走 `findx2-notify`（托盘气泡，失败落盘补发）。
 
 ## 性能与内存
 
@@ -50,16 +54,20 @@
 | 指标 | findx2 | Everything 1.5 |
 | --- | --- | --- |
 | 服务常驻 RSS | **691.9 MB** | ~700 MB |
-| `index.bin` 体积（v5 紧凑布局） | **550 MiB** | n/a |
+| `index.bin` 体积（当时口径，v5 单文件） | **550 MiB** | n/a |
 | 索引加载耗时 | 6.4 s | n/a |
 | 常用单词搜索延迟（500 hits 截断） | 75 – 89 ms | ~80 ms |
 | 全表扫描（429 万 hits、`n` 单字符） | 110 ms | n/a |
+
+> 上表是 2.3–2.4 时期 **v5 单文件格式**的口径。2.5 起主格式改为 **v6/v7 分段目录**，
+> 2.7 又因纳入 `AllocationSize` 让 `FileEntry` 回到 40 B：生产库实测 185.5 MB → 202.8 MB
+> （+17.3 MB）、内存 +18.9 MB。判断当前体积与内存请以当版发版记录为准。
 
 近期内存优化路径（1.2 GB → 691 MB）：
 
 1. `FrnIdxMap`：`FxHashMap<u64, u32>` → `sorted: Vec<(u64, u32)> + overlay`，省 ~200 MB。
 2. 删 `names_lower_buf`：搜索热路径用栈缓冲即时 ASCII 小写化（`name_lower_into`），省 ~175 MB。
-3. `FileEntry` 紧凑化 40 B → 32 B：`mtime`/`ctime` 由 FILETIME u64 改为 unix 秒 u32（覆盖到 2106 年），对外 IPC/SearchHit 仍然返回 FILETIME，零兼容破坏；同时 `index.bin` 升 v5（v4 自动迁移），省 ~125 MB + 64 MiB 盘体积。
+3. `FileEntry` 紧凑化 40 B → 32 B：`mtime`/`ctime` 由 FILETIME u64 改为 unix 秒 u32（覆盖到 2106 年），对外 IPC/SearchHit 仍然返回 FILETIME，零兼容破坏；同时 `index.bin` 升 v5（v4 自动迁移），省 ~125 MB + 64 MiB 盘体积。（v7 因加入 `allocated` 回到 40 B，见下文「索引文件格式」。）
 4. `names_buf` 构建期名字去重（interning）：重复文件名/目录名共享同一段字节（node_modules、`.git/objects`、winsxs 等场景重名率很高），目录名统一 null 终止使同名文件/目录可互相共享；去重哈希表构建结束即整体释放，**运行时零常驻开销**，`index.bin` 同步缩小且 v5 格式不变。实测本机 371 万条目（`C:\Windows` + 用户目录）names_buf 84.6 MB → 45.2 MB，省 46.6%（`cargo run -p findx2-core --release --example dedup_stat -- <目录>` 可复现）。
 
 ## 子串查询剪枝（trigram 倒排）与 mmap 加载
@@ -86,7 +94,7 @@
 
 前缀查询原来走逐条 retain 的慢路径（72–76 ms），剪枝后加速最显著。边车构建成本 0.59 s / 49.8 MiB（建库或 service 启动时后台完成一次）；查询越稀疏加速越大，高频词退化为全表扫描路径、无额外开销。
 
-`index.bin` 加载自 v5 起走 **mmap + 整段 memcpy** 快路径（entries 段按 `align_of::<FileEntry>` 对齐校验后一次性拷入，未对齐退回逐条解析），115 万条目加载 63 ms、8.5M 条目约 0.7 s 量级，页缓存热态更快。
+v5 单文件格式的加载走 **mmap + 整段 memcpy** 快路径（entries 段按 `align_of::<FileEntry>` 对齐校验后一次性拷入，未对齐退回逐条解析），115 万条目加载 63 ms、8.5M 条目约 0.7 s 量级，页缓存热态更快。2.5 起主格式换成 v6/v7 分段目录后，条目按段 `read_exact` 读进内存（`persist_tx::load_current`），trigram 边车仍是 mmap + 预取。
 
 ## 拼音查询剪枝（trigram ∪ cjk_names）
 
@@ -113,7 +121,7 @@
 
 ## `path:` 查询两段式过滤
 
-现代 v6 索引为省内存**刻意不物化**目录全路径（与 Everything 一致，`dir_paths_buf` 仅 v2–v4 旧格式
+v6/v7 分段索引为省内存**刻意不物化**目录全路径（与 Everything 一致，`dir_paths_buf` 仅 v2–v4 旧格式
 回填时存在）。旧实现做 `path:` 查询时对**每条命中**沿 `dir_idx` 父链重建小写全路径再子串匹配，
 带堆分配的父链回溯乘上命中数就是灾难：414 万条目库实测 **6.5 s**。
 
@@ -193,18 +201,54 @@ xdoc-gpui = { path = "../findx/crates/xdoc-gpui" }
 - 用法与 API：[`crates/xdoc-gpui/README.md`](crates/xdoc-gpui/README.md)
 - **发版 / 升级 gpui-kit / 版本策略 / 失败处置**：[`docs/XDOC-RELEASE-RUNBOOK.md`](docs/XDOC-RELEASE-RUNBOOK.md)
 - 库版本独立于 App 版本（库 `0.1.x`，App `2.7.x`）
+## 全文检索 / AI 接口 / WSL（2.5–2.7 新增能力）
+
+**全文索引**（`findx2-content`，tantivy schema v6）覆盖 Office、PDF（pdfium 光栅）、markdown/CSV/代码与纯文本，可另装 OCR 组件；schema 字段含 `title` / `author` / `company` / `tags` / `partial_reasons` / `has_macros` / `has_external_links`，并配拼音辅库让中文名按拼音命中。构建是**文档优先两阶段**：文档建完即可搜、代码后台补齐，断点带阶段字段可续建。
+
+```bash
+findx2 content-index --index index.bin            # 增量构建
+findx2 content-index --index index.bin --rebuild  # 全量重建（服务在跑时会拒绝，见下）
+findx2 content-optimize --index index.bin
+```
+
+> tantivy 索引目录只支持**单写者**。服务在跑时用 CLI `--rebuild` 抢同一个索引，实测抽取 1,056,274 篇只落 831,386 篇（**静默丢 21%**，日志不报错）。正确入口是 GUI「设置 → 全文索引 → 重建」——服务内部构建、构建期间照常服务。逃生口 `FINDX_ALLOW_CONCURRENT_CONTENT_BUILD=1` 仅供调试。
+
+**AI 接口（MCP）**：`findx mcp` 走 stdio JSON-RPC 2.0，Claude Desktop / Cursor / Codex 填「一个可执行文件 + 参数」即可连（复用 `findx2.exe`，不额外分发二进制）：
+
+| 层 | 工具 |
+| --- | --- |
+| 只读（默认全开） | `search_files` `get_index_status` `usage_top` `disk_report` `list_tags` |
+| 计划 | `organize_plan` |
+| 写操作（需审批） | `organize_apply` `undo_operation` `tag_apply` `rename_apply` |
+
+写操作**不经过** `findx2-service`（它是 `LocalSystem`，替用户改文件会把属主变成 SYSTEM、污染 ACL）：由 `findx2-actions` 在用户会话执行。防护包括 `plan_id` 10 分钟过期、`items_hash` 不一致即 `plan_stale`、审批队列落盘 `%LOCALAPPDATA%\FindX\approvals`、300 s 无响应视为拒绝但条目保留可事后批准、审批读到即删（一次批准不能用两次）、全过程写 `audit/mcp.jsonl`。设计见 [`docs/ARCHITECTURE-2026-12.md`](docs/ARCHITECTURE-2026-12.md)。
+
+**WSL 索引**：不在 Windows 侧走 9P 枚举（实测 1.8k 条目/秒，300 万条目要 30 分钟，且没有稳定 inode），而是在发行版内部跑静态 musl agent（`findx2-wsl-agent`）扫原生 inode（同规模 37 秒），结果作为伪卷（`volume_letter = 0xC0 + n`、`root_prefix = \wsl.localhost\<发行版>`）挂进「此电脑」，可搜索/预览/打开，增量走 inotify。详见 [`docs/WSL-INDEXING.md`](docs/WSL-INDEXING.md)。
+
+**通知**：`findx2-notify` 统一投递「索引建库完成 / 服务异常 / 更新就绪 / AI 待审批」。主通道是托盘气泡（`NIF_INFO`，不需要快捷方式 AUMID），失败落盘 `pending.jsonl` 下次启动补发；同类 Info 30 秒窗口合并，`ApprovalPending` **永不合并**。
+
 ## 工作区
 
 ```
 crates/
-  findx2-core      # 索引、查询解析、搜索引擎、持久化（平台无关）
-  findx2-windows   # MFT、USN、OpenFileById 等 Windows 专属
-  findx2-cli       # findx2.exe / fx.exe（建索引、search、watch、remote）
-  findx2-ipc       # 服务/客户端共享 DTO（JSON 协议）
-  findx2-service   # findx2-service.exe（前台 / SCM 服务、命名管道、Everything IPC）
-  findx2-linux     # 占位（验证平台抽象）
-  findx2-macos     # 占位
-   findx2-gui-native # 原生 GPUI 图形界面（搜索 / 文件 / 占用 / 设置），Windows 下通过命名管道与服务通信
+  findx2-core        # 索引结构、查询解析、搜索引擎、占用聚合、持久化（v5/v6/v7 + WAL）——平台无关
+  findx2-policy      # 统一排除策略：目录前缀/Glob/正则/.gitignore，分 file_index·content·archive 三作用域
+  findx2-windows     # MFT 枚举、USN 增量、OpenFileById 与批量目录查询、NTFS 身份/拓扑
+  findx2-linux       # 平台实现（并行 getdents64 扫描）
+  findx2-macos       # 平台实现
+  findx2-ipc         # 服务/客户端共享 DTO 与 JSON 行协议（命名管道 / Unix socket）
+  findx2-service     # findx2-service.exe：加载索引、USN 监听、命名管道、Everything IPC、全文/归档/OCR、启动自动压缩
+  findx2-cli         # findx2.exe / fx.exe：index/search/status/compact/watch/remote/content-index/policy/mcp
+  findx2-content     # 全文索引（tantivy，schema v6）：抽取、OCR、拼音辅库、snippet、facts
+  findx2-archive     # 压缩包条目解析（zip/tar 等）
+  findx2-actions     # 写操作能力层：标签、整理计划、批量改名、回收站、审批队列（GUI 与 AI 共用同一实现）
+  findx2-notify      # 通知子系统：托盘气泡（NIF_INFO）、去重合并、落盘补发
+  findx2-mcp         # MCP 服务端：10 个工具 + plan/apply/undo + 审批队列 + 审计
+  findx2-wsl-agent   # musl 静态 agent：在 WSL 发行版内部 scan / watch
+  findx2-gui-native  # 原生 GPUI 界面（搜索/文件/占用/预览/设置/审批窗），只经 IPC 与服务通信
+  xdoc-model         # 文档解析与版式模型（docx/doc/xlsx/xls/pptx/ppt/md/csv/odf/msg/rtf/pdf）
+  xdoc-gpui          # GPUI 文档渲染组件（配色与图片解码由宿主注入，pin gpui-kit =0.9.1）
+  findx2-pinyin      # 拼音字母表唯一实现（ü→v 归一化、音节切分）
 ```
 
 ## 两种运行模式
@@ -290,9 +334,19 @@ findx2-service uninstall
 
 ## 索引文件格式
 
-当前 `index.bin` 为 **v5**：FileEntry 32 字节紧凑布局（mtime/ctime u32 unix 秒），目录路径按需解析（不物化到磁盘）。`watch` 会写真实 `volume_serial` / `usn_journal_id` / `last_usn`，从上次游标续跑；Journal 被重建（ID 变化）时会全量重建。
+当前是 **v7**，落盘形态为**分段目录** `index.bin.v6/`（目录名沿用 v6，真实版本号在 `manifest.json` 里）：
 
-加载兼容：v3 / v4 老索引在 load 时一次性迁移到 v5 内存布局，下次保存写出 v5。
+| 文件 | 内容 |
+| --- | --- |
+| `manifest.json` | 版本 / 代数 / 各段长度 / 各卷游标；`tmp` + `rename` 原子提交，是唯一 commit 点 |
+| `entries.dat` | `N × 40 B` 定长 `FileEntry`（mtime/ctime 为 u32 unix 秒；v7 起含 `allocated` 物理占用） |
+| `frns.dat` / `dirs.dat` / `ranges.dat` | `N × 8 B` FRN、`D × 24 B` 目录、`D × 8 B` 路径区间 |
+| `names.dat` | 变长名字池（构建期 intern 去重），只追加 |
+| `dirpaths.dat` | 通常为空——目录全路径按需由父链拼，不物化 |
+
+提交协议：读 manifest → 各段截到 manifest 长度（丢掉上次崩溃的 torn tail）→ 回放本批 mutation（原地 pwrite / 尾部 append，偏移对不上即 `NeedFull` 全量重建）→ `sync_all` → 原子 rename 新 manifest（代数 +1）。崩溃在 rename 前就退回旧代数、按旧游标幂等重放 USN；rename 后即 durable。配套还有 WAL v2（`wal.rs`）与 `checkpoint_fence` 写入栅栏。`watch` 写真实 `volume_serial` / `usn_journal_id` / `last_usn` 从游标续跑，Journal 被重建（ID 变化）时整卷重建。
+
+兼容性：**v2/v3/v4 已明确拒绝**（字段级编码有 UB，历史表现是"卡在建库中"），报"版本过旧，请重建索引"；v5 单文件与 v6 段目录都能加载，缺 `allocated` 时落 0，由服务端跑一次 MFT 补采后按 v7 落盘。
 
 trigram 剪枝有两个边车：`<index>.tri`（倒排表，构建/重建时原子替换）与 `<index>.tri.pending`（增量位图 + 快照条目数，随 `index.bin` 一起落盘；加载时若两者快照数不一致则禁用剪枝回退全表扫描）。边车缺失/损坏一律静默降级，service 启动时后台补建。
 
