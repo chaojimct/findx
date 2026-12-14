@@ -53,18 +53,50 @@ pub struct PlanItem {
     pub tags: Vec<String>,
 }
 
+/// tags.json 的解析位置：`FINDX_TAGS_JSON` 显式覆盖 → 否则 `%APPDATA%\FindX\tags.json`。
+///
+/// 覆盖项存在的理由：`findx2-service` 以 `LocalSystem` 运行时 `%APPDATA%` 指向
+/// `systemprofile`，**永远读不到交互用户的 tags.json**，内容索引的 `tags` 字段因此恒空
+/// （多用户歧义仍待独立课题解决）。有了这个变量，运维/安装侧只要把用户侧快照放到一个
+/// 服务可读的位置并指过来，就能让 `tags` 生效，不必改 IPC 协议。
+fn tags_json_path() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("FINDX_TAGS_JSON") {
+        let p = std::path::PathBuf::from(p);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("FindX")
+        .join("tags.json")
+}
+
+/// 读不到标签快照时只提醒一次（每篇文档都提醒会把日志刷爆）。
+fn warn_missing_tags_once(path: &std::path::Path) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if WARNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    findx2_core::progress!(
+        "内容索引：读不到标签快照 {}，本次构建 tags 字段为空（服务以 LocalSystem 运行时属预期；可用 FINDX_TAGS_JSON 指向用户侧快照）",
+        path.display()
+    );
+}
+
 /// tags.json 标签名查询：键 → 标签名（缓存按文件 mtime 失效）。
 /// 权威数据在 GUI 侧 `%APPDATA%\FindX\tags.json`；读不到时返回空，不阻断构建。
 fn doc_tags_snapshot() -> std::sync::Arc<std::collections::HashMap<String, Vec<String>>> {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<(Option<std::time::SystemTime>, std::sync::Arc<std::collections::HashMap<String, Vec<String>>>)>> =
         OnceLock::new();
-    let path = std::env::var_os("APPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("FindX")
-        .join("tags.json");
+    let path = tags_json_path();
     let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if mtime.is_none() {
+        warn_missing_tags_once(&path);
+    }
     let cache = CACHE.get_or_init(|| Mutex::new((None, std::sync::Arc::new(Default::default()))));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if guard.0 == mtime && mtime.is_some() {
@@ -969,5 +1001,91 @@ mod tests {
             "c:\\users\\chaoj\\docs\\report.docx",
             findx2_core::policy::Scope::Content
         ));
+    }
+
+    // —— 标签快照（tags.json）：路径解析 + 键匹配 ——
+    //
+    // 服务以 LocalSystem 运行时读不到交互用户的 tags.json，是已知限制；
+    // 下面钉住「覆盖项能指到别处」和「键匹配口径」，避免以后改坏这两条。
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct RestoreEnv(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("FINDX_TAGS_JSON", v),
+                None => std::env::remove_var("FINDX_TAGS_JSON"),
+            }
+        }
+    }
+
+    #[test]
+    fn tags_json_path_honors_env_override() {
+        let _guard = env_lock();
+        let _restore = RestoreEnv(std::env::var_os("FINDX_TAGS_JSON"));
+
+        std::env::set_var("FINDX_TAGS_JSON", r"D:\share\FindX\tags-user.json");
+        assert_eq!(
+            super::tags_json_path(),
+            std::path::PathBuf::from(r"D:\share\FindX\tags-user.json")
+        );
+
+        // 空值不算覆盖，回落到 %APPDATA%\FindX\tags.json
+        std::env::set_var("FINDX_TAGS_JSON", "");
+        let fallback = super::tags_json_path();
+        assert!(
+            fallback.ends_with("FindX/tags.json"),
+            "fallback 应指向 FindX/tags.json，实际 {}",
+            fallback.display()
+        );
+    }
+
+    #[test]
+    fn lookup_doc_tags_merges_serial_and_path_keys_without_duplicates() {
+        let mut map: std::collections::HashMap<String, Vec<String>> = Default::default();
+        map.insert("1234|42".into(), vec!["重要".into(), "合同".into()]);
+        // 路径兜底键：小写 + 正斜杠（与 findx2-actions::tags 的写入口径一致）
+        map.insert("path|c:/docs/a.txt".into(), vec!["合同".into(), "归档".into()]);
+
+        assert_eq!(
+            super::lookup_doc_tags(&map, 1234, "v1", 42, r"C:\Docs\A.txt"),
+            vec!["重要", "合同", "归档"],
+            "同一标签跨键命中应去重"
+        );
+
+        // 卷键口径（serial 未知时仍可按卷键命中）
+        let mut by_key: std::collections::HashMap<String, Vec<String>> = Default::default();
+        by_key.insert("v1|42".into(), vec!["待办".into()]);
+        assert_eq!(
+            super::lookup_doc_tags(&by_key, 9999, "v1", 42, r"C:\x.txt"),
+            vec!["待办"]
+        );
+
+        // 完全没有标签：空，不 panic
+        let empty: std::collections::HashMap<String, Vec<String>> = Default::default();
+        assert!(super::lookup_doc_tags(&empty, 1, "v", 2, r"C:\y.txt").is_empty());
+    }
+
+    #[test]
+    fn doc_tag_names_reads_snapshot_behind_override() {
+        let _guard = env_lock();
+        let _restore = RestoreEnv(std::env::var_os("FINDX_TAGS_JSON"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tags.json");
+        std::fs::write(
+            &path,
+            r#"{"tags":[{"id":"t1","name":"合同"}],"files":{"1234|42":["t1"]}}"#,
+        )
+        .unwrap();
+        std::env::set_var("FINDX_TAGS_JSON", &path);
+
+        assert_eq!(super::doc_tag_names(1234, "v1", 42, r"C:\a.txt"), vec!["合同"]);
+        // 键不匹配的文档不该被灌标签
+        assert!(super::doc_tag_names(1234, "v1", 43, r"C:\b.txt").is_empty());
     }
 }
