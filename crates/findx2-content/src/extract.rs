@@ -452,22 +452,19 @@ pub fn should_extract_known(path: &Path, size: u64, attrs: u32) -> Option<u64> {
     let c = classify(path)?;
     #[cfg(windows)]
     {
-        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
         const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x400000;
         // 只信任 RECALL_ON_DATA_ACCESS：那是 Win10+ 云端按需文件（OneDrive/WPS 云）
         // 的确定标志，见到就不碰，读一次会触发整文件下载。
         //
-        // OFFLINE(0x1000) **不能单独作为判据**：实测本机全盘 PDF 在索引里的 attrs
-        // 都是 0x1500 / 0x40001500（含 OFFLINE），而它们的真实属性只有
-        // Archive|NotContentIndexed —— 于是七千多个 PDF 全在这里被当成云占位文件
-        // 跳过，一篇正文都没进内容库（索引里搜得到文件名、搜不到内容）。
-        // 见到 OFFLINE 就退回 stat 复核：真云文件仍会被 should_extract 的实测
-        // 属性挡住（它同时检查 OFFLINE 与 RECALL），不会触发下载；假阳性则正常抽取。
+        // OFFLINE(0x1000) **直接不采信**，两个原因都在本机实测：
+        // - 假阳性极多：全盘 PDF 在索引里都是 0x1500（含 OFFLINE），真实属性却只是
+        //   Archive|NotContentIndexed，七千多个 PDF 因此一篇正文都没进库；
+        // - 复核太贵：十几万条目带这个位，逐个 stat 复核把线程累计 stat 从 35s
+        //   抬到 2373s，直接吃掉免 stat 优化省下来的全部时间。
+        // 真云文件的兜底在 should_extract：它用实测到的属性同时查 OFFLINE 与
+        // RECALL，所以只会有「索引里漏标」的极小风险，不会把云端文件整批读下来。
         if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0 {
             return None;
-        }
-        if attrs & FILE_ATTRIBUTE_OFFLINE != 0 {
-            return should_extract(path);
         }
     }
     if size > c.limit {
