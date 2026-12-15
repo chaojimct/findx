@@ -16,7 +16,8 @@ use findx2_core::{volume_key_for, IndexStore};
 use rayon::prelude::*;
 
 use crate::{
-    extract_text, index::ContentIndex, lower_name_supported, open_or_create, should_extract,
+    extract_text, index::ContentIndex, lower_name_supported, open_or_create,
+    should_extract_known,
     DocMeta, Error, Result,
 };
 
@@ -71,6 +72,9 @@ pub struct PlanItem {
     pub path: String,
     pub mtime: u64,
     pub size: u64,
+    /// NTFS 文件属性（来自索引的 USN 记录）。抽取前判云占位要用它——
+    /// 有了它就不必再 stat 一次去拿属性（冷盘 13–18ms/篇）。
+    pub attrs: u32,
     /// 标签名（规划时从 tags.json 灌入；无标签为空）。
     pub tags: Vec<String>,
 }
@@ -699,6 +703,7 @@ pub fn plan_range_from_store(
             path: p,
             mtime: e.mtime as u64,
             size: e.size,
+            attrs: e.attrs,
             tags,
         });
     }
@@ -893,8 +898,12 @@ impl ContentBuilder {
                             .par_iter()
                             .map(|item| {
                                 let path = Path::new(&item.path);
+                                // 用索引里的 size/attrs 判定，免掉这次 stat：
+                                // 冷盘上 metadata() 13–18ms/篇，10 万篇就是 1800s
+                                // 线程累计（占 42%），而它要的信息索引里全有。
                                 let t_stat = std::time::Instant::now();
-                                let eligible = should_extract(path).is_some();
+                                let eligible =
+                                    should_extract_known(path, item.size, item.attrs).is_some();
                                 let stat_us = t_stat.elapsed().as_micros() as u64;
                                 if !eligible {
                                     return ExtractOutcome {
@@ -1264,6 +1273,7 @@ mod tests {
             path: path.to_string(),
             mtime: 0,
             size: 0,
+            attrs: 0,
             tags: Vec::new(),
         }
     }

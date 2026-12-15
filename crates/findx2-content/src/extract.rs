@@ -387,7 +387,16 @@ pub fn lower_name_supported(lower: &[u8]) -> bool {
 
 
 /// 是否值得抽取：扩展名/无扩展名白名单 + 大小预检。目录/超限返回 None（跳过，非错误）。
-pub fn should_extract(path: &Path) -> Option<u64> {
+/// 路径分类结果（纯 CPU，不碰磁盘）。
+struct PathClass {
+    limit: u64,
+    is_image: bool,
+}
+
+/// 「这个路径是否在全文索引范围内」的纯 CPU 判定：扩展名白名单、OCR 开关、
+/// 索引类型开关、大小上限。所有需要磁盘的判定（是不是文件、多大、什么属性）
+/// 留给调用方——因为索引里这些信息本来就有，不必再 stat 一次。
+fn classify(path: &Path) -> Option<PathClass> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -410,7 +419,6 @@ pub fn should_extract(path: &Path) -> Option<u64> {
     if !supported {
         return None;
     }
-    let meta = std::fs::metadata(path).ok()?;
     let limit = if is_image {
         crate::ocr::IMAGE_MAX_BYTES
     } else {
@@ -425,8 +433,45 @@ pub fn should_extract(path: &Path) -> Option<u64> {
     if index_kinds() & kind == 0 {
         return None;
     }
-    let too_small = is_image && meta.len() < crate::ocr::IMAGE_MIN_BYTES;
-    if !meta.is_file() || meta.len() > limit || meta.len() == 0 || too_small {
+    Some(PathClass { limit, is_image })
+}
+
+/// 用索引里已知的 `size` / `attrs` 判定是否抽取，**不做 stat**。
+///
+/// 为什么要它：`should_extract` 唯一的目的就是拿文件大小和属性，但在冷盘上
+/// `metadata()` 实测 **13–18ms/次**（要读 MFT 记录），全量构建 10 万篇就是
+/// 1800s 线程累计时间，占线程总时间的 42%。而索引的 `FileEntry` 本来就带着
+/// `size` 和 `attrs`（都来自 USN 记录），语义等价。
+///
+/// `size == 0` 时退回 stat：可能真是空文件，也可能是老索引没回填——不能凭 0
+/// 判定「空」就把文件漏掉（用户明确要求小文件必须收）。
+pub fn should_extract_known(path: &Path, size: u64, attrs: u32) -> Option<u64> {
+    if size == 0 {
+        return should_extract(path);
+    }
+    let c = classify(path)?;
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x400000;
+        if attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
+            return None;
+        }
+    }
+    if size > c.limit {
+        return None;
+    }
+    if c.is_image && size < crate::ocr::IMAGE_MIN_BYTES {
+        return None;
+    }
+    Some(size)
+}
+
+pub fn should_extract(path: &Path) -> Option<u64> {
+    let c = classify(path)?;
+    let meta = std::fs::metadata(path).ok()?;
+    let too_small = c.is_image && meta.len() < crate::ocr::IMAGE_MIN_BYTES;
+    if !meta.is_file() || meta.len() > c.limit || meta.len() == 0 || too_small {
         return None;
     }
     // 云占位文件（OneDrive/WPS 云随用随下）：读一次触发整文件下载，
