@@ -97,6 +97,10 @@ struct BuildProgress {
     extracted: u64,
     skipped: u64,
     failed: u64,
+    /// 失败样本前几条（含具体错误原因）。以前这些只留在构建线程的 BuildStats
+    /// 里，收尾就随线程一起消失，于是「失败五万篇」这种问题现场一点线索都没有，
+    /// 只能靠重跑一轮去猜。同步到 status 里，构建进行中就能查。
+    failed_samples: Vec<String>,
     prev_state: StateKind,
 }
 
@@ -864,6 +868,7 @@ fn start_build_scope(
             extracted: 0,
             skipped: 0,
             failed: 0,
+            failed_samples: Vec::new(),
             prev_state,
         });
         g.stash.clear();
@@ -946,6 +951,18 @@ pub(crate) fn status_snapshot() -> ContentStatusSnapshot {
             "增量丢批 {} 次（搜索优先；重建可自愈）",
             g.dropped_batches
         ));
+    } else if let Some(b) = g.build.as_ref() {
+        // 构建进行中：把失败样本前几条挂出来，直接能看到「失败原因」，
+        // 不用再等一轮全量跑完去猜。
+        if !b.failed_samples.is_empty() {
+            let brief: Vec<String> = b
+                .failed_samples
+                .iter()
+                .take(3)
+                .map(|s| s.chars().take(140).collect::<String>())
+                .collect();
+            error = Some(format!("失败样本 {} 条：{}", b.failed, brief.join(" ｜ ")));
+        }
     }
     ContentStatusSnapshot {
         state: g.state.as_str(),
@@ -1671,6 +1688,39 @@ fn promote_dir(tmp: &Path, fin: &Path) -> Result<(), String> {
     }
 }
 
+/// 发布兜底：旧目录 rename 不掉时，把新库搬到一个全新目录并改写指针。
+///
+/// Windows 上只要旧库目录里还有任何一个句柄——并发搜索临时 clone 的 Arc、
+/// 正在收尾的增量 worker、甚至杀毒软件的扫描句柄——`rename(旧目录)` 就会
+/// 一直返回 `os error 5 拒绝访问`，退避重试再久也没用。
+///
+/// 那就干脆不碰旧目录：新库改名 → `<index>.content-dir` 指向新名字 → 调用方
+/// 按指针重新打开。旧目录原样留在盘上，由下一次启动的清理逻辑回收。
+/// 全程只 rename 我们自己刚建好、writer 已关闭的目录，成功率接近 100%。
+fn promote_side(index_bin: &Path, tmp: &Path) -> Result<std::path::PathBuf, String> {
+    let parent = tmp.parent().ok_or("新建目录没有父目录")?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let target = parent.join(format!("content-{nanos}"));
+    std::fs::rename(tmp, &target).map_err(|e| format!("新索引换名失败：{e}"))?;
+
+    let mut side = index_bin.as_os_str().to_owned();
+    side.push(".content-dir");
+    let side = std::path::PathBuf::from(side);
+    let old = std::fs::read_to_string(&side).ok();
+    if let Err(e) = std::fs::write(&side, format!("{}\n", target.display())) {
+        // 指针写不进去就别留半成品：改名回退，指针恢复原样。
+        let _ = std::fs::rename(&target, tmp);
+        if let Some(o) = old {
+            let _ = std::fs::write(&side, o);
+        }
+        return Err(format!("写内容索引指针失败：{e}"));
+    }
+    Ok(target)
+}
+
 fn run_build(
     engine: Arc<SearchEngine>,
     index_bin: PathBuf,
@@ -1679,7 +1729,9 @@ fn run_build(
     cancel_flag: Arc<AtomicBool>,
     scope: BuildScope,
 ) {
-    let final_cdir = findx2_content::content_dir_for(&index_bin);
+    // 发布兜底（promote_side）成功后这里会被改写成新目录名，后面的拼音辅库、
+// 断点清理都跟着走新目录，所以必须是 mut。
+    let mut final_cdir = findx2_content::content_dir_for(&index_bin);
     let build_epoch = hub()
         .lock()
         .ok()
@@ -1888,6 +1940,12 @@ fn run_build(
                         b.extracted = s.extracted;
                         b.skipped = s.skipped;
                         b.failed = s.failed;
+                        // 失败样本跟着进度一起暴露出去：构建中就能查明「为什么失败」，
+                        // 不必等收尾（样本那时已随线程消失）。
+                        if s.failed > 0 {
+                            let n = s.failed_samples.len().min(8);
+                            b.failed_samples = s.failed_samples[..n].to_vec();
+                        }
                     }
                 }
                 !flag.load(Ordering::Acquire)
@@ -2223,10 +2281,34 @@ fn run_build(
     }
     if use_tmp {
         // 发布前先卸掉旧库句柄，否则 Windows 上的目录 rename 必然失败（见
-        // detach_content 注释）。成功后旧引用直接丢弃；失败则重新打开旧库。
+        // detach_content 注释）。
+        //
+        // 顺序是关键：必须**先 drop 再 rename**。曾经写成 `detach → promote →
+        // drop(detached)`，detached 自己就握着旧库的 mmap 和 docstore 句柄，
+        // rename 时它们还活着，于是十二次重试全部 `os error 5`——等于没卸。
+        // 另外构建入口 clone 的 `prev` 也持着同一份 Arc，一并释放。
         let detached = detach_content();
-        let promote_result = promote_dir(&cdir, &final_cdir);
         drop(detached);
+        drop(prev);
+        let mut promote_result = promote_dir(&cdir, &final_cdir);
+        // 旧目录怎么都移不走（并发搜索/收尾中的增量 worker 还攥着句柄）：
+        // 换一条完全不碰旧目录的路——新库改名 + 指针改指 + 按指针重开。
+        if let Err(e) = &promote_result {
+            if e.starts_with("旧索引移出失败") {
+                match promote_side(&index_bin, &cdir) {
+                    Ok(newdir) => {
+                        append_content_timing(&format!(
+                            "[{}] 旧索引移不走，改走指针切换：{}\n",
+                            chrono::Local::now().format("%H:%M:%S%.3f"),
+                            newdir.display()
+                        ));
+                        final_cdir = newdir;
+                        promote_result = Ok(());
+                    }
+                    Err(e2) => promote_result = Err(format!("{e}；指针切换也失败：{e2}")),
+                }
+            }
+        }
         if let Err(e) = promote_result {
             let mut g = match hub().lock() {
                 Ok(g) => g,

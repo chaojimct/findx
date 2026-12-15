@@ -304,7 +304,12 @@ fn read_frame(out: &mut BufReader<ChildStdout>) -> Result<Option<String>> {
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        // 绝不 wait：这个 Drop 经常在**持池锁**时执行（checkin 丢弃坏 worker、
+        // checkout 淘汰死 worker），而 `wait()` 会一直阻塞到子进程真正退出。
+        // pdfium 在某些畸形 PDF 上会僵死到 TerminateProcess 都得等，于是一次
+        // 回收就把池锁永久占住，16 个抽取线程全部卡在 checkout——实测服务
+        // CPU 归零、构建 35 分钟没有任何进度。Windows 上没有僵尸进程概念，
+        // kill 之后进程句柄一关由系统回收，本进程也不需要它的退出码。
     }
 }
 
