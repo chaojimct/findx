@@ -1008,6 +1008,21 @@ mod imp {
         );
 
         let mut out: Vec<(u64, u64)> = Vec::new();
+        // 记录号 → 物理簇：常驻文件的数据在 MFT 记录体内，读取位置就是记录自身
+        // 所在的簇。`extents` 已按 start_vcn 排序，二分即可换算。
+        let mft_extents = extents.clone();
+        let vcn_to_lcn = |vcn: u64| -> Option<u64> {
+            let i = mft_extents.partition_point(|&(sv, _, _)| sv <= vcn);
+            if i == 0 {
+                return None;
+            }
+            let (sv, lcn, len) = mft_extents[i - 1];
+            if vcn < sv + len {
+                Some(lcn + (vcn - sv))
+            } else {
+                None
+            }
+        };
         let mut buf = vec![0u8; READ_BUF_SIZE];
         for &(start_vcn, lcn, len_clusters) in &extents {
             let ext_offset = lcn * bytes_per_cluster;
@@ -1053,7 +1068,17 @@ mod imp {
                         if !apply_fixups(rec) {
                             return Vec::new();
                         }
-                        match first_data_lcn(rec) {
+                        let loc = match data_lcn_or_resident(rec) {
+                            (Some(l), _) => Some(l),
+                            // 常驻小文件：用记录自己在卷上的簇当位序，和真实 LCN 同一
+                            // 坐标系，因此可以直接混排（<700B 的文件全走这条）。
+                            (None, true) => {
+                                let vcn = ord * record_size as u64 / bytes_per_cluster.max(1);
+                                vcn_to_lcn(vcn)
+                            }
+                            (None, false) => None,
+                        };
+                        match loc {
                             Some(l) => {
                                 let seq = u16::from_le_bytes([rec[0x10], rec[0x11]]) as u64;
                                 vec![(ord | (seq << 48), l)]
@@ -1080,47 +1105,154 @@ mod imp {
         Ok(out)
     }
 
+    /// 用 FRN 直接打开文件（`OpenFileById`），绕开整条目录树。
+    ///
+    /// 为什么值得：机械盘上冷 open 的耗时 98% 在路径解析——实测同一批 <4KB 文件，
+    /// 跨目录 33.7ms/篇、同目录 5.2ms/篇（目录项进缓存后），而真正的数据读取只占
+    /// 1–2%。每个路径组件都要在父目录的索引里查一次，而 FRN 早就在我们索引里，
+    /// 直接交给卷就是一次定位。
+    ///
+    /// `hint` 可以是卷（`E:\`）或该卷上的目录：句柄只用来告诉系统「哪个卷」。
+    pub fn open_file_by_id(hint: &str, frn: u64) -> findx2_core::Result<std::fs::File> {
+        FileIdOpener::new(hint)?.open(frn)
+    }
+
+    /// 复用的 FRN 直读句柄。
+    ///
+    /// 每次调用都重开一次 hint 提示句柄的话，光是那次 open（卷/目录遍历）就要
+    /// 几毫秒，直读反而比按路径 open 更慢——实测 10.1ms/篇 vs 0.15ms/篇。
+    pub struct FileIdOpener {
+        hint: HANDLE,
+    }
+
+    // 句柄本身可以在线程间传（内核对象带自己的引用计数，这里只读不写）。
+    unsafe impl Send for FileIdOpener {}
+    unsafe impl Sync for FileIdOpener {}
+
+    impl FileIdOpener {
+        pub fn new(hint_path: &str) -> findx2_core::Result<Self> {
+            let wide: Vec<u16> = hint_path.encode_utf16().chain(Some(0)).collect();
+            let h = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    None,
+                )
+            }
+            .map_err(w2e("FRN 直读：打开卷/目录句柄"))?;
+            if h.is_invalid() {
+                return Err(findx2_core::Error::Platform(
+                    "FRN 直读：hint 句柄为空".into(),
+                ));
+            }
+            Ok(FileIdOpener { hint: h })
+        }
+
+        pub fn open(&self, frn: u64) -> findx2_core::Result<std::fs::File> {
+            use std::os::windows::io::FromRawHandle;
+            use windows::Win32::Storage::FileSystem::{
+                FileIdType, OpenFileById, FILE_ID_DESCRIPTOR, FILE_FLAG_SEQUENTIAL_SCAN,
+            };
+            unsafe {
+                let mut desc = FILE_ID_DESCRIPTOR::default();
+                desc.dwSize = size_of::<FILE_ID_DESCRIPTOR>() as u32;
+                desc.Type = FileIdType;
+                desc.Anonymous.FileId = frn as i64;
+                let h = OpenFileById(
+                    self.hint,
+                    &desc,
+                    GENERIC_READ.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    FILE_FLAG_SEQUENTIAL_SCAN,
+                )
+                .map_err(w2e("OpenFileById"))?;
+                if h.is_invalid() {
+                    return Err(findx2_core::Error::Platform(
+                        "OpenFileById 返回空句柄".into(),
+                    ));
+                }
+                Ok(std::fs::File::from_raw_handle(h.0 as _))
+            }
+        }
+    }
+
+    impl Drop for FileIdOpener {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.hint);
+            }
+        }
+    }
+
     /// 一条（已还原 USA 的）MFT 记录里未命名 `$DATA` 的首个物理簇。
     ///
     /// - 常驻 `$DATA`（小文件）没有 LCN → `None`（这些文件本来就读得快）。
     /// - 首个 run 是稀疏/空洞（`offset_bytes == 0`）→ `None`（没有物理起点可排）。
     fn first_data_lcn(rec: &[u8]) -> Option<u64> {
+        data_lcn_or_resident(rec).0
+    }
+
+    /// 首簇 + 「是否常驻」。
+    ///
+    /// 常驻 `$DATA`（典型 <700B，实测代码库里 4KB 以下约七成落在这里）没有
+    /// runlist，`first_data_lcn` 只能返回 None，排序时就被甩到队尾按路径序读——
+    /// 而这些恰恰是最该被搜到的小文件（配置、片段、短笔记）。它们的数据就存在
+    /// MFT 记录体内，读取位置等于记录自身的物理簇，所以调用方可以用
+    /// 「记录号 → VCN → LCN」把它也映射到卷内位序上。
+    fn data_lcn_or_resident(rec: &[u8]) -> (Option<u64>, bool) {
         if rec.len() < 0x30 || &rec[0..4] != b"FILE" {
-            return None;
+            return (None, false);
         }
         // 0x16: flags，bit0 = 记录在用。
-        if u16::from_le_bytes(rec[0x16..0x18].try_into().ok()?) & 1 == 0 {
-            return None;
+        if u16::from_le_bytes(rec[0x16..0x18].try_into().unwrap()) & 1 == 0 {
+            return (None, false);
         }
-        let mut off = u16::from_le_bytes(rec[0x14..0x16].try_into().ok()?) as usize;
-        while off + 8 <= rec.len() {
-            let atype = u32::from_le_bytes(rec[off..off + 4].try_into().ok()?);
-            if atype == 0 || atype == 0xFFFF_FFFF {
-                break;
-            }
-            let alen = u32::from_le_bytes(rec[off + 4..off + 8].try_into().ok()?) as usize;
-            if alen < 24 || off + alen > rec.len() {
-                break;
-            }
-            // 0x80=$DATA，off+8=非驻留标志，off+9=名字长度（0=未命名主流）。
-            if atype == 0x80 && rec[off + 8] == 1 && rec[off + 9] == 0 {
-                let lowest_vcn = u64::from_le_bytes(rec[off + 0x10..off + 0x18].try_into().ok()?);
-                if lowest_vcn == 0 && alen >= 0x40 {
+        let off = u16::from_le_bytes(rec[0x14..0x16].try_into().unwrap()) as usize;
+        // 内部实现用 `?` 早退，外层统一折算成「没有物理起点」。
+        fn scan(rec: &[u8], mut off: usize) -> Option<(Option<u64>, bool)> {
+            while off + 8 <= rec.len() {
+                let atype = u32::from_le_bytes(rec[off..off + 4].try_into().ok()?);
+                if atype == 0 || atype == 0xFFFF_FFFF {
+                    break;
+                }
+                let alen = u32::from_le_bytes(rec[off + 4..off + 8].try_into().ok()?) as usize;
+                if alen < 24 || off + alen > rec.len() {
+                    break;
+                }
+                // 0x80=$DATA，off+8=非驻留标志，off+9=名字长度（0=未命名主流）。
+                if atype == 0x80 && rec[off + 9] == 0 {
+                    // 常驻：数据就在记录体内，交给调用方按记录位置排序。
+                    if rec[off + 8] == 0 {
+                        return Some((None, true));
+                    }
+                    if rec[off + 8] != 1 {
+                        return Some((None, false)); // 压缩/稀疏的非常规标志
+                    }
+                    let lowest_vcn =
+                        u64::from_le_bytes(rec[off + 0x10..off + 0x18].try_into().ok()?);
+                    if lowest_vcn != 0 || alen < 0x40 {
+                        return Some((None, false));
+                    }
                     let run_off =
                         u16::from_le_bytes(rec[off + 0x20..off + 0x22].try_into().ok()?) as usize;
                     let mut p = off + run_off;
                     if p >= off + alen {
-                        return None;
+                        return Some((None, false));
                     }
                     let head = rec[p];
                     let len_bytes = (head & 0x0F) as usize;
                     let off_bytes = (head >> 4) as usize;
                     if len_bytes == 0 || off_bytes == 0 || off_bytes > 8 {
-                        return None; // 空 run 或稀疏 run
+                        return Some((None, false)); // 空 run 或稀疏 run
                     }
                     p += 1 + len_bytes;
                     if p + off_bytes > rec.len() {
-                        return None;
+                        return Some((None, false));
                     }
                     // 首个 run 的偏移是绝对值（相对 0），带符号小端。
                     let mut v: i64 = 0;
@@ -1130,13 +1262,13 @@ mod imp {
                     if off_bytes < 8 && (rec[p + off_bytes - 1] & 0x80) != 0 {
                         v |= !0i64 << (8 * off_bytes);
                     }
-                    return if v > 0 { Some(v as u64) } else { None };
+                    return Some((if v > 0 { Some(v as u64) } else { None }, false));
                 }
-                return None;
+                off += alen;
             }
-            off += alen;
+            Some((None, false))
         }
-        None
+        scan(rec, off).unwrap_or((None, false))
     }
 
     pub fn scan_volume_extents(

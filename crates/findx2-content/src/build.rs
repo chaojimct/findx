@@ -561,9 +561,9 @@ pub fn sort_plan_by_lcn(
 /// 代码/数据类（phase 1）全文抽取的大小下限，单位字节；默认 **0 = 全收**。
 ///
 /// 这个口子只留给「盘太慢、愿意用覆盖率换时间」的人：实机 913k 代码文件里有
-/// 613k 是 <4KB（占 67% 条目、只占 4% 字节），机械盘上每篇一次随机读，
-/// 设成 4096 大约能省 1.5 小时。默认不做任何静默丢弃——名字能搜到的文件，
-/// 内容也要能搜到。
+/// 613k 是 <4KB（占 67% 条目、只占 4% 字节）。**不要在生产上打开**——小文件
+/// 恰恰是搜索命中率最高的那批（配置、片段、短笔记），而实测它们的数据读取几乎
+/// 不耗时（`read` 只占 1%，见 `lcn_read_probe`），省不下多少时间却直接丢覆盖率。
 pub fn min_code_bytes() -> u64 {
     std::env::var("FINDX_CONTENT_MIN_CODE_BYTES")
         .ok()
@@ -639,7 +639,7 @@ pub fn plan_range_from_store(
             st.skipped += 1;
             continue;
         }
-        // 4) 代码/数据类小文件的大小下限（默认 4KB，见 `min_code_bytes`）。
+        // 4) 代码/数据类小文件的大小下限（默认 0 = 不设限，小文件必须收）。
         if below_size_floor(e.size as u64, &pl, min_code_bytes()) {
             st.skipped += 1;
             continue;
