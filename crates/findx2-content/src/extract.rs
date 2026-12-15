@@ -385,6 +385,7 @@ pub fn lower_name_supported(lower: &[u8]) -> bool {
     }
 }
 
+
 /// 是否值得抽取：扩展名/无扩展名白名单 + 大小预检。目录/超限返回 None（跳过，非错误）。
 pub fn should_extract(path: &Path) -> Option<u64> {
     let name = path
@@ -649,22 +650,30 @@ fn extract_plain(path: &Path) -> Result<ExtractedText> {
     // 40MB 的日志/转储整份读进来只为了索引前 1MB，纯属浪费 IO。
     // 文件超过拒绝线（`max_text_bytes`）由 `should_extract` 用 stat 先挡掉，
     // 走到这里的一定在上限内；这里再用 take 兜一层，避免极端情况下整读。
-    let cap = indexed_text_cap().min(max_text_bytes());
-    let mut raw = Vec::new();
-    {
-        use std::io::Read;
-        let f = std::fs::File::open(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
-        f.take(cap)
-            .read_to_end(&mut raw)
-            .map_err(|e| Error::Io(path.display().to_string(), e))?;
-    }
-    let (text, _) = decode_best_effort(&raw);
+    let cap = indexed_text_cap().min(max_text_bytes()) as usize;
+    let f = std::fs::File::open(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    Ok(finish(path, &ext, text, raw.len() as u64, (0, 0)))
+    plain_from_reader(f, path, &ext, cap)
+}
+
+/// 在已打开的句柄上读纯文本（不再有任何路径解析）。
+fn plain_from_reader<R: std::io::Read>(
+    r: R,
+    path: &Path,
+    ext: &str,
+    cap: usize,
+) -> Result<ExtractedText> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    r.take(cap as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| Error::Io(path.display().to_string(), e))?;
+    let (text, _) = decode_best_effort(&raw);
+    Ok(finish(path, ext, text, raw.len() as u64, (0, 0)))
 }
 
 /// UTF-8 → GB18030 → lossy 三级解码（中文盘存量 GBK 文本可搜是 M0 验收项之一）。

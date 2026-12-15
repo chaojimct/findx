@@ -64,6 +64,9 @@ pub struct BuildStats {
 #[derive(Debug, Clone)]
 pub struct PlanItem {
     pub frn: u64,
+    /// 父目录的 FRN。排序用：真正贵的是打开目录（目录项随机读），所以主键是
+    /// 目录在卷上的物理位置，文件的物理位置只是次键。
+    pub dir_frn: u64,
     pub volume_key: String,
     pub path: String,
     pub mtime: u64,
@@ -230,19 +233,22 @@ impl BuildConfig {
                 heap_bytes: 768 << 20,
                 batch: 1024,
                 read_mbps: 80,
-                extract_threads: 4,
-                queue: 128,
+                // 同样是「等盘」为主，抽取线程不跟着核数走（4 核 8 线程实测更划算）。
+                extract_threads: 8,
+                queue: 256,
             }
         } else {
-            // 多核机：抽取（IO + 解析）吃满剩余核，入库线程留 8 条；
-            // 16 核机器上 8 条抽取线程实测只用到半机，这里放到 12。
+            // 多核机：抽取阶段是「等盘」而不是「算」，线程在 open/read 上是阻塞的，
+            // 所以线程数不该贴着核数走。实测同一批 8000 篇（平均 80KB，E: 机械盘）：
+            // 8 线程 376 篇/s、16 线程 466、32 线程 409–476、64 线程 321（退化）。
+            // 也就是说 16 上下是甜点，64 已经开始被寻道抖动和线程切换反噬。
             Self {
                 index_threads: 8,
                 heap_bytes: 1536 << 20,
                 batch: 1024,
                 read_mbps: 0,
-                extract_threads: cpus.saturating_sub(4).clamp(8, 12),
-                queue: 256,
+                extract_threads: cpus.saturating_sub(4).clamp(12, 24),
+                queue: 512,
             }
         };
         if let Some(v) = std::env::var("FINDX_EXTRACT_THREADS")
@@ -517,14 +523,21 @@ pub fn sort_plan_for_locality(items: &mut [PlanItem]) {
     });
 }
 
-/// 按**物理位置（LCN）**排序：同卷内按文件首个簇的卷内序号从小到大读。
+/// 排序：**保留路径的目录分组**，只在同一目录内部按文件物理位置（LCN）排。
 ///
-/// 为什么比路径序更值：机械盘上「同一目录里的相邻文件」在 LCN 上未必相邻
-/// （交叉写入/碎片），路径序只能拿到一半的顺序读收益。实测 E: 冷读
-/// 随机序 55 MB/s、路径序 85 MB/s、纯顺序可达 177 MB/s —— 按 LCN 排才吃满后一半。
+/// 踩过的坑（都在 E: 机械盘上实测过）：
+/// - 按**文件** `$DATA` 首簇排：4KB–1MB 组 1.87×，但 <4KB 组几乎无差异——小文件的
+///   `read` 只占 1%（数据在 MFT 记录体内），根本没有数据 IO 可优化。
+/// - 按**父目录** `$INDEX_ALLOCATION` 首簇排（冷样本 400+400）：路径序 52.4ms/篇、
+///   目录序 69.3ms/篇，**反而慢 24%**。因为路径序天然让同一父目录下的兄弟目录相邻，
+///   父链（根 → ... → 叶）的访问是聚集的；按叶目录物理位置排会把兄弟目录拆散，
+///   父目录被反复重新打开，代价比省下的那点顺序读更贵。
 ///
-/// `by_volume`：卷首字母（大写 ASCII）→ `frn → LCN`。取不到的条目（常驻小文件、
-/// 稀疏文件、表里没命中）排在该卷末尾，内部按路径序——它们本来就读得快，不影响收益。
+/// 所以主键仍是路径（目录分组 + 目录内路径序），次键才是文件 LCN：同目录多文件时
+/// 能拿到数据顺序读的收益，跨目录时一步都不动，任何情况下不会比路径序更差。
+///
+/// `by_volume`：卷首字母（大写 ASCII）→ `frn → 卷内簇号`（含目录的
+/// `$INDEX_ALLOCATION` 位置与常驻记录自身的簇位置，供调用方排同目录文件用）。
 pub fn sort_plan_by_lcn(
     items: &mut [PlanItem],
     by_volume: &std::collections::HashMap<u8, std::collections::HashMap<u64, u64>>,
@@ -535,26 +548,31 @@ pub fn sort_plan_by_lcn(
             .map(|c| c.to_ascii_uppercase())
             .unwrap_or(0)
     };
+    let key_of = |vol: u8, frn: u64| -> Option<u64> {
+        by_volume.get(&vol).and_then(|m| m.get(&frn)).copied()
+    };
+    fn dir_part(p: &str) -> &[u8] {
+        match p.rfind('\\') {
+            Some(i) => &p.as_bytes()[..i],
+            None => p.as_bytes(),
+        }
+    }
     items.sort_by(|a, b| {
         let va = vol_of(&a.path);
         let vb = vol_of(&b.path);
-        va.cmp(&vb).then_with(|| {
-            let ka = by_volume
-                .get(&va)
-                .and_then(|m| m.get(&a.frn))
-                .copied();
-            let kb = by_volume
-                .get(&vb)
-                .and_then(|m| m.get(&b.frn))
-                .copied();
-            match (ka, kb) {
-                (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.path.cmp(&b.path)),
-                // 有物理位置的优先（这些才是顺序读收益的来源）。
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => a.path.as_bytes().cmp(b.path.as_bytes()),
-            }
-        })
+        va.cmp(&vb)
+            .then_with(|| dir_part(&a.path).cmp(dir_part(&b.path)))
+            .then_with(|| {
+                let fa = key_of(va, a.frn);
+                let fb = key_of(vb, b.frn);
+                match (fa, fb) {
+                    (Some(p), Some(q)) => p.cmp(&q),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
+            })
+            .then_with(|| a.path.as_bytes().cmp(b.path.as_bytes()))
     });
 }
 
@@ -669,8 +687,14 @@ pub fn plan_range_from_store(
             .map(|v| v.volume_serial)
             .unwrap_or(0);
         let tags = lookup_doc_tags(&tag_map, volume_serial, &vols[slot].1, frn, &p);
+        let dir_frn = store
+            .dirs
+            .get(e.dir_idx as usize)
+            .map(|d| d.frn)
+            .unwrap_or(0);
         out.push(PlanItem {
             frn,
+            dir_frn,
             volume_key: vols[slot].1.clone(),
             path: p,
             mtime: e.mtime as u64,
@@ -1235,6 +1259,7 @@ mod tests {
     fn plan_item(volume: &str, path: &str) -> PlanItem {
         PlanItem {
             frn: 0,
+            dir_frn: 0,
             volume_key: volume.to_string(),
             path: path.to_string(),
             mtime: 0,

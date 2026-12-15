@@ -1008,21 +1008,9 @@ mod imp {
         );
 
         let mut out: Vec<(u64, u64)> = Vec::new();
-        // 记录号 → 物理簇：常驻文件的数据在 MFT 记录体内，读取位置就是记录自身
-        // 所在的簇。`extents` 已按 start_vcn 排序，二分即可换算。
-        let mft_extents = extents.clone();
-        let vcn_to_lcn = |vcn: u64| -> Option<u64> {
-            let i = mft_extents.partition_point(|&(sv, _, _)| sv <= vcn);
-            if i == 0 {
-                return None;
-            }
-            let (sv, lcn, len) = mft_extents[i - 1];
-            if vcn < sv + len {
-                Some(lcn + (vcn - sv))
-            } else {
-                None
-            }
-        };
+        // `extents` 已按 start_vcn 排序，二分即可把「记录号 → 物理簇」换算出来。
+        let mut mft_extents = extents.clone();
+        mft_extents.sort_by_key(|r| r.0);
         let mut buf = vec![0u8; READ_BUF_SIZE];
         for &(start_vcn, lcn, len_clusters) in &extents {
             let ext_offset = lcn * bytes_per_cluster;
@@ -1068,16 +1056,13 @@ mod imp {
                         if !apply_fixups(rec) {
                             return Vec::new();
                         }
-                        let loc = match data_lcn_or_resident(rec) {
-                            (Some(l), _) => Some(l),
-                            // 常驻小文件：用记录自己在卷上的簇当位序，和真实 LCN 同一
-                            // 坐标系，因此可以直接混排（<700B 的文件全走这条）。
-                            (None, true) => {
-                                let vcn = ord * record_size as u64 / bytes_per_cluster.max(1);
-                                vcn_to_lcn(vcn)
-                            }
-                            (None, false) => None,
-                        };
+                        let loc = record_lcn(
+                            rec,
+                            ord,
+                            record_size as u64,
+                            bytes_per_cluster,
+                            &mft_extents,
+                        );
                         match loc {
                             Some(l) => {
                                 let seq = u16::from_le_bytes([rec[0x10], rec[0x11]]) as u64;
@@ -1233,42 +1218,123 @@ mod imp {
                     if rec[off + 8] != 1 {
                         return Some((None, false)); // 压缩/稀疏的非常规标志
                     }
-                    let lowest_vcn =
-                        u64::from_le_bytes(rec[off + 0x10..off + 0x18].try_into().ok()?);
-                    if lowest_vcn != 0 || alen < 0x40 {
-                        return Some((None, false));
-                    }
-                    let run_off =
-                        u16::from_le_bytes(rec[off + 0x20..off + 0x22].try_into().ok()?) as usize;
-                    let mut p = off + run_off;
-                    if p >= off + alen {
-                        return Some((None, false));
-                    }
-                    let head = rec[p];
-                    let len_bytes = (head & 0x0F) as usize;
-                    let off_bytes = (head >> 4) as usize;
-                    if len_bytes == 0 || off_bytes == 0 || off_bytes > 8 {
-                        return Some((None, false)); // 空 run 或稀疏 run
-                    }
-                    p += 1 + len_bytes;
-                    if p + off_bytes > rec.len() {
-                        return Some((None, false));
-                    }
-                    // 首个 run 的偏移是绝对值（相对 0），带符号小端。
-                    let mut v: i64 = 0;
-                    for k in 0..off_bytes {
-                        v |= (rec[p + k] as i64) << (8 * k);
-                    }
-                    if off_bytes < 8 && (rec[p + off_bytes - 1] & 0x80) != 0 {
-                        v |= !0i64 << (8 * off_bytes);
-                    }
-                    return Some((if v > 0 { Some(v as u64) } else { None }, false));
+                    return Some((first_run_lcn(rec, off, alen), false));
                 }
                 off += alen;
             }
             Some((None, false))
         }
         scan(rec, off).unwrap_or((None, false))
+    }
+
+    /// 非驻留属性 `off` 的首个 run 的物理簇（低 VCN 为 0 才算「文件起点」）。
+    fn first_run_lcn(rec: &[u8], off: usize, alen: usize) -> Option<u64> {
+        if alen < 0x40 {
+            return None;
+        }
+        let lowest_vcn = u64::from_le_bytes(rec[off + 0x10..off + 0x18].try_into().ok()?);
+        if lowest_vcn != 0 {
+            return None;
+        }
+        let run_off = u16::from_le_bytes(rec[off + 0x20..off + 0x22].try_into().ok()?) as usize;
+        let mut p = off + run_off;
+        if p >= off + alen {
+            return None;
+        }
+        let head = rec[p];
+        let len_bytes = (head & 0x0F) as usize;
+        let off_bytes = (head >> 4) as usize;
+        if len_bytes == 0 || off_bytes == 0 || off_bytes > 8 {
+            return None; // 空 run 或稀疏 run
+        }
+        p += 1 + len_bytes;
+        if p + off_bytes > rec.len() {
+            return None;
+        }
+        // 首个 run 的偏移是绝对值（相对 0），带符号小端。
+        let mut v: i64 = 0;
+        for k in 0..off_bytes {
+            v |= (rec[p + k] as i64) << (8 * k);
+        }
+        if off_bytes < 8 && (rec[p + off_bytes - 1] & 0x80) != 0 {
+            v |= !0i64 << (8 * off_bytes);
+        }
+        if v > 0 {
+            Some(v as u64)
+        } else {
+            None
+        }
+    }
+
+    /// 目录的索引分配位置（属性 `$INDEX_ALLOCATION`，0xA0）。
+    ///
+    /// 为什么目录也要位置：真正贵的不是读文件，是**打开目录**——实测跨目录冷 open
+    /// 33.7ms/篇，同目录只要 5.2ms。要让目录项读取也变成顺序读，就得按目录自己在
+    /// 卷上的位置排序，而不是按文件数据的位置。
+    fn index_alloc_lcn(rec: &[u8]) -> Option<u64> {
+        let mut off = u16::from_le_bytes(rec[0x14..0x16].try_into().ok()?) as usize;
+        while off + 8 <= rec.len() {
+            let atype = u32::from_le_bytes(rec[off..off + 4].try_into().ok()?);
+            if atype == 0 || atype == 0xFFFF_FFFF {
+                break;
+            }
+            let alen = u32::from_le_bytes(rec[off + 4..off + 8].try_into().ok()?) as usize;
+            if alen < 24 || off + alen > rec.len() {
+                break;
+            }
+            // 0xA0=$INDEX_ALLOCATION；只认未命名、非驻留的那份。
+            if atype == 0xA0 && rec[off + 8] == 1 && rec[off + 9] == 0 {
+                return first_run_lcn(rec, off, alen);
+            }
+            off += alen;
+        }
+        None
+    }
+
+    /// 记录号 → VCN → 物理簇（MFT 自身的 extent 表二分）。
+    fn vcn_to_lcn(extents: &[(u64, u64, u64)], vcn: u64) -> Option<u64> {
+        let i = extents.partition_point(|&(sv, _, _)| sv <= vcn);
+        if i == 0 {
+            return None;
+        }
+        let (sv, lcn, len) = extents[i - 1];
+        if vcn < sv + len {
+            Some(lcn + (vcn - sv))
+        } else {
+            None
+        }
+    }
+
+    /// 一条记录在卷上的「读取位置」：文件看 `$DATA`，目录看 `$INDEX_ALLOCATION`，
+    /// 拿不到独立位置（常驻/小目录）就退回记录自身所在的簇——三者同一坐标系，
+    /// 可以直接混排。
+    fn record_lcn(
+        rec: &[u8],
+        ord: u64,
+        record_size: u64,
+        bytes_per_cluster: u64,
+        mft_extents: &[(u64, u64, u64)],
+    ) -> Option<u64> {
+        if rec.len() < 0x30 || &rec[0..4] != b"FILE" {
+            return None;
+        }
+        let flags = u16::from_le_bytes(rec[0x16..0x18].try_into().ok()?);
+        if flags & 1 == 0 {
+            return None; // 已删除
+        }
+        let own = || {
+            let vcn = ord * record_size / bytes_per_cluster.max(1);
+            vcn_to_lcn(mft_extents, vcn)
+        };
+        if flags & 2 != 0 {
+            // 目录：索引分配的物理位置；小目录的索引还在 $INDEX_ROOT（常驻）。
+            return index_alloc_lcn(rec).or_else(own);
+        }
+        match data_lcn_or_resident(rec) {
+            (Some(l), _) => Some(l),
+            (None, true) => own(),
+            (None, false) => None,
+        }
     }
 
     pub fn scan_volume_extents(
