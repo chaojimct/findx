@@ -41,7 +41,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 取一段真实候选（跳过前 20 万条，避开别的探测刚读过、已进缓存的区域）。
     let mut st = findx2_content::BuildStats::default();
     let span = n * 40;
-    let skip = 200_000usize;
+    // 允许手工指定起点：机械盘上「冷/热」差 15 倍，A/B 必须用互不重叠的冷区样本，
+    // 否则后跑的组全在 OS 缓存里，得到的只是缓存速度。
+    let skip = args
+        .get(5)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200_000usize);
     let items_all = findx2_content::plan_range_from_store(
         &store,
         &vols,
