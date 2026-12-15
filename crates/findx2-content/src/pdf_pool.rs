@@ -16,9 +16,12 @@ use std::time::Duration;
 
 use crate::{Error, Result};
 
-/// worker 并发数：单文件 ~100ms 级，4 路 ≈ 40 篇/秒；再多则内存（每 worker
-/// 常驻 pdfium）和收益不成正比，实测后再调。
-const POOL_SIZE: usize = 4;
+/// worker 并发数：单文件 ~100ms–1.5s 级，8 路 ≈ 5–10 篇/秒。
+///
+/// 曾固定 4：20 核机器上 16 个抽取线程抢 4 个 worker，PDF 多的目录会排队
+/// 到每个文件白等几十秒。每 worker 常驻 pdfium 约 100–200MB，8 个在 32GB
+/// 机器上留得住（可用内存低于 2GB 时调用方本来就会限流）。
+const POOL_SIZE: usize = 8;
 /// 单文件超时：扫描版/巨型 PDF 也应在 1 分钟内有结果；超时 kill + 重启 worker。
 const JOB_TIMEOUT: Duration = Duration::from_secs(60);
 /// OCR 模式：逐页识别，整本扫描件可能要十几分钟。
@@ -32,7 +35,12 @@ fn job_timeout() -> Duration {
     }
 }
 /// worker 连续异常退出超过此数则认为环境不可用，池子整体降级。
-const MAX_CONSECUTIVE_CRASHES: u32 = 3;
+///
+/// pdfium 在畸形 PDF 上崩溃是常态，3 太紧：连续 3 个坏文件就让整机剩下的
+/// PDF 全部掉到会 panic 的纯 Rust 解析器。放宽到 6，并且降级有冷却期。
+const MAX_CONSECUTIVE_CRASHES: u32 = 6;
+/// 降级冷却：这段时间之后池自动复活。永久降级等于放弃 pdfium。
+const DISABLED_COOLDOWN: Duration = Duration::from_secs(60);
 
 const FAIL_MARK: u64 = u64::MAX;
 
@@ -55,6 +63,8 @@ struct PoolState {
     spawned: usize,
     consecutive_crashes: u32,
     disabled: bool,
+    /// 进入降级的时间；冷却期过后自动复活（见 DISABLED_COOLDOWN）。
+    disabled_since: Option<std::time::Instant>,
     generation: u64,
 }
 
@@ -91,6 +101,7 @@ impl PdfPool {
                 spawned: 0,
                 consecutive_crashes: 0,
                 disabled: false,
+                disabled_since: None,
                 generation: 0,
             }),
         })
@@ -144,16 +155,26 @@ impl PdfPool {
     fn checkout(&self) -> Result<Worker> {
         let mut st = self.inner.lock().expect("pdf pool 锁中毒");
         if st.disabled {
-            return Err(Error::Extract("pdf-worker".into(), "池已降级".into()));
+            // 降级有冷却期：pdfium 在个别畸形 PDF 上崩溃属于常态，永久降级
+            // 等于让整机剩下的 PDF 全部掉到会 panic 的纯 Rust 解析器。
+            let expired = st
+                .disabled_since
+                .map(|t| t.elapsed() >= DISABLED_COOLDOWN)
+                .unwrap_or(true);
+            if expired {
+                st.disabled = false;
+                st.disabled_since = None;
+                st.consecutive_crashes = 0;
+            } else {
+                return Err(Error::Extract("pdf-worker".into(), "池已降级（冷却中）".into()));
+            }
         }
-        if let Some(w) = st.workers.pop() {
+        if let Some(w) = take_alive(&mut st) {
             return Ok(w);
         }
         if st.spawned < POOL_SIZE {
             self.spawn_locked(&mut st)?;
-            return st
-                .workers
-                .pop()
+            return take_alive(&mut st)
                 .ok_or_else(|| Error::Extract("pdf-worker".into(), "无可用 worker".into()));
         }
         // 池满：短暂自旋等待归还（rayon 线程会在此排队，正好做天然背压）。
@@ -164,9 +185,18 @@ impl PdfPool {
             waited += 1;
             let mut st = self.inner.lock().expect("pdf pool 锁中毒");
             if st.disabled {
-                return Err(Error::Extract("pdf-worker".into(), "池已降级".into()));
+                let expired = st
+                    .disabled_since
+                    .map(|t| t.elapsed() >= DISABLED_COOLDOWN)
+                    .unwrap_or(true);
+                if !expired {
+                    return Err(Error::Extract("pdf-worker".into(), "池已降级（冷却中）".into()));
+                }
+                st.disabled = false;
+                st.disabled_since = None;
+                st.consecutive_crashes = 0;
             }
-            if let Some(w) = st.workers.pop() {
+            if let Some(w) = take_alive(&mut st) {
                 return Ok(w);
             }
             if waited > 12_000 {
@@ -182,15 +212,21 @@ impl PdfPool {
             // Worker predates a reset (OCR settings changed): drop it, the next
             // checkout spawns one with the current environment.
             drop(worker);
+            st.spawned = st.spawned.saturating_sub(1);
             return;
         }
         if ok {
             st.consecutive_crashes = 0;
             st.workers.push(worker);
         } else {
+            // 坏 worker 已死，必须把 spawned 减回去。以前不减：崩一次之后
+            // workers 空、spawned 仍等于 POOL_SIZE，后续每个 PDF 都要白等
+            // 60 秒超时再掉到会 panic 的 pdf-extract —— 一次崩溃就把池废了。
+            st.spawned = st.spawned.saturating_sub(1);
             st.consecutive_crashes += 1;
             if st.consecutive_crashes >= MAX_CONSECUTIVE_CRASHES {
                 st.disabled = true;
+                st.disabled_since = Some(std::time::Instant::now());
             }
             // 坏 worker 不归还（子进程已死或管道已断，由 Drop 回收）。
         }
@@ -204,6 +240,7 @@ impl PdfPool {
         st.spawned = 0;
         st.consecutive_crashes = 0;
         st.disabled = false;
+        st.disabled_since = None;
     }
 }
 
@@ -269,6 +306,20 @@ impl Drop for Worker {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// 从池里取一个仍然活着的 worker；已退出的顺手淘汰并把名额还回去。
+///
+/// 不去探活的话，崩溃后头几次调用会各白跑一趟（拿到死管道、下发失败），
+/// 每次都在抽取线程上白烧一轮。`try_wait` 只是 waitpid 非阻塞查询，很便宜。
+fn take_alive(st: &mut PoolState) -> Option<Worker> {
+    while let Some(mut w) = st.workers.pop() {
+        if matches!(w.child.try_wait(), Ok(None)) {
+            return Some(w);
+        }
+        st.spawned = st.spawned.saturating_sub(1);
+    }
+    None
 }
 
 #[cfg(test)]

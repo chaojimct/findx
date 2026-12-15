@@ -1575,9 +1575,53 @@ fn sweep_stale_build_dirs(final_cdir: &Path, keep: Option<&Path>) {
     }
 }
 
+/// 卸掉当前挂着的旧内容库：停增量 worker + 交出 index/aux 的 Arc。
+///
+/// 发布新库前必须调用。Windows 上 `rename` 一个目录时，只要目录里还有打开的
+/// 句柄就报 `os error 5 拒绝访问`，而 `Manager::index` / `aux_*` 正是旧库的
+/// 打开者（倒排 mmap + docstore 文件句柄）。返回值由调用方 drop——Arc 的
+/// 最后一个引用消失后句柄才真正关闭。
+type Detached = (
+    Option<Arc<findx2_content::ContentIndex>>,
+    Option<Arc<findx2_content::ContentIndex>>,
+    Option<Arc<findx2_content::ContentIndex>>,
+);
+
+fn detach_content() -> Detached {
+    let Ok(mut g) = hub().lock() else {
+        return (None, None, None);
+    };
+    // 先关增量入口：worker 收到通道关闭后会退出循环，它手里的 Arc 随之释放。
+    let _ = g.tx.take();
+    (g.index.take(), g.aux_ini.take(), g.aux_full.take())
+}
+
+/// 发布失败时把磁盘上的旧库重新挂回去（发布前被 `detach_content` 卸过）。
+/// 返回 false 表示旧库也打不开了，调用方应把状态记为 Failed。
+fn reattach_content(index_bin: &Path) -> bool {
+    let Some(c) = findx2_content::open_if_exists(index_bin) else {
+        return false;
+    };
+    let c = Arc::new(c);
+    let _ = c.reopen_writer();
+    let (ai, af) = findx2_content::open_aux(index_bin);
+    let Ok(mut g) = hub().lock() else {
+        return false;
+    };
+    g.docs = c.num_docs();
+    g.index = Some(c);
+    g.aux_ini = ai.map(Arc::new);
+    g.aux_full = af.map(Arc::new);
+    true
+}
+
 /// 原子 promote：`final → backup` → `tmp → final` → 删 backup。
-/// Windows 下旧目录可能被正在进行的搜索 mmap 占用：rename 失败则整体放弃，
-/// 旧索引继续服务，调用方（GUI）提示重试；tmp 保留供下次复用/清理。
+///
+/// Windows 下只要旧目录里还有**任何**打开的句柄（本进程的 mmap / docstore
+/// 文件，或一次正在进行的搜索），目录 rename 就返回 `os error 5 拒绝访问`。
+/// 调用方会先卸掉自己持有的旧库引用（见 `detach_content`），但并发搜索可能
+/// 还短暂持着 Arc，所以这里退避重试而不是一次就放弃——实测不重试时，每次
+/// 全量构建都发布失败，只能人工停服务改目录名。
 fn promote_dir(tmp: &Path, fin: &Path) -> Result<(), String> {
     if !fin.exists() {
         std::fs::rename(tmp, fin).map_err(|e| format!("发布内容索引失败：{e}"))?;
@@ -1590,7 +1634,31 @@ fn promote_dir(tmp: &Path, fin: &Path) -> Result<(), String> {
     let mut s = fin.as_os_str().to_owned();
     s.push(format!(".backup-{nanos}"));
     let bak = PathBuf::from(s);
-    std::fs::rename(fin, &bak).map_err(|e| format!("旧索引移出失败（可能有搜索正在进行）：{e}"))?;
+    let mut last_err = String::new();
+    let mut moved = false;
+    for attempt in 0..12u64 {
+        match std::fs::rename(fin, &bak) {
+            Ok(()) => {
+                moved = true;
+                if attempt > 0 {
+                    append_content_timing(&format!(
+                        "[{}] 旧索引移出重试 {} 次后成功\n",
+                        chrono::Local::now().format("%H:%M:%S%.3f"),
+                        attempt
+                    ));
+                }
+                break;
+            }
+            Err(e) => {
+                last_err = format!("旧索引移出失败（可能有搜索正在进行）：{e}");
+                // 句柄通常在几十毫秒内释放（搜索结束/worker 退出）；退避到约 7 秒。
+                std::thread::sleep(std::time::Duration::from_millis(100 + attempt * 100));
+            }
+        }
+    }
+    if !moved {
+        return Err(last_err);
+    }
     match std::fs::rename(tmp, fin) {
         Ok(()) => {
             let _ = std::fs::remove_dir_all(&bak);
@@ -2154,7 +2222,12 @@ fn run_build(
         return;
     }
     if use_tmp {
-        if let Err(e) = promote_dir(&cdir, &final_cdir) {
+        // 发布前先卸掉旧库句柄，否则 Windows 上的目录 rename 必然失败（见
+        // detach_content 注释）。成功后旧引用直接丢弃；失败则重新打开旧库。
+        let detached = detach_content();
+        let promote_result = promote_dir(&cdir, &final_cdir);
+        drop(detached);
+        if let Err(e) = promote_result {
             let mut g = match hub().lock() {
                 Ok(g) => g,
                 Err(_) => return,
@@ -2163,30 +2236,27 @@ fn run_build(
                 return;
             }
             g.build = None;
-            if prev.is_some() {
-                g.state = StateKind::Ready;
-                g.detail = format!("发布失败，仍用旧索引：{e}");
-                let (eng, idx, ai, af) = (
-                    g.engine.clone(),
-                    g.index.clone(),
-                    g.aux_ini.clone(),
-                    g.aux_full.clone(),
-                );
-                drop(g);
-                if let (Some(eng), Some(idx)) = (eng, idx) {
-                    let _ = idx.reopen_writer();
-                    if let Some(a) = ai.as_ref() {
-                        let _ = a.reopen_writer();
-                    }
-                    if let Some(a) = af.as_ref() {
-                        let _ = a.reopen_writer();
-                    }
-                    let mut m = hub().lock().expect("content hub 锁中毒");
+            let republished = reattach_content(&index_bin);
+            if !republished {
+                g.state = StateKind::Failed;
+                g.detail = format!("{e}；旧索引也打不开了");
+                tracing::warn!("内容索引发布失败且旧索引不可用：{e}");
+                return;
+            }
+            let (eng, idx, ai, af) = (
+                g.engine.clone(),
+                g.index.clone(),
+                g.aux_ini.clone(),
+                g.aux_full.clone(),
+            );
+            drop(g);
+            if let (Some(eng), Some(idx)) = (eng, idx) {
+                let mut m = hub().lock().expect("content hub 锁中毒");
+                if build_current(&m, build_epoch) {
+                    m.state = StateKind::Ready;
+                    m.detail = format!("发布失败，仍用旧索引：{e}");
                     start_incremental_locked(&mut m, eng, idx, ai, af);
                 }
-            } else {
-                g.state = StateKind::Failed;
-                g.detail = e;
             }
             tracing::warn!("内容索引发布失败");
             return;
