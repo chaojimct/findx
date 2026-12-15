@@ -1413,6 +1413,87 @@ fn save_resume(final_cdir: &Path, r: &BuildResume) {
 ///
 /// 服务的 stderr 没有接收方（关键节点走 `svc_log`），`progress!` 输出会凭空蒸发；
 /// 一轮几十分钟的构建跑完不留证据，就只能靠猜。这个文件是构建性能的唯一账本。
+fn lcn_cache_path(letter: u8) -> Option<std::path::PathBuf> {
+    let pd = std::env::var_os("ProgramData")?;
+    Some(
+        std::path::Path::new(&pd)
+            .join("FindX")
+            .join(format!("lcn-cache-{}.bin", letter as char)),
+    )
+}
+
+/// 卷内「FRN → 卷内簇号」表，带磁盘缓存。
+///
+/// 为什么要缓存：建表要整卷顺序读一遍 `$MFT`，本机实测 C: 424 万条/171s、
+/// D: 255 万条/515s、E: 72 万条/127s——一次全量构建光建表就 7 分钟往上。
+/// 而按物理位置排序只是启发式优化（实测只在同目录多文件时拿到轻微收益），
+/// 用 7 分钟换这点收益不划算。表落盘后 7 天内直接复用（秒级）。
+///
+/// 不校验索引代数：位置错位只会让排序不那么优，不影响任何正确性。
+///
+/// `allow_build=false` 且无缓存时返回 `Ok(None)` —— 调用方整卷退回路径序。
+fn lcn_map_cached(
+    letter: u8,
+    allow_build: bool,
+) -> Result<Option<(HashMap<u64, u64>, bool)>, findx2_core::Error> {
+    const MAGIC: &[u8; 8] = b"FXLNMAP1";
+    if let Some(p) = lcn_cache_path(letter) {
+        if let Ok(md) = std::fs::metadata(&p) {
+            let fresh = md
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|d| d.as_secs() < 7 * 86400)
+                .unwrap_or(false);
+            if fresh {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if bytes.len() > 16 && &bytes[0..8] == MAGIC {
+                        let n = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+                        if bytes.len() == 16 + n * 16 {
+                            let mut h = HashMap::with_capacity(n);
+                            for i in 0..n {
+                                let off = 16 + i * 16;
+                                let frn =
+                                    u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                                let lcn =
+                                    u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+                                h.insert(frn, lcn);
+                            }
+                            if !h.is_empty() {
+                                return Ok(Some((h, true)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !allow_build {
+        return Ok(None);
+    }
+
+    let v = findx2_windows::file_lcn_map(&format!("{}:\\", letter as char))?;
+    let mut h = HashMap::with_capacity(v.len());
+    for (frn, lcn) in &v {
+        h.insert(*frn, *lcn);
+    }
+    if let Some(p) = lcn_cache_path(letter) {
+        use std::io::Write;
+        if let Ok(f) = std::fs::File::create(&p) {
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
+            let _ = w.write_all(MAGIC);
+            let _ = w.write_all(&(v.len() as u64).to_le_bytes());
+            for (frn, lcn) in &v {
+                let _ = w.write_all(&frn.to_le_bytes());
+                let _ = w.write_all(&lcn.to_le_bytes());
+            }
+            let _ = w.flush();
+        }
+    }
+    Ok(Some((h, false)))
+}
+
 fn append_content_timing(line: &str) {
     let Ok(pd) = std::env::var("ProgramData") else {
         return;
@@ -1611,8 +1692,9 @@ fn run_build(
     // 纯顺序 177），按「卷内首个簇序号」排才是真顺序读。建表要整卷顺序读一遍
     // $MFT（E: 约 1.1GB / 8 个 extent），失败（无卷句柄、非 NTFS）就整卷退回路径序。
     // 关掉：设置 FINDX_NO_LCN_ORDER=1。
-    // 全量/重建才建 LCN 表：建表要把整卷 $MFT 读一遍（三卷合计约 6–8GB），
-    // 只有「整轮要读几十万篇」时才摊得回来；增量构建只读变更文件，按路径序就够。
+    // 建表成本实测三卷合计 813s（纯 IO 瓶颈），而排序收益上限 20%，全量构建只有
+    // 30 分钟，所以默认**不建表**（详见 lcn_map_cached 注释）：只有位置表缓存已
+    // 存在时才用物理序，否则整卷按路径序。要一次性建表并落盘：FINDX_LCN_ORDER=1。
     let want_disk_order = resume.is_none() && (rebuild || use_tmp);
     let lcn_tables: std::collections::HashMap<u8, std::collections::HashMap<u64, u64>> = {
         let mut m: std::collections::HashMap<u8, std::collections::HashMap<u64, u64>> =
@@ -1627,20 +1709,28 @@ fn run_build(
                 }
                 let root_s = format!("{}:\\", letter as char);
                 let t0 = std::time::Instant::now();
-                match findx2_windows::file_lcn_map(&root_s) {
-                    Ok(v) => {
-                        let mut h = std::collections::HashMap::with_capacity(v.len());
-                        for (frn, lcn) in v {
-                            h.insert(frn, lcn);
-                        }
+                // 建表要整卷顺序读一遍 $MFT：本机实测 C: 424 万条/171s、D: 255 万/515s、
+                // E: 72 万/127s，三卷合计 **813s（13.5 分钟）**，而且是纯 IO 瓶颈
+                // （并行解析期间进程 CPU 占用为 0）。而按物理位置排序只是启发式优化，
+                // 实测最多省 10–20% 的读时间。全量构建本身约 30 分钟 → 排序要回本得省
+                // 43%，数学上不可能。所以：**默认不建表**，只有缓存已存在（秒级读入）
+                // 或显式 FINDX_LCN_ORDER=1 时才用物理序。
+                let allow_build = std::env::var("FINDX_LCN_ORDER").is_ok();
+                match lcn_map_cached(letter, allow_build) {
+                    Ok(Some((h, from_cache))) => {
                         append_content_timing(&format!(
-                            "[{}] LCN 建表 {root_s}: {} 个文件有物理位置 · {:.1}s\n",
+                            "[{}] LCN 建表 {root_s}: {} 个文件有物理位置 · {:.1}s{}\n",
                             chrono::Local::now().format("%H:%M:%S%.3f"),
                             h.len(),
                             t0.elapsed().as_secs_f64(),
+                            if from_cache { "（缓存）" } else { "" },
                         ));
                         m.insert(letter, h);
                     }
+                    Ok(None) => append_content_timing(&format!(
+                        "[{}] LCN 位置表 {root_s}: 无缓存，按路径序（要建表设 FINDX_LCN_ORDER=1）\n",
+                        chrono::Local::now().format("%H:%M:%S%.3f"),
+                    )),
                     Err(e) => append_content_timing(&format!(
                         "[{}] LCN 建表 {root_s} 跳过（{e}），该卷按路径序\n",
                         chrono::Local::now().format("%H:%M:%S%.3f"),
