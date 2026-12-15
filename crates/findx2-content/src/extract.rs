@@ -454,8 +454,20 @@ pub fn should_extract_known(path: &Path, size: u64, attrs: u32) -> Option<u64> {
     {
         const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
         const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x400000;
-        if attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
+        // 只信任 RECALL_ON_DATA_ACCESS：那是 Win10+ 云端按需文件（OneDrive/WPS 云）
+        // 的确定标志，见到就不碰，读一次会触发整文件下载。
+        //
+        // OFFLINE(0x1000) **不能单独作为判据**：实测本机全盘 PDF 在索引里的 attrs
+        // 都是 0x1500 / 0x40001500（含 OFFLINE），而它们的真实属性只有
+        // Archive|NotContentIndexed —— 于是七千多个 PDF 全在这里被当成云占位文件
+        // 跳过，一篇正文都没进内容库（索引里搜得到文件名、搜不到内容）。
+        // 见到 OFFLINE 就退回 stat 复核：真云文件仍会被 should_extract 的实测
+        // 属性挡住（它同时检查 OFFLINE 与 RECALL），不会触发下载；假阳性则正常抽取。
+        if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0 {
             return None;
+        }
+        if attrs & FILE_ATTRIBUTE_OFFLINE != 0 {
+            return should_extract(path);
         }
     }
     if size > c.limit {

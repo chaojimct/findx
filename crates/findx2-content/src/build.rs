@@ -21,6 +21,34 @@ use crate::{
     DocMeta, Error, Result,
 };
 
+/// PDF 抽取诊断：全盘只有几千个 PDF，却出现「索引里搜得到文件名、搜不到正文」
+/// 且失败样本里看不到一条 PDF 的情况，说明它们在某个环节被静默吞掉了。
+/// 这里按条数限流打前 30 条，三条路径（跳过/失败/成功）各记一行，一轮构建就能定论。
+static PDF_DIAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn pdf_diag_on() -> bool {
+    PDF_DIAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 30
+}
+
+fn is_pdf_path(p: &str) -> bool {
+    p.len() >= 4 && p.as_bytes()[p.len() - 4..].eq_ignore_ascii_case(b".pdf")
+}
+
+/// 诊断输出落文件而不是 stderr：服务进程的 stderr 不进 service-win.log
+///（那里只有被显式包装的 panic 行），eprintln 等于扔进黑洞。
+fn pdf_diag_log(msg: &str) {
+    use std::io::Write;
+    let path = std::env::var("FINDX_PDF_DIAG_LOG")
+        .unwrap_or_else(|_| r"C:\ProgramData\FindX\pdf-diag.log".to_string());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct BuildStats {
     pub scanned: u64,
@@ -601,6 +629,16 @@ fn is_office_lock_name(lower: &[u8]) -> bool {
     lower.starts_with(b"~$") || lower.starts_with(b".~lock.")
 }
 
+/// PDF 规划诊断：记录 PDF 被哪道闸挡掉（限流 12 条）。
+fn pdf_skip_note(reason: &str, store: &IndexStore, idx: usize, n: &mut u32) {
+    if *n < 200 {
+        *n += 1;
+        if let Ok(p) = store.entry_display_path(idx) {
+            pdf_diag_log(&format!("[pdf-plan] SKIP({reason}) {p}"));
+        }
+    }
+}
+
 pub fn plan_range_from_store(
     store: &IndexStore,
     vols: &[(String, String)],
@@ -611,6 +649,10 @@ pub fn plan_range_from_store(
 ) -> Vec<PlanItem> {
     let tag_map = doc_tags_snapshot();
     let mut out = Vec::new();
+    // PDF 规划诊断：全盘 PDF 在索引里能按文件名搜到，却一条都没进内容库，
+    // 且抽取侧（producer）连一条日志都没有——说明它们在规划阶段就被挡掉了。
+    // 每个提前 continue 的分支都留一行，限流 12 条，一轮就能定位是哪道闸。
+    let mut pdf_n = 0u32;
     // 栈中小写缓冲：449 万条目 × 零堆分配（超长名才走堆，万分之一都不到）。
     let mut lower_buf = [0u8; 256];
     for idx in start.min(store.entries.len())..end.min(store.entries.len()) {
@@ -623,22 +665,27 @@ pub fn plan_range_from_store(
         // Office/LibreOffice 锁文件（~$report.docx、.~lock.report.docx#）不是文档：
         // 跳过它们，避免每轮构建多出必然失败的 docx 抽取。
         let lower = store.name_lower_into(e, &mut lower_buf);
+        let is_pdf = lower.ends_with(b".pdf");
         if is_office_lock_name(&lower) {
+            if is_pdf { pdf_skip_note("lock", store, idx, &mut pdf_n); }
             st.skipped += 1;
             continue;
         }
         let name_ok = lower_name_supported(&lower);
         if !name_ok {
+            if is_pdf { pdf_skip_note("ext", store, idx, &mut pdf_n); }
             st.skipped += 1;
             continue;
         }
         // 虚拟磁盘/光盘镜像：扩展名曾在白名单里（.vhd 等被当文本），
         // 实机上把几十 GB 的 ext4.vhdx 当文档扫了一遍，纯浪费 IO。
         if is_disk_image_name(&lower) {
+            if is_pdf { pdf_skip_note("disk", store, idx, &mut pdf_n); }
             st.skipped += 1;
             continue;
         }
         if is_generated_noise(&lower) {
+            if is_pdf { pdf_skip_note("noise", store, idx, &mut pdf_n); }
             st.skipped += 1;
             continue;
         }
@@ -653,16 +700,19 @@ pub fn plan_range_from_store(
         // 2) 依赖/缓存目录：策略之外的最后一道闸。策略边车被写空过，
         //    实测 node_modules 一个目录就占 244 万候选文件。
         if is_dep_or_cache_path(&pl) {
+            if is_pdf { pdf_skip_note("dep", store, idx, &mut pdf_n); }
             st.skipped += 1;
             continue;
         }
         // 3) 统一策略的全文作用域（AppData 等可只排全文、保留文件名）。
         if policy.is_excluded(&p, findx2_core::policy::Scope::Content) {
+            if is_pdf { pdf_skip_note("policy", store, idx, &mut pdf_n); }
             st.skipped += 1;
             continue;
         }
         // 4) 代码/数据类小文件的大小下限（默认 0 = 不设限，小文件必须收）。
         if below_size_floor(e.size as u64, &pl, min_code_bytes()) {
+            if is_pdf { pdf_skip_note("floor", store, idx, &mut pdf_n); }
             st.skipped += 1;
             continue;
         }
@@ -675,6 +725,7 @@ pub fn plan_range_from_store(
             }
         }
         if slot >= vols.len() {
+            if is_pdf { pdf_skip_note("volume", store, idx, &mut pdf_n); }
             st.failed += 1;
             continue;
         }
@@ -696,6 +747,13 @@ pub fn plan_range_from_store(
             .get(e.dir_idx as usize)
             .map(|d| d.frn)
             .unwrap_or(0);
+        if is_pdf && pdf_n < 200 {
+            pdf_n += 1;
+            pdf_diag_log(&format!(
+                "[pdf-plan] PLAN {} size={} attrs=0x{:x}",
+                p, e.size, e.attrs
+            ));
+        }
         out.push(PlanItem {
             frn,
             dir_frn,
@@ -906,6 +964,12 @@ impl ContentBuilder {
                                     should_extract_known(path, item.size, item.attrs).is_some();
                                 let stat_us = t_stat.elapsed().as_micros() as u64;
                                 if !eligible {
+                                    if is_pdf_path(&item.path) && pdf_diag_on() {
+                                        pdf_diag_log(&format!(
+                                            "[pdf-diag] SKIP {} size={} attrs=0x{:x}",
+                                            item.path, item.size, item.attrs
+                                        ));
+                                    }
                                     return ExtractOutcome {
                                         outcome: None,
                                         stat_us,
@@ -919,6 +983,18 @@ impl ContentBuilder {
                                 let extract_us = dt.as_micros() as u64;
                                 if dt.as_secs() >= 10 {
                                     eprintln!("[content] slow extract {:?} {}", dt, item.path);
+                                }
+                                if is_pdf_path(&item.path) && pdf_diag_on() {
+                                    match &r {
+                                        Ok(t) => pdf_diag_log(&format!(
+                                            "[pdf-diag] OK {} chars={}",
+                                            item.path,
+                                            t.text.chars().count()
+                                        )),
+                                        Err(e) => {
+                                            pdf_diag_log(&format!("[pdf-diag] FAIL {} -> {e}", item.path))
+                                        }
+                                    }
                                 }
                                 ExtractOutcome {
                                     outcome: match r {
