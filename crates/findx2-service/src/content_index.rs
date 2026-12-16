@@ -1369,7 +1369,15 @@ fn free_bytes_for(p: &Path) -> Option<u64> {
             break;
         }
         if a.exists() {
-            return findx2_windows::free_bytes(a);
+            #[cfg(windows)]
+            {
+                return findx2_windows::free_bytes(a);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = a;
+                return None;
+            }
         }
     }
     None
@@ -1496,25 +1504,35 @@ fn lcn_map_cached(
         return Ok(None);
     }
 
-    let v = findx2_windows::file_lcn_map(&format!("{}:\\", letter as char))?;
-    let mut h = HashMap::with_capacity(v.len());
-    for (frn, lcn) in &v {
-        h.insert(*frn, *lcn);
+    // 物理簇序排序是 Windows NTFS 的优化（读 $MFT 建表），其他平台整卷退回路径序。
+    #[cfg(not(windows))]
+    {
+        let _ = letter;
+        return Ok(None);
     }
-    if let Some(p) = lcn_cache_path(letter) {
-        use std::io::Write;
-        if let Ok(f) = std::fs::File::create(&p) {
-            let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-            let _ = w.write_all(MAGIC);
-            let _ = w.write_all(&(v.len() as u64).to_le_bytes());
-            for (frn, lcn) in &v {
-                let _ = w.write_all(&frn.to_le_bytes());
-                let _ = w.write_all(&lcn.to_le_bytes());
-            }
-            let _ = w.flush();
+
+    #[cfg(windows)]
+    {
+        let v = findx2_windows::file_lcn_map(&format!("{}:\\", letter as char))?;
+        let mut h = HashMap::with_capacity(v.len());
+        for (frn, lcn) in &v {
+            h.insert(*frn, *lcn);
         }
+        if let Some(p) = lcn_cache_path(letter) {
+            use std::io::Write;
+            if let Ok(f) = std::fs::File::create(&p) {
+                let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
+                let _ = w.write_all(MAGIC);
+                let _ = w.write_all(&(v.len() as u64).to_le_bytes());
+                for (frn, lcn) in &v {
+                    let _ = w.write_all(&frn.to_le_bytes());
+                    let _ = w.write_all(&lcn.to_le_bytes());
+                }
+                let _ = w.flush();
+            }
+        }
+        Ok(Some((h, false)))
     }
-    Ok(Some((h, false)))
 }
 
 fn append_content_timing(line: &str) {

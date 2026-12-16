@@ -1970,3 +1970,29 @@ pub fn scan_volume_extents(
         "findx2-windows 仅在 Windows 上可用".into(),
     ))
 }
+
+#[cfg(not(windows))]
+pub fn open_file_by_id(_hint: &str, _frn: u64) -> findx2_core::Result<std::fs::File> {
+    Err(findx2_core::Error::Platform(
+        "findx2-windows 仅在 Windows 上可用".into(),
+    ))
+}
+
+/// 非 Windows 占位：接口与 Windows 实现一致，构造即返回 Platform 错误。
+#[cfg(not(windows))]
+pub struct FileIdOpener;
+
+#[cfg(not(windows))]
+impl FileIdOpener {
+    pub fn new(_hint_path: &str) -> findx2_core::Result<Self> {
+        Err(findx2_core::Error::Platform(
+            "findx2-windows 仅在 Windows 上可用".into(),
+        ))
+    }
+
+    pub fn open(&self, _frn: u64) -> findx2_core::Result<std::fs::File> {
+        Err(findx2_core::Error::Platform(
+            "findx2-windows 仅在 Windows 上可用".into(),
+        ))
+    }
+}
