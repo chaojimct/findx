@@ -16,6 +16,8 @@ mod main_window_quicklook;
 mod file_actions;
 #[path = "dual_pane.rs"]
 mod dual_pane;
+#[path = "shell_menu.rs"]
+mod shell_menu;
 #[path = "organizer_dialog.rs"]
 mod organizer_dialog;
 #[path = "speed_test.rs"]
@@ -356,6 +358,9 @@ pub struct MainWindow {
     file_actions: FileActions,
     /// 供菜单项在只拿到 &mut App 时回到 MainWindow。
     self_weak: WeakEntity<MainWindow>,
+    /// Shell 上下文菜单「显示更多选项」浮层状态（异步加载，点击后关闭）。
+    shell_more: Option<shell_menu::ShellMoreState>,
+    shell_more_gen: u64,
     /// Space 浮层预览（Quick Look）。
     quicklook: bool,
     /// 浮层要看的路径（文件夹预览里点开的文件）；关闭浮层后清掉，右侧栏回到当前选中项。
@@ -893,6 +898,8 @@ impl MainWindow {
             table_navigation_focus: Default::default(),
             file_actions: FileActions::default(),
             self_weak,
+            shell_more: None,
+            shell_more_gen: 0,
             quicklook: false,
             quicklook_path: None,
             preview_dir_selected: None,
@@ -1592,6 +1599,10 @@ impl MainWindow {
         self.property_cancel
             .store(true, std::sync::atomic::Ordering::Release);
         if self.workspace.mode != ViewMode::Directory {
+            return;
+        }
+        // 归档虚拟目录不读 Shell 属性（合成路径不是真实文件）。
+        if self.workspace.archive.is_some() {
             return;
         }
         let props = self.workspace.table.read(cx).delegate().props.clone();
@@ -2465,6 +2476,12 @@ impl Render for MainWindow {
             // handlers and discard is_held. Scoped NoAction also bypasses the
             // SDK table Escape Cancel; native controls/inputs still win.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.shell_more.is_some() && event.keystroke.key == "escape" {
+                    this.shell_more = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.tag_editor.is_some() {
                     if event.keystroke.key == "escape" {
                         this.close_tag_editor(cx);
@@ -2737,13 +2754,19 @@ impl Render for MainWindow {
                 this.open_speed_test(cx);
             }))
             .on_action(cx.listener(|this, _: &UndoLast, window, cx| {
-                if this.text_edit_active(window, cx) || this.file_actions.busy {
+                if this.text_edit_active(window, cx)
+                    || this.file_actions.busy
+                    || this.workspace.archive.is_some()
+                {
                     return;
                 }
                 this.undo_last(cx)
             }))
             .on_action(cx.listener(|this, _: &RedoLast, window, cx| {
-                if this.text_edit_active(window, cx) || this.file_actions.busy {
+                if this.text_edit_active(window, cx)
+                    || this.file_actions.busy
+                    || this.workspace.archive.is_some()
+                {
                     return;
                 }
                 this.redo_last(cx)
@@ -2845,6 +2868,17 @@ impl Render for MainWindow {
                         return;
                     }
                     this.close_quicklook(cx);
+                    return;
+                }
+                // 归档虚拟目录：选中文件在 Space 浮层中预览该归档条目。
+                if this.workspace.archive.is_some() {
+                    if let Some(hit) = this.active_workspace_hit() {
+                        if hit.is_directory {
+                            this.transient_file_notice("压缩包内目录：双击或回车进入".into(), cx);
+                        } else {
+                            this.activate_archive_hit(hit, cx);
+                        }
+                    }
                     return;
                 }
                 this.quicklook_path = None;
@@ -3146,6 +3180,9 @@ impl Render for MainWindow {
             })
             .when(self.tag_editor.is_some(), |view| {
                 view.child(self.render_tag_editor(cx))
+            })
+            .when(self.shell_more.is_some(), |view| {
+                view.child(self.render_shell_more_menu(cx))
             })
             .when(self.file_actions.confirm_target.is_some(), |view| {
                 view.child(self.render_paste_confirmation(cx))

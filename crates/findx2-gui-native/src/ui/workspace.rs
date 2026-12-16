@@ -60,11 +60,20 @@ pub(super) enum ViewMode {
     Directory,
     Usage,
 }
+/// 归档虚拟目录上下文：当前物理压缩包 + 归档内路径（"" = 根）+ 已加载条目表。
+#[derive(Clone)]
+pub(super) struct ArchiveCtx {
+    pub archive_path: PathBuf,
+    pub inner: String,
+    pub listing: Arc<findx2_archive::ArchiveListing>,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Route {
     mode: ViewMode,
     path: PathBuf,
     pub(in crate::ui) selected: Option<String>,
+    /// Some(inner) = 该路由位于归档内（path 为压缩包物理路径，selected 为合成路径）。
+    archive_inner: Option<String>,
 }
 #[derive(Clone, Default)]
 struct History {
@@ -158,6 +167,34 @@ fn root_hit(path: &Path) -> SearchHitDto {
     }
 }
 
+/// 路径是否指向或位于一个真实存在的压缩包：返回 (压缩包物理路径, 归档内路径)。
+/// 支持 `C:\dl\a.zip` 与合成路径 `C:\dl\a.zip\dir\file.txt`；普通目录/不存在的路径返回 None。
+pub(super) fn split_archive_location(path: &Path) -> Option<(PathBuf, String)> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let components: Vec<_> = path.components().collect();
+    let mut prefix = PathBuf::new();
+    for (i, comp) in components.iter().enumerate() {
+        prefix.push(comp.as_os_str());
+        if !prefix.is_file() {
+            continue;
+        }
+        let Some(name) = prefix.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !findx2_archive::is_archive_name(name) {
+            continue;
+        }
+        let rest: Vec<String> = components[i + 1..]
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        return Some((prefix, crate::archive_tree::normalize(&rest.join("/"))));
+    }
+    None
+}
+
 #[derive(Clone)]
 pub(super) struct PageContext {
     pub(in crate::ui) location: PathBuf,
@@ -174,6 +211,8 @@ pub(super) struct PageContext {
     preview_force: Option<ForceState>,
     /// 侧栏标签「新标签页平铺」：Some(tag_id) 时本页是虚拟平铺，不走真实目录读取。
     pub(super) tag_flat_id: Option<String>,
+    /// 归档虚拟目录：Some 时 location 为压缩包物理路径，rows 为该 inner 子目录的合成行。
+    pub(super) archive: Option<ArchiveCtx>,
 }
 
 /// Directory list ordering: folders always group first (Explorer-style),
@@ -587,6 +626,8 @@ pub(super) struct Workspace {
     pub(super) listing: bool,
     /// 侧栏标签「新标签页平铺」镜像：与当前活动 PageContext.tag_flat_id 同步。
     pub(super) tag_flat_id: Option<String>,
+    /// 归档虚拟目录上下文镜像（与当前活动 PageContext.archive 同步）。
+    pub(super) archive: Option<ArchiveCtx>,
     /// Cancel token for the background indexed-size fill of the browser.
     pub(super) size_fill_cancel: Arc<AtomicBool>,
     /// Hover/selection prefetch: an LRU of warmed paths plus the single
@@ -783,6 +824,7 @@ impl Workspace {
             prefetch_cancel: Arc::new(AtomicBool::new(false)),
             listing: false,
             tag_flat_id: None,
+            archive: None,
             window: window.window_handle(),
             usage_depth: 3,
             usage_depth_pending: false,
@@ -890,6 +932,7 @@ impl Workspace {
             filter_recursive: self.filter_recursive,
             needs_load,
             tag_flat_id: self.tag_flat_id.clone(),
+            archive: self.archive.clone(),
             preview_force,
         }
     }
@@ -1228,6 +1271,7 @@ impl MainWindow {
         self.workspace.rows_epoch = (!state.needs_load).then_some((self.workspace.list_generation, self.workspace.filter_generation));
         self.preview_force = state.preview_force;
         self.workspace.tag_flat_id = state.tag_flat_id;
+        self.workspace.archive = state.archive;
         self.update_location_input(cx);
         let input = self.workspace.filter_input.clone();
         let _ = self.workspace.window.update(cx, move |_, window, cx| {
@@ -1254,13 +1298,23 @@ impl MainWindow {
         let state = self.workspace.tabs[index].clone();
         let needs_load = self.restore_page_context(state, cx);
         if needs_load {
-            self.workspace_navigate(
-                self.workspace.location.clone(),
-                ViewMode::Directory,
-                None,
-                false,
-                cx,
-            );
+            if let Some(archive) = self.workspace.archive.clone() {
+                self.workspace_navigate_archive(
+                    archive.archive_path,
+                    archive.inner,
+                    None,
+                    false,
+                    cx,
+                );
+            } else {
+                self.workspace_navigate(
+                    self.workspace.location.clone(),
+                    ViewMode::Directory,
+                    None,
+                    false,
+                    cx,
+                );
+            }
         } else {
             // Cached tab: rows were stored before sizes arrived.
             self.maybe_fill_index_sizes(cx);
@@ -1338,7 +1392,9 @@ impl MainWindow {
         state.filter_recursive = self.session.read(cx).prefs.browser_recursive;
         state.history = History::default();
         state.tag_flat_id = None;
+        state.archive = None;
         self.workspace.tag_flat_id = None;
+        self.workspace.archive = None;
         self.workspace.tabs.push(state);
         self.select_directory_tab(self.workspace.tabs.len() - 1, cx);
     }
@@ -1472,9 +1528,17 @@ impl MainWindow {
             mode: self.workspace.mode,
             path: self.workspace.location.clone(),
             selected: self.active_workspace_hit().map(|h| h.path),
+            archive_inner: self.workspace.archive.as_ref().map(|a| a.inner.clone()),
         }
     }
     pub(super) fn preview_active_selection(&mut self, cx: &mut Context<Self>) {
+        // 归档虚拟目录里的行是合成路径：不走物理文件身份/预览，Space 走归档条目浮层。
+        if self.workspace.archive.is_some() {
+            self.quicklook_path = None;
+            self.pause_preview();
+            cx.notify();
+            return;
+        }
         self.refresh_selection_snapshot(cx);
         // 文件夹预览里点开的文件正在 Space 浮层中：不要被主列表选中项把内容冲掉。
         if self.quicklook_path.is_some() {
@@ -1651,6 +1715,11 @@ impl MainWindow {
         let input = self.workspace.path.clone();
         let text = if is_home_path(&self.workspace.location) {
             HOME_LABEL.into()
+        } else if let Some(archive) = &self.workspace.archive {
+            crate::archive_tree::display_in_archive(
+                &display_path(&archive.archive_path),
+                &archive.inner,
+            )
         } else {
             display_path(&self.workspace.location)
         };
@@ -1792,6 +1861,7 @@ impl MainWindow {
         if self.workspace.filter_recursive
             && !query.is_empty()
             && self.workspace.mode == ViewMode::Directory
+            && self.workspace.archive.is_none()
         {
             let location = self.workspace.location.clone();
             let hidden = self.workspace.show_hidden;
@@ -2106,6 +2176,13 @@ impl MainWindow {
         if mode != ViewMode::Directory || !path.to_string_lossy().starts_with("标签：") {
             self.workspace.tag_flat_id = None;
         }
+        // 归档虚拟目录：路径命中真实压缩包（a.zip 或 a.zip/dir/file）则进入归档只读浏览。
+        if mode == ViewMode::Directory
+            && let Some((archive_path, inner)) = split_archive_location(&path)
+        {
+            self.workspace_navigate_archive(archive_path, inner, focus, remember, cx);
+            return;
+        }
         self.workspace.usage_pending_history=None;self.workspace.usage_pending_direction=0;
         self.workspace.filter_cancel.store(true, Ordering::Release);
         self.workspace.filter_generation = self.workspace.filter_generation.wrapping_add(1);
@@ -2133,6 +2210,8 @@ impl MainWindow {
             let route = self.current_route();
             self.workspace.history.push(route);
         }
+        // 普通文件系统导航一律退出归档虚拟目录（归档分支已在上面提前 return）。
+        self.workspace.archive = None;
         self.workspace.list_cancel.store(true, Ordering::Release);
         self.workspace.list_cancel = Arc::new(AtomicBool::new(false));
         self.workspace.size_fill_cancel.store(true, Ordering::Release);
@@ -2295,9 +2374,11 @@ impl MainWindow {
                             }
                             this.workspace.cache.insert(key(&path), (rows.clone(), cap));
                         }
+                        let trace = std::env::var_os("FINDX_TRACE_LIST").is_some();
+                        let row_count = rows.len();
                         this.workspace.status = format!(
-                            "{} 项{}，双击目录进入",
-                            rows.len(),
+                            "{} 项{}",
+                            row_count,
                             if cap {
                                 "（达到 100000 项安全上限）"
                             } else {
@@ -2308,7 +2389,15 @@ impl MainWindow {
                             let missing = focus.as_ref().is_some_and(|focus| {
                                 !rows.iter().any(|row| key(Path::new(&row.path)) == key(Path::new(focus)))
                             });
+                            let t0 = std::time::Instant::now();
                             this.publish_listed_rows(rows, focus, cx);
+                            if trace {
+                                eprintln!(
+                                    "[findx-list] batch=directory rows={row_count} cap={cap} ui_ms={:.2} status={:?}",
+                                    t0.elapsed().as_secs_f64() * 1000.0,
+                                    this.workspace.status
+                                );
+                            }
                             this.prefetch_related(cx);
                             if announce_locate && missing {
                                 this.transient_file_notice("无法定位：目标不在该目录中".into(), cx);
@@ -2344,6 +2433,132 @@ impl MainWindow {
         .detach();
         cx.notify();
     }
+    /// 进入压缩包（或其中的子目录）：压缩包内只读浏览。
+/// 同一压缩包再次导航子目录复用已加载条目表；换压缩包则后台读条目表。
+pub(super) fn workspace_navigate_archive(
+        &mut self,
+        archive_path: PathBuf,
+        inner: String,
+        focus: Option<String>,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let inner = crate::archive_tree::normalize(&inner);
+        let archive_display = display_path(&archive_path);
+        if self.workspace.mode != ViewMode::Directory {
+            self.workspace.suspend_preview = true;
+            self.workspace_switch(ViewMode::Directory, cx);
+            self.workspace.suspend_preview = false;
+        }
+        if remember {
+            let route = self.current_route();
+            self.workspace.history.push(route);
+        }
+        self.workspace.tag_flat_id = None;
+        self.workspace.filter_cancel.store(true, Ordering::Release);
+        self.workspace.filter_generation = self.workspace.filter_generation.wrapping_add(1);
+        self.workspace.list_cancel.store(true, Ordering::Release);
+        self.workspace.list_cancel = Arc::new(AtomicBool::new(false));
+        self.workspace.size_fill_cancel.store(true, Ordering::Release);
+        self.workspace.size_fill_cancel = Arc::new(AtomicBool::new(false));
+        self.workspace.list_generation = self.workspace.list_generation.wrapping_add(1);
+        let generation = self.workspace.list_generation;
+        self.workspace.operation = None;
+        self.cancel_path_edit(cx);
+        self.dismiss_address_menu(cx);
+        self.dismiss_file_menu(cx);
+        self.workspace.show_actions = false;
+        self.set_workspace_mode(ViewMode::Directory);
+        self.workspace.location = PathBuf::from(&archive_display);
+        self.sync_dir_watch();
+        let same_archive = self
+            .workspace
+            .archive
+            .as_ref()
+            .is_some_and(|a| key(&a.archive_path) == key(&archive_path) && !a.listing.entries.is_empty());
+        if same_archive {
+            let listing = self
+                .workspace
+                .archive
+                .as_ref()
+                .map(|a| a.listing.clone())
+                .unwrap_or_default();
+            self.workspace.archive = Some(ArchiveCtx {
+                archive_path,
+                inner: inner.clone(),
+                listing: listing.clone(),
+            });
+            self.update_location_input(cx);
+            self.workspace.listing = false;
+            let truncated = listing.truncated;
+            let rows = crate::archive_tree::rows_for_dir(&archive_display, &listing, &inner);
+            self.workspace.status = format!(
+                "{} 项 · 压缩包{}（只读浏览）",
+                rows.len(),
+                if truncated { "（条目已截断）" } else { "" }
+            );
+            self.set_workspace_rows(rows, focus, false, cx);
+            cx.notify();
+            return;
+        }
+        // 新压缩包：先发布空列表，后台读条目表后一次发布。
+        self.workspace.listing = true;
+        self.workspace.status = "读取压缩包中…".into();
+        self.workspace.archive = Some(ArchiveCtx {
+            archive_path: archive_path.clone(),
+            inner: inner.clone(),
+            listing: Arc::new(findx2_archive::ArchiveListing::default()),
+        });
+        self.update_location_input(cx);
+        self.set_workspace_rows(Vec::new(), None, false, cx);
+        let cancel = self.workspace.list_cancel.clone();
+        cx.spawn(async move |this, cx| {
+            let archive_path_bg = archive_path.clone();
+            let result = cx
+                .background_spawn(async move {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("已取消".to_string());
+                    }
+                    findx2_archive::list(&archive_path_bg, 20000)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.workspace.list_generation != generation {
+                    return;
+                }
+                this.workspace.listing = false;
+                match result {
+                    Ok(listing) => {
+                        let listing = Arc::new(listing);
+                        let truncated = listing.truncated;
+                        this.workspace.archive = Some(ArchiveCtx {
+                            archive_path: archive_path.clone(),
+                            inner: inner.clone(),
+                            listing: listing.clone(),
+                        });
+                        this.update_location_input(cx);
+                        let rows =
+                            crate::archive_tree::rows_for_dir(&archive_display, &listing, &inner);
+                        this.workspace.status = format!(
+                            "{} 项 · 压缩包{}（只读浏览）",
+                            rows.len(),
+                            if truncated { "（条目已截断）" } else { "" }
+                        );
+                        this.set_workspace_rows(rows, focus.clone(), false, cx);
+                    }
+                    Err(error) => {
+                        this.workspace.archive = None;
+                        this.workspace.status = format!("压缩包读取失败：{error}");
+                        this.set_workspace_rows(Vec::new(), None, false, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
     pub(super) fn workspace_history(&mut self, forward: bool, cx: &mut Context<Self>) {
         if self.workspace.scanning && !forward {
             let up = self.workspace.usage_preview.borrow_mut().up();
@@ -2361,6 +2576,10 @@ impl MainWindow {
             self.set_workspace_mode(ViewMode::Search);
             self.workspace.operation = None;
             self.preview_active_selection(cx);
+        } else if route.mode == ViewMode::Directory
+            && let Some(inner) = route.archive_inner.clone()
+        {
+            self.workspace_navigate_archive(route.path, inner, route.selected, false, cx);
         } else {
             self.workspace_navigate(route.path, route.mode, route.selected, false, cx);
         }
@@ -2430,6 +2649,29 @@ impl MainWindow {
         false
     }
     pub(super) fn workspace_up(&mut self, cx: &mut Context<Self>) {
+        // 归档虚拟目录：上移先在归档内回上级；已在归档根则退回压缩包所在物理目录。
+        if let Some(archive) = self.workspace.archive.clone() {
+            let archive_display = display_path(&archive.archive_path);
+            if let Some((parent_inner, _)) = archive.inner.rsplit_once('/') {
+                let focus = Some(crate::archive_tree::display_in_archive(
+                    &archive_display,
+                    &archive.inner,
+                ));
+                self.workspace_navigate_archive(
+                    archive.archive_path,
+                    parent_inner.to_string(),
+                    focus,
+                    true,
+                    cx,
+                );
+            } else if !archive.inner.is_empty() {
+                self.workspace_navigate_archive(archive.archive_path, String::new(), None, true, cx);
+            } else if let Some(parent) = archive.archive_path.parent().map(Path::to_path_buf) {
+                let focus = Some(archive_display);
+                self.workspace_navigate(parent, ViewMode::Directory, focus, true, cx);
+            }
+            return;
+        }
         if self.workspace.mode == ViewMode::Usage && is_home_path(&self.workspace.location) {
             return;
         }
@@ -2480,6 +2722,11 @@ impl MainWindow {
             }
         } else if let Some(tag_id) = self.workspace.tag_flat_id.clone() {
             self.reload_tag_flat_tab(&tag_id, cx);
+        } else if let Some(archive) = self.workspace.archive.clone() {
+            let focus = self.active_workspace_hit().map(|h| h.path);
+            // 清掉旧条目表，强制重读压缩包目录索引。
+            self.workspace.archive = None;
+            self.workspace_navigate_archive(archive.archive_path, archive.inner, focus, false, cx);
         } else {
             let p = self.workspace.location.clone();
             let focus = self.active_workspace_hit().map(|h| h.path);
@@ -2492,11 +2739,11 @@ impl MainWindow {
     /// 历史/搜索/占用页不挂；本机判断与去重由 `WatchHub::sync` 负责。
     fn watch_targets(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        if self.workspace.mode == ViewMode::Directory && self.workspace.tag_flat_id.is_none() {
+        if self.workspace.mode == ViewMode::Directory && self.workspace.tag_flat_id.is_none() && self.workspace.archive.is_none() {
             out.push(self.workspace.location.clone());
         }
         for tab in &self.workspace.tabs {
-            if tab.tag_flat_id.is_none() {
+            if tab.tag_flat_id.is_none() && tab.archive.is_none() {
                 out.push(tab.location.clone());
             }
         }
@@ -2545,6 +2792,7 @@ impl MainWindow {
         self.workspace.cache.remove(&k);
         if self.workspace.mode != ViewMode::Directory
             || self.workspace.tag_flat_id.is_some()
+            || self.workspace.archive.is_some()
             || self.workspace.editing_path
             // 本应用正在执行文件操作（改名/删除确认/新建…）：由操作自身的回调刷新，
             // 这里不插队，避免导航把 `operation` 清掉。
@@ -2597,11 +2845,52 @@ impl MainWindow {
             self.workspace_enter(cx);
             return;
         }
+        if self.workspace.archive.is_some() {
+            self.activate_archive_hit(hit, cx);
+            return;
+        }
         if hit.is_directory {
             self.workspace_navigate(hit.path.into(), ViewMode::Directory, None, true, cx);
+        } else if findx2_archive::is_archive_name(&hit.name) {
+            // 压缩包当文件夹进入（只读浏览条目）。
+            self.workspace_navigate(PathBuf::from(&hit.path), ViewMode::Directory, None, true, cx);
         } else {
             self.activate_system_file(hit, cx);
         }
+    }
+    /// 归档视图内激活行：目录进入归档子目录；文件在 Space 浮层预览该条目。
+    pub(super) fn activate_archive_hit(&mut self, hit: SearchHitDto, cx: &mut Context<Self>) {
+        let Some(archive) = self.workspace.archive.clone() else {
+            return;
+        };
+        let archive_display = display_path(&archive.archive_path);
+        if hit.is_directory {
+            if let Some(inner) = crate::archive_tree::inner_from_display(&archive_display, &hit.path)
+            {
+                self.workspace_navigate_archive(
+                    archive.archive_path.clone(),
+                    inner,
+                    None,
+                    true,
+                    cx,
+                );
+            }
+            return;
+        }
+        let Some(inner) = crate::archive_tree::inner_from_display(&archive_display, &hit.path) else {
+            return;
+        };
+        let Some(entry) = archive
+            .listing
+            .entries
+            .iter()
+            .find(|e| crate::archive_tree::normalize(&e.path) == inner)
+            .cloned()
+        else {
+            self.transient_file_notice("归档条目已变化，按 F5 刷新后重试".into(), cx);
+            return;
+        };
+        self.open_archive_entry_for(archive.archive_path.clone(), entry, cx);
     }
     fn clear_directory_filter(&mut self, cx: &mut Context<Self>) {
         self.workspace.filter_cancel.store(true, Ordering::Release);
@@ -2627,6 +2916,10 @@ impl MainWindow {
             return;
         }
         if let Some(h) = self.active_workspace_hit() {
+            if self.workspace.archive.is_some() {
+                self.activate_archive_hit(h, cx);
+                return;
+            }
             if h.is_directory {
                 let mode = if self.workspace.mode == ViewMode::Usage {
                     ViewMode::Usage
@@ -2634,6 +2927,8 @@ impl MainWindow {
                     ViewMode::Directory
                 };
                 self.workspace_navigate(h.path.into(), mode, None, true, cx);
+            } else if findx2_archive::is_archive_name(&h.name) {
+                self.workspace_navigate(PathBuf::from(&h.path), ViewMode::Directory, None, true, cx);
             } else {
                 self.activate_system_file(h, cx);
             }
@@ -4326,21 +4621,54 @@ mod tests {
     use core::prelude::v1::test;
     use std::path::Path;
     #[test]
+    fn split_archive_location_detects_real_archive_prefix_and_inner_path() {
+        let dir = std::env::temp_dir().join(format!("findx2-archive-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("demo.zip");
+        std::fs::write(&zip, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+        // 直接指向压缩包 → 根目录。
+        assert_eq!(
+            super::split_archive_location(&zip),
+            Some((zip.clone(), String::new()))
+        );
+        // 合成路径 → 归档内路径。
+        let synthetic = zip.join("dir").join("sub").join("a.txt");
+        assert_eq!(
+            super::split_archive_location(&synthetic),
+            Some((zip.clone(), "dir/sub/a.txt".into()))
+        );
+        // 非压缩包文件与普通目录不拦截。
+        let txt = dir.join("readme.txt");
+        std::fs::write(&txt, b"x").unwrap();
+        assert_eq!(super::split_archive_location(&txt), None);
+        assert_eq!(super::split_archive_location(&dir), None);
+        // 不存在的压缩包路径不拦截。
+        assert_eq!(
+            super::split_archive_location(&dir.join("missing.zip")),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn history_keeps_search_route_and_selection() {
         let a = Route {
             mode: ViewMode::Search,
             path: "C:\\".into(),
             selected: Some("C:\\public.docx".into()),
+            archive_inner: None,
         };
         let b = Route {
             mode: ViewMode::Directory,
             path: "C:\\public".into(),
             selected: Some("C:\\public\\fixture.txt".into()),
+            archive_inner: None,
         };
         let c = Route {
             mode: ViewMode::Usage,
             path: "C:\\public".into(),
             selected: None,
+            archive_inner: None,
         };
         let mut h = History::default();
         h.push(a.clone());
@@ -4529,6 +4857,7 @@ mod tests {
             mode: ViewMode::Search,
             path: "C:\\".into(),
             selected: None,
+            archive_inner: None,
         };
         let mut h = History::default();
         h.push(a.clone());

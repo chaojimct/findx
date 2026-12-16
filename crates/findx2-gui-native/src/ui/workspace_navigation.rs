@@ -1138,6 +1138,87 @@ impl MainWindow {
                 )
                 .into_any_element();
         }
+        // 归档虚拟目录：面包屑 = 压缩包名 / 归档内目录 / 子目录，点击任意一级回该层。
+        if let Some(archive) = self.workspace.archive.clone() {
+            let tokens = Self::tokens(cx);
+            let archive_display = display_path(&archive.archive_path);
+            let root_label = archive
+                .archive_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| archive_display.clone());
+            let root_target = archive.archive_path.clone();
+            let root_active = archive.inner.is_empty();
+            let mut crumb_row = h_flex().flex_1().min_w_0().items_center().gap_1().overflow_hidden();
+            crumb_row = crumb_row.child(
+                div()
+                    .id("archive-address-root")
+                    .flex_shrink_0()
+                    .px_1()
+                    .py_0p5()
+                    .rounded_sm()
+                    .text_sm()
+                    .when(root_active, |v| v.bg(tokens.border_soft))
+                    .text_color(tokens.text_primary)
+                    .cursor_pointer()
+                    .child(root_label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace_navigate_archive(
+                            root_target.clone(),
+                            String::new(),
+                            None,
+                            true,
+                            cx,
+                        );
+                    })),
+            );
+            let parts = crate::archive_tree::crumbs(&archive.inner);
+            let mut acc = String::new();
+            for (i, part) in parts.iter().enumerate() {
+                acc = crate::archive_tree::join(&acc, part);
+                let target = acc.clone();
+                let archive_path = archive.archive_path.clone();
+                let active = i + 1 == parts.len();
+                crumb_row = crumb_row
+                    .child(div().flex_shrink_0().text_sm().text_color(tokens.text_tertiary).child("/"))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("archive-address-crumb-{i}")))
+                            .min_w_0()
+                            .max_w(px(220.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .px_1()
+                            .py_0p5()
+                            .rounded_sm()
+                            .text_sm()
+                            .when(active, |v| v.bg(tokens.border_soft))
+                            .text_color(tokens.text_primary)
+                            .cursor_pointer()
+                            .child(part.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.workspace_navigate_archive(
+                                    archive_path.clone(),
+                                    target.clone(),
+                                    None,
+                                    true,
+                                    cx,
+                                );
+                            })),
+                    );
+            }
+            crumb_row = crumb_row.child(
+                div()
+                    .id("archive-address-blank-edit")
+                    .flex_1()
+                    .min_w(px(12.))
+                    .h_full()
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| this.begin_path_edit(window, cx))),
+            );
+            return frame.child(crumb_row).into_any_element();
+        }
         let mut paths = self
             .workspace
             .location

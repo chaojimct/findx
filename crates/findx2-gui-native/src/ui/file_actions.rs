@@ -543,6 +543,8 @@ impl MainWindow {
         let location = self.workspace.location.clone();
         let scope = key(&location);
         let generation = self.workspace.list_generation;
+        let trace_start = std::time::Instant::now();
+        let trace = std::env::var_os("FINDX_TRACE_LIST").is_some();
         let published = Arc::new(AtomicBool::new(false));
         // Slow path: bounded wait, first finisher publishes.
         {
@@ -565,6 +567,16 @@ impl MainWindow {
                         || this.workspace.mode != ViewMode::Directory
                     {
                         return;
+                    }
+                    let row_count = rows.len();
+                    if trace {
+                        eprintln!(
+                            "[findx-list] batch=deferred rows={row_count} ui_ms={:.2}",
+                            trace_start.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    if this.workspace.mode == ViewMode::Directory {
+                        this.workspace.status = format!("{row_count} 项");
                     }
                     this.set_workspace_rows(rows, focus, false, cx);
                     this.maybe_fill_index_sizes(cx);
@@ -619,6 +631,16 @@ impl MainWindow {
                             }
                         }
                     }
+                }
+                let row_count = rows.len();
+                if trace {
+                    eprintln!(
+                        "[findx-list] batch=indexed rows={row_count} ui_ms={:.2}",
+                        trace_start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                if this.workspace.mode == ViewMode::Directory {
+                    this.workspace.status = format!("{row_count} 项");
                 }
                 this.set_workspace_rows(rows, focus, false, cx);
                 this.maybe_fill_index_sizes(cx);
@@ -1032,6 +1054,7 @@ impl MainWindow {
     ) -> PopupMenu {
         self.dismiss_address_menu(cx);
         self.dismiss_file_menu(cx);
+        self.shell_more = None;
         self.track_native_menu_focus(menu.focus_handle(cx), window, cx);
         self.build_file_context_menu(menu, blank, window, cx)
             .action_context(self.focus.clone())
@@ -1058,8 +1081,12 @@ impl MainWindow {
         let single = matches!(context, FileMenuContext::File | FileMenuContext::Directory);
         let directory = context == FileMenuContext::Directory;
         let busy = self.file_actions.busy || self.workspace.op_busy;
+        // 归档虚拟目录只读：写操作与 Shell 宿主操作全部禁用（合成路径不是真实文件）。
+        let archive_ro = self.workspace.archive.is_some();
+        let lock = busy || archive_ro;
         let paste = !self.file_actions.clipboard.sources.is_empty()
             && !busy
+            && !archive_ro
             && (!blank || self.workspace.mode == ViewMode::Directory)
             && self.paste_directory().is_some();
         if blank {
@@ -1082,13 +1109,13 @@ impl MainWindow {
                     "撤销上一步 (Ctrl+Z)",
                     Icon::default().path("icons/undo-2.svg"),
                     Box::new(UndoLast),
-                    self.file_actions.busy || self.file_actions.undo.is_empty(),
+                    self.file_actions.busy || self.file_actions.undo.is_empty() || archive_ro,
                 )
                 .menu_with_icon_and_disabled(
                     "重做 (Ctrl+Y)",
                     IconName::RefreshCw,
                     Box::new(RedoLast),
-                    self.file_actions.busy || self.file_actions.redo.is_empty(),
+                    self.file_actions.busy || self.file_actions.redo.is_empty() || archive_ro,
                 )
                 .menu_with_icon_and_disabled(
                     "全选（当前已加载）",
@@ -1111,7 +1138,7 @@ impl MainWindow {
                     Box::new(ContextAutoFit),
                     self.workspace.mode == ViewMode::Usage,
                 )
-                .when(self.workspace.mode == ViewMode::Directory, |menu| {
+                .when(self.workspace.mode == ViewMode::Directory && !archive_ro, |menu| {
                     menu.separator()
                         .menu_with_icon_and_disabled(
                             "粘贴文件…",
@@ -1210,7 +1237,7 @@ impl MainWindow {
                 "打开方式…",
                 IconName::File,
                 Box::new(ContextOpenWith),
-                !single,
+                !single || archive_ro,
             )
         })
         // 搜索结果不是本机文件树的一部分，「定位所在目录」（跳到应用内父目录）
@@ -1228,7 +1255,7 @@ impl MainWindow {
                 "在文件资源管理器中显示",
                 IconName::FolderOpen,
                 Box::new(ContextLocate),
-                !single,
+                !single || archive_ro,
             )
         })
         .when(self.workspace.mode == ViewMode::Directory && single, |menu| {
@@ -1242,17 +1269,17 @@ impl MainWindow {
                 Box::new(ContextOpenInNewTab),
             )
         })
-        .when(show_favorite, |menu| {
+        .when(show_favorite && !archive_ro, |menu| {
             menu.menu_with_icon(favorite_label, favorite_icon, Box::new(ContextToggleFavorite))
         })
         .separator()
         .menu_with_icon("复制路径", IconName::Copy, Box::new(ContextCopyPath))
-        .menu_with_icon_and_disabled("复制文件", IconName::Copy, Box::new(ContextCopy), busy)
+        .menu_with_icon_and_disabled("复制文件", IconName::Copy, Box::new(ContextCopy), lock)
         .menu_with_icon_and_disabled(
             "剪切文件",
             Icon::default().path("icons/scissors.svg"),
             Box::new(ContextCut),
-            busy,
+            lock,
         )
         .menu_with_icon_and_disabled(
             "粘贴文件…",
@@ -1265,26 +1292,26 @@ impl MainWindow {
                 "复制到另一栏 (Alt+C)",
                 IconName::Copy,
                 Box::new(ContextDualCopy),
-                hits.is_empty() || busy,
+                hits.is_empty() || lock,
             )
             .menu_with_icon_and_disabled(
                 "移动到另一栏 (Alt+M)",
                 Icon::default().path("icons/scissors.svg"),
                 Box::new(ContextDualMove),
-                hits.is_empty() || busy,
+                hits.is_empty() || lock,
             )
         })
         .menu_with_icon_and_disabled(
             "添加到暂存架",
             Icon::default().path("icons/shelving-unit.svg"),
             Box::new(ContextShelfAdd),
-            hits.is_empty() || busy,
+            hits.is_empty() || lock,
         )
         .menu_with_icon_and_disabled(
             "重命名…",
             Icon::default().path("icons/square-pen.svg"),
             Box::new(ContextRename),
-            !single || busy,
+            !single || lock,
         )
         // 新建只在目录页的空白处（或根目录本身）有意义。
         .when(directory, |menu| {
@@ -1292,16 +1319,16 @@ impl MainWindow {
                 "新建文件夹",
                 Icon::default().path("icons/folder-plus.svg"),
                 Box::new(ContextNewFolder),
-                busy,
+                lock,
             )
         })
         .menu_with_icon_and_disabled(
             "删除到回收站",
             Icon::default().path("icons/trash.svg"),
             Box::new(ContextDelete),
-            hits.is_empty() || busy,
+            hits.is_empty() || lock,
         )
-        .when(directory, |menu| {
+        .when(directory && !archive_ro, |menu| {
             menu.separator()
                 .menu_with_icon(
                     "分析此目录占用",
@@ -1315,8 +1342,11 @@ impl MainWindow {
             "属性",
             IconName::Info,
             Box::new(ContextProperties),
-            !single,
+            !single || archive_ro,
         )
+        .when(!archive_ro, |menu| {
+            menu.separator().item(self.shell_more_menu_item(cx))
+        })
     }
     pub(crate) fn show_file_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_page.is_some() {
@@ -1699,6 +1729,15 @@ impl MainWindow {
             crate::interaction_logic::ContextResolution::Rows(hits) => (false, hits),
         };
         let single = hits.len() == 1;
+        // 归档虚拟目录只读：写操作、Shell 宿主操作、暂存架/双栏发送一律拦截并提示。
+        if self.workspace.archive.is_some() && matches!(kind, 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 14 | 15 | 16 | 17 | 18) {
+            self.transient_file_notice(
+                "压缩包内为只读浏览：请先解压或复制到外部目录再操作".into(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         let current_root = self.workspace.mode == ViewMode::Directory && (blank || hits.is_empty());
         match kind {
             0 if single => self.workspace_open_hit(hits[0].clone(), cx),
@@ -2083,6 +2122,14 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         if hits.is_empty() || self.file_actions.busy {
+            return;
+        }
+        if self.workspace.archive.is_some() {
+            self.transient_file_notice(
+                "当前处于压缩包内只读浏览：不支持写入或移出归档条目（请先解压）".into(),
+                cx,
+            );
+            cx.notify();
             return;
         }
         let target_key = key(&target);

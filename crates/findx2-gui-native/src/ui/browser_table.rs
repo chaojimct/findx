@@ -115,6 +115,11 @@ impl TableDelegate for BrowserTable {
             .on_drag(
                 FileDragPayload { hits: drag_hits },
                 |payload, _, _, cx| {
+                    // 拖过阈值即并行启动系统 CF_HDROP 拖放：拖到资源管理器/桌面为复制，
+                    // 拖回应用内仍按 FileDragPayload 完成移动（FINDX_DISABLE_OS_DRAG 可关）。
+                    crate::ui::os_drag::begin_os_drag(
+                        payload.hits.iter().map(|h| h.path.clone()).collect(),
+                    );
                     cx.new(|_| DragGhost {
                         label: format!("移动 {} 项", payload.hits.len().max(1)),
                     })

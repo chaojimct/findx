@@ -355,6 +355,13 @@ impl MainWindow {
             self.transient_file_notice("请先在左栏选择文件".into(), cx);
             return;
         }
+        if self.workspace.archive.is_some() {
+            self.transient_file_notice(
+                "压缩包内为只读浏览：请先解压或复制到外部目录再操作".into(),
+                cx,
+            );
+            return;
+        }
         self.drop_files_on_directory(hits, cut, target, cx);
     }
 
@@ -611,6 +618,9 @@ impl MainWindow {
                             hits: vec![drag_hit],
                         },
                         |payload, _, _, cx| {
+                            crate::ui::os_drag::begin_os_drag(
+                                payload.hits.iter().map(|h| h.path.clone()).collect(),
+                            );
                             cx.new(|_| crate::ui::browser_table::DragGhost {
                                 label: format!("移动 {} 项", payload.hits.len().max(1)),
                             })

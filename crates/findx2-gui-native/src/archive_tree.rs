@@ -2,6 +2,7 @@
 //! for a directory, with implicit folders (an entry's parents may not exist as
 //! explicit directory records) and per-folder counts.
 use findx2_archive::ArchiveEntry;
+use findx2_ipc::SearchHitDto;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeEntry {
@@ -108,6 +109,65 @@ pub fn children(entries: &[ArchiveEntry], dir: &str) -> Vec<TreeEntry> {
     out
 }
 
+/// 合成显示路径：`a.zip` + `dir/sub` → `C:\dl\a.zip\dir\sub`（空 inner 返回压缩包本身）。
+pub fn display_in_archive(archive_display: &str, inner: &str) -> String {
+    let base = archive_display.trim_end_matches(['\\', '/']);
+    let inner = normalize(inner);
+    if inner.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}\\{}", inner.replace('/', "\\"))
+    }
+}
+
+/// 从合成路径反推归档内路径：`C:\dl\a.zip\dir\sub` → `dir/sub`。
+/// 前缀匹配不区分大小写（Windows 盘符/目录大小写不敏感）；不属于该归档返回 None。
+pub fn inner_from_display(archive_display: &str, synthetic: &str) -> Option<String> {
+    let base = archive_display
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\");
+    let syn = synthetic.trim_end_matches(['\\', '/']).replace('/', "\\");
+    if syn.len() < base.len() || !syn[..base.len()].eq_ignore_ascii_case(&base) {
+        return None;
+    }
+    let rest = syn[base.len()..].trim_start_matches('\\');
+    if rest.is_empty() {
+        Some(String::new())
+    } else {
+        Some(rest.replace('\\', "/"))
+    }
+}
+
+/// 把归档某目录下的子项转成目录页行（合成路径 `archive_display\dir\file`）：
+/// 目录 size=0（与文件系统目录一致，不参与大小比较），文件带 size 与 mtime。
+pub fn rows_for_dir(
+    archive_display: &str,
+    listing: &findx2_archive::ArchiveListing,
+    inner: &str,
+) -> Vec<SearchHitDto> {
+    children(&listing.entries, inner)
+        .into_iter()
+        .map(|c| {
+            let mtime = if c.is_dir {
+                0
+            } else {
+                c.index
+                    .and_then(|i| listing.entries.get(i))
+                    .map(|e| e.mtime)
+                    .unwrap_or(0)
+            };
+            SearchHitDto {
+                name: c.name,
+                path: display_in_archive(archive_display, &c.path),
+                size: if c.is_dir { 0 } else { c.size },
+                mtime,
+                is_directory: c.is_dir,
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +222,53 @@ mod tests {
         assert!(crumbs("").is_empty());
         assert_eq!(join("a", "b"), "a/b");
         assert_eq!(join("", "b"), "b");
+    }
+
+    #[test]
+    fn display_paths_roundtrip_inside_archive() {
+        let base = r"C:\dl\a.zip";
+        assert_eq!(display_in_archive(base, ""), base);
+        assert_eq!(
+            display_in_archive(base, "dir/sub"),
+            r"C:\dl\a.zip\dir\sub"
+        );
+        assert_eq!(
+            inner_from_display(base, r"c:\DL\A.ZIP\dir\sub").as_deref(),
+            Some("dir/sub")
+        );
+        assert_eq!(
+            inner_from_display(base, r"C:\dl\a.zip").as_deref(),
+            Some("")
+        );
+        assert_eq!(inner_from_display(base, r"C:\dl\b.zip\x"), None);
+        assert_eq!(inner_from_display(base, r"D:\dl\a.zip"), None);
+    }
+
+    #[test]
+    fn rows_for_dir_builds_synthetic_hits_with_entry_meta() {
+        let mut f = e("dir/file.txt", false);
+        f.size = 42;
+        f.mtime = 1234;
+        let mut d = e("dir/", true);
+        d.encrypted = false;
+        let listing = findx2_archive::ArchiveListing {
+            format: "ZIP".into(),
+            entries: vec![d, f],
+            total_entries: 2,
+            ..Default::default()
+        };
+        let root = rows_for_dir(r"C:\dl\a.zip", &listing, "");
+        assert_eq!(root.len(), 1);
+        assert!(root[0].is_directory);
+        assert_eq!(root[0].name, "dir");
+        assert_eq!(root[0].path, r"C:\dl\a.zip\dir");
+        assert_eq!(root[0].size, 0);
+        let rows = rows_for_dir(r"C:\dl\a.zip", &listing, "dir");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "file.txt");
+        assert_eq!(rows[0].path, r"C:\dl\a.zip\dir\file.txt");
+        assert_eq!(rows[0].size, 42);
+        assert_eq!(rows[0].mtime, 1234);
+        assert!(!rows[0].is_directory);
     }
 }

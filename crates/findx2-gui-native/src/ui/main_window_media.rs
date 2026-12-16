@@ -444,7 +444,7 @@ impl MainWindow {
         .into_any_element()
     }
 
-    /// 单击压缩包内文件：打开 Space 浮层并加载该条目（不再占用面板内区域）。
+    /// 单击/回车归档条目：打开 Space 浮层并加载该条目（不再占用面板内区域）。
     fn open_archive_entry_overlay(&mut self, entry_path: String, cx: &mut Context<Self>) {
         let Some(entry) = self.preview.archive.as_ref().and_then(|l| {
             l.entries
@@ -454,18 +454,33 @@ impl MainWindow {
         }) else {
             return;
         };
+        let Some(archive) = self.preview.archive_path.clone() else {
+            return;
+        };
+        self.open_archive_entry_for(PathBuf::from(archive), entry, cx);
+    }
+
+    /// 打开任意压缩包内条目的 Space 浮层预览（压缩包预览树与目录页归档视图共用）。
+    pub(super) fn open_archive_entry_for(
+        &mut self,
+        archive: PathBuf,
+        entry: findx2_archive::ArchiveEntry,
+        cx: &mut Context<Self>,
+    ) {
         // 新条目：先删掉上一条目的临时文件（会复位 esc_to_list），再建独立加载状态。
         self.drop_archive_entry_preview();
-        // 浮层已开（Space 看压缩包）→ Esc 回列表；侧栏点开 → Esc 直接关浮层。
+        // 浮层已开（Space 看压缩包）→ Esc 回列表；侧栏/目录页点开 → Esc 直接关浮层。
         // 必须在 drop 之后赋值，否则会被 drop_archive_entry_preview 清成 false。
         self.archive_entry_esc_to_list = self.quicklook;
         self.quicklook = true;
         self.quicklook_fullscreen = false;
         self.archive_entry_gen = self.archive_entry_gen.wrapping_add(1);
         let generation = self.archive_entry_gen;
+        let entry_path = entry.path.clone();
+        let entry_name = entry.name.clone();
         self.archive_entry = Some(ArchiveEntryPreview::loading(
-            entry.path.clone(),
-            entry.name.clone(),
+            entry_path.clone(),
+            entry_name,
             generation,
         ));
         // 条目 PDF 复用面板的滚动/平移/缩放句柄：从旧文件继承的偏移或
@@ -474,12 +489,8 @@ impl MainWindow {
         self.preview_zoom = 1.0;
         self.pdf_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
-        let archive = self.preview.archive_path.clone();
-        let entry_path = entry.path.clone();
         cx.spawn(async move |this, cx| {
-            let Some(archive) = archive else {
-                return;
-            };
+            let archive = archive.to_string_lossy().into_owned();
             let entry_for_load = entry.clone();
             let content = cx
                 .background_spawn(async move {

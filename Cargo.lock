@@ -2295,6 +2295,7 @@ dependencies = [
  "tokio",
  "ureq",
  "windows 0.61.3",
+ "windows-core 0.61.2",
  "xdoc-gpui",
  "xdoc-model",
  "zip",
