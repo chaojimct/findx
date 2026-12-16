@@ -2018,6 +2018,9 @@ fn run_build(
                 );
                 st.scanned += tmp_st.scanned;
                 st.failed += tmp_st.failed;
+                // 规划阶段的预过滤跳过（扩展名不支持/锁文件/依赖目录/策略排除…）
+                // 以前不计入 st.skipped，导致「跳过」只剩抽取阶段那点零头。
+                st.skipped += tmp_st.skipped;
                 if scope == BuildScope::Ocr {
                     // 诊断/测试用：只回填指定目录（正常发布不设置该变量）。
                     let only = std::env::var("FINDX_OCR_SCOPE_DIR")
