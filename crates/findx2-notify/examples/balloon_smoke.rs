@@ -6,9 +6,12 @@
 //! 在无交互桌面（Session 0 / 远程无桌面）上会打印 FAILED 并说明原因——
 //! 这正是降级链依赖的行为：失败要能落盘补发，而不是 panic。
 
+
+#[cfg(windows)]
+mod imp {
 use findx2_notify::{BalloonNotifier, Notice, NoticeKind, Notifier};
 
-fn main() {
+pub fn main() {
     let notice = Notice::new(
         NoticeKind::IndexBuildComplete,
         "FindX 建库完成",
@@ -25,4 +28,15 @@ fn main() {
         Ok(()) => println!("RESULT: SHOWN —— 气泡已交给 Shell"),
         Err(e) => println!("RESULT: FAILED —— {e}"),
     }
+}
+}
+
+#[cfg(windows)]
+fn main() {
+    imp::main()
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("此示例为 Windows 专属探测，当前平台跳过");
 }

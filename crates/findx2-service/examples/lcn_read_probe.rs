@@ -13,6 +13,9 @@
 //! lcn_read_probe.exe C:\ProgramData\FindX\index.bin E 1500 4 1024  # 4KB–1MB
 //! ```
 
+
+#[cfg(windows)]
+mod imp {
 use std::io::Read;
 use std::time::Instant;
 
@@ -86,7 +89,7 @@ fn read_all(paths: Vec<&str>) -> Acc {
     acc
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let index = std::path::PathBuf::from(
         args.get(1)
@@ -189,5 +192,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (b.ok as f64 / (b.open + b.read)) / (a.ok as f64 / (a.open + a.read)),
         (a.open + a.read) / (b.open + b.read)
     );
+    Ok(())
+}
+}
+
+#[cfg(windows)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    imp::main()
+}
+
+#[cfg(not(windows))]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("此示例为 Windows 专属探测，当前平台跳过");
     Ok(())
 }

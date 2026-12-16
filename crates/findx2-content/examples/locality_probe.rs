@@ -81,10 +81,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 必须给唯一 frn：内容索引按 (volume, frn) 做 upsert，
             // 全填 0 会让 50 篇互相覆盖，最后只剩 1 篇（实测过）。
             frn: i as u64 + 1,
+            dir_frn: 0,
             volume_key: "probe".into(),
             path: p.display().to_string(),
             mtime: mt,
             size: sz,
+            attrs: 0,
             tags: Vec::new(),
         })
         .collect();

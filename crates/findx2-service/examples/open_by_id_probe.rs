@@ -11,11 +11,14 @@
 //! open_by_id_probe.exe C:\ProgramData\FindX\index.bin E 200 0 4
 //! ```
 
+
+#[cfg(windows)]
+mod imp {
 use std::collections::HashMap;
 use std::io::Read;
 use std::time::Instant;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let index = std::path::PathBuf::from(
         args.get(1)
@@ -143,5 +146,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bi / 1048576
     );
     println!("提速：{:.2}×", tp / ti.max(1e-9));
+    Ok(())
+}
+}
+
+#[cfg(windows)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    imp::main()
+}
+
+#[cfg(not(windows))]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("此示例为 Windows 专属探测，当前平台跳过");
     Ok(())
 }

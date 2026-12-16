@@ -21,10 +21,12 @@ fn main() {
         .enumerate()
         .map(|(i, p)| PlanItem {
             frn: i as u64 + 1,
+            dir_frn: 0,
             volume_key: "SCOPE".to_string(),
             path: p.clone(),
             mtime: 0,
             size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+            attrs: 0,
             tags: Vec::new(),
         })
         .collect();

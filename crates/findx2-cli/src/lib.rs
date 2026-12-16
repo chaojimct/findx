@@ -634,7 +634,6 @@ pub fn run() -> Result<()> {
                 (bytes_before.saturating_sub(bytes_after)) as f64 / 1073741824.0
             );
         }
-        #[cfg(windows)]
         Commands::WslWatch {
             distro,
             root,
@@ -778,12 +777,6 @@ pub fn run() -> Result<()> {
             }
             v6_commit_store(&v6, &mut store)?;
         }
-        #[cfg(not(windows))]
-        Commands::Watch { .. } => {
-            return Err(findx2_core::Error::Platform(
-                "watch（USN 实时监听）仅 Windows 可用".into(),
-            ));
-        }
     }
     Ok(())
 }
@@ -897,9 +890,11 @@ fn build_content_index(index: &std::path::Path, rebuild: bool) -> Result<()> {
     // 同一个 tantivy 目录交叉写会静默丢文档（实机：1,056,274 篇抽取只落盘
     // 831,386 篇，部分文档的 (volume, frn) 键还与主索引对不上）。
     // 要 CLI 构建就先停服务；日常请用 GUI「设置 → 全文索引 → 重建」（服务内部单写者）。
-    if std::env::var_os("FINDX_ALLOW_CONCURRENT_CONTENT_BUILD").is_none()
-        && crate::remote::service_alive("findx2")
-    {
+    #[cfg(windows)]
+    let service_running = crate::remote::service_alive("findx2");
+    #[cfg(not(windows))]
+    let service_running = false;
+    if std::env::var_os("FINDX_ALLOW_CONCURRENT_CONTENT_BUILD").is_none() && service_running {
         return Err(findx2_core::Error::Platform(
             "findx2-service 正在运行并持有内容索引的写者；此时用 CLI 构建会与它交叉写、静默丢文档。\
 请先在 GUI「设置 → 全文索引」点「重建」（服务自己构建，安全），或先停掉服务再跑 content-index。"
