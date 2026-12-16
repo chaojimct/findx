@@ -39,11 +39,9 @@ pub struct Clipboard {
 /// the 250 ms status ticker reads).
 #[derive(Default, Debug)]
 pub struct BatchProgress {
-    /// 字节级进度（引擎直接写，大文件每 ≤250ms 递增）。
+    /// 字节级 + 条目级进度（引擎直接写，大文件每 ≤250ms 递增）。
     pub bytes: Counters,
     pub items_total: AtomicUsize,
-    pub items_done: AtomicUsize,
-    pub failed: AtomicUsize,
 }
 
 impl BatchProgress {
@@ -58,6 +56,12 @@ impl BatchProgress {
     }
     pub fn total_bytes(&self) -> u64 {
         self.bytes.total_bytes.load(Ordering::Relaxed)
+    }
+    pub fn items_done(&self) -> usize {
+        self.bytes.items_done.load(Ordering::Relaxed)
+    }
+    pub fn failed(&self) -> usize {
+        self.bytes.items_failed.load(Ordering::Relaxed)
     }
 }
 
@@ -102,14 +106,6 @@ pub fn transfer_resolved(
             &owned_counters
         }
     };
-    let item_done = |failed: bool, progress: Option<&BatchProgress>| {
-        if let Some(p) = progress {
-            p.items_done.fetch_add(1, Ordering::Relaxed);
-            if failed {
-                p.failed.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    };
     let mut jobs: Vec<Job> = Vec::new();
     for source in &clipboard.sources {
         if cancel.load(Ordering::Acquire) {
@@ -148,42 +144,26 @@ pub fn transfer_resolved(
             Ok(Some(job)) => jobs.push(job),
             Ok(None) => {
                 result.skipped += 1;
-                item_done(false, progress);
+                counters.items_done.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => {
-                if let Some(p) = progress {
-                    p.bytes.done_bytes.fetch_add(source.stamp.size, Ordering::Relaxed);
-                }
-                item_done(true, progress);
+                counters
+                    .done_bytes
+                    .fetch_add(source.stamp.size, Ordering::Relaxed);
+                counters.items_done.fetch_add(1, Ordering::Relaxed);
+                counters.items_failed.fetch_add(1, Ordering::Relaxed);
                 result.failed.push((source.path.clone(), e));
             }
         }
     }
-    // 逐项推进引擎（共享同一组原子计数），让 items_done 在每项完成后立刻更新。
-    let paused = AtomicBool::new(false);
-    for job in &jobs {
-        if cancel.load(Ordering::Acquire) {
-            result.cancelled = true;
-            break;
-        }
-        let s: Summary = engine::run(
-            std::slice::from_ref(job),
-            clipboard.cut,
-            cancel,
-            &paused,
-            counters,
-        );
+    // 一次把全部任务交给引擎：按目标卷盘型自动并发（HDD/USB 1、网络 2、SSD/NVMe 4–16），
+    // 小文件按目标父目录分片、≥8MB 大文件走独立通道；条目与字节计数由引擎直接写入共享计数器。
+    if !jobs.is_empty() && !cancel.load(Ordering::Acquire) {
+        let paused = AtomicBool::new(false);
+        let s: Summary = engine::run(&jobs, clipboard.cut, cancel, &paused, counters);
         result.cancelled |= s.cancelled;
-        let failed = !s.failed.is_empty();
         result.completed.extend(s.completed);
         result.failed.extend(s.failed);
-        if !s.cancelled {
-            item_done(failed, progress);
-        }
-        if s.cancelled || cancel.load(Ordering::Acquire) {
-            result.cancelled = true;
-            break;
-        }
     }
     result.cancelled |= cancel.load(Ordering::Acquire);
     result
@@ -325,7 +305,7 @@ mod tests {
         assert!(out.failed.is_empty(), "{:?}", out.failed);
         assert_eq!(progress.done_bytes(), 3 * 1024 * 1024);
         assert_eq!(progress.total_bytes(), 3 * 1024 * 1024);
-        assert_eq!(progress.items_done.load(Ordering::Relaxed), 1);
+        assert_eq!(progress.items_done(), 1);
         assert_eq!(std::fs::metadata(dst.join("big.bin")).unwrap().len(), 3 * 1024 * 1024);
         std::fs::remove_dir_all(root).unwrap();
     }

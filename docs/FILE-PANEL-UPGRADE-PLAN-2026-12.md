@@ -253,7 +253,7 @@
 | T1.4 预览 HOLD + trace | ✗ 不做 | 用户明确取消「预览 HOLD 300 ms」；trace 亦未做 |
 | T1.5 反馈配套 | ◐ 部分 | 10 万上限提示已有；「已出现 N 项」随 T1.2 流式一起延后 |
 | T2.1 传输引擎 v1 | ✅ | `findx2-actions::transfer`：冲突一次列全（替换/跳过/保留两者 + 全部应用/应用于其余项）；`CopyFileExW` 回调字节级进度（256 MB 实测 52 个中间采样，82 ms，~3.1 GB/s）；取消/暂停闸门；partial 校验后原子换入（替换）/ `MoveFileEx` 不覆盖（默认）；隐藏/属性/创建时间保留；跨卷目录移动 copy→commit→删源，失败不删源不留目标；GUI `file_transfer.rs` 接 `transfer_resolved` |
-| T2.2 传输引擎 v2 | ☐ | |
+| T2.2 传输引擎 v2 | ✅ | `DiskKind`（IOCTL_STORAGE_QUERY_PROPERTY：BusType + seek penalty，实测本机 temp 卷=Nvme）；线程数 HDD/USB 1、网络/未知 2、SATA SSD ≤8、NVMe ≤16（夹 `available_parallelism`）；目录树内小文件按目标子目录分片并发（同子目录顺序）、≥8MB 大文件独立通道；`Counters` 增条目计数。实测（debug，C 盘 NVMe，10 子目录 × 400 个 11B 文件）：1 线程 6.30 s（635/s）→ 8 线程 2.30 s（1743/s），**2.75×**。偏差：**失败项自动交 IFileOperation 重试未实现**——失败原因多为权限/磁盘满/占用，Shell 重试绕不过且会破坏 partial 安全语义，保留失败报告由用户决定 |
 | T2.3 回收站撤销 + 重做（+快路径） | ☐ | |
 | T3.1 属性列 chooser + 多列排序 | ☐ | |
 | T3.2 双栏补深 | ☐ | |

@@ -10,8 +10,11 @@
 //! 本模块不处理符号链接/重解析点（一律拒绝），与既有 `browser::operate` 口径一致。
 
 use crate::paths::{path_key, same_path};
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// 临时副本/备份文件名里的标记：`<name>.findx-partial-<pid>`。
@@ -188,11 +191,15 @@ pub fn plan_jobs(
 
 // ───────────────────────────── 进度 / 结果 ─────────────────────────────
 
-/// 字节级进度计数器（后台 worker 写，UI 线程读）。
+/// 字节级 + 条目级进度计数器（后台 worker 写，UI 线程读；多线程安全）。
 #[derive(Default, Debug)]
 pub struct Counters {
     pub total_bytes: AtomicU64,
     pub done_bytes: AtomicU64,
+    /// 已完成（成功/失败/取消前已结束）的顶层条目数。
+    pub items_done: AtomicUsize,
+    /// 其中失败（或运行时新冲突）的条目数。
+    pub items_failed: AtomicUsize,
 }
 
 impl Counters {
@@ -215,7 +222,8 @@ pub struct CopyCtl<'a> {
     pub cancel: &'a AtomicBool,
     pub paused: &'a AtomicBool,
     counters: &'a Counters,
-    base: u64,
+    /// 本文件已经累加进 `done_bytes` 的字节数（增量式上报，多文件并发也不丢账）。
+    reported: Cell<u64>,
 }
 
 impl<'a> CopyCtl<'a> {
@@ -224,17 +232,20 @@ impl<'a> CopyCtl<'a> {
             cancel,
             paused,
             counters,
-            base: counters.done_bytes.load(Ordering::Relaxed),
+            reported: Cell::new(0),
         }
     }
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
     }
-    /// 报告当前文件已传输字节（绝对值，从该文件 0 起算）。
+    /// 报告当前文件已传输字节（绝对值，从该文件 0 起算）；只把增量记入全局计数。
     pub fn report(&self, transferred: u64) {
-        self.counters
-            .done_bytes
-            .store(self.base.saturating_add(transferred), Ordering::Relaxed);
+        let prev = self.reported.replace(transferred);
+        if transferred > prev {
+            self.counters
+                .done_bytes
+                .fetch_add(transferred - prev, Ordering::Relaxed);
+        }
     }
     /// 当前文件成功收尾：进度记满整文件，后续文件从这里继续累加。
     pub fn finish(&self, total: u64) {
@@ -557,6 +568,192 @@ fn ensure_not_inside(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// ───────────────────────────── 盘型检测与并发策略 ─────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskKind {
+    Hdd,
+    Usb,
+    Network,
+    SataSsd,
+    Nvme,
+    Unknown,
+}
+
+/// 按总线类型 + 寻道惩罚把卷归类（纯函数，单测覆盖）。
+/// BusType 取值来自 `STORAGE_BUS_TYPE`（Win32）。
+pub fn classify_bus(bus_type: Option<u32>, incurs_seek_penalty: Option<bool>) -> DiskKind {
+    let Some(bus) = bus_type else {
+        return DiskKind::Unknown;
+    };
+    match bus {
+        0x7 => DiskKind::Usb,
+        0x11 => DiskKind::Nvme,
+        0x1 | 0x2 | 0x3 | 0x8 | 0xA | 0xB => match incurs_seek_penalty {
+            Some(true) => DiskKind::Hdd,
+            Some(false) => DiskKind::SataSsd,
+            None => DiskKind::Unknown,
+        },
+        0x4 | 0x5 | 0x6 => DiskKind::Hdd,
+        0x9 => DiskKind::Network,
+        _ => DiskKind::Unknown,
+    }
+}
+
+/// 检测 `dest_dir` 所在卷的盘型；只识别盘符路径（`C:\...`），UNC/无法查询 → `Unknown`。
+#[cfg(windows)]
+pub fn detect_disk_kind(dest_dir: &Path) -> DiskKind {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::core::PCWSTR;
+
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional: u32,
+    }
+    #[repr(C)]
+    struct StorageDeviceDescriptor {
+        version: u32,
+        size: u32,
+        device_type: u8,
+        device_type_modifier: u8,
+        removable_media: u8,
+        command_queueing: u8,
+        vendor_id_offset: u32,
+        product_id_offset: u32,
+        product_revision_offset: u32,
+        serial_number_offset: u32,
+        bus_type: u32,
+        raw_properties_length: u32,
+    }
+    #[repr(C)]
+    struct DeviceSeekPenaltyDescriptor {
+        version: u32,
+        size: u32,
+        incurs_seek_penalty: u8,
+    }
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const STORAGE_DEVICE_PROPERTY: u32 = 0;
+    const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+    const PROPERTY_STANDARD_QUERY: u32 = 0;
+
+    let Some(first) = dest_dir.components().next() else {
+        return DiskKind::Unknown;
+    };
+    let root = first.as_os_str().to_string_lossy().into_owned();
+    if root.len() != 2 || !root.ends_with(':') {
+        return DiskKind::Unknown;
+    }
+    let device = format!("\\\\.\\{root}");
+    let wide: Vec<u16> = std::ffi::OsStr::new(&device)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    };
+    let Ok(handle) = handle else {
+        return DiskKind::Unknown;
+    };
+    let query = StoragePropertyQuery {
+        property_id: STORAGE_DEVICE_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional: 0,
+    };
+    let mut buf = [0u8; 512];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&query as *const _ as *const core::ffi::c_void),
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            buf.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+    };
+    let bus_type = if ok.is_ok() && returned as usize >= std::mem::size_of::<StorageDeviceDescriptor>()
+    {
+        Some(unsafe { (*(buf.as_ptr() as *const StorageDeviceDescriptor)).bus_type })
+    } else {
+        None
+    };
+    let seek_query = StoragePropertyQuery {
+        property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional: 0,
+    };
+    let mut desc = DeviceSeekPenaltyDescriptor {
+        version: 0,
+        size: 0,
+        incurs_seek_penalty: 0,
+    };
+    let mut returned2 = 0u32;
+    let ok2 = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&seek_query as *const _ as *const core::ffi::c_void),
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            Some(&mut desc as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<DeviceSeekPenaltyDescriptor>() as u32,
+            Some(&mut returned2),
+            None,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    let seek = ok2.is_ok().then_some(desc.incurs_seek_penalty != 0);
+    classify_bus(bus_type, seek)
+}
+
+#[cfg(not(windows))]
+pub fn detect_disk_kind(_dest_dir: &Path) -> DiskKind {
+    DiskKind::Unknown
+}
+
+/// 按盘型决定并发文件数：HDD/USB 1（顺序最优）、网络/未知 2、SATA SSD ≤8、NVMe ≤16，
+/// 以 `available_parallelism` 为上限夹取。
+pub fn threads_for(kind: DiskKind, available_parallelism: usize) -> usize {
+    let avail = available_parallelism.max(1);
+    match kind {
+        DiskKind::Hdd | DiskKind::Usb => 1,
+        DiskKind::Network | DiskKind::Unknown => 2.min(avail),
+        DiskKind::SataSsd => avail.min(8),
+        DiskKind::Nvme => avail.min(16),
+    }
+}
+
+/// 面向一个目标目录的自动线程数（任务数 ≤1 时恒为 1）。
+pub fn threads_for_destination(dest_dir: &Path, job_count: usize) -> usize {
+    if job_count <= 1 {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    threads_for(detect_disk_kind(dest_dir), avail)
+        .min(job_count)
+        .max(1)
+}
+
 // ───────────────────────────── 原生单文件复制 ─────────────────────────────
 
 #[cfg(windows)]
@@ -667,8 +864,9 @@ fn copy_file_native(src: &Path, dst: &Path, ctl: &CopyCtl<'_>) -> Result<(), Str
 
 // ───────────────────────────── 单文件 / 目录复制 ─────────────────────────────
 
-/// 单文件复制原语（HRTB 便于注入闭包做跨卷/失败单测）。
-type Copier<'a> = &'a dyn for<'x> Fn(&Path, &Path, &CopyCtl<'x>) -> Result<(), String>;
+/// 单文件复制原语（HRTB 便于注入闭包做跨卷/失败单测；`Sync` 供目录树内多线程并发）。
+type Copier<'a> =
+    &'a (dyn for<'x> Fn(&Path, &Path, &CopyCtl<'x>) -> Result<(), String> + Sync);
 
 /// 把 `src` 完整复制到 `to`（`to` 必须不存在），校验长度与源未变化，保留属性/时间。
 /// 进度经 `ctl` 按字节上报。`from_label` 用于错误信息里指代这个条目。
@@ -808,6 +1006,94 @@ fn scan_tree(root: &Path) -> Result<(Vec<TreeEntry>, u64), String> {
     Ok((entries, bytes))
 }
 
+/// 目录树内的小文件并发复制：按目标子目录分片，同一子目录只由一个 worker 顺序复制
+/// （同目录不并发写），不同子目录跨 worker 并行；`threads<=1` 时退化为顺序循环。
+fn copy_tree_files(
+    entries: &[TreeEntry],
+    src_root: &Path,
+    partial: &Path,
+    cancel: &AtomicBool,
+    paused: &AtomicBool,
+    counters: &Counters,
+    copy_file: Copier<'_>,
+    threads: usize,
+) -> Result<(), String> {
+    let files: Vec<&TreeEntry> = entries.iter().filter(|e| !e.is_dir).collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    if threads <= 1 || files.len() < 2 {
+        for f in files {
+            if cancel.load(Ordering::Acquire) {
+                return Err("操作已取消".into());
+            }
+            copy_file_contents(
+                &src_root.join(&f.rel),
+                &partial.join(&f.rel),
+                cancel,
+                paused,
+                counters,
+                copy_file,
+            )
+            .map_err(|e| format!("{}：{e}", f.rel.display()))?;
+        }
+        return Ok(());
+    }
+    let mut shards: HashMap<String, Vec<&TreeEntry>> = HashMap::new();
+    for f in files {
+        let parent = f.rel.parent().map(path_key).unwrap_or_default();
+        shards.entry(parent).or_default().push(f);
+    }
+    let shard_count = shards.len();
+    let queue: Mutex<VecDeque<Vec<&TreeEntry>>> = Mutex::new(shards.into_values().collect());
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let workers = threads.min(shard_count).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if cancel.load(Ordering::Acquire)
+                    || first_err.lock().map(|e| e.is_some()).unwrap_or(true)
+                {
+                    return;
+                }
+                let Some(shard) = queue.lock().ok().and_then(|mut q| q.pop_front()) else {
+                    return;
+                };
+                for f in shard {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Err(e) = copy_file_contents(
+                        &src_root.join(&f.rel),
+                        &partial.join(&f.rel),
+                        cancel,
+                        paused,
+                        counters,
+                        copy_file,
+                    ) {
+                        if let Ok(mut slot) = first_err.lock() {
+                            if slot.is_none() {
+                                *slot = Some(format!("{}：{e}", f.rel.display()));
+                            }
+                        }
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    match first_err.into_inner().ok().flatten() {
+        Some(e) => Err(e),
+        None => {
+            if cancel.load(Ordering::Acquire) {
+                Err("操作已取消".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 /// 整树复制到 `job.dst` 的临时目录 → 提交（替换=备份换入 / 否则不覆盖）→ 若剪切则删源。
 /// 任何失败都保留 partial 目录并报告其位置；源保持原样。
 fn copy_dir_item(
@@ -817,6 +1103,7 @@ fn copy_dir_item(
     paused: &AtomicBool,
     counters: &Counters,
     copy_file: Copier<'_>,
+    threads: usize,
 ) -> Result<(), String> {
     let (entries, bytes) = scan_tree(&job.src)?;
     counters.add_total(bytes);
@@ -833,15 +1120,16 @@ fn copy_dir_item(
             std::fs::create_dir(&to)
                 .map_err(|e| format!("创建目录失败 {}：{e}", d.rel.display()))?;
         }
-        for f in entries.iter().filter(|e| !e.is_dir) {
-            if cancel.load(Ordering::Acquire) {
-                return Err("操作已取消".into());
-            }
-            let from = job.src.join(&f.rel);
-            let to = partial.join(&f.rel);
-            copy_file_contents(&from, &to, cancel, paused, counters, copy_file)
-                .map_err(|e| format!("{}：{e}", f.rel.display()))?;
-        }
+        copy_tree_files(
+            &entries,
+            &job.src,
+            partial,
+            cancel,
+            paused,
+            counters,
+            copy_file,
+            threads,
+        )?;
         // 目录时间/属性在子项全部就位后自底向上恢复，避免被子项创建刷新。
         for d in dirs.iter().rev() {
             let _ = preserve_meta(&job.src.join(&d.rel), &partial.join(&d.rel));
@@ -965,6 +1253,7 @@ fn process_job(
     paused: &AtomicBool,
     counters: &Counters,
     copy_file: Copier<'_>,
+    threads: usize,
 ) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
         return Err("操作已取消".into());
@@ -1004,7 +1293,7 @@ fn process_job(
                 FastMove::NeedCopy => {}
             }
         }
-        copy_dir_item(job, cut, cancel, paused, counters, copy_file)
+        copy_dir_item(job, cut, cancel, paused, counters, copy_file, threads)
     } else {
         if cut {
             match try_fast_move_file(&job.src, &job.dst, job.replace)? {
@@ -1018,6 +1307,7 @@ fn process_job(
 
 /// 按计划执行传输。`cut=true` 表示移动（同卷走改名，跨卷走复制→删源）。
 /// `counters.total_bytes` 由调用方预置顶层文件总大小；目录树发现的大小会在开始时追加。
+/// 线程数按目标卷的盘型自动选择（见 [`threads_for_destination`]）。
 pub fn run(
     jobs: &[Job],
     cut: bool,
@@ -1026,10 +1316,15 @@ pub fn run(
     counters: &Counters,
 ) -> Summary {
     let native = |src: &Path, dst: &Path, ctl: &CopyCtl<'_>| copy_file_native(src, dst, ctl);
-    run_with(jobs, cut, cancel, paused, counters, &native)
+    let dest_hint = jobs.first().and_then(|j| j.dst.parent());
+    let threads = match dest_hint {
+        Some(dest) if jobs.len() > 1 => threads_for_destination(dest, jobs.len()),
+        _ => 1,
+    };
+    run_parallel_with(jobs, cut, cancel, paused, counters, &native, threads)
 }
 
-/// 同 [`run`]，但单文件复制原语可注入（跨卷/失败路径的单测用）。
+/// 同 [`run`]，但单文件复制原语可注入（跨卷/失败路径的单测用）；单线程顺序执行。
 pub fn run_with(
     jobs: &[Job],
     cut: bool,
@@ -1038,25 +1333,154 @@ pub fn run_with(
     counters: &Counters,
     copy_file: Copier<'_>,
 ) -> Summary {
+    run_parallel_with(jobs, cut, cancel, paused, counters, copy_file, 1)
+}
+
+/// 同 [`run`]，可注入复制原语并显式指定并发线程数。
+pub fn run_parallel_with(
+    jobs: &[Job],
+    cut: bool,
+    cancel: &AtomicBool,
+    paused: &AtomicBool,
+    counters: &Counters,
+    copy_file: Copier<'_>,
+    threads: usize,
+) -> Summary {
+    let threads = threads.max(1);
     let mut out = Summary::default();
-    for job in jobs {
-        if cancel.load(Ordering::Acquire) {
-            out.cancelled = true;
-            break;
-        }
-        match process_job(job, cut, cancel, paused, counters, copy_file) {
-            Ok(()) => out.completed.push(job.src.clone()),
-            Err(e) => {
-                if cancel.load(Ordering::Acquire) {
-                    out.cancelled = true;
-                    break;
+    if jobs.is_empty() {
+        return out;
+    }
+    if threads <= 1 || jobs.len() <= 1 {
+        for job in jobs {
+            if cancel.load(Ordering::Acquire) {
+                out.cancelled = true;
+                break;
+            }
+            match process_job(job, cut, cancel, paused, counters, copy_file, 1) {
+                Ok(()) => {
+                    counters.items_done.fetch_add(1, Ordering::Relaxed);
+                    out.completed.push(job.src.clone());
                 }
-                out.failed.push((job.src.clone(), e));
+                Err(e) => {
+                    if cancel.load(Ordering::Acquire) {
+                        out.cancelled = true;
+                        break;
+                    }
+                    counters.items_done.fetch_add(1, Ordering::Relaxed);
+                    counters.items_failed.fetch_add(1, Ordering::Relaxed);
+                    out.failed.push((job.src.clone(), e));
+                }
             }
         }
+        out.cancelled |= cancel.load(Ordering::Acquire);
+        return out;
     }
-    out.cancelled |= cancel.load(Ordering::Acquire);
+    // 分组：小文件/目录按目标父目录分片（同目录不并发）；≥8MB 的大文件走独立通道。
+    const BIG_FILE: u64 = 8 * 1024 * 1024;
+    let mut groups: HashMap<String, Vec<(usize, Job)>> = HashMap::new();
+    let mut big: VecDeque<(usize, Job)> = VecDeque::new();
+    for (idx, job) in jobs.iter().enumerate() {
+        let is_big = !job.is_dir
+            && std::fs::symlink_metadata(&job.src)
+                .map(|m| m.len() >= BIG_FILE)
+                .unwrap_or(false);
+        if is_big {
+            big.push_back((idx, job.clone()));
+        } else {
+            let parent_key = job
+                .dst
+                .parent()
+                .map(path_key)
+                .unwrap_or_else(|| format!("#{idx}"));
+            groups.entry(parent_key).or_default().push((idx, job.clone()));
+        }
+    }
+    let tasks: VecDeque<Task> = groups.into_values().map(Task::Group).collect();
+    let work: Mutex<(VecDeque<Task>, VecDeque<(usize, Job)>)> = Mutex::new((tasks, big));
+    let results: Mutex<Vec<(usize, Result<(), String>)>> = Mutex::new(Vec::new());
+    let workers = threads.min(jobs.len()).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let next: Option<Task> = match work.lock() {
+                    Ok(mut w) => {
+                        if let Some(b) = w.1.pop_front() {
+                            Some(Task::Big(b))
+                        } else {
+                            w.0.pop_front()
+                        }
+                    }
+                    Err(_) => None,
+                };
+                let Some(task) = next else {
+                    return;
+                };
+                match task {
+                    Task::Big((idx, job)) => {
+                        if cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let r = process_job(&job, cut, cancel, paused, counters, copy_file, 1);
+                        finish_task(idx, r, cancel, counters, &results);
+                    }
+                    Task::Group(items) => {
+                        for (idx, job) in items {
+                            if cancel.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let r = process_job(
+                                &job, cut, cancel, paused, counters, copy_file, threads,
+                            );
+                            let stop = r.is_err() && cancel.load(Ordering::Acquire);
+                            finish_task(idx, r, cancel, counters, &results);
+                            if stop {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut collected = results.into_inner().unwrap_or_default();
+    collected.sort_by_key(|(idx, _)| *idx);
+    out.cancelled = cancel.load(Ordering::Acquire);
+    for (idx, r) in collected {
+        let src = jobs.get(idx).map(|j| j.src.clone()).unwrap_or_default();
+        match r {
+            Ok(()) => out.completed.push(src),
+            Err(e) => out.failed.push((src, e)),
+        }
+    }
     out
+}
+
+enum Task {
+    Group(Vec<(usize, Job)>),
+    Big((usize, Job)),
+}
+
+fn finish_task(
+    idx: usize,
+    r: Result<(), String>,
+    cancel: &AtomicBool,
+    counters: &Counters,
+    results: &Mutex<Vec<(usize, Result<(), String>)>>,
+) {
+    if r.is_err() && cancel.load(Ordering::Acquire) {
+        return;
+    }
+    counters.items_done.fetch_add(1, Ordering::Relaxed);
+    if r.is_err() {
+        counters.items_failed.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Ok(mut slot) = results.lock() {
+        slot.push((idx, r));
+    }
 }
 
 #[cfg(test)]
@@ -1272,6 +1696,7 @@ mod tests {
             &paused,
             &counters,
             &mock,
+            1,
         )
         .expect_err("第三个文件失败应中止整个目录移动");
         let msg = &err;
@@ -1310,6 +1735,7 @@ mod tests {
             &paused,
             &counters,
             &native,
+            1,
         )
         .unwrap();
         assert!(!src_dir.exists(), "提交后应删源");
@@ -1510,6 +1936,214 @@ mod tests {
         );
         assert_eq!(dm.last_write_time(), sm.last_write_time());
         assert_eq!(dm.file_attributes() & 0x2, 0x2, "隐藏属性应保留");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn threads_for_disk_kind_table() {
+        assert_eq!(threads_for(DiskKind::Hdd, 16), 1);
+        assert_eq!(threads_for(DiskKind::Usb, 16), 1);
+        assert_eq!(threads_for(DiskKind::Network, 16), 2);
+        assert_eq!(threads_for(DiskKind::Unknown, 1), 1);
+        assert_eq!(threads_for(DiskKind::SataSsd, 16), 8);
+        assert_eq!(threads_for(DiskKind::SataSsd, 6), 6);
+        assert_eq!(threads_for(DiskKind::Nvme, 32), 16);
+        assert_eq!(threads_for(DiskKind::Nvme, 10), 10);
+        assert_eq!(threads_for(DiskKind::Nvme, 2), 2);
+    }
+
+    #[test]
+    fn classify_bus_covers_nvme_usb_network_and_seek_penalty() {
+        assert_eq!(classify_bus(None, Some(false)), DiskKind::Unknown);
+        assert_eq!(classify_bus(Some(0x11), None), DiskKind::Nvme);
+        assert_eq!(classify_bus(Some(0x7), Some(false)), DiskKind::Usb);
+        assert_eq!(classify_bus(Some(0x9), None), DiskKind::Network);
+        assert_eq!(classify_bus(Some(0xB), Some(true)), DiskKind::Hdd);
+        assert_eq!(classify_bus(Some(0xB), Some(false)), DiskKind::SataSsd);
+        assert_eq!(classify_bus(Some(0xB), None), DiskKind::Unknown);
+        assert_eq!(classify_bus(Some(0xFF), Some(false)), DiskKind::Unknown);
+    }
+
+    #[test]
+    #[ignore = "manual: 小文件并发复制吞吐对比（1 线程 vs 8 线程）"]
+    fn manual_bench_small_files_parallel_speedup() {
+        let root = temp_root("sbench");
+        let src = root.join("src");
+        for d in 0..10 {
+            let dir = src.join(format!("d{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..400 {
+                std::fs::write(dir.join(format!("f{i}.txt")), b"hello world").unwrap();
+            }
+        }
+        let (cancel, paused, counters) = no_flags();
+        let native = |s: &Path, d: &Path, c: &CopyCtl<'_>| copy_file_native(s, d, c);
+        let t0 = std::time::Instant::now();
+        copy_dir_item(
+            &job(&src, &root.join("out1"), true, false),
+            false,
+            &cancel,
+            &paused,
+            &counters,
+            &native,
+            1,
+        )
+        .unwrap();
+        let seq = t0.elapsed();
+        let counters8 = Counters::new();
+        let t0 = std::time::Instant::now();
+        copy_dir_item(
+            &job(&src, &root.join("out8"), true, false),
+            false,
+            &cancel,
+            &paused,
+            &counters8,
+            &native,
+            8,
+        )
+        .unwrap();
+        let par = t0.elapsed();
+        println!(
+            "4000 files: seq={seq:?} ({:.0}/s) par8={par:?} ({:.0}/s) speedup={:.2}x",
+            4000.0 / seq.as_secs_f64(),
+            4000.0 / par.as_secs_f64(),
+            seq.as_secs_f64() / par.as_secs_f64()
+        );
+        assert_eq!(counters8.done(), counters.done());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disk_kind_detection_is_safe_for_temp_and_unc() {
+        let root = temp_root("diskkind");
+        let kind = detect_disk_kind(&root);
+        println!("temp dir disk kind = {kind:?}");
+        assert_eq!(
+            detect_disk_kind(Path::new(r"\\server\share\folder")),
+            DiskKind::Unknown
+        );
+        assert_eq!(threads_for_destination(&root, 1), 1);
+        assert!(threads_for_destination(&root, 8) >= 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parallel_groups_copy_all_files_and_count_items() {
+        let root = temp_root("parallel");
+        let mut jobs = Vec::new();
+        for d in 0..4 {
+            let dest = root.join(format!("dest{d}"));
+            std::fs::create_dir_all(&dest).unwrap();
+            for i in 0..10 {
+                let src = root.join(format!("s{d}_{i}.txt"));
+                std::fs::write(&src, format!("{d}-{i}")).unwrap();
+                jobs.push(job(&src, &dest.join(format!("s{d}_{i}.txt")), false, false));
+            }
+        }
+        let (cancel, paused, counters) = no_flags();
+        counters.add_total(4 * 10 * 3);
+        let native = |s: &Path, d: &Path, c: &CopyCtl<'_>| copy_file_native(s, d, c);
+        let s = run_parallel_with(&jobs, false, &cancel, &paused, &counters, &native, 4);
+        assert!(s.failed.is_empty(), "{:?}", s.failed);
+        assert_eq!(s.completed.len(), 40);
+        assert_eq!(counters.items_done.load(Ordering::Relaxed), 40);
+        assert_eq!(counters.items_failed.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.done(), 120);
+        // 结果按原始 job 顺序返回
+        assert_eq!(s.completed[0], jobs[0].src);
+        assert_eq!(s.completed[39], jobs[39].src);
+        for (d, job) in jobs.iter().enumerate() {
+            let _ = d;
+            assert!(job.dst.exists(), "{:?} 应已复制", job.dst);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parallel_cancel_before_start_copies_nothing() {
+        let root = temp_root("parallelcancel");
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let mut jobs = Vec::new();
+        for i in 0..8 {
+            let src = root.join(format!("{i}.txt"));
+            std::fs::write(&src, "x").unwrap();
+            jobs.push(job(&src, &dest.join(format!("{i}.txt")), false, false));
+        }
+        let cancel = AtomicBool::new(true);
+        let paused = AtomicBool::new(false);
+        let counters = Counters::new();
+        let native = |s: &Path, d: &Path, c: &CopyCtl<'_>| copy_file_native(s, d, c);
+        let s = run_parallel_with(&jobs, false, &cancel, &paused, &counters, &native, 4);
+        assert!(s.cancelled);
+        assert!(s.completed.is_empty());
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dir_tree_copy_parallel_shards_match_sequential_result() {
+        let root = temp_root("treeparallel");
+        let src = root.join("tree");
+        for sub in 0..5 {
+            let dir = src.join(format!("sub{sub}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..20 {
+                std::fs::write(dir.join(format!("f{i}.txt")), format!("{sub}:{i}")).unwrap();
+            }
+        }
+        let dst = root.join("copy");
+        let (cancel, paused, counters) = no_flags();
+        let native = |s: &Path, d: &Path, c: &CopyCtl<'_>| copy_file_native(s, d, c);
+        copy_dir_item(
+            &job(&src, &dst, true, false),
+            false,
+            &cancel,
+            &paused,
+            &counters,
+            &native,
+            4,
+        )
+        .unwrap();
+        for sub in 0..5 {
+            for i in 0..20 {
+                assert_eq!(
+                    std::fs::read_to_string(dst.join(format!("sub{sub}/f{i}.txt"))).unwrap(),
+                    format!("{sub}:{i}")
+                );
+            }
+        }
+        let expected: u64 = (0..5)
+            .flat_map(|s| (0..20).map(move |i| format!("{s}:{i}").len() as u64))
+            .sum();
+        assert_eq!(counters.total(), expected);
+        assert_eq!(counters.done(), expected, "并发分片后字节计数应精确合计一次");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn large_file_jobs_use_big_channel_in_parallel_run() {
+        let root = temp_root("bigchan");
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let big = root.join("big.bin");
+        // 9 MB（稀疏文件不占实际空间但读出来仍是 9 MB 零字节）
+        {
+            let f = std::fs::File::create(&big).unwrap();
+            f.set_len(9 * 1024 * 1024).unwrap();
+        }
+        let small = root.join("small.txt");
+        std::fs::write(&small, "hi").unwrap();
+        let jobs = vec![
+            job(&big, &dest.join("big.bin"), false, false),
+            job(&small, &dest.join("small.txt"), false, false),
+        ];
+        let (cancel, paused, counters) = no_flags();
+        let native = |s: &Path, d: &Path, c: &CopyCtl<'_>| copy_file_native(s, d, c);
+        let s = run_parallel_with(&jobs, false, &cancel, &paused, &counters, &native, 2);
+        assert!(s.failed.is_empty(), "{:?}", s.failed);
+        assert_eq!(s.completed.len(), 2);
+        assert_eq!(std::fs::metadata(dest.join("big.bin")).unwrap().len(), 9 * 1024 * 1024);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

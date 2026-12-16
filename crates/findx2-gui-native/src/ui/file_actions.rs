@@ -2467,8 +2467,7 @@ impl MainWindow {
         let done_items = self
             .file_actions
             .batch_progress
-            .items_done
-            .load(Ordering::Relaxed);
+            .items_done();
         let total_items = self
             .file_actions
             .batch_progress

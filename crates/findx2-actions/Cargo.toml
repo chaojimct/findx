@@ -17,6 +17,8 @@ windows = { version = "0.61.3", features = [
     "Win32_UI_Shell",
     "Win32_System_Com",
     "Win32_System_Threading",
+    # CreateFileW 的参数含 SECURITY_ATTRIBUTES（盘型检测打开卷句柄用）
+    "Win32_Security",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
