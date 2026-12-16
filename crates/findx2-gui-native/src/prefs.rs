@@ -241,8 +241,13 @@ pub fn save_settings(settings: &FindxGuiSettings) -> Result<(), String> {
 /// 已安装的 WSL 发行版（UTF-16LE 输出），返回 `\\wsl.localhost\<名字>`。
 #[cfg(windows)]
 fn wsl_distro_roots() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
-    let Ok(out) = Command::new("wsl.exe").args(["-l", "-q"]).output() else {
+    // GUI 是窗口子系统进程；wsl.exe 是控制台程序，不隐藏窗口时每次启动 GUI
+    // 都会先闪出一个黑色 conhost 窗口。
+    let mut command = Command::new("wsl.exe");
+    command.args(["-l", "-q"]).creation_flags(0x0800_0000);
+    let Ok(out) = command.output() else {
         return Vec::new();
     };
     let text = if out.stdout.len() % 2 == 0 && out.stdout.contains(&0) {
