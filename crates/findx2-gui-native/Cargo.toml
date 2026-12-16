@@ -45,6 +45,8 @@ ureq = "2.9"
 rayon = "1"
 rustc-hash = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync"] }
+# 目录监听（ReadDirectoryChangesW / inotify / FSEvents）：打开的目录外部变更时实时刷新。
+notify = "8"
 # docx 富文本自绘与拼音对齐是纯 Rust，Unix 上的 service-preferences fixture
 # 也需要编译这些模块。
 pinyin = "0.11"

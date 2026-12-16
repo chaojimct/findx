@@ -44,6 +44,7 @@ pub mod id3;
 
 pub mod address_commands;
 pub mod bench;
+pub mod watcher;
 pub mod autostart;
 pub mod service_control;
 

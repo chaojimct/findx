@@ -429,6 +429,10 @@ pub(super) struct Workspace {
     pub(in crate::ui) page_epoch: u64,
     rows_epoch: Option<(u64, u64)>,
     list_cancel: Arc<AtomicBool>,
+    /// 目录监听：本机打开的目录有外部变更时，经 150 ms 去抖后刷新当前目录。
+    watch: crate::watcher::WatchHub,
+    /// 列举进行中收到目录变更：列举完成后补一次刷新。
+    watch_dirty: bool,
     pub(super) listing: bool,
     /// 侧栏标签「新标签页平铺」镜像：与当前活动 PageContext.tag_flat_id 同步。
     pub(super) tag_flat_id: Option<String>,
@@ -620,6 +624,8 @@ impl Workspace {
             prop_total: 0,
             rows_epoch: None,
             list_cancel: Arc::new(AtomicBool::new(false)),
+            watch: crate::watcher::WatchHub::new(),
+            watch_dirty: false,
             size_fill_cancel: Arc::new(AtomicBool::new(false)),
             prefetch_done: std::collections::VecDeque::new(),
             prefetch_cancel: Arc::new(AtomicBool::new(false)),
@@ -759,6 +765,8 @@ impl MainWindow {
         .detach();
 
         self.subscribe_workspace_table(self.workspace.table.clone(), cx);
+        self.start_dir_watch_task(cx);
+        self.sync_dir_watch();
         let filter = self.workspace.filter_input.clone();
         self._subscriptions.push(cx.subscribe_in(
             &filter,
@@ -1036,6 +1044,7 @@ impl MainWindow {
             let mut page=self.workspace.tabs[0].clone();page.table=table;page.location=PathBuf::from(path);page.rows.clear();page.all_rows=Arc::new(vec![]);page.selected_rows.clear();page.selected=None;page.filter.clear();page.history=History::default();page.needs_load=true;tabs.push(page);
         }
         self.workspace.tabs=tabs;self.workspace.active_tab=state.active;
+        self.sync_dir_watch();
         if state.directory{self.workspace.mode=ViewMode::Directory;let page=self.workspace.tabs[state.active].clone();self.restore_page_context(page,cx);self.workspace_navigate(PathBuf::from(&state.tabs[state.active]),ViewMode::Directory,None,false,cx);}
     }
 
@@ -1105,6 +1114,7 @@ impl MainWindow {
             self.prefetch_related(cx);
         }
         self.preview_active_selection(cx);
+        self.sync_dir_watch();
         cx.notify();
     }
 
@@ -1236,6 +1246,7 @@ impl MainWindow {
         if self.workspace.active_tab > index {
             self.workspace.active_tab -= 1;
         }
+        self.sync_dir_watch();
         cx.notify();
     }
 
@@ -1953,6 +1964,7 @@ impl MainWindow {
         self.workspace.size_fill_cancel.store(true, Ordering::Release);
         self.workspace.size_fill_cancel = Arc::new(AtomicBool::new(false));
         self.workspace.list_generation = self.workspace.list_generation.wrapping_add(1);
+        self.workspace.watch_dirty = false;
         let generation = self.workspace.list_generation;
         let pending = source_hit.filter(|h| {
             focus
@@ -1994,6 +2006,7 @@ impl MainWindow {
         self.workspace.location = PathBuf::from(display_path(&path));
         self.workspace.operation = None;
         self.update_location_input(cx);
+        self.sync_dir_watch();
         if mode == ViewMode::Usage {
             self.workspace.usage_focus = focus.clone();
         }
@@ -2144,6 +2157,12 @@ impl MainWindow {
                         }
                     },
                 };
+                // 列举期间目录又变了（下载落盘/解压等）：补一次刷新，
+                // 否则界面会停在跟实际不一致的快照上。
+                if this.workspace.watch_dirty {
+                    this.workspace.watch_dirty = false;
+                    this.workspace_refresh(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -2284,6 +2303,78 @@ impl MainWindow {
             self.workspace.cache.remove(&key(&p));
             self.workspace_navigate(p, ViewMode::Directory, focus, false, cx);
         }
+    }
+
+    /// 需要挂目录监听的路径：目录模式的当前目录 + 每个目录标签页（虚拟平铺页不监听）。
+    /// 历史/搜索/占用页不挂；本机判断与去重由 `WatchHub::sync` 负责。
+    fn watch_targets(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if self.workspace.mode == ViewMode::Directory && self.workspace.tag_flat_id.is_none() {
+            out.push(self.workspace.location.clone());
+        }
+        for tab in &self.workspace.tabs {
+            if tab.tag_flat_id.is_none() {
+                out.push(tab.location.clone());
+            }
+        }
+        out
+    }
+
+    /// 让监听集合与当前打开的目录对齐（导航、切/开/关标签时调用）。
+    pub(super) fn sync_dir_watch(&mut self) {
+        let targets = self.watch_targets();
+        self.workspace.watch.sync(&targets);
+    }
+
+    /// 启动目录监听的 UI 轮询任务（整个窗口生命周期一条）。事件先去抖，
+    /// 这里每 80 ms 取一批；窗口销毁时通道断开，任务自然退出。
+    pub(super) fn start_dir_watch_task(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.workspace.watch.take_events() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            loop {
+                loop {
+                    match rx.try_recv() {
+                        Ok(dir) => {
+                            let alive = this
+                                .update(cx, |this, cx| this.on_directory_changed(dir, cx))
+                                .is_ok();
+                            if !alive {
+                                return;
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    }
+                }
+                cx.background_spawn(async { std::thread::sleep(crate::watcher::POLL) })
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// 某个被监听目录发生了变更：先让它的列举缓存失效（其它标签页切回时重新读），
+    /// 若就是当前正在看的目录且没有列举/地址编辑在进行，则就地刷新（保留选中项）。
+    fn on_directory_changed(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let k = key(&dir);
+        self.workspace.cache.remove(&k);
+        if self.workspace.mode != ViewMode::Directory
+            || self.workspace.tag_flat_id.is_some()
+            || self.workspace.editing_path
+            // 本应用正在执行文件操作（改名/删除确认/新建…）：由操作自身的回调刷新，
+            // 这里不插队，避免导航把 `operation` 清掉。
+            || self.workspace.operation.is_some()
+            || key(&self.workspace.location) != k
+        {
+            return;
+        }
+        if self.workspace.listing {
+            self.workspace.watch_dirty = true;
+            return;
+        }
+        self.workspace_refresh(cx);
     }
     pub(in crate::ui) fn workspace_analyze_selected(&mut self, cx: &mut Context<Self>) {
         let path = self

@@ -2280,6 +2280,7 @@ dependencies = [
  "ib-matcher",
  "image",
  "libc",
+ "notify 8.2.2",
  "pinyin",
  "raw-window-handle",
  "rayon",
