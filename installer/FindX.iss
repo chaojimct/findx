@@ -260,7 +260,8 @@ var
   Code: Integer;
 begin
   Args := '-NoProfile -NonInteractive -File ' + TxQuote(ExpandConstant('{tmp}\upgrade-transaction.ps1')) +
-    ' -Phase ' + Phase + ' -TransactionRoot ' + TxQuote(TxRoot);
+    ' -Phase ' + Phase + ' -TransactionRoot ' + TxQuote(TxRoot) +
+    ' -InstallerLogPath ' + TxQuote(ExpandConstant('{log}'));
   if Phase = 'Prepare' then begin
     Args := Args + ' -InstallRoot ' + TxQuote(ExpandConstant('{app}')) +
       ' -DataRoot ' + TxQuote(TxDataRoot) + ' -NativeConfigRoot ' + TxQuote(TxNativeConfig) +
@@ -310,6 +311,8 @@ begin
     Result := '请先关闭「FindX 设置」窗口后再安装。本次未改动。'
   else if Kind = 'upgrade-lock-held' then
     Result := '上一次升级仍在收尾，安装锁被占用。请稍后再试，不要删除锁文件。本次未改动。'
+  else if Kind = 'upgrade-data-file-busy' then
+    Result := '数据目录中有文件正被其他程序占用，升级已中止，本次未改动。请关闭占用该文件的程序后重试。'
   else if Kind = 'upgrade-owner-live' then
     Result := '已有安装程序正在升级 FindX，请等待它结束后再试。本次未改动。'
   else if Kind = 'upgrade-foreign' then

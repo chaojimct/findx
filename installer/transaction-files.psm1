@@ -60,6 +60,20 @@ public static class FxTxNativeStreams {
 '@
 }
 $script:RequireAuditSecurity=$false
+$script:FxTxExcludedFiles=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+# 安装器自己的日志文件（例如用户把 Inno /LOG 指向数据目录）在安装期间被 Setup
+# 进程独占写入，不可能进入一致性备份；把它精确排除，避免把“日志被占用”误报成
+# “升级锁被占用”并让整次升级失败。只排除显式传入的那一个绝对路径。
+function Set-FxTxExcludedFiles([string[]]$Paths) {
+    $script:FxTxExcludedFiles.Clear()
+    foreach ($p in @($Paths)) {
+        if (-not [string]::IsNullOrWhiteSpace($p)) { $null = $script:FxTxExcludedFiles.Add((Get-FxTxPath $p)) }
+    }
+}
+function Test-FxTxExcludedFile([string]$Path) {
+    if ($script:FxTxExcludedFiles.Count -eq 0) { return $false }
+    return $script:FxTxExcludedFiles.Contains((Get-FxTxPath $Path))
+}
 function Enable-FxTxFullSecurity { $script:RequireAuditSecurity=$true }
 function Get-FxTxMetadata([string]$Path) {
     $item=Get-Item -LiteralPath $Path -Force
@@ -142,6 +156,7 @@ function Get-FxTxInventory([System.Collections.IDictionary]$Roots) {
                     if ($top -like 'index.bin*' -and $keepIndexSidecar -notcontains $top) { continue }
                 }
                 if($files.Count+$directories.Count -ge 100000){throw 'Inventory object bound exceeded'}
+                if (-not $item.PSIsContainer -and $name -eq 'data' -and (Test-FxTxExcludedFile $item.FullName)) { continue }
                 if ($item.PSIsContainer) { $directories += [ordered]@{ component = $name; relative = $relative; metadata=(Get-FxTxMetadata $item.FullName) }; $queue.Enqueue($item.FullName); continue }
                 if ($files.Count -ge 100000) { throw 'Inventory bound exceeded; no partial acceptance' }
                 $metadata=Get-FxTxMetadata $item.FullName
@@ -383,4 +398,4 @@ function Restore-FxTxVerifiedBackup([string]$BackupRoot,[string]$EvidenceRoot) {
  if(-not [IO.File]::Exists($complete)){Write-FxTxNewJson $complete ([ordered]@{schema=1;restored=$true;backupHash=$digest})}
  return $true
 }
-Export-ModuleMember -Function Get-FxTxUpgradeBackupRoots,Enable-FxTxFullSecurity,Write-FxTxUpdateJson,Get-FxTxMetadata,Set-FxTxMetadata,Write-FxTxNewJson,Restore-FxTxVerifiedBackup, Read-FxTxVerifiedBackup, Get-FxTxInventory,New-FxTxVerifiedBackup,Test-FxTxBackup,Get-FxTxFileHash,Get-FxTxPath,Assert-FxTxRelative
+Export-ModuleMember -Function Set-FxTxExcludedFiles,Get-FxTxUpgradeBackupRoots,Enable-FxTxFullSecurity,Write-FxTxUpdateJson,Get-FxTxMetadata,Set-FxTxMetadata,Write-FxTxNewJson,Restore-FxTxVerifiedBackup, Read-FxTxVerifiedBackup, Get-FxTxInventory,New-FxTxVerifiedBackup,Test-FxTxBackup,Get-FxTxFileHash,Get-FxTxPath,Assert-FxTxRelative

@@ -25,15 +25,18 @@ function Fixture([string]$name) {
     [IO.File]::WriteAllBytes((Join-Path $app 'FindX.exe'), [byte[]](1,2,3,4,255))
     [IO.File]::WriteAllText((Join-Path $config 'settings.json'), '{"theme":"dark","unknown":"keep"}')
     [IO.File]::WriteAllText((Join-Path $data 'index.bin'), 'public synthetic index ONLY')
+    [IO.File]::WriteAllText((Join-Path $data 'index.bin.policy.json'), '{"rules":["synthetic policy"]}')
     [IO.File]::WriteAllText((Join-Path $data 'index.bin.v6\gen\1\entries.dat'), 'synthetic sidecar')
     [IO.File]::WriteAllText((Join-Path $data 'index.bin.tri.pending'), 'pending bits')
     return @{ Root=$root; App=$app; Config=$config; Data=$data; Roots=[ordered]@{app=$app;config=$config;data=$data}; Backup=(Join-Path $root 'backup') }
 }
 Case 'full exact bytes, all sidecars, unknown config, empty folders, Chinese/space paths' {
     $x=Fixture 'success'; $m=New-FxTxVerifiedBackup $x.Roots $x.Backup
-    Assert ($m.files.Count -eq 5) 'Expected every synthetic source file'
+    Assert ($m.files.Count -eq 3) 'Expected every synthetic source file that is not derived index payload'
+    Assert (@($m.files | Where-Object { $_.component -eq 'data' -and $_.relative -like 'index.bin*' -and $_.relative -ne 'index.bin.policy.json' }).Count -eq 0) 'Derived index payload should be skipped'
+    Assert (@($m.files | Where-Object { $_.relative -eq 'index.bin.policy.json' }).Count -eq 1) 'Index policy sidecar missing from backup'
     $r=Read-FxTxVerifiedBackup $x.Backup
-    Assert ($r.files.Count -eq 5) 'Readback did not preserve complete manifest'
+    Assert ($r.files.Count -eq 3) 'Readback did not preserve complete manifest'
     Assert ([IO.Directory]::Exists((Join-Path $x.Backup 'app\empty folder'))) 'Empty folder missing'
     Assert ((Get-FxTxFileHash (Join-Path $x.App 'FindX.exe')) -eq (Get-FxTxFileHash (Join-Path $x.Backup 'app\FindX.exe'))) 'Wrong binary backup'
     Assert (@($r.files | Where-Object { -not $_.sddl }).Count -eq 0) 'Source ACL evidence absent'
@@ -45,7 +48,7 @@ Case 'pre-existing backup never overwritten or reused implicitly' {
     Assert ((Get-FxTxFileHash (Join-Path $x.Backup 'backup.complete.json')) -eq $hash) 'Backup overwritten'
 }
 Case 'locked source fails closed with native FileShare.None, original unchanged' {
-    $x=Fixture 'locked'; $f=Join-Path $x.Data 'index.bin'; $before=Get-FxTxFileHash $f
+    $x=Fixture 'locked'; $f=Join-Path $x.App 'FindX.exe'; $before=Get-FxTxFileHash $f
     $handle=[IO.File]::Open($f, 'Open', 'ReadWrite', 'None')
     try { MustThrow { New-FxTxVerifiedBackup $x.Roots $x.Backup } 'Locked source accepted' } finally { $handle.Dispose() }
     Assert (-not (Test-Path -LiteralPath $x.Backup)) 'Created backup despite locked source in preflight'
@@ -58,7 +61,7 @@ Case 'disk budget shortage fails before creating backup' {
 }
 Case 'corrupt backup cannot be accepted as verified' {
     $x=Fixture 'corrupt'; $null=New-FxTxVerifiedBackup $x.Roots $x.Backup
-    [IO.File]::AppendAllText((Join-Path $x.Backup 'data\index.bin'), 'damage')
+    [IO.File]::AppendAllText((Join-Path $x.Backup 'app\FindX.exe'), 'damage')
     MustThrow { Read-FxTxVerifiedBackup $x.Backup } 'Corruption accepted'
 }
 Case 'partial backup without commit record is not success' {
@@ -99,13 +102,16 @@ Case 'removed empty directory invalidates complete backup' {
     MustThrow { Read-FxTxVerifiedBackup $x.Backup } 'Missing directory accepted'
 }
 Case 'restore exact old complete set and retain failed unknown bytes without delete' {
-    $x=Fixture 'restore';$old=Get-FxTxFileHash (Join-Path $x.Data 'index.bin')
+    $x=Fixture 'restore';$rel='index.bin.policy.json';$old=Get-FxTxFileHash (Join-Path $x.Data $rel)
     $null=New-FxTxVerifiedBackup $x.Roots $x.Backup
-    [IO.File]::WriteAllText((Join-Path $x.Data 'index.bin'),'failed new index')
+    [IO.File]::WriteAllText((Join-Path $x.Data $rel),'failed new policy')
+    [IO.File]::WriteAllText((Join-Path $x.Data 'index.bin'),'failed rebuilt derived index')
     [IO.File]::WriteAllText((Join-Path $x.App 'unknown-user-file.txt'),'retain as failed evidence')
     $evidence=Join-Path $x.Root 'failed-new'
     $null=Restore-FxTxVerifiedBackup $x.Backup $evidence
-    Assert ((Get-FxTxFileHash (Join-Path $x.Data 'index.bin')) -eq $old) 'Old index bytes not restored'
+    Assert ((Get-FxTxFileHash (Join-Path $x.Data $rel)) -eq $old) 'Old policy sidecar bytes not restored'
+    Assert (-not [IO.File]::Exists((Join-Path $x.Data 'index.bin'))) 'Derived index should not be resurrected from backup'
+    Assert ([IO.File]::Exists((Join-Path $evidence 'data\index.bin'))) 'Quarantined derived index dropped instead of retained'
     Assert ([IO.File]::Exists((Join-Path $evidence 'app\unknown-user-file.txt'))) 'Unknown file deleted'
     Assert ([IO.File]::Exists((Join-Path $evidence 'restore.complete.json'))) 'Missing verified restore record'
     $null=Read-FxTxVerifiedBackup $x.Backup
@@ -132,6 +138,26 @@ Case 'legacy DACL inheritance model restored exactly, not normalized away' {
 Case 'unowned pre-existing recovery folder is not reused' {
     $x=Fixture 'foreign-recovery';$null=New-FxTxVerifiedBackup $x.Roots $x.Backup;$e=Join-Path $x.Root 'foreign';$null=[IO.Directory]::CreateDirectory($e)
     MustThrow {Restore-FxTxVerifiedBackup $x.Backup $e} 'Unknown recovery directory reused'
+}
+Case 'installer log held open inside data root is excluded by exact path' {
+    $x=Fixture 'log-in-data';$log=Join-Path $x.Data 'install-2.7.13.log'
+    $h=[IO.File]::Open($log,'CreateNew','Write','ReadWrite')
+    try {
+        try { MustThrow { New-FxTxVerifiedBackup $x.Roots $x.Backup } 'Locked installer log was hashed without exclusion' }
+        finally { if (Test-Path -LiteralPath $x.Backup) { Remove-Item -LiteralPath $x.Backup -Recurse -Force } }
+        Set-FxTxExcludedFiles @($log)
+        $m=New-FxTxVerifiedBackup $x.Roots $x.Backup
+        Assert (@($m.files | Where-Object { $_.relative -eq 'install-2.7.13.log' }).Count -eq 0) 'Excluded installer log still in manifest'
+        Assert (@($m.files | Where-Object { $_.relative -eq 'index.bin.policy.json' }).Count -eq 1) 'Regular data file lost from manifest'
+        $null=Read-FxTxVerifiedBackup $x.Backup
+    } finally { $h.Dispose(); Set-FxTxExcludedFiles @() }
+    $y=Fixture 'other-locked';$other=Join-Path $y.Data 'other.log'
+    $h2=[IO.File]::Open($other,'CreateNew','Write','ReadWrite')
+    try {
+        Set-FxTxExcludedFiles @((Join-Path $y.Data 'install-2.7.13.log'))
+        MustThrow { New-FxTxVerifiedBackup $y.Roots $y.Backup } 'Other locked file slipped past exact-path exclusion'
+        Assert (-not (Test-Path -LiteralPath $y.Backup)) 'Backup created for non-excluded locked file'
+    } finally { $h2.Dispose(); Set-FxTxExcludedFiles @() }
 }
 $summary=[ordered]@{ at=(Get-Date -Format o); fixtureRoot=$base; passed=@($results | Where-Object {$_.passed}).Count; failed=@($results | Where-Object {-not $_.passed}).Count; cases=@($results.ToArray()); officialTouched=$false; processOrScmCalls=$false; installerIntegrated=$false; note='File-only primitives. NOT a proof of writer shutdown, save acknowledgment, or official installer integration; restore tests cover ordinary owned fixture files only.' }
 $summary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $base 'results.json') -Encoding UTF8

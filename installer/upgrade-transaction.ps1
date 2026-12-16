@@ -7,6 +7,7 @@ param(
  [string]$ServiceName='FindX2Search',[string]$PipeName='findx2',[string]$ExpectedVersion,
  [int]$InstallService=0,[int]$TimeoutSeconds=12,[int]$ServiceStopSeconds=0,[int]$AddPath=0,[string]$UninstallKey,[string]$GroupRoot,[string]$DesktopRoot,[int]$CreateGroup=0,
  [string]$TestVolumeImage='',
+ [string]$InstallerLogPath='',
  [switch]$TestBuild,[switch]$QuitReporter,[string]$QuitReport,[ValidateSet('none','backup','health','stop-timeout','interrupt-after-copy','post-platform')][string]$Fault='none'
 )
 Set-StrictMode -Version Latest
@@ -46,6 +47,9 @@ try{
  Import-Module (Join-Path $PSScriptRoot 'transaction-files.psm1') -Force -Global
  Import-Module (Join-Path $PSScriptRoot 'transaction-platform.psm1') -Force -Global
  Import-Module (Join-Path $PSScriptRoot 'transaction-receipt.psm1') -Force -Global
+ # Setup 自己的 /LOG 若落在数据目录里会被 Setup 进程独占写入；备份清单精确跳过它，
+ # 不能因此让整个升级被误判为“锁被占用”。
+ if(-not [string]::IsNullOrWhiteSpace($InstallerLogPath)){ Set-FxTxExcludedFiles @($InstallerLogPath) }else{ Set-FxTxExcludedFiles @() }
 }catch{ Write-FxTxBootstrapFailure $_; exit 1 }
 $script:s=$null; $script:lock=$null; $script:reasonCode=''; $script:quitReporter=[bool]$QuitReporter
 function Save-State {
@@ -829,7 +833,16 @@ try{
  $raw=$_.Exception.ToString()
  $message=[string]$_.Exception.Message
  if($raw -match 'Legacy running service'){ $script:reasonCode='legacy-save-unconfirmed' }
- if($message -match 'being used by another process|正由另一进程使用|另一个进程'){ if(-not $script:reasonCode){ $script:reasonCode='upgrade-lock-held' }; $message=(Get-LeaseRefusalMessage 'refuse-lock-held') }
+ if($message -match 'being used by another process|正由另一进程使用|另一个进程'){
+  if(-not $script:reasonCode){
+   # 只有租约锁文件本身被占用才是“安装锁被占用”；数据目录里其它文件被第三方
+   # 程序占用必须如实报告，否则会误导用户反复等待或删锁。
+   if($message -match 'active\.lock|phase\.lock'){ $script:reasonCode='upgrade-lock-held' }
+   else { $script:reasonCode='upgrade-data-file-busy' }
+  }
+  if($script:reasonCode -eq 'upgrade-data-file-busy'){ $message='数据目录中有文件正被其他程序占用，升级已中止，本次未改动。请关闭占用该文件的程序后重试。' }
+  else { $message=(Get-LeaseRefusalMessage 'refuse-lock-held') }
+ }
  if($message -match 'MethodInvocationException|RuntimeException|^\s*at ' -or $message.Length -gt 240){ $message='升级准备失败。安装内容未改动。请查看日志后重试。' }
  if($script:s){
   $script:s.error=$message
