@@ -56,6 +56,24 @@ pub enum Error {
     Cancelled,
 }
 
+impl Error {
+    /// 云占位文件（OneDrive / WPS 云「按需文件」）在云文件提供程序未运行、断网、超时等
+    /// 状态下打开/读取会返回 `ERROR_CLOUD_FILE_*` 系列系统错误（本机实测 OneDrive 未运行时
+    /// 为 362 `ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING`）。这是「现在读不到」而非文件损坏，
+    /// 调用方应计为跳过，不要算作抽取失败。
+    ///
+    /// 码值来自 Windows SDK `winerror.h`（ERROR_CLOUD_FILE_* 各条）。
+    pub fn is_cloud_unavailable(&self) -> bool {
+        let Error::Io(_, e) = self else {
+            return false;
+        };
+        matches!(
+            e.raw_os_error(),
+            Some(358 | 362..=366 | 374..=383 | 386..=398 | 404 | 426 | 434 | 475)
+        )
+    }
+}
+
 impl From<tantivy::TantivyError> for Error {
     fn from(e: tantivy::TantivyError) -> Self {
         Error::Index(e.to_string())
@@ -71,5 +89,24 @@ impl From<Error> for findx2_core::Error {
 impl From<tantivy::query::QueryParserError> for Error {
     fn from(e: tantivy::query::QueryParserError) -> Self {
         Error::Index(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 云占位读取失败（ERROR_CLOUD_FILE_*，实测 362）归为「云不可用」；
+    /// 普通 IO 错误与抽取错误不算。
+    #[test]
+    fn cloud_unavailable_only_matches_cloud_file_errors() {
+        let cloud = Error::Io("p".into(), std::io::Error::from_raw_os_error(362));
+        assert!(cloud.is_cloud_unavailable());
+        let unavail = Error::Io("p".into(), std::io::Error::from_raw_os_error(388));
+        assert!(unavail.is_cloud_unavailable());
+        let denied = Error::Io("p".into(), std::io::Error::from_raw_os_error(5));
+        assert!(!denied.is_cloud_unavailable());
+        let extract = Error::Extract("p".into(), "x".into());
+        assert!(!extract.is_cloud_unavailable());
     }
 }

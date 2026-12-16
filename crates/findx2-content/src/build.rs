@@ -1011,6 +1011,9 @@ impl ContentBuilder {
                                             t.text,
                                             t.raw_bytes,
                                         ))),
+                                        // 云占位在云文件提供程序没跑/断网时读取报 ERROR_CLOUD_FILE_*（如 362）：
+                                        // 属于「这次读不到」不是文件损坏，计跳过而不是失败。
+                                        Err(e) if e.is_cloud_unavailable() => None,
                                         Err(e) => Some(Err(e)),
                                     },
                                     stat_us,

@@ -445,6 +445,14 @@ fn classify(path: &Path) -> Option<PathClass> {
 ///
 /// `size == 0` 时退回 stat：可能真是空文件，也可能是老索引没回填——不能凭 0
 /// 判定「空」就把文件漏掉（用户明确要求小文件必须收）。
+///
+/// 索引里的 `attrs` 只保留了 Windows `FileAttributes` 的低 8 位
+/// （`FileEntry::pack_attrs_from_windows_file`），`RECALL_ON_DATA_ACCESS`(0x400000) /
+/// `OFFLINE`(0x1000) 这类高位属性**不在里面**，不能直接拿来判云占位。能看出的唯一线索是
+/// `ATTR_REPARSE`（原始属性 0x400 重解析点：OneDrive / WPS 云的按需文件都是重解析点）：
+/// 命中就走实测 stat，用真实属性（`should_extract` 里的 OFFLINE|RECALL 判定）把云占位
+/// 在抽取前计为跳过——既不 `File::open` 撞上「云文件提供程序未运行」的 IO 失败，也不冒
+/// 触发整文件下载的险；已下载到本地的云文件、普通符号链接实测无云端位，照常抽取。
 pub fn should_extract_known(path: &Path, size: u64, attrs: u32) -> Option<u64> {
     if size == 0 {
         return should_extract(path);
@@ -452,19 +460,10 @@ pub fn should_extract_known(path: &Path, size: u64, attrs: u32) -> Option<u64> {
     let c = classify(path)?;
     #[cfg(windows)]
     {
-        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x400000;
-        // 只信任 RECALL_ON_DATA_ACCESS：那是 Win10+ 云端按需文件（OneDrive/WPS 云）
-        // 的确定标志，见到就不碰，读一次会触发整文件下载。
-        //
-        // OFFLINE(0x1000) **直接不采信**，两个原因都在本机实测：
-        // - 假阳性极多：全盘 PDF 在索引里都是 0x1500（含 OFFLINE），真实属性却只是
-        //   Archive|NotContentIndexed，七千多个 PDF 因此一篇正文都没进库；
-        // - 复核太贵：十几万条目带这个位，逐个 stat 复核把线程累计 stat 从 35s
-        //   抬到 2373s，直接吃掉免 stat 优化省下来的全部时间。
-        // 真云文件的兜底在 should_extract：它用实测到的属性同时查 OFFLINE 与
-        // RECALL，所以只会有「索引里漏标」的极小风险，不会把云端文件整批读下来。
-        if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0 {
-            return None;
+        // 旧注释里「attrs & 0x400000 直接拒」的写法从未生效（低 8 位里没有这个位），
+        // 已删除；改判 ATTR_REPARSE 后走 stat 实测（见上）。
+        if attrs & findx2_core::FileEntry::ATTR_REPARSE != 0 {
+            return should_extract(path);
         }
     }
     if size > c.limit {
@@ -962,6 +961,25 @@ mod tests {
         set_index_kinds(0);
         assert!(should_extract(&pdf).is_some());
         set_index_kinds(INDEX_ALL);
+    }
+
+    /// 索引 attrs 带 ATTR_REPARSE（重解析点：云占位 / 符号链接）时不能凭索引 size/attrs
+    /// 直接放行，必须走实测 stat：路径不存在 → 跳过；真实本地文件 → 照常抽取。
+    /// （索引里 attrs 只有 Windows 属性低 8 位，RECALL/OFFLINE 高位位不在里面，
+    /// ATTR_REPARSE 是规划/抽取前唯一能看出「可能是云占位」的线索。）
+    #[test]
+    fn reparse_candidates_fall_back_to_real_stat() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("local.txt");
+        std::fs::write(&real, b"hello reparse fallback").unwrap();
+        let missing = dir.path().join("gone.txt");
+        let rep = findx2_core::FileEntry::ATTR_REPARSE;
+        // 普通条目：只凭索引 size 放行，不 stat。
+        assert_eq!(should_extract_known(&missing, 16, 0), Some(16));
+        // 重解析点 + 文件真实存在：实测后按真实大小放行（不是索引里的旧 size 16）。
+        assert_eq!(should_extract_known(&real, 16, rep), Some(22));
+        // 重解析点 + 路径已不存在：跳过（证明没有直接采信索引 size）。
+        assert_eq!(should_extract_known(&missing, 16, rep), None);
     }
 }
 #[cfg(test)]
