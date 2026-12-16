@@ -2164,7 +2164,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "findx2-actions"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -2173,7 +2173,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-archive"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "abxml",
  "encoding_rs",
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-cli"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "chrono",
  "clap",
@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-content"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "calamine",
  "cfb",
@@ -2241,7 +2241,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-core"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-gui-native"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "encoding_rs",
  "findx2-actions",
@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-ipc"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "findx2-policy",
  "serde",
@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-linux"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "findx2-core",
  "findx2-policy",
@@ -2321,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-macos"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "findx2-core",
  "findx2-policy",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-mcp"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "findx2-actions",
  "findx2-ipc",
@@ -2343,7 +2343,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-notify"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-policy"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "globset",
  "ignore",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-service"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-windows"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "findx2-core",
  "findx2-policy",
@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "findx2-wsl-agent"
-version = "2.7.12"
+version = "2.7.13"
 dependencies = [
  "findx2-core",
  "findx2-linux",
