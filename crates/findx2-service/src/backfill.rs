@@ -1,19 +1,14 @@
-//! 快速首遍索引的后台元数据回填（size / mtime / ctime）。
+//! 快速首遍索引的后台元数据回填（size / mtime / ctime / allocated）。
 //!
-//! ## 核心思路（v3 紧凑 overlay 版）
-//! - service 启动后如果索引 `metadata_ready=false`（首遍 fast 建库），就在后台开一个线程慢慢补；
-//! - 元数据来源用 `findx2_windows::fetch_dir_meta_batched` (NtQueryDirectoryFile 快路径)
-//!   + `fill_metadata_by_id_pooled` (OpenFileById 兜底)，按卷分组并行；
-//! - **写入路径只改 overlay**：`SearchEngine::extend_metadata_overlay_batch` 直接落到紧凑
-//!   `MetaOverlay`（无锁、O(1) 平铺数组）。**回填线程从此不再持 IndexStore 写锁**——
-//!   search 永远不会被 backfill 卡住；
-//! - 持久化：每 `PERSIST_INTERVAL` 触发一次"flush overlay 进主索引 + 写盘 index.bin"。
-//!   flush 是唯一一次写锁，~2-3 秒，但发生在低频时机；
-//! - 完成后置 `metadata_ready=true` 并最终落盘 + 清空 overlay 释放内存。
-//!
-//! ## 与旧实现 (v2) 的关键区别
-//! - 删除了 `MERGE_CHUNK / MERGE_BREATHE / try_write_for 礼让`等所有"和 search 抢锁"的代码；
-//! - overlay 不再是 DashMap，是平铺 `Vec<AtomicU64>`，内存固定 16B × entry_count。
+//! ## 核心思路（v4：Windows 走 $MFT 卷扫描）
+//! - service 启动后如果索引 `metadata_ready=false`（首遍 fast 建库）或 `allocated_ready=false`，
+//!   就在后台开一个线程补；
+//! - Windows：逐盘符卷调用 `findx2_windows::scan_volume`（$MFT 顺序读，与全量建库同一快路径），
+//!   带回每个文件的 `(frn, size, mtime, ctime, allocated)`，按 ≤2MiB 一批
+//!   `commit_metadata_observation` 写进索引并更新占用树；
+//!   （v3 的「逐目录 OpenFileById 批读 + ticket 兜底」在 190 万目录上要 20+ 小时，已废弃）
+//! - Unix：走 `extend_metadata_overlay_batch` 紧凑 overlay；
+//! - 完成后置 `metadata_ready=true`（残留 ≤2% 时接受残留）并最终落盘。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
@@ -34,9 +29,7 @@ impl Drop for BackfillRunningGuard {
 }
 
 use findx2_core::SearchEngine;
-#[cfg(unix)]
-use tracing::warn;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// 是否启用后台元数据回填。默认 **on**；可用 `FINDX2_DISABLE_BACKFILL=1` 关掉
 /// （diagnostic 场景或想完全保留 fast 索引语义时）。
@@ -523,95 +516,108 @@ fn delete_overlay_sidecar(index_path: &std::path::Path) {
     let _ = std::fs::remove_file(overlay_sidecar_path(index_path));
 }
 
+/// 把一批 MFT 观测记录提交进索引（内部自己取 observation stamp）。
+#[cfg(windows)]
+fn commit_metadata_chunk(
+    engine:&SearchEngine,epoch:u64,volume:u8,records:&[(u64,u64,u64,u64,u64)],active_bytes:usize,
+)->Result<usize,String> {
+    let stamp=engine.begin_metadata_observation(epoch)?;
+    engine.commit_metadata_observation(volume,stamp,records,active_bytes)
+}
+
 #[cfg(windows)]
 fn backfill_loop(engine:Arc<SearchEngine>,index_path:std::path::PathBuf,stop:Arc<AtomicBool>)->anyhow::Result<()> {
-    use crate::metadata_pipeline::{Limits,ticket_pass};
-    use findx2_windows::{DirMetadataReader,fill_metadata_by_id_pooled};
+    // v4（2026-12-16）：不再逐目录 OpenFileById 枚举。
+    // - 旧的目录批读在 190 万目录上要跑 20+ 小时（单目录冷 open 30–90ms 实测），
+    //   而且 `FILE_ID_128` 的 FRN 曾按 byte0|byte1<<32 错解，一页都命中不了索引条目，
+    //   日志里「已补全 0/…」永远不动（已修，见 nt_dir_query::file_id_128_low64）。
+    // - 元数据本来就全在 $MFT 里：`scan_volume` 顺序读一遍就带回每个文件的
+    //   (frn, size, mtime, ctime, allocated)，与全量建库同一条快路径，分钟级完成。
+    //   逐卷扫完即按 ≤2MiB 一批 `commit_metadata_observation`（会短暂持写锁）。
     let epoch=engine.metadata_epoch();
     let coverage=engine.metadata_coverage(epoch).map_err(anyhow::Error::msg)?;
     engine.set_backfill_error(None);engine.set_backfill_total(coverage.unknown as u64);
-    let workers=std::thread::available_parallelism().map(|n|n.get()/2).unwrap_or(2).clamp(1,4);
-    let limits=Limits{workers,..Limits::default()};
-    let cancel=stop.clone();
-    let dirs=engine.index_store().dirs.len();
-    // 目录批读阶段可能持续几十分钟且 committed 一直为 0（旧库首次补 allocated）。
-    // 单独上报「已扫描目录/目录总数」，让 Status/GUI 能区分“在扫”和“卡死”。
-    engine.set_backfill_scan_total(dirs as u64);
-    let mut last_progress_log=Instant::now();
-    let mut reader:Option<(u8,DirMetadataReader)>=None;
-    let mut selected_volume=None;let mut failed_volumes=[false;256];
-    let mut directory_pages=0usize;let mut directory_committed=0usize;let mut directory_errors=0usize;
-    // One serial streaming reader keeps observation ordering sound and reserves
-    // bounded memory even for a giant directory. File-ID fallback uses a separate
-    // bounded IO pool, never Rayon's search pool. No repeated directory rescans.
-    // Shutdown must not wait out a multi-hour backfill: check the stop flag per
-    // directory and resume next start (metadata_ready stays false).
-    for di in 0..dirs {
-        if cancel.load(Ordering::Acquire){info!("后台回填被停机请求中断，下次启动继续");return Ok(());}
-        // 每批目录刷新一次进度；每 15 秒写一条日志，长跑回填不再完全静默。
-        if di % 256 == 0 {
-            engine.set_backfill_scanned_dirs(di as u64);
-            if last_progress_log.elapsed() >= std::time::Duration::from_secs(15) {
-                let (done,total)=engine.backfill_progress_snapshot();
-                info!(dirs_done=di,dirs_total=dirs,directory_committed,directory_pages,directory_errors,done,total,"后台回填目录扫描进度");
-                last_progress_log=Instant::now();
+    // 只扫盘符卷（C:/D:/E:…）；\\wsl.localhost / 网络卷没有本地 $MFT 可读。
+    let volumes:Vec<(u8,String)>={
+        let g=engine.index_store();
+        g.volumes.iter()
+            .filter(|v|v.volume_letter.is_ascii_uppercase() && v.root_prefix.as_bytes().get(1)==Some(&b':'))
+            .map(|v|(v.volume_letter,v.root_prefix.clone())).collect()
+    };
+    engine.set_backfill_scan_total(volumes.len() as u64);
+    const OBSERVATION_ACTIVE_BYTES:usize=2*1024*1024;
+    let chunk_cap=(OBSERVATION_ACTIVE_BYTES/40).max(1);
+    let mut total_committed=0usize;
+    for (vi,(letter,root)) in volumes.iter().enumerate() {
+        if stop.load(Ordering::Acquire){info!("后台回填被停机请求中断，下次启动继续");return Ok(());}
+        engine.set_backfill_scanned_dirs(vi as u64);
+        engine.touch_backfill_progress();
+        let t0=Instant::now();
+        // $MFT 扫描本身可能要 1–3 分钟（C 盘 350 万文件实测 ~2.5 分钟）：期间没有 chunk
+        // 提交可 touch，看门狗会误报「无进展」。挂一个 2 秒滴答的保活线程。
+        let scan_result={
+            let ticking=Arc::new(AtomicBool::new(false));
+            let tk=ticking.clone();let tick_engine=engine.clone();
+            std::thread::scope(|s|{
+                let keeper=s.spawn(move||{
+                    while !tk.load(Ordering::Acquire){
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        tick_engine.touch_backfill_progress();
+                    }
+                });
+                let r=findx2_windows::scan_volume(root);
+                ticking.store(true,Ordering::Release);
+                let _=keeper.join();
+                r
+            })
+        };
+        let (files,dirs)=match scan_result {
+            Ok(v)=>v,
+            Err(e)=>{let msg=format!("元数据回填：扫描卷 {root} 失败（{e}）；该卷保持未补全");warn!("{msg}");engine.set_backfill_error(Some(msg));continue;}
+        };
+        let total_files=files.len();
+        let mut chunk:Vec<(u64,u64,u64,u64,u64)>=Vec::with_capacity(chunk_cap.min(total_files));
+        let mut committed=0usize;let mut failed=false;
+        for f in files.into_iter() {
+            if f.is_dir {continue;}
+            chunk.push((f.file_id,f.size,f.mtime,f.ctime,f.allocated));
+            if chunk.len()>=chunk_cap {
+                match commit_metadata_chunk(&engine,epoch,*letter,&chunk,OBSERVATION_ACTIVE_BYTES) {
+                    Ok(c)=>committed+=c,
+                    Err(e) if e.contains("epoch changed")=>{info!("回填中止：索引代际已替换（{e}）；本批成果作废，等待重新触发");return Ok(());}
+                    Err(e)=>{warn!("元数据回填提交失败（{root}）：{e}");failed=true;break;}
+                }
+                chunk.clear();
+                engine.touch_backfill_progress();
             }
         }
-        let Some((volume,frn))=engine.pending_metadata_directory(epoch,di).map_err(anyhow::Error::msg)? else{continue};
-        if failed_volumes[volume as usize]{directory_errors+=1;continue;}
-        if selected_volume!=Some(volume){
-            selected_volume=Some(volume);
-            let path=format!("\\\\.\\{}:",volume as char);
-            reader=DirMetadataReader::open_volume(&path,limits.directory_bytes).ok().map(|r|(volume,r));
-            if reader.is_none(){failed_volumes[volume as usize]=true;}
-        }
-        let Some((_,r))=reader.as_mut() else{directory_errors+=1;continue};
-        if r.start_directory(frn,None).is_err(){directory_errors+=1;continue;}
-        loop {
-            // `epoch changed` 不是故障，是索引被替换了（重建 / 重新加载 / 换 generation）。
-            // 这时本轮回填的成果全部作废，应当**优雅退出**让上层决定是否重跑，
-            // 而不是让错误穿透出去把整个服务打挂 —— 生产上正是这条把
-            // `run_foreground` 逼成 exit=1，之后服务重启也不再跑回填，
-            // 索引永远停在旧格式（v6），v7 的 `allocated` 也就永远采不到。
-            let stamp = match engine.begin_metadata_observation(epoch) {
-                Ok(s) => s,
-                Err(e) if e.contains("epoch changed") => {
-                    info!("回填中止：索引代际已替换（{e}）；本批成果作废，等待重新触发");
-                    return Ok(());
-                }
-                Err(e) => return Err(anyhow::Error::msg(e)),
-            };
-            match r.read_page(){
-                Ok(Some(records))=>{
-                    directory_pages+=1;
-                    // 即使本页无需写入（全部已就绪/已删除），也证明回填在推进；
-                    // 不能让它被停滞看门狗误判。
-                    engine.touch_backfill_progress();
-                    let committed = match engine.commit_metadata_observation(volume,stamp,records,limits.directory_bytes) {
-                        Ok(c) => c,
-                        Err(e) if e.contains("epoch changed") => {
-                            info!("回填中止：提交时代际已替换（{e}）；本批成果作废，等待重新触发");
-                            return Ok(());
-                        }
-                        Err(e) => return Err(anyhow::Error::msg(e)),
-                    };
-                    directory_committed+=committed;engine.add_backfill_done(committed as u64);
-                }
-                Ok(None)=>break,
-                Err(_)=>{directory_errors+=1;break;}
+        if !failed && !chunk.is_empty() {
+            match commit_metadata_chunk(&engine,epoch,*letter,&chunk,OBSERVATION_ACTIVE_BYTES) {
+                Ok(c)=>committed+=c,
+                Err(e) if e.contains("epoch changed")=>{info!("回填中止：索引代际已替换（{e}）；本批成果作废，等待重新触发");return Ok(());}
+                Err(e)=>{warn!("元数据回填提交失败（{root}）：{e}");failed=true;}
             }
-            std::thread::yield_now();
+        }
+        drop(chunk);
+        info!(volume=%root,files=total_files,directories=dirs.len(),committed,ms=t0.elapsed().as_millis() as u64,"元数据回填：卷扫描完成");
+        engine.add_backfill_done(committed as u64);total_committed+=committed;
+        engine.touch_backfill_progress();
+    }
+    engine.set_backfill_scanned_dirs(volumes.len() as u64);
+    // 没有 $MFT 可读的伪卷（\\wsl.localhost 等）：元数据来自各自的扫描器，本身就带着
+    // 可信的 size/mtime/allocated（metadata_unverified=false），只是在全局
+    // metadata_ready=false 期间被 usage 一律记成 unknown。不显式接受它们的话，
+    // 残留永远 >2%（本机 WSL 卷 263 万文件 = 37%），metadata_ready 永远起不来。
+    {
+        let all:Vec<u8>={let g=engine.index_store();g.volumes.iter().map(|v|v.volume_letter).collect()};
+        for letter in all {
+            if volumes.iter().any(|(l,_)|*l==letter){continue;}
+            match engine.accept_volume_metadata_verified(letter) {
+                Ok(n)=>{info!(volume=letter,accepted=n,"元数据回填：接受无 $MFT 伪卷的既有元数据");engine.add_backfill_done(n as u64);}
+                Err(e)=>{warn!("元数据回填：接受伪卷 {letter} 元数据失败：{e}");}
+            }
         }
     }
-    engine.set_backfill_scanned_dirs(dirs as u64);
-    let reader_bytes=reader.as_ref().map(|r|r.1.capacity_bytes()).unwrap_or(0);drop(reader);
-    let pool=rayon::ThreadPoolBuilder::new().num_threads(limits.workers).thread_name(|i|format!("findx2-backfill-bounded-{i}")).build()?;
-    let report=ticket_pass(&engine,epoch,&cancel,limits,|volume,items|{
-        let path=format!("\\\\.\\{}:",volume as char);
-        let frns:Vec<_>=items.iter().map(|i|i.frn).collect();
-        let ids=vec![None;items.len()];let indices:Vec<_>=(0..items.len()).collect();
-        Ok(pool.install(||fill_metadata_by_id_pooled(&path,&frns,&ids,&indices,None,Some(cancel.clone()))))
-    }).map_err(anyhow::Error::msg)?;
     let coverage = match engine.metadata_coverage(epoch) {
         Ok(c) => c,
         Err(e) if e.contains("epoch changed") => {
@@ -620,7 +626,7 @@ fn backfill_loop(engine:Arc<SearchEngine>,index_path:std::path::PathBuf,stop:Arc
         }
         Err(e) => return Err(anyhow::Error::msg(e)),
     };
-    info!(directory_pages,directory_committed,directory_errors,reader_bytes,?report,unknown=coverage.unknown,"bounded metadata pass complete");
+    info!(committed=total_committed,unknown=coverage.unknown,"mft metadata pass complete");
     if coverage.unknown != 0 {
         // 残留接受阈值：遍历完成后仍有极少数条目无法验证（遍历期间被删/改、
         // 权限拒绝、或并发变更）。原逻辑只要 unknown != 0 就保持

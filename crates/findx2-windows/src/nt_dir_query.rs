@@ -45,6 +45,22 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
+/// `FILE_ID_128` → 64 位 FRN：取 `Identifier` 的前 8 字节按小端拼 u64
+/// （NTFS 上即 `序号<<48 | MFT 记录号`，与 `USN_RECORD` / `$MFT` 扫描得到的 FRN 同源，
+/// 与 `mft.rs` 里 `u64::from_le_bytes(id128[0..8])` 同一口径）。
+///
+/// 注意 `Identifier` 是 `[u8; 16]` 而不是 `[u32; 4]`：以前这里写成
+/// `Identifier[0] as u64 | (Identifier[1] as u64) << 32`，把**字节 0 和字节 1**
+/// 拼成了一个值（真 FRN `0x0001_0000_0023_8F0D` 被解成 `0x0000_008F_0000_000D`），
+/// 目录批读拿到的每一条 FRN 都查不到索引条目 → `commit_metadata_observation`
+/// 永远提交 0 条（线上日志「已补全 0/10851856」），回填卡在目录扫描阶段空转。
+#[cfg(windows)]
+#[inline]
+fn file_id_128_low64(id: &FILE_ID_128) -> u64 {
+    let b = &id.Identifier;
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
 /// 单条回填结果：`(frn, size, mtime_filetime, ctime_filetime, allocated)`。
 ///
 /// `allocated` = `FILE_ID_EXTD_DIR_INFO.AllocationSize`：簇对齐后的磁盘成本。
@@ -305,8 +321,7 @@ unsafe fn enumerate_dir_into(dir_h: HANDLE, buf: &mut [u64], out: &mut Vec<DirMe
             if !is_dir && !is_dot {
                 // FileId 是 128 位；NTFS 下低 64 位等于 FRN，与 `FileIdBothDirectoryInfo`
                 // 的语义一致。ReFS/其他可能是不稳定 id，上层按 frn 映射找不到就自然丢弃。
-                let frn = rec.FileId.Identifier[0] as u64
-                    | (rec.FileId.Identifier[1] as u64) << 32;
+                let frn = file_id_128_low64(&rec.FileId);
                 // LARGE_INTEGER：这里直接拼成 i64 当 FILETIME 处理。
                 let mtime = rec.LastWriteTime as u64;
                 let ctime = rec.CreationTime as u64;
@@ -388,7 +403,7 @@ impl DirMetadataReader {
             if name_bytes<2 || name_bytes%2!=0 || offset.saturating_add(header).saturating_add(name_bytes)>bytes{return Err("invalid directory name length".into());}
             if rec.FileAttributes&0x10==0 {
                 if self.records.len()==self.records.capacity(){return Err("directory record page exceeds reserved byte budget".into());}
-                self.records.push((rec.FileId.Identifier[0] as u64 | (rec.FileId.Identifier[1] as u64) << 32,rec.EndOfFile.max(0) as u64,rec.LastWriteTime as u64,rec.CreationTime as u64,rec.AllocationSize.max(0) as u64));
+                self.records.push((file_id_128_low64(&rec.FileId),rec.EndOfFile.max(0) as u64,rec.LastWriteTime as u64,rec.CreationTime as u64,rec.AllocationSize.max(0) as u64));
             }
             if rec.NextEntryOffset==0{break;}
             let next=rec.NextEntryOffset as usize;
@@ -429,6 +444,23 @@ mod streaming_fixture_tests {
   write(&mut reader,256,((header+7)/8*8) as u32);assert!(reader.decode_page().unwrap_err().contains("link"));
   write(&mut reader,2,0);reader.buffer.truncate(size_of::<FILE_ID_EXTD_DIR_INFO>()/8-1);
   assert!(reader.decode_page().unwrap_err().contains("short"));
+ }
+ #[test]
+ fn file_id_128_decodes_little_endian_low64_not_byte_pairs(){
+  // 线上真实形状的 FRN：序号 1<<48 | 记录号 0x238F0D。Identifier 是 [u8;16]，
+  // 正确解出来必须等于这个 u64；把 byte0/byte1 当 u32 拼会得到 0x0000_008F_0000_000D。
+  let frn: u64 = 0x0001_0000_0023_8F0D;
+  let (buffer,records)=DirMetadataReader::storage(4096).unwrap();
+  let mut reader=DirMetadataReader{volume:None,directory:None,buffer,records};
+  let mut rec:FILE_ID_EXTD_DIR_INFO=unsafe{std::mem::zeroed()};
+  rec.FileNameLength=2;rec.NextEntryOffset=0;rec.EndOfFile=7;rec.AllocationSize=4096;
+  let mut id128=[0u8;16];id128[..8].copy_from_slice(&frn.to_le_bytes());
+  rec.FileId.Identifier=id128;
+  unsafe{std::ptr::write(reader.buffer.as_mut_ptr() as *mut FILE_ID_EXTD_DIR_INFO,rec);}
+  reader.decode_page().unwrap();
+  assert_eq!(reader.records.len(),1);
+  assert_eq!(reader.records[0].0,frn,"FRN 必须按小端 8 字节解出完整 64 位值");
+  assert_ne!(reader.records[0].0,0x0000_008F_0000_000D,"不能是 byte0 | byte1<<32 的错误拼接");
  }
  #[test]
  fn bounded_reader_consumes_finite_public_directory_in_multiple_pages(){

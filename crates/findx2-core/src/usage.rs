@@ -2506,6 +2506,36 @@ impl SearchEngine {
         if committed>0 {self.bump_revision();}
         Ok(committed)
     }
+    /// 接受「没有 $MFT 可读的伪卷」（如 `\\wsl.localhost\Ubuntu`，元数据来自 WSL agent 扫描）
+    /// 的既有元数据：这些条目的 size/mtime/allocated 本来就带着可信值
+    /// （`metadata_unverified=false`），只是在全局 `metadata_ready=false` 期间被 usage
+    /// 一律记成 unknown。把该卷现存文件清掉未验证位、freshness 置 1，并把占用树聚合
+    /// 从 unknown 挪到 known。仅应由回填在 scan_volume 覆盖不到的卷上显式调用。
+    pub fn accept_volume_metadata_verified(&self,volume:u8)->Result<usize,String> {
+        let mut g=self.store.write();let mut r=self.usage.lock();
+        if r.epoch==0||r.error.is_some(){return Err("usage unavailable".into());}
+        let mut accepted=0usize;
+        for idx in 0..g.entries.len() {
+            let (deleted,is_dir,dir_idx,size,allocated,unverified)={
+                let e=&g.entries[idx];
+                (e.is_deleted(),e.is_dir_entry(),e.dir_idx,e.size,e.allocated,e.metadata_unverified())
+            };
+            if deleted||is_dir{continue;}
+            if g.volume_letter_u8_for_dir(dir_idx)!=Some(volume){continue;}
+            let known=r.freshness.get(idx)==1;
+            if known&&!unverified{continue;}
+            let alloc=(allocated!=0).then_some(allocated);
+            g.entries[idx].set_metadata_unverified(false);
+            r.freshness.set(idx,1);r.invalidate_ticket(idx);
+            if !known {
+                let old=Totals::file_alloc(size,alloc,true);
+                r.apply_file_delta(dir_idx,old,Totals::file_alloc(size,alloc,false),true,true);
+            }
+            accepted+=1;
+        }
+        if accepted>0 {self.bump_revision();}
+        Ok(accepted)
+    }
 }
 
 impl SearchEngine {
