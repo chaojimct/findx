@@ -289,6 +289,157 @@ impl Ord for PropSortKeyOrd {
     }
 }
 
+/// 多列排序字段。属性列按 id 记忆：勾选/取消属性列后排序规格不失效。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum SortField {
+    Name,
+    Size,
+    Type,
+    Mtime,
+    Prop(String),
+}
+
+/// 一条排序键。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct SortTerm {
+    pub field: SortField,
+    pub descending: bool,
+}
+
+/// 最多同时生效的排序键数。
+pub(in crate::ui) const MAX_SORT_KEYS: usize = 3;
+
+/// 表头点击后的排序规格更新（纯逻辑，便于单测）：
+/// - 不按 Shift：仅有一个键且点的就是它时循环 升序 → 降序 → 清空；
+///   否则（点了别的列 / 多键状态）重置为该列单键升序。
+/// - 按住 Shift：已有该键则翻转方向；没有则追加为次要键；已满 3 键则替换最后一个次要键。
+pub(in crate::ui) fn update_sort_spec(spec: &mut Vec<SortTerm>, field: SortField, shift: bool) {
+    if shift {
+        if let Some(pos) = spec.iter().position(|t| t.field == field) {
+            spec[pos].descending = !spec[pos].descending;
+        } else if spec.len() < MAX_SORT_KEYS {
+            spec.push(SortTerm {
+                field,
+                descending: false,
+            });
+        } else if let Some(last) = spec.last_mut() {
+            *last = SortTerm {
+                field,
+                descending: false,
+            };
+        }
+        return;
+    }
+    if spec.len() == 1 && spec[0].field == field {
+        if spec[0].descending {
+            spec.clear();
+        } else {
+            spec[0].descending = true;
+        }
+        return;
+    }
+    *spec = vec![SortTerm {
+        field,
+        descending: false,
+    }];
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SortAtom {
+    Name(String),
+    Size(u64),
+    Type(String),
+    Mtime(u64),
+    Prop(PropSortKey),
+    /// 属性列缺值：无论升降序永远排最后。
+    PropMissing,
+}
+impl Ord for SortAtom {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::PropMissing, Self::PropMissing) => Ordering::Equal,
+            (Self::PropMissing, _) => Ordering::Greater,
+            (_, Self::PropMissing) => Ordering::Less,
+            (Self::Name(a), Self::Name(b)) => a.cmp(b),
+            (Self::Size(a), Self::Size(b)) => a.cmp(b),
+            (Self::Type(a), Self::Type(b)) => a.cmp(b),
+            (Self::Mtime(a), Self::Mtime(b)) => a.cmp(b),
+            (Self::Prop(a), Self::Prop(b)) => a.cmp(b),
+            // 同一位置的键在所有行上类型一致，不会走到这里。
+            _ => Ordering::Equal,
+        }
+    }
+}
+impl PartialOrd for SortAtom {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DirectedAtom {
+    atom: SortAtom,
+    descending: bool,
+}
+impl Ord for DirectedAtom {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        if matches!(self.atom, SortAtom::PropMissing) {
+            return match other.atom {
+                SortAtom::PropMissing => Ordering::Equal,
+                _ => Ordering::Greater,
+            };
+        }
+        if matches!(other.atom, SortAtom::PropMissing) {
+            return Ordering::Less;
+        }
+        let base = self.atom.cmp(&other.atom);
+        if self.descending { base.reverse() } else { base }
+    }
+}
+impl PartialOrd for DirectedAtom {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// 多列排序：目录永远在最前；各键按各自方向比较（属性列缺值永远垫后）；
+/// 所有键都相同时按名称升序兜底，保证全序稳定。
+/// `prop_value(term_ix, path)` 取该行在对应属性键上的已读值。
+pub(in crate::ui) fn sort_directory_rows_multi<F>(
+    rows: &mut [SearchHitDto],
+    terms: &[SortTerm],
+    prop_value: F,
+) where
+    F: Fn(usize, &str) -> Option<String>,
+{
+    rows.sort_by_cached_key(|r| {
+        let mut atoms: Vec<DirectedAtom> = Vec::with_capacity(terms.len());
+        for (i, term) in terms.iter().enumerate() {
+            let atom = match &term.field {
+                SortField::Name => SortAtom::Name(r.name.to_lowercase()),
+                SortField::Size => SortAtom::Size(r.size),
+                SortField::Type => SortAtom::Type(sort_type_key(r)),
+                SortField::Mtime => SortAtom::Mtime(r.mtime),
+                SortField::Prop(_) => {
+                    let key = prop_sort_key(prop_value(i, &r.path).as_deref());
+                    if matches!(key, PropSortKey::Missing) {
+                        SortAtom::PropMissing
+                    } else {
+                        SortAtom::Prop(key)
+                    }
+                }
+            };
+            atoms.push(DirectedAtom {
+                atom,
+                descending: term.descending,
+            });
+        }
+        (!r.is_directory, atoms, r.name.to_lowercase())
+    });
+}
+
 fn sort_type_key(hit: &SearchHitDto) -> String {
     if hit.is_directory {
         String::new()
@@ -412,9 +563,9 @@ pub(super) struct Workspace {
     /// Directory presentation: details list vs icon tiles. Workspace-level
     /// (not per tab); persisted in prefs.
     pub(super) browser_view: crate::prefs::BrowserViewMode,
-    /// Sticky list sorting: (column, descending). None = natural order
+    /// Sticky list sorting: 多列排序规格（最多 3 键）。空 = 自然顺序
     /// (folders first, name ascending). Re-applied after every listing/filter.
-    pub(in crate::ui) sort_spec: Option<(usize, bool)>,
+    pub(in crate::ui) sort_spec: Vec<SortTerm>,
     pending_hit: Option<SearchHitDto>,
     reveal_focus: Option<String>,
     history: History,
@@ -612,7 +763,7 @@ impl Workspace {
             selected_rows: Default::default(),
             selected: None,
             browser_view: crate::prefs::BrowserViewMode::List,
-            sort_spec: None,
+            sort_spec: Vec::new(),
             pending_hit: None,
             reveal_focus: None,
             history: History::default(),
@@ -1538,35 +1689,45 @@ impl MainWindow {
         }
         (filled, measured)
     }
-    /// 排序与列头图标共用一个规格；属性列读当前已到货的值（缺失排最后，
-    /// 读取完成后再排一次）。
+    /// 排序与列头图标共用一个规格（最多 3 键）。属性列读当前已到货的值
+    /// （缺失排最后，读取完成后再排一次）。
     pub(in crate::ui) fn sort_rows_for_spec(&self, rows: &mut Vec<SearchHitDto>, cx: &App) {
-        let Some((col, descending)) = self.workspace.sort_spec else {
+        if self.workspace.sort_spec.is_empty() {
             return;
-        };
-        if col >= 4 {
-            let values = self.property_values_for_sort(col - 4, cx);
-            sort_directory_rows_property(rows, &values, descending);
-        } else {
-            sort_directory_rows(rows, col, descending);
         }
-    }
-
-    /// (路径 → 属性值) 只取一列，供属性列排序使用。
-    pub(in crate::ui) fn property_values_for_sort(
-        &self,
-        prop_col: usize,
-        cx: &App,
-    ) -> std::collections::HashMap<String, String> {
-        self.workspace
-            .table
-            .read(cx)
-            .delegate()
-            .prop_values
-            .iter()
-            .filter(|((_, c), _)| *c == prop_col)
-            .map(|((path, _), value)| (path.clone(), value.clone()))
-            .collect()
+        let terms = self.workspace.sort_spec.clone();
+        // 每个属性键各建一份「路径 → 当前已读值」表（列序号按当前属性列布局换算）。
+        let table = self.workspace.table.read(cx);
+        let delegate = table.delegate();
+        let mut prop_maps: Vec<Option<std::collections::HashMap<String, String>>> =
+            Vec::with_capacity(terms.len());
+        for term in &terms {
+            if let SortField::Prop(id) = &term.field {
+                let map = delegate
+                    .props
+                    .iter()
+                    .position(|c| &c.id == id)
+                    .map(|col_ix| {
+                        delegate
+                            .prop_values
+                            .iter()
+                            .filter(|((_, c), _)| *c == col_ix)
+                            .map(|((path, _), value)| (path.clone(), value.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                prop_maps.push(Some(map));
+            } else {
+                prop_maps.push(None);
+            }
+        }
+        sort_directory_rows_multi(rows, &terms, |term_ix, path| {
+            prop_maps
+                .get(term_ix)
+                .and_then(|m| m.as_ref())
+                .and_then(|m| m.get(path))
+                .cloned()
+        });
     }
 
     pub(super) fn set_workspace_rows(
@@ -4258,6 +4419,86 @@ mod tests {
         super::sort_directory_rows(&mut rows, 2, false);
         let names: Vec<_> = rows.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(names, ["dira", "dirB", "c.mp4", "A.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn multi_column_sort_applies_secondary_keys_and_shift_rules() {
+        use super::{SortField, SortTerm, sort_directory_rows_multi, update_sort_spec};
+        use findx2_ipc::SearchHitDto;
+        let hit = |name: &str, dir: bool, size: u64, mtime: u64| SearchHitDto {
+            name: name.into(),
+            path: format!("C:\\x\\{name}"),
+            is_directory: dir,
+            size,
+            mtime,
+            ..Default::default()
+        };
+        // 类型升序 → 大小降序 → 名称兜底
+        let mut rows = vec![
+            hit("b.txt", false, 10, 1),
+            hit("a.txt", false, 30, 2),
+            hit("c.txt", false, 30, 3),
+            hit("d.mp4", false, 99, 4),
+            hit("dir", true, 0, 5),
+        ];
+        let terms = vec![
+            SortTerm { field: SortField::Type, descending: false },
+            SortTerm { field: SortField::Size, descending: true },
+        ];
+        sort_directory_rows_multi(&mut rows, &terms, |_, _| None);
+        let names: Vec<_> = rows.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["dir", "d.mp4", "a.txt", "c.txt", "b.txt"]);
+
+        // 属性键作为第二键：8.0 Mbps 在 192 kbps 前；缺值永远垫后（即使降序）。
+        let mut rows = vec![
+            hit("blank1.txt", false, 0, 0),
+            hit("fast.mp4", false, 0, 0),
+            hit("slow.mp4", false, 0, 0),
+            hit("blank2.mp4", false, 0, 0),
+        ];
+        let terms = vec![
+            SortTerm { field: SortField::Type, descending: false },
+            SortTerm { field: SortField::Prop("bitrate".into()), descending: true },
+        ];
+        sort_directory_rows_multi(&mut rows, &terms, |i, path| {
+            if i != 1 {
+                return None;
+            }
+            let name = path.rsplit('\\').next().unwrap_or("");
+            match name {
+                "fast.mp4" => Some("8.0 Mbps".to_string()),
+                "slow.mp4" => Some("192 kbps".to_string()),
+                _ => None,
+            }
+        });
+        let names: Vec<_> = rows.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["fast.mp4", "slow.mp4", "blank2.mp4", "blank1.txt"]);
+
+        // Shift 规则：单击新列→单键升序；再点同列→降序；别的列单击→重设；再点→清空。
+        let mut spec = Vec::new();
+        update_sort_spec(&mut spec, SortField::Name, false);
+        assert_eq!(spec, vec![SortTerm { field: SortField::Name, descending: false }]);
+        update_sort_spec(&mut spec, SortField::Name, false);
+        assert_eq!(spec, vec![SortTerm { field: SortField::Name, descending: true }]);
+        update_sort_spec(&mut spec, SortField::Size, false);
+        assert_eq!(spec, vec![SortTerm { field: SortField::Size, descending: false }]);
+        // Shift 追加、翻转已有键、满 3 键后替换末键升序。
+        update_sort_spec(&mut spec, SortField::Mtime, true);
+        update_sort_spec(&mut spec, SortField::Prop("bitrate".into()), true);
+        assert_eq!(spec.len(), 3);
+        assert_eq!(spec[2].field, SortField::Prop("bitrate".into()));
+        update_sort_spec(&mut spec, SortField::Mtime, true);
+        assert!(spec[1].descending);
+        update_sort_spec(&mut spec, SortField::Type, true);
+        assert_eq!(spec.len(), 3);
+        assert_eq!(spec[2].field, SortField::Type);
+        assert!(!spec[2].descending);
+        update_sort_spec(&mut spec, SortField::Size, false);
+        assert_eq!(spec, vec![SortTerm { field: SortField::Size, descending: false }]);
+        update_sort_spec(&mut spec, SortField::Size, false);
+        assert!(spec[0].descending);
+        update_sort_spec(&mut spec, SortField::Size, false);
+        assert!(spec.is_empty());
     }
 
     #[test]

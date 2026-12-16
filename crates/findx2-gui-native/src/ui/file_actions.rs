@@ -529,7 +529,10 @@ impl MainWindow {
         focus: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let need_hold = matches!(self.workspace.sort_spec, Some((1, _)))
+        let need_hold = matches!(
+            self.workspace.sort_spec.first().map(|t| &t.field),
+            Some(super::workspace::SortField::Size)
+        )
             && self.workspace.mode == ViewMode::Directory
             && rows.iter().any(|h| h.is_directory && h.size == 0);
         if !need_hold {
@@ -732,12 +735,10 @@ impl MainWindow {
                         .selected
                         .and_then(|i| this.workspace.rows.get(i))
                         .map(|h| h.path.clone());
-                    if let Some((col, descending)) = this.workspace.sort_spec {
-                        super::workspace::sort_directory_rows(
-                            &mut this.workspace.rows,
-                            col,
-                            descending,
-                        );
+                    if !this.workspace.sort_spec.is_empty() {
+                        let mut rows = std::mem::take(&mut this.workspace.rows);
+                        this.sort_rows_for_spec(&mut rows, cx);
+                        this.workspace.rows = rows;
                     }
                     this.workspace.selected_rows = sel_paths
                         .iter()
@@ -822,20 +823,40 @@ impl MainWindow {
         }
         cx.notify();
     }
+    /// 列序号 → 排序字段（属性列按 id 记忆，属性列增删/换序不影响已有排序）。
+    fn sort_field_for_col(&self, col: usize, cx: &Context<Self>) -> super::workspace::SortField {
+        use super::workspace::SortField;
+        match col {
+            0 => SortField::Name,
+            1 => SortField::Size,
+            2 => SortField::Type,
+            3 => SortField::Mtime,
+            _ => self
+                .workspace
+                .table
+                .read(cx)
+                .delegate()
+                .props
+                .get(col - 4)
+                .map(|c| SortField::Prop(c.id.to_string()))
+                .unwrap_or(SortField::Name),
+        }
+    }
+
+    /// 表头点击：无 Shift 单击循环 升序→降序→默认（或重置为该列单键）；
+    /// 按住 Shift 追加/翻转/替换次要键，最多 3 键。
     pub(crate) fn apply_directory_sort(
         &mut self,
         col: usize,
-        sort: gpui_kit::component::table::ColumnSort,
+        shift: bool,
         cx: &mut Context<Self>,
     ) {
         if self.workspace.mode != ViewMode::Directory {
             return;
         }
-        let spec = match sort {
-            gpui_kit::component::table::ColumnSort::Ascending => Some((col, false)),
-            gpui_kit::component::table::ColumnSort::Descending => Some((col, true)),
-            gpui_kit::component::table::ColumnSort::Default => None,
-        };
+        let field = self.sort_field_for_col(col, cx);
+        let mut spec = self.workspace.sort_spec.clone();
+        super::workspace::update_sort_spec(&mut spec, field, shift);
         let paths: Vec<String> = self
             .workspace
             .selected_rows
@@ -851,10 +872,10 @@ impl MainWindow {
         self.workspace.sort_spec = spec;
         // 属性列用已读到的值排序；缺失值排最后，读取完成后再排一次。
         let mut rows = std::mem::take(&mut self.workspace.rows);
-        if spec.is_some() {
-            self.sort_rows_for_spec(&mut rows, cx);
-        } else {
+        if self.workspace.sort_spec.is_empty() {
             super::workspace::sort_directory_rows(&mut rows, 0, false);
+        } else {
+            self.sort_rows_for_spec(&mut rows, cx);
         }
         self.workspace.rows = rows;
         self.workspace.selected_rows = paths
@@ -890,10 +911,10 @@ impl MainWindow {
         });
         cx.notify();
     }
-    /// Current sticky sort for header icons (single source of truth lives
-    /// in the workspace; the delegate never caches it).
-    pub(in crate::ui) fn directory_sort_spec(&self) -> Option<(usize, bool)> {
-        self.workspace.sort_spec
+    /// Current sticky multi-key sort spec for header icons (single source of
+    /// truth lives in the workspace; the delegate never caches it).
+    pub(in crate::ui) fn directory_sort_terms(&self) -> &[super::workspace::SortTerm] {
+        &self.workspace.sort_spec
     }
     pub(crate) fn table_selected_event(
         &mut self,

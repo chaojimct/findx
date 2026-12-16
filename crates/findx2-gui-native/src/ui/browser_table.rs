@@ -2,7 +2,7 @@
 
 use crate::search_logic::{format_size, format_time};
 use findx2_ipc::SearchHitDto;
-use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Icon, IconName, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -163,23 +163,46 @@ impl TableDelegate for BrowserTable {
                 if !valid { cx.stop_propagation(); }
             })
     }
-    /// Header click cycles asc -> desc -> default on the whole cell: the
+    /// Header click cycles asc -> desc -> default on a single key: the
     /// widget's own cycle starts with descending and only the tiny icon is
     /// clickable, so the header is owned here and the widget stays unsorted.
+    /// Shift+click appends a secondary key (up to 3), flips an existing key,
+    /// or replaces the last secondary key when full.
     fn render_th(
         &mut self,
         col_ix: usize,
         _: &mut Window,
         cx: &mut Context<TableState<Self>>
     ) -> impl IntoElement {
+        use super::main_window::workspace::SortField;
         let owner = self.owner.clone();
-        let (active, descending) = owner
+        let field = if col_ix >= 4 {
+            match self.props.get(col_ix - 4) {
+                Some(c) => SortField::Prop(c.id.to_string()),
+                None => SortField::Name,
+            }
+        } else {
+            match col_ix {
+                0 => SortField::Name,
+                1 => SortField::Size,
+                2 => SortField::Type,
+                _ => SortField::Mtime,
+            }
+        };
+        let (pos, descending, total) = owner
             .read_with(cx, |view, _| {
-                view.directory_sort_spec()
-                    .map(|(c, d)| (c == col_ix, d))
-                    .unwrap_or((false, false))
+                let terms = view.directory_sort_terms();
+                match terms.iter().position(|t| t.field == field) {
+                    Some(i) => (Some(i), terms[i].descending, terms.len()),
+                    None => (None, false, terms.len()),
+                }
             })
-            .unwrap_or((false, false));
+            .unwrap_or((None, false, 0));
+        let active = pos.is_some();
+        // 多列排序时在箭头旁标出优先级 1/2/3。
+        let badge: Option<String> = pos
+            .filter(|_| total > 1)
+            .map(|i| (i + 1).to_string());
         let label = if col_ix >= 4 {
             self.props
                 .get(col_ix - 4)
@@ -200,6 +223,15 @@ impl TableDelegate for BrowserTable {
             }
         };
         let tokens = *cx.global::<crate::theme::FindxTokens>();
+        let arrow = || {
+            Icon::new(if descending {
+                IconName::ArrowDown
+            } else {
+                IconName::ArrowUp
+            })
+            .size_3()
+            .text_color(tokens.accent)
+        };
         h_flex()
             .id(("th-sort", col_ix))
             .w_full()
@@ -207,16 +239,9 @@ impl TableDelegate for BrowserTable {
             .gap_1()
             .when(col_ix == 1, |v| v.justify_end())
             .cursor_pointer()
-            .when(active && col_ix == 1, |v| {
-                v.child(
-                    Icon::new(if descending {
-                        IconName::ArrowDown
-                    } else {
-                        IconName::ArrowUp
-                    })
-                    .size_3()
-                    .text_color(tokens.accent),
-                )
+            .when(active && col_ix == 1, |v| v.child(arrow()))
+            .when_some(badge.clone().filter(|_| col_ix == 1), |v, b| {
+                v.child(div().text_xs().text_color(tokens.text_secondary).child(b))
             })
             .child(
                 div()
@@ -224,25 +249,14 @@ impl TableDelegate for BrowserTable {
                     .text_color(tokens.text_secondary)
                     .child(label),
             )
-            .when(active && col_ix != 1, |v| {
-                v.child(
-                    Icon::new(if descending {
-                        IconName::ArrowDown
-                    } else {
-                        IconName::ArrowUp
-                    })
-                    .size_3()
-                    .text_color(tokens.accent),
-                )
+            .when(active && col_ix != 1, |v| v.child(arrow()))
+            .when_some(badge.filter(|_| col_ix != 1), |v, b| {
+                v.child(div().text_xs().text_color(tokens.text_secondary).child(b))
             })
-            .on_click(move |_, _, cx| {
+            .on_click(move |event, _, cx| {
+                let shift = event.modifiers().shift;
                 let _ = owner.update(cx, |view, cx| {
-                    let next = match view.directory_sort_spec() {
-                        Some((c, false)) if c == col_ix => ColumnSort::Descending,
-                        Some((c, true)) if c == col_ix => ColumnSort::Default,
-                        _ => ColumnSort::Ascending,
-                    };
-                    view.apply_directory_sort(col_ix, next, cx);
+                    view.apply_directory_sort(col_ix, shift, cx);
                 });
             })
             .context_menu({

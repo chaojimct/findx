@@ -29,7 +29,7 @@ mod search_session;
 mod tag_actions;
 use search_session::SearchSnapshot;
 #[path = "workspace.rs"]
-mod workspace;
+pub(super) mod workspace;
 use gpui_kit::component::Disableable as _;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -1548,7 +1548,12 @@ impl MainWindow {
     ) -> PopupMenu {
         let enabled = self.session.read(cx).prefs.browser_property_columns.clone();
         let mut menu = menu;
+        let mut last_group = "";
         for column in crate::property_columns::COLUMNS.iter() {
+            if !last_group.is_empty() && column.group != last_group {
+                menu = menu.separator();
+            }
+            last_group = column.group;
             let on = enabled.iter().any(|id| id == column.id);
             menu = menu.menu_with_icon_and_disabled(
                 if on {
@@ -1651,7 +1656,9 @@ impl MainWindow {
                     t.refresh(cx);
                 });
                 // 属性列排序：值到货后一次性重排，避免边读边跳。
-                if matches!(this.workspace.sort_spec, Some((c, _)) if c >= 4) {
+                if this.workspace.sort_spec.iter().any(|t| {
+                    matches!(t.field, workspace::SortField::Prop(_))
+                }) {
                     let focus = this
                         .workspace
                         .selected

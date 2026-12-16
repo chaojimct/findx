@@ -6,15 +6,45 @@ pub struct PropertyColumn {
     pub id: &'static str,
     pub label: &'static str,
     pub default_width: f32,
+    /// 表头右键菜单的分组名（同组相邻显示，组间插分隔线）。
+    pub group: &'static str,
 }
 
+/// 属性列目录（表头右键勾选）。id 写入 `prefs.browser_property_columns`，
+/// 读值时由 `windows_read` 映射到对应 PKEY；不要改已有 id。
 pub const COLUMNS: &[PropertyColumn] = &[
-    PropertyColumn { id: "dimensions", label: "尺寸", default_width: 96.0 },
-    PropertyColumn { id: "duration", label: "时长", default_width: 84.0 },
-    PropertyColumn { id: "bitrate", label: "比特率", default_width: 96.0 },
-    PropertyColumn { id: "authors", label: "作者", default_width: 140.0 },
-    PropertyColumn { id: "date_taken", label: "拍摄时间", default_width: 132.0 },
+    // 文档信息（FMTID_SummaryInformation / DocSummaryInformation）
+    PropertyColumn { id: "title", label: "标题", default_width: 160.0, group: "文档" },
+    PropertyColumn { id: "subject", label: "主题", default_width: 140.0, group: "文档" },
+    PropertyColumn { id: "keywords", label: "关键词", default_width: 140.0, group: "文档" },
+    PropertyColumn { id: "comments", label: "备注", default_width: 160.0, group: "文档" },
+    PropertyColumn { id: "authors", label: "作者", default_width: 140.0, group: "文档" },
+    PropertyColumn { id: "company", label: "公司", default_width: 120.0, group: "文档" },
+    PropertyColumn { id: "file_description", label: "文件说明", default_width: 160.0, group: "文档" },
+    PropertyColumn { id: "item_type", label: "项目类型", default_width: 110.0, group: "文档" },
+    // 媒体信息
+    PropertyColumn { id: "dimensions", label: "尺寸", default_width: 96.0, group: "媒体" },
+    PropertyColumn { id: "frame_width", label: "帧宽", default_width: 72.0, group: "媒体" },
+    PropertyColumn { id: "frame_height", label: "帧高", default_width: 72.0, group: "媒体" },
+    PropertyColumn { id: "duration", label: "时长", default_width: 84.0, group: "媒体" },
+    PropertyColumn { id: "bitrate", label: "比特率", default_width: 96.0, group: "媒体" },
+    PropertyColumn { id: "rating", label: "评分", default_width: 72.0, group: "媒体" },
+    PropertyColumn { id: "artist", label: "艺术家", default_width: 120.0, group: "媒体" },
+    PropertyColumn { id: "album", label: "专辑", default_width: 120.0, group: "媒体" },
+    // 时间
+    PropertyColumn { id: "date_taken", label: "拍摄时间", default_width: 132.0, group: "时间" },
+    PropertyColumn { id: "date_created", label: "创建时间", default_width: 132.0, group: "时间" },
+    PropertyColumn { id: "date_modified", label: "修改时间", default_width: 132.0, group: "时间" },
 ];
+
+/// Windows 评分（0–99，0 = 未评分）→ "N 星"（每 20 分一星，四舍五入，1–5 星）。
+pub fn format_rating(raw: u64) -> Option<String> {
+    if raw == 0 {
+        return None;
+    }
+    let stars = ((raw.min(99) + 10) / 20).clamp(1, 5);
+    Some(format!("{stars} 星"))
+}
 
 pub fn by_id(id: &str) -> Option<PropertyColumn> {
     COLUMNS.iter().copied().find(|c| c.id == id)
@@ -182,6 +212,51 @@ fn windows_read(path: &str, id: &str) -> Option<String> {
             GUID::from_u128(0x14b81da1_0135_4d31_96d9_6cbfc9671a99),
             36867,
         ),
+        // FMTID_SummaryInformation：标题/主题/关键词/备注（System.Title/Subject/Keywords/Comment）。
+        "title" => key(
+            GUID::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9),
+            2,
+        ),
+        "subject" => key(
+            GUID::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9),
+            3,
+        ),
+        "keywords" => key(
+            GUID::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9),
+            5,
+        ),
+        "comments" => key(
+            GUID::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9),
+            6,
+        ),
+        // FMTID_DocSummaryInformation：System.Company（PIDDSI_COMPANY = 15）。
+        "company" => key(
+            GUID::from_u128(0xd5cdd502_2e9c_101b_9397_08002b2cf9ae),
+            15,
+        ),
+        // System.FileDescription。
+        "file_description" => key(
+            GUID::from_u128(0x0cef7d53_fa64_11d1_a203_0000f81fedee),
+            6,
+        ),
+        // System.ItemTypeText / DateCreated / DateModified（B725F130-…）。
+        "item_type" => key(
+            GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+            4,
+        ),
+        "date_created" => key(
+            GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+            15,
+        ),
+        "date_modified" => key(
+            GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+            14,
+        ),
+        // System.Rating（VT_UI4，0–99）。
+        "rating" => key(
+            GUID::from_u128(0x64440492_4c8b_11d1_8b70_080036b11a03),
+            9,
+        ),
         _ => return None,
     };
 
@@ -238,6 +313,13 @@ fn windows_read(path: &str, id: &str) -> Option<String> {
                 inner.Anonymous.uhVal
             };
             Some(format_bitrate(raw))
+        } else if id == "rating" && (vt == 19 || vt == 3) {
+            let raw = if vt == 19 {
+                inner.Anonymous.ulVal as u64
+            } else {
+                inner.Anonymous.lVal.max(0) as u64
+            };
+            format_rating(raw)
         } else {
             PropVariantToStringAlloc(&pv).ok().and_then(|pw| {
                 let text = pw.to_string().ok().filter(|s| !s.is_empty());
@@ -390,6 +472,38 @@ mod tests {
     /// 真实 IPropertyStore 读取（需要 Shell 属性系统；离线 CI 默认忽略）。
     #[cfg(windows)]
     #[test]
+    #[ignore = "manual: 真实 IPropertyStore 读取新目录里的 PKEY（图标 png + notepad.exe）"]
+    fn manual_new_catalog_keys_really_read() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/icon.png")
+            .canonicalize()
+            .expect("fixture path");
+        let text_path = path.to_string_lossy();
+        let p = text_path.strip_prefix(r"\\?\").unwrap_or(&text_path);
+        for id in [
+            "item_type",
+            "date_modified",
+            "date_created",
+            "dimensions",
+            "title",
+            "rating",
+        ] {
+            println!("icon.png {id} = {:?}", read(p, id));
+        }
+        assert!(read(p, "item_type").is_some(), "item_type 应读到");
+        assert!(read(p, "date_modified").is_some(), "date_modified 应读到");
+        let exe = std::path::Path::new(r"C:\Windows\System32\notepad.exe");
+        if exe.exists() {
+            let s = exe.to_string_lossy();
+            println!("notepad file_description = {:?}", read(&s, "file_description"));
+            println!("notepad company = {:?}", read(&s, "company"));
+            println!("notepad item_type = {:?}", read(&s, "item_type"));
+            assert!(read(&s, "item_type").is_some());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     #[ignore]
     fn reads_image_dimensions_from_the_public_icon() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -422,5 +536,31 @@ mod tests {
             assert_eq!(by_id(c.id).map(|x| x.label), Some(c.label));
         }
         assert!(by_id("nope").is_none());
+    }
+
+    #[test]
+    fn catalog_has_at_least_15_unique_grouped_columns() {
+        use std::collections::HashSet;
+        assert!(COLUMNS.len() >= 15, "{}", COLUMNS.len());
+        let ids: HashSet<&str> = COLUMNS.iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), COLUMNS.len(), "属性列 id 不能重复");
+        for c in COLUMNS {
+            assert!(!c.label.is_empty() && c.default_width >= 64.0, "{}", c.id);
+            assert!(!c.group.is_empty(), "{}", c.id);
+        }
+        // 原有 5 个 id 必须保留（老配置仍能读）
+        for legacy in ["dimensions", "duration", "bitrate", "authors", "date_taken"] {
+            assert!(by_id(legacy).is_some(), "缺少旧 id {legacy}");
+        }
+    }
+
+    #[test]
+    fn rating_formats_to_stars_and_unrated_is_none() {
+        assert_eq!(format_rating(0), None);
+        assert_eq!(format_rating(1).as_deref(), Some("1 星"));
+        assert_eq!(format_rating(49).as_deref(), Some("2 星"));
+        assert_eq!(format_rating(50).as_deref(), Some("3 星"));
+        assert_eq!(format_rating(80).as_deref(), Some("4 星"));
+        assert_eq!(format_rating(99).as_deref(), Some("5 星"));
     }
 }
