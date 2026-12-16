@@ -88,16 +88,108 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
     }
 }
 
-fn try_main() -> anyhow::Result<()> {
+fn env_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::from_default_env()
+        .add_directive(tracing::Level::INFO.into())
+}
+
+/// 服务模式日志路径：`FINDX_LOG_FILE` 优先（非空才生效），否则 Windows 服务写
+/// `<ProgramData>\FindX\service.log`；前台/开发模式返回 None（继续写 stderr）。
+#[cfg(windows)]
+fn service_log_path(service_mode: bool) -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("FINDX_LOG_FILE") {
+        if !p.is_empty() {
+            return Some(std::path::PathBuf::from(p));
+        }
+    }
+    if !service_mode {
+        return None;
+    }
+    let base = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    Some(base.join("FindX").join("service.log"))
+}
+
+/// tracing 输出目标初始化。Windows 服务的 stdout/stderr 没有接收方（此前 tracing 的
+/// info/warn 全部蒸发，只剩 `svc_log` 手写的关键节点）；服务模式改写到滚动文件
+/// `service.log`（单文件 16MB，超出轮转 1 份到 `service.log.1`），其余模式保持 stderr。
+fn init_tracing(service_mode: bool) {
+    #[cfg(windows)]
+    if let Some(path) = service_log_path(service_mode) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter())
+            .with_timer(LocalTimer)
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(FileLogWriter { path })
+            .init();
+        return;
+    }
+    let _ = service_mode;
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive(tracing::Level::INFO.into()),
-        )
+        .with_env_filter(env_filter())
         .with_timer(LocalTimer)
         .with_target(false)
         .init();
+}
 
+#[cfg(windows)]
+const LOG_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 每条事件 open-append-write-close：日志低频（info/warn 级），换来进程被强杀时
+/// 已写的行也一定在盘上；多线程写入用一把全局锁串行化（含轮转判断）。
+#[cfg(windows)]
+static LOG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+struct FileLogWriter {
+    path: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FileLogWriter {
+    type Writer = FileLogSink;
+    fn make_writer(&'a self) -> Self::Writer {
+        FileLogSink {
+            path: self.path.clone(),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct FileLogSink {
+    path: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+impl std::io::Write for FileLogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::io::Write as _;
+        let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(md) = std::fs::metadata(&self.path) {
+            if md.len() >= LOG_ROTATE_BYTES {
+                let mut rotated = self.path.clone().into_os_string();
+                rotated.push(".1");
+                let _ = std::fs::rename(&self.path, std::path::PathBuf::from(rotated));
+            }
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        f.write_all(buf)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn try_main() -> anyhow::Result<()> {
     let cli = match cli::Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
@@ -112,6 +204,8 @@ fn try_main() -> anyhow::Result<()> {
             e.exit();
         }
     };
+
+    init_tracing(cli.service);
 
     #[cfg(windows)]
     {
@@ -208,5 +302,41 @@ fn try_main() -> anyhow::Result<()> {
     {
         let _ = cli;
         anyhow::bail!("findx2-service 不支持当前平台");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod file_log_tests {
+    use super::*;
+
+    /// 服务模式的 tracing 文件 writer：事件应逐行 append 进文件（无 ANSI 转义），
+    /// 且轮转后继续写到新文件。
+    #[test]
+    fn file_log_writer_appends_and_rotates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.log");
+        let make = || {
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+                .with_ansi(false)
+                .with_writer(FileLogWriter { path: path.clone() })
+                .finish()
+        };
+        tracing::subscriber::with_default(make(), || {
+            tracing::info!("file log probe ok");
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("file log probe ok"), "got: {text}");
+        assert!(!text.contains('\u{1b}'), "日志文件不应带 ANSI 转义: {text:?}");
+
+        // 超过 16MB 后轮转到 service.log.1，新事件重新写 service.log。
+        std::fs::write(&path, vec![b'x'; LOG_ROTATE_BYTES as usize + 1]).unwrap();
+        tracing::subscriber::with_default(make(), || {
+            tracing::info!("after rotate probe");
+        });
+        let rotated = dir.path().join("service.log.1");
+        assert!(rotated.exists(), "超出上限应轮转到 .1");
+        let fresh = std::fs::read_to_string(&path).unwrap();
+        assert!(fresh.contains("after rotate probe"), "got: {fresh}");
     }
 }
