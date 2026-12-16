@@ -1260,6 +1260,20 @@ impl MainWindow {
             Box::new(ContextPaste),
             !paste,
         )
+        .when(self.dual.is_some(), |menu| {
+            menu.menu_with_icon_and_disabled(
+                "复制到另一栏 (Alt+C)",
+                IconName::Copy,
+                Box::new(ContextDualCopy),
+                hits.is_empty() || busy,
+            )
+            .menu_with_icon_and_disabled(
+                "移动到另一栏 (Alt+M)",
+                Icon::default().path("icons/scissors.svg"),
+                Box::new(ContextDualMove),
+                hits.is_empty() || busy,
+            )
+        })
         .menu_with_icon_and_disabled(
             "添加到暂存架",
             Icon::default().path("icons/shelving-unit.svg"),
@@ -1792,6 +1806,13 @@ impl MainWindow {
                     cx,
                 );
                 cx.notify();
+            }
+            // 双栏：复制/移动到另一栏（另一栏未打开时给出提示）。
+            17 if !hits.is_empty() && !self.file_actions.busy => {
+                self.dual_send_hits_from_main(hits, false, cx)
+            }
+            18 if !hits.is_empty() && !self.file_actions.busy => {
+                self.dual_send_hits_from_main(hits, true, cx)
             }
             12 if self.workspace.mode != ViewMode::Usage => {
                 let search = self.workspace.mode == ViewMode::Search;
@@ -2361,6 +2382,7 @@ impl MainWindow {
         let cancel = self.file_actions.cancel.clone();
         let clipboard = self.file_actions.clipboard.clone();
         let generation = self.file_actions.clipboard_generation;
+        let target_for_dual = target.clone();
         // 速度/ETA 需要总量：剪贴板建立时已核对过每项的大小。
         let total_bytes = clipboard.sources.iter().map(|s| s.stamp.size).sum();
         let progress = Arc::new(file_transfer::BatchProgress::new(
@@ -2461,6 +2483,22 @@ impl MainWindow {
                 this.workspace.scan_stale = true;
                 if this.workspace.mode == ViewMode::Directory {
                     this.workspace_refresh(cx);
+                }
+                // 双栏联动：另一栏是目标（收到文件）或源（被移走）时自动刷新。
+                if let Some(dual) = this.dual.as_ref() {
+                    let dual_loc = dual.location.clone();
+                    let recv = file_transfer::path_key(&dual_loc) == file_transfer::path_key(&target_for_dual);
+                    let sent = result.completed.iter().any(|p| {
+                        p.parent().is_some_and(|parent| {
+                            file_transfer::path_key(parent) == file_transfer::path_key(&dual_loc)
+                        })
+                    });
+                    let compare_on = dual.compare.is_some();
+                    if recv || sent {
+                        this.dual_navigate(dual_loc, cx);
+                    } else if compare_on {
+                        this.recompute_dual_compare(cx);
+                    }
                 }
                 cx.notify();
             })

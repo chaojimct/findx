@@ -696,6 +696,7 @@ impl Workspace {
                     props: Vec::new(),
                     prop_widths: Vec::new(),
                     prop_values: Default::default(),
+                    compare_marks: Default::default(),
                     widths,
                     more: false,
                     allocated: false,
@@ -858,6 +859,7 @@ impl Workspace {
                     props: Vec::new(),
                     prop_widths: Vec::new(),
                     prop_values: Default::default(),
+                    compare_marks: Default::default(),
                     widths,
                     more: false,
                     allocated: true,
@@ -1190,7 +1192,7 @@ impl MainWindow {
         if state.validate().is_err()||state.tabs.is_empty(){return;}
         let widths=self.workspace.table.read(cx).delegate().widths;let mut tabs=Vec::new();
         for path in &state.tabs{
-            let owner=cx.weak_entity();let table=cx.new(|cx|TableState::new(BrowserTable{owner,hits:vec![],cut:Default::default(),tags:Default::default(),props:Vec::new(),prop_widths:Vec::new(),prop_values:Default::default(),widths,more:false,allocated:false},window,cx).col_movable(false).col_resizable(true).row_selectable(true).col_selectable(false));
+            let owner=cx.weak_entity();let table=cx.new(|cx|TableState::new(BrowserTable{owner,hits:vec![],cut:Default::default(),tags:Default::default(),props:Vec::new(),prop_widths:Vec::new(),prop_values:Default::default(),compare_marks:Default::default(),widths,more:false,allocated:false},window,cx).col_movable(false).col_resizable(true).row_selectable(true).col_selectable(false));
             self.subscribe_workspace_table(table.clone(),cx);
             let mut page=self.workspace.tabs[0].clone();page.table=table;page.location=PathBuf::from(path);page.rows.clear();page.all_rows=Arc::new(vec![]);page.selected_rows.clear();page.selected=None;page.filter.clear();page.history=History::default();page.needs_load=true;tabs.push(page);
         }
@@ -1307,6 +1309,7 @@ impl MainWindow {
                     props: Vec::new(),
                     prop_widths: Vec::new(),
                     prop_values: Default::default(),
+                    compare_marks: Default::default(),
                     widths,
                     more: false,
                     allocated: false,
@@ -1959,10 +1962,17 @@ impl MainWindow {
         let rows = self.workspace.rows.clone();
         let selected = self.workspace.selected;
         let tags = self.tag_row_map(self.workspace.rows.iter().map(|h| h.path.as_str()));
+        let compare_marks: std::collections::HashMap<String, &'static str> = self
+            .dual
+            .as_ref()
+            .and_then(|d| d.compare.as_ref())
+            .map(|c| c.left.iter().map(|(k, m)| (k.clone(), m.label())).collect())
+            .unwrap_or_default();
         self.workspace.table.update(cx, |t, cx| {
             t.delegate_mut().hits = rows;
             t.delegate_mut().cut = self.cut_paths();
             t.delegate_mut().tags = tags;
+            t.delegate_mut().compare_marks = compare_marks.clone();
             t.delegate_mut().allocated = allocated;
             t.refresh(cx);
             if let Some(ix) = selected {
@@ -1977,6 +1987,9 @@ impl MainWindow {
         }
         if self.workspace.mode == ViewMode::Directory {
             self.schedule_property_read(cx);
+            if self.dual.as_ref().is_some_and(|d| d.compare.is_some() && !d.loading) {
+                self.recompute_dual_compare(cx);
+            }
         }
         // 没有任何标签时跳过整表路径克隆（resolve_tag_keys 原本也会立即返回）；
         // 10 万项目录这里省下 10 万次 String 分配。
@@ -2395,6 +2408,15 @@ impl MainWindow {
             self.tag_name_input.clone(),
             self.command_palette_query.clone(),
         ] {
+            let focused = input.read(cx).focus_handle(cx).is_focused(window);
+            let composing = input.update(cx, |i, cx| i.marked_text_range(window, cx).is_some());
+            if crate::interaction_logic::file_commands_blocked(focused, composing, false) {
+                return true;
+            }
+        }
+        // 双栏的独立筛选框同样属于文本编辑，不能被首字母跳转抢键。
+        if let Some(dual) = &self.dual {
+            let input = dual.filter_input.clone();
             let focused = input.read(cx).focus_handle(cx).is_focused(window);
             let composing = input.update(cx, |i, cx| i.marked_text_range(window, cx).is_some());
             if crate::interaction_logic::file_commands_blocked(focused, composing, false) {

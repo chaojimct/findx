@@ -26,6 +26,8 @@ pub(super) struct BrowserTable {
     /// (文件路径, 属性列序号) → 已格式化值；缺失 = 未读到/读取中。
     /// 以路径为键，排序换行后取值不会错位；目录刷新也不会串行。
     pub prop_values: std::collections::HashMap<(String, usize), String>,
+    /// 双栏对比标记：名称小写 -> 「仅左/左新/右新/大小不同」（仅对比开启时非空）。
+    pub compare_marks: std::collections::HashMap<String, &'static str>,
     pub more: bool,
     pub allocated: bool,
 }
@@ -438,6 +440,25 @@ impl TableDelegate for BrowserTable {
                                 }),
                             ),
                         ),
+                )
+                .when_some(
+                    self.compare_marks
+                        .get(&hit.name.to_lowercase())
+                        .copied()
+                        .filter(|m| !m.is_empty()),
+                    |cell, mark| {
+                        cell.child(
+                            div()
+                                .ml_1()
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(tokens.accent)
+                                .bg(tokens.surface_raised)
+                                .child(mark),
+                        )
+                    },
                 )
                 .into_any_element();
         }

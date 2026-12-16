@@ -93,10 +93,16 @@ actions!(
         ContextSelectAll,
         ContextAutoFit,
         ContextShelfAdd,
+        ContextDualCopy,
+        ContextDualMove,
         OpenOrganizer,
         OpenSpeedTest,
         UndoLast,
         RedoLast,
+        DualCopyToOther,
+        DualMoveToOther,
+        ToggleDualCompare,
+        FocusOtherPane,
         ToggleQuickLook,
         PreviewResetZoom,
         BulkRename,
@@ -230,6 +236,10 @@ pub(crate) fn main_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-n", ContextNewFolder, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-z", UndoLast, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-y", RedoLast, Some(FILE_SHORTCUT_CONTEXT)),
+        KeyBinding::new("alt-c", DualCopyToOther, Some(FILE_SHORTCUT_CONTEXT)),
+        KeyBinding::new("alt-m", DualMoveToOther, Some(FILE_SHORTCUT_CONTEXT)),
+        KeyBinding::new("shift-f2", ToggleDualCompare, Some(FILE_SHORTCUT_CONTEXT)),
+        KeyBinding::new("f6", FocusOtherPane, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("alt-enter", ContextProperties, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-a", ContextSelectAll, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("alt-left", WorkspaceBack, Some(FILE_SHORTCUT_CONTEXT)),
@@ -2737,6 +2747,33 @@ impl Render for MainWindow {
                     return;
                 }
                 this.redo_last(cx)
+            }))
+            .on_action(cx.listener(|this, _: &ContextDualCopy, window, cx| {
+                this.context_action(17, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ContextDualMove, window, cx| {
+                this.context_action(18, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &DualCopyToOther, window, cx| {
+                if this.text_edit_active(window, cx) || this.file_actions.busy {
+                    return;
+                }
+                this.dual_send_focused_to_other(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DualMoveToOther, window, cx| {
+                if this.text_edit_active(window, cx) || this.file_actions.busy {
+                    return;
+                }
+                this.dual_send_focused_to_other(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDualCompare, window, cx| {
+                if this.text_edit_active(window, cx) {
+                    return;
+                }
+                this.toggle_dual_compare(cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusOtherPane, _, cx| {
+                this.focus_other_pane(cx);
             }))
             .on_action(cx.listener(|this, _: &ContextProperties, window, cx| {
                 this.context_action(8, window, cx)

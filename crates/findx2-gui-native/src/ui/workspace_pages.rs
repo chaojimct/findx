@@ -1042,7 +1042,7 @@ impl MainWindow {
                     .h(px(30.))
                     .px_0()
                     .selected(self.dual.is_some())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_dual_pane(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_dual_pane(window, cx))),
             )
             .child(
                 Button::new("organizer-open")

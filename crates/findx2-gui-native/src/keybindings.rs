@@ -73,6 +73,10 @@ pub fn defs() -> &'static [KeyDef] {
         KeyDef { id: "context_rename", label: "重命名", group: "文件", defaults: &["f2"], context: FILE_CONTEXT, action_name: "findx_native::ContextRename" },
         KeyDef { id: "context_properties", label: "属性", group: "文件", defaults: &["alt-enter"], context: FILE_CONTEXT, action_name: "findx_native::ContextProperties" },
         KeyDef { id: "show_file_menu", label: "文件菜单", group: "文件", defaults: &["shift-f10", "menu"], context: FILE_CONTEXT, action_name: "findx_native::ShowFileMenu" },
+        KeyDef { id: "dual_copy_to_other", label: "复制到另一栏", group: "双栏", defaults: &["alt-c"], context: FILE_CONTEXT, action_name: "findx_native::DualCopyToOther" },
+        KeyDef { id: "dual_move_to_other", label: "移动到另一栏", group: "双栏", defaults: &["alt-m"], context: FILE_CONTEXT, action_name: "findx_native::DualMoveToOther" },
+        KeyDef { id: "toggle_dual_compare", label: "双栏对比", group: "双栏", defaults: &["shift-f2"], context: FILE_CONTEXT, action_name: "findx_native::ToggleDualCompare" },
+        KeyDef { id: "focus_other_pane", label: "切换焦点栏", group: "双栏", defaults: &["f6"], context: FILE_CONTEXT, action_name: "findx_native::FocusOtherPane" },
     ]
 }
 
@@ -125,6 +129,10 @@ fn action_box(id: &str) -> Option<Box<dyn Action>> {
         "context_rename" => Box::new(ContextRename),
         "context_properties" => Box::new(ContextProperties),
         "show_file_menu" => Box::new(ShowFileMenu),
+        "dual_copy_to_other" => Box::new(DualCopyToOther),
+        "dual_move_to_other" => Box::new(DualMoveToOther),
+        "toggle_dual_compare" => Box::new(ToggleDualCompare),
+        "focus_other_pane" => Box::new(FocusOtherPane),
         _ => return None,
     };
     Some(action)
