@@ -96,6 +96,7 @@ actions!(
         OpenOrganizer,
         OpenSpeedTest,
         UndoLast,
+        RedoLast,
         ToggleQuickLook,
         PreviewResetZoom,
         BulkRename,
@@ -228,6 +229,7 @@ pub(crate) fn main_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("delete", ContextDelete, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-shift-n", ContextNewFolder, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-z", UndoLast, Some(FILE_SHORTCUT_CONTEXT)),
+        KeyBinding::new("ctrl-y", RedoLast, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("alt-enter", ContextProperties, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("ctrl-a", ContextSelectAll, Some(FILE_SHORTCUT_CONTEXT)),
         KeyBinding::new("alt-left", WorkspaceBack, Some(FILE_SHORTCUT_CONTEXT)),
@@ -2722,6 +2724,12 @@ impl Render for MainWindow {
                     return;
                 }
                 this.undo_last(cx)
+            }))
+            .on_action(cx.listener(|this, _: &RedoLast, window, cx| {
+                if this.text_edit_active(window, cx) || this.file_actions.busy {
+                    return;
+                }
+                this.redo_last(cx)
             }))
             .on_action(cx.listener(|this, _: &ContextProperties, window, cx| {
                 this.context_action(8, window, cx)

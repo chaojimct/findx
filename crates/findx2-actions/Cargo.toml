@@ -19,6 +19,8 @@ windows = { version = "0.61.3", features = [
     "Win32_System_Threading",
     # CreateFileW 的参数含 SECURITY_ATTRIBUTES（盘型检测打开卷句柄用）
     "Win32_Security",
+    # ConvertSidToStringSidW：取当前用户 SID 以定位 $Recycle.Bin\<SID>
+    "Win32_Security_Authorization",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]

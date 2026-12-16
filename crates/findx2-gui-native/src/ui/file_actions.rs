@@ -16,69 +16,51 @@ use std::{
 };
 type SelectionKey = (String, u64, u64);
 
-/// 删除到回收站：走 IFileOperation（现代 Shell COM），带 FOF_ALLOWUNDO /
-/// FOFX_ADDUNDORECORD / FOFX_RECYCLEONDELETE，进入资源管理器统一撤销栈
-/// （Explorer Ctrl+Z 可还原）。阻塞调用，必须在后台线程跑。
-#[cfg(windows)]
+/// 删除到回收站：统一走 `findx2-actions`（IFileOperation + FOF_ALLOWUNDO /
+/// FOFX_ADDUNDORECORD / FOFX_RECYCLEONDELETE，进入资源管理器统一撤销栈；
+/// 可选快速通道 `FINDX_FAST_RECYCLE=1`）。阻塞调用，必须在后台线程跑。
 fn recycle_paths(paths: &[PathBuf]) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt as _;
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
-    use windows::Win32::UI::Shell::{
-        FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
-        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-        FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE,
-    };
+    findx2_actions::recycle::recycle_paths(paths).map(|_| ())
+}
 
-    struct ComGuard(bool);
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
+/// 同 `recycle_paths`，并返回 `(original, recycled)` 映射，供撤销删除（Ctrl+Z）还原。
+fn recycle_with_mapping(paths: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    findx2_actions::recycle::recycle_with_mapping(paths)
+}
+
+/// 把回收站条目还原到原路径（`undo_last` 的 Recycle 分支）。
+/// 返回 `(成功还原的 pairs, 失败仍留在回收站的 pairs, 首条错误说明)`；
+/// 失败项不丢：全部失败时原样放回撤销栈，部分失败时剩余部分放回撤销栈可再次 Ctrl+Z。
+fn restore_recycled_pairs(
+    pairs: Vec<(PathBuf, PathBuf)>,
+) -> (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>, Option<String>) {
+    let mut restored: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut failed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut first_err: Option<String> = None;
+    for (original, recycled) in pairs {
+        let precheck = if !recycled.exists() {
+            Some(format!("回收站副本已不存在：{}", recycled.display()))
+        } else if original.parent().is_some_and(|p| !p.is_dir()) {
+            Some(format!("原目录已不存在：{}", original.display()))
+        } else if original.exists() {
+            Some(format!("原位置已有同名项：{}", original.display()))
+        } else {
+            None
+        };
+        if let Some(e) = precheck {
+            first_err.get_or_insert(e);
+            failed.push((original, recycled));
+            continue;
+        }
+        match findx2_actions::recycle::restore_recycled(&original, &recycled) {
+            Ok(()) => restored.push((original, recycled)),
+            Err(e) => {
+                first_err.get_or_insert_with(|| format!("还原 {} 失败：{e}", original.display()));
+                failed.push((original, recycled));
             }
         }
     }
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    // S_OK(0)=本函数初始化；S_FALSE(1)=线程已初始化。仅前者需要 CoUninitialize。
-    if hr.is_err() {
-        return Err(format!("初始化 COM 失败：{hr:?}"));
-    }
-    let _com = ComGuard(hr.is_ok() && hr.0 == 0);
-
-    let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
-        .map_err(|e| format!("创建 IFileOperation 失败：{e}"))?;
-    let flags = FOF_ALLOWUNDO
-        | FOFX_ADDUNDORECORD
-        | FOFX_RECYCLEONDELETE
-        | FOF_NOCONFIRMATION
-        | FOF_NOERRORUI
-        | FOF_SILENT;
-    unsafe { op.SetOperationFlags(flags) }.map_err(|e| format!("设置删除标志失败：{e}"))?;
-
-    for p in paths {
-        let path = p.to_string_lossy();
-        let path = path.strip_prefix(r"\\?\\").unwrap_or(path.as_ref());
-        let wide: Vec<u16> = std::ffi::OsStr::new(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
-            .map_err(|e| format!("解析路径失败（{}）：{e}", p.display()))?;
-        unsafe { op.DeleteItem(&item, None) }
-            .map_err(|e| format!("排队删除失败（{}）：{e}", p.display()))?;
-    }
-
-    unsafe { op.PerformOperations() }.map_err(|e| format!("删除到回收站失败：{e}"))?;
-    let aborted = unsafe { op.GetAnyOperationsAborted() }.unwrap_or_default();
-    if aborted.as_bool() {
-        return Err("删除已取消".into());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn recycle_paths(_paths: &[PathBuf]) -> Result<(), String> {
-    Err("当前平台不支持回收站删除".into())
+    (restored, failed, first_err)
 }
 
 /// 当前目录里不冲突的“新建文件夹”名字：新建文件夹、新建文件夹 (2)…
@@ -125,13 +107,25 @@ fn capture_selection_sources(
     Ok::<_, String>(sources)
 }
 
-/// 可撤销的操作（Ctrl+Z）。只记录能安全逆转的：重命名、移动、复制、新建文件夹。
-/// 删除不在此列——它已经进回收站，由用户在回收站还原，避免"撤销删除"和回收站状态打架。
+/// 可撤销/可重做的操作（Ctrl+Z / Ctrl+Y）。只记录能安全逆转的：
+/// 重命名、移动、复制、新建文件夹、删除到回收站（Recycle 记录 `(original, recycled)` 映射）。
 enum UndoEntry {
     Rename { from: PathBuf, to: PathBuf },
     Move { from: PathBuf, to: PathBuf },
     Copy { to: PathBuf },
     NewFolder { path: PathBuf },
+    /// 删除到回收站：`(原路径, 回收站 $R 路径)`。撤销 = 改名还原，重做 = 再删除。
+    Recycle { pairs: Vec<(PathBuf, PathBuf)> },
+}
+
+/// 撤销/重做栈各自的深度上限。
+const UNDO_STACK_LIMIT: usize = 50;
+
+fn push_bounded<T>(stack: &mut Vec<T>, entry: T) {
+    stack.push(entry);
+    while stack.len() > UNDO_STACK_LIMIT {
+        stack.remove(0);
+    }
 }
 
 /// 粘贴冲突处理弹窗状态：一次列全所有同名冲突，逐项选 替换 / 跳过 / 保留两者。
@@ -161,8 +155,10 @@ pub(super) struct FileActions {
     pub(super) confirm_target: Option<PathBuf>,
     /// 粘贴冲突弹窗（非空时覆盖在确认框之上）。
     pub(super) paste_conflicts: Option<PasteConflictState>,
-    /// 最近的、可撤销的文件操作（最多 32 条，先进后出）。
+    /// 最近的、可撤销的文件操作（最多 50 条，先进后出）。
     undo: Vec<UndoEntry>,
+    /// 被撤销后可以重做的操作（最多 50 条）；任何新的用户操作都会清空它。
+    redo: Vec<UndoEntry>,
     pub(super) busy: bool,
     pub(super) cancel: Arc<AtomicBool>,
     /// 批处理进度（后台 worker 写、状态条读）。
@@ -190,6 +186,21 @@ pub(super) struct FileActions {
     /// Drag-and-drop target waiting for the async identity snapshot: when
     /// the clipboard lands, the paste dialog opens against this directory.
     pending_drop_target: Option<PathBuf>,
+}
+impl FileActions {
+    /// 新的用户操作：清空重做栈，压入撤销栈（上限 50）。
+    pub(super) fn push_undo(&mut self, entry: UndoEntry) {
+        self.redo.clear();
+        push_bounded(&mut self.undo, entry);
+    }
+    /// 撤销/重做流转时压回撤销栈：不清空重做栈。
+    pub(super) fn push_undo_keep_redo(&mut self, entry: UndoEntry) {
+        push_bounded(&mut self.undo, entry);
+    }
+    /// 撤销后把可重做的操作压入重做栈（上限 50）。
+    pub(super) fn push_redo(&mut self, entry: UndoEntry) {
+        push_bounded(&mut self.redo, entry);
+    }
 }
 impl MainWindow {
     /// 剪切板上处于「剪切」态的来源路径（规范化 key，供列表淡化）。
@@ -1050,7 +1061,13 @@ impl MainWindow {
                     "撤销上一步 (Ctrl+Z)",
                     Icon::default().path("icons/undo-2.svg"),
                     Box::new(UndoLast),
-                    self.file_actions.busy,
+                    self.file_actions.busy || self.file_actions.undo.is_empty(),
+                )
+                .menu_with_icon_and_disabled(
+                    "重做 (Ctrl+Y)",
+                    IconName::RefreshCw,
+                    Box::new(RedoLast),
+                    self.file_actions.busy || self.file_actions.redo.is_empty(),
                 )
                 .menu_with_icon_and_disabled(
                     "全选（当前已加载）",
@@ -1305,12 +1322,19 @@ impl MainWindow {
             false
         }
     }
-    /// 记下可撤销操作，最多 32 条。
+    /// 记下可撤销操作（新的用户操作会清空重做栈），最多 50 条。
     pub(super) fn push_undo(&mut self, entry: UndoEntry) {
-        self.file_actions.undo.push(entry);
-        if self.file_actions.undo.len() > 32 {
-            self.file_actions.undo.remove(0);
-        }
+        self.file_actions.push_undo(entry);
+    }
+
+    /// 撤销/重做流转时压栈：不清空重做栈。
+    fn push_undo_keep_redo(&mut self, entry: UndoEntry) {
+        self.file_actions.push_undo_keep_redo(entry);
+    }
+
+    /// 撤销后把可重做的操作压入重做栈（最多 50 条）。
+    fn push_redo(&mut self, entry: UndoEntry) {
+        self.file_actions.push_redo(entry);
     }
 
     pub(super) fn record_rename_undo(
@@ -1337,54 +1361,216 @@ impl MainWindow {
         self.push_undo(UndoEntry::Copy { to });
     }
 
-    /// Ctrl+Z：撤销上一步（重命名/移动/复制/新建文件夹）。
+    /// Ctrl+Z：撤销上一步（重命名/移动/复制/新建文件夹/删除到回收站）。
     pub(crate) fn undo_last(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self.file_actions.undo.pop() else {
             self.transient_file_notice("没有可撤销的操作".into(), cx);
             return;
         };
-        let rekey_reverse = match &entry {
-            UndoEntry::Rename { from, to } | UndoEntry::Move { from, to } => {
-                Some((to.clone(), from.clone()))
-            }
-            _ => None,
-        };
-        let (result, what) = match &entry {
-            UndoEntry::Rename { from, to } | UndoEntry::Move { from, to } => {
+        match entry {
+            UndoEntry::Rename { from, to } => {
                 let what = format!("{} → {}", to.display(), from.display());
                 let r = if !to.exists() {
                     Err("目标已不存在，无法撤销".to_string())
                 } else if from.exists() {
                     Err(format!("原位置已有同名项：{}", from.display()))
                 } else {
-                    std::fs::rename(to, from).map_err(|e| format!("撤销失败：{e}"))
+                    std::fs::rename(&to, &from).map_err(|e| format!("撤销失败：{e}"))
                 };
-                (r, what)
-            }
-            UndoEntry::Copy { to } => (
-                recycle_paths(std::slice::from_ref(to)),
-                format!("删除复制出的 {}", to.display()),
-            ),
-            UndoEntry::NewFolder { path } => (
-                recycle_paths(std::slice::from_ref(path)),
-                format!("删除新建的 {}", path.display()),
-            ),
-        };
-        match result {
-            Ok(()) => {
-                if let Some((from, to)) = rekey_reverse {
-                    self.rekey_tags_on_change(&from, &to, cx);
+                match r {
+                    Ok(()) => {
+                        self.rekey_tags_on_change(&to, &from, cx);
+                        self.push_redo(UndoEntry::Rename { from, to });
+                        self.transient_file_notice(format!("已撤销：{what}"), cx);
+                        self.workspace_refresh(cx);
+                    }
+                    Err(e) => self.transient_file_notice(e, cx),
                 }
-                self.transient_file_notice(format!("已撤销：{what}"), cx);
-                self.workspace_refresh(cx);
             }
-            Err(e) => self.transient_file_notice(e, cx),
+            UndoEntry::Move { from, to } => {
+                let what = format!("{} → {}", to.display(), from.display());
+                let r = if !to.exists() {
+                    Err("目标已不存在，无法撤销".to_string())
+                } else if from.exists() {
+                    Err(format!("原位置已有同名项：{}", from.display()))
+                } else {
+                    std::fs::rename(&to, &from).map_err(|e| format!("撤销失败：{e}"))
+                };
+                match r {
+                    Ok(()) => {
+                        self.rekey_tags_on_change(&to, &from, cx);
+                        self.push_redo(UndoEntry::Move { from, to });
+                        self.transient_file_notice(format!("已撤销：{what}"), cx);
+                        self.workspace_refresh(cx);
+                    }
+                    Err(e) => self.transient_file_notice(e, cx),
+                }
+            }
+            UndoEntry::Copy { to } => match recycle_paths(std::slice::from_ref(&to)) {
+                Ok(()) => {
+                    self.transient_file_notice(
+                        format!("已撤销：删除复制出的 {}", to.display()),
+                        cx,
+                    );
+                    self.workspace_refresh(cx);
+                }
+                Err(e) => self.transient_file_notice(e, cx),
+            },
+            UndoEntry::NewFolder { path } => match recycle_paths(std::slice::from_ref(&path)) {
+                Ok(()) => {
+                    self.transient_file_notice(
+                        format!("已撤销：删除新建的 {}", path.display()),
+                        cx,
+                    );
+                    self.workspace_refresh(cx);
+                }
+                Err(e) => self.transient_file_notice(e, cx),
+            },
+            UndoEntry::Recycle { pairs } => {
+                let (restored, failed, first_err) = restore_recycled_pairs(pairs);
+                if restored.is_empty() {
+                    // 全部失败：条目放回撤销栈，修好条件后 Ctrl+Z 仍可重试
+                    if !failed.is_empty() {
+                        self.file_actions
+                            .undo
+                            .push(UndoEntry::Recycle { pairs: failed });
+                    }
+                    self.transient_file_notice(
+                        first_err.unwrap_or_else(|| "撤销删除失败".into()),
+                        cx,
+                    );
+                } else {
+                    let n = restored.len();
+                    self.push_redo(UndoEntry::Recycle { pairs: restored });
+                    if failed.is_empty() {
+                        self.transient_file_notice(format!("已撤销：从回收站还原 {n} 项"), cx);
+                    } else {
+                        // 部分成功：剩余仍在回收站，放回撤销栈可再次尝试
+                        self.file_actions
+                            .undo
+                            .push(UndoEntry::Recycle { pairs: failed });
+                        let e = first_err.unwrap_or_default();
+                        self.transient_file_notice(
+                            format!("已还原 {n} 项；其余仍在回收站：{e}"),
+                            cx,
+                        );
+                    }
+                    self.workspace_refresh(cx);
+                }
+            }
         }
         cx.notify();
     }
 
-    /// 删除到回收站（Del / 菜单）。用 Shell 的 IFileOperation + FOF_ALLOWUNDO，
-    /// 和资源管理器同一个语义：可撤销、不永久删除，删除项在回收站里。
+    /// Ctrl+Y：重做上一步撤销。撤销操作本身再执行一遍，成功则压回撤销栈（不清空重做栈）。
+    pub(crate) fn redo_last(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.file_actions.redo.pop() else {
+            self.transient_file_notice("没有可重做的操作".into(), cx);
+            return;
+        };
+        match entry {
+            UndoEntry::Rename { from, to } => {
+                self.redo_rename_like(from, to, false, cx);
+            }
+            UndoEntry::Move { from, to } => {
+                self.redo_rename_like(from, to, true, cx);
+            }
+            UndoEntry::Copy { .. } => {
+                self.transient_file_notice("复制操作不支持重做".into(), cx);
+            }
+            UndoEntry::NewFolder { path } => match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    let name = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.push_undo_keep_redo(UndoEntry::NewFolder { path });
+                    self.transient_file_notice(format!("已重做：新建文件夹 {name}"), cx);
+                    self.workspace_refresh(cx);
+                }
+                Err(e) => self.transient_file_notice(format!("重做失败：{e}"), cx),
+            },
+            UndoEntry::Recycle { pairs } => {
+                let originals: Vec<PathBuf> = pairs.into_iter().map(|(o, _)| o).collect();
+                if originals.is_empty() {
+                    cx.notify();
+                    return;
+                }
+                let count = originals.len();
+                self.file_actions.busy = true;
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move { recycle_with_mapping(&originals) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.file_actions.busy = false;
+                        match result {
+                            Ok(new_pairs) => {
+                                let mapped = new_pairs.len();
+                                if !new_pairs.is_empty() {
+                                    this.push_undo_keep_redo(UndoEntry::Recycle {
+                                        pairs: new_pairs,
+                                    });
+                                }
+                                if mapped == count {
+                                    this.transient_file_notice(
+                                        format!("已重做：删除 {count} 项到回收站"),
+                                        cx,
+                                    );
+                                } else {
+                                    this.transient_file_notice(
+                                        format!(
+                                            "已重做：{mapped}/{count} 项进入回收站（其余未能建立撤销映射）"
+                                        ),
+                                        cx,
+                                    );
+                                }
+                                this.workspace_refresh(cx);
+                            }
+                            Err(e) => this.transient_file_notice(e, cx),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    fn redo_rename_like(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        is_move: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let what = format!("{} → {}", from.display(), to.display());
+        let r = if !from.exists() {
+            Err("源已不存在，无法重做".to_string())
+        } else if to.exists() {
+            Err(format!("目标位置已有同名项：{}", to.display()))
+        } else {
+            std::fs::rename(&from, &to).map_err(|e| format!("重做失败：{e}"))
+        };
+        match r {
+            Ok(()) => {
+                self.rekey_tags_on_change(&from, &to, cx);
+                let entry = if is_move {
+                    UndoEntry::Move { from, to }
+                } else {
+                    UndoEntry::Rename { from, to }
+                };
+                self.push_undo_keep_redo(entry);
+                self.transient_file_notice(format!("已重做：{what}"), cx);
+                self.workspace_refresh(cx);
+            }
+            Err(e) => self.transient_file_notice(e, cx),
+        }
+    }
+
+    /// 删除到回收站（Del / 菜单）。统一走 `recycle_with_mapping`：可快速路径
+    /// （默认关，FINDX_FAST_RECYCLE=1）、可撤销（Ctrl+Z 还原）、不永久删除。
     pub(crate) fn delete_hits_to_recycle_bin(
         &mut self,
         hits: Vec<SearchHitDto>,
@@ -1406,16 +1592,22 @@ impl MainWindow {
         self.file_actions.busy = true;
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { recycle_paths(&paths) })
+                .background_spawn(async move { recycle_with_mapping(&paths) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.file_actions.busy = false;
                 match result {
-                    Ok(()) => {
-                        this.transient_file_notice(
-                            format!("已删除 {count} 项到回收站（可在回收站还原）"),
-                            cx,
-                        );
+                    Ok(pairs) => {
+                        let mapped = pairs.len();
+                        if !pairs.is_empty() {
+                            this.push_undo(UndoEntry::Recycle { pairs });
+                        }
+                        let tip = if mapped > 0 {
+                            format!("已删除 {count} 项到回收站（Ctrl+Z 可撤销）")
+                        } else {
+                            format!("已删除 {count} 项到回收站（可在回收站还原）")
+                        };
+                        this.transient_file_notice(tip, cx);
                         this.workspace_refresh(cx);
                     }
                     Err(e) => this.transient_file_notice(e, cx),
@@ -2740,6 +2932,97 @@ mod tests {
         assert_eq!(super::unique_folder_name(&root), "新建文件夹 (2)");
         std::fs::create_dir(root.join("新建文件夹 (2)")).unwrap();
         assert_eq!(super::unique_folder_name(&root), "新建文件夹 (3)");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn undo_stack_clears_redo_on_new_action_and_bounds_to_50() {
+        let mut fa = FileActions::default();
+        for i in 0..60 {
+            fa.push_undo(UndoEntry::NewFolder {
+                path: PathBuf::from(format!("p{i}")),
+            });
+        }
+        assert_eq!(fa.undo.len(), 50);
+        // 模拟连续撤销两次（pop undo → push redo）
+        let a = fa.undo.pop().unwrap();
+        fa.push_redo(a);
+        let b = fa.undo.pop().unwrap();
+        fa.push_redo(b);
+        assert_eq!(fa.redo.len(), 2);
+        assert_eq!(fa.undo.len(), 48);
+        // 重做一滴（pop redo → push_undo_keep_redo 不清空 redo）
+        let r = fa.redo.pop().unwrap();
+        fa.push_undo_keep_redo(r);
+        assert_eq!(fa.redo.len(), 1);
+        assert_eq!(fa.undo.len(), 49);
+        // 新的用户操作清空重做栈
+        fa.push_undo(UndoEntry::NewFolder {
+            path: PathBuf::from("new"),
+        });
+        assert!(fa.redo.is_empty());
+        assert_eq!(fa.undo.len(), 50);
+        // 重做栈同样封顶 50
+        for i in 0..55 {
+            fa.push_redo(UndoEntry::Copy {
+                to: PathBuf::from(format!("c{i}")),
+            });
+        }
+        assert_eq!(fa.redo.len(), 50);
+    }
+
+    #[test]
+    fn restore_recycled_pairs_full_partial_and_failed() {
+        let root = std::env::temp_dir().join(format!("findx-restore-pairs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let orig_dir = root.join("orig");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&orig_dir).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+
+        // 1) 成功还原
+        let recycled1 = bin.join("$RAAA.txt");
+        std::fs::write(&recycled1, b"one").unwrap();
+        let orig1 = orig_dir.join("a.txt");
+        let (restored, failed, err) =
+            super::restore_recycled_pairs(vec![(orig1.clone(), recycled1.clone())]);
+        assert_eq!(restored, vec![(orig1.clone(), recycled1.clone())]);
+        assert!(failed.is_empty() && err.is_none());
+        assert_eq!(std::fs::read(&orig1).unwrap(), b"one");
+        assert!(!recycled1.exists());
+
+        // 2) 原目录不存在 → 失败且文件留在回收站
+        let recycled2 = bin.join("$RBBB.txt");
+        std::fs::write(&recycled2, b"two").unwrap();
+        let orig2 = root.join("missing").join("b.txt");
+        let (restored, failed, err) =
+            super::restore_recycled_pairs(vec![(orig2.clone(), recycled2.clone())]);
+        assert!(restored.is_empty());
+        assert_eq!(failed.len(), 1);
+        assert!(err.unwrap().contains("原目录已不存在"));
+        assert!(recycled2.exists());
+
+        // 3) 原位置已有同名项 → 失败
+        let recycled3 = bin.join("$RCCC.txt");
+        std::fs::write(&recycled3, b"three").unwrap();
+        let (restored, failed, err) =
+            super::restore_recycled_pairs(vec![(orig1.clone(), recycled3.clone())]);
+        assert!(restored.is_empty());
+        assert_eq!(failed.len(), 1);
+        assert!(err.unwrap().contains("原位置已有同名项"));
+        assert!(recycled3.exists());
+
+        // 4) 混合：一成一败
+        let recycled4 = bin.join("$RDDD.txt");
+        std::fs::write(&recycled4, b"four").unwrap();
+        let orig4 = orig_dir.join("d.txt");
+        let orig5 = root.join("missing2").join("e.txt");
+        let (restored, failed, err) =
+            super::restore_recycled_pairs(vec![(orig4.clone(), recycled4.clone()), (orig5, recycled2.clone())]);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(failed.len(), 1);
+        assert!(err.is_some());
+        assert!(orig4.exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
