@@ -4,7 +4,8 @@
 //!   不存在则保持 `Missing`（`content:` 查询自动回退逐文件慢路径，行为正确只是慢）。
 //!   打开时校验指纹边车（schema/文件名索引规模与卷集合），对不上 → `Stale`。
 //! - `notify_applied(volume, events)`：watch 热路径调。`Ready` 时只做事件→job 的轻量提取
-//!   （不碰 store 读锁、不读文件），job 经有界 channel 扔给后台线程；
+//!   （不碰 store 读锁、不读文件），job 经无界 channel 扔给后台线程（只排队不丢批：
+//!   实测大爆发期有界 256 槽会丢上千批增量，被丢文件全文索引长期缺失）；
 //!   `Building` 时暂存 stash（构建完应用，增量不丢）；其他状态直接丢弃。
 //! - `start_build(rebuild)`：后台线程分片构建（`plan_range` 短持锁 + `build_from_plan`
 //!   无锁执行），`tmp` 目录构建 → 原子 promote → 切增量跟随；可 `cancel_build()`。
@@ -125,7 +126,9 @@ struct Manager {
     build: Option<BuildProgress>,
     build_epoch: u64,
     stash: Vec<Job>,
-    tx: Option<std::sync::mpsc::SyncSender<Vec<Job>>>,
+    /// 无界增量队列：watch 热路径 `send` 永不阻塞、永不因满丢弃。
+    /// 每个 job 仅 24 字节，且只有真实文件变更才产生（爆发期几十万事件也只是几 MB）。
+    tx: Option<std::sync::mpsc::Sender<Vec<Job>>>,
     worker: Option<std::thread::JoinHandle<()>>,
     /// 拼音打标缓存：needle(+开关) → 辅库命中的 (volume_key, frn) 全集（带查询 limit）。
     /// MergedContentSearch 在合并查询时顺手填入（与打标同源），命中即省掉两次
@@ -283,14 +286,15 @@ fn start_incremental_locked(
     if m.tx.is_some() {
         return;
     }
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Job>>(256);
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<Job>>();
     m.tx = Some(tx);
     let cdir = findx2_content::content_dir_for(&m.index_bin);
     std::thread::Builder::new()
         .name("findx2-content-index".into())
         .spawn(move || {
-            worker_loop(engine, index, aux_ini, aux_full, rx, move || {
+            worker_loop(engine, index, aux_ini, aux_full, rx, move |docs| {
                 if let Ok(mut g) = hub().lock() {
+                    g.docs = docs;
                     g.bytes = dir_size(&cdir);
                 }
             });
@@ -722,9 +726,11 @@ pub(crate) fn notify_applied(volume: u8, events: &[ChangeEvent]) {
     let Some(tx) = g.tx.as_ref() else {
         return;
     };
-    if tx.try_send(jobs).is_err() {
+    // 无界队列：只有接收端（worker）已退出才会失败——真正异常，留计数可观测。
+    let n = jobs.len();
+    if tx.send(jobs).is_err() {
         g.dropped_batches += 1;
-        tracing::warn!("内容索引 channel 满：丢弃一批增量（搜索优先；重建可自愈）");
+        tracing::warn!("内容索引增量线程已退出：丢弃 {n} 条增量（重建可自愈）");
     }
 }
 
@@ -948,7 +954,7 @@ pub(crate) fn status_snapshot() -> ContentStatusSnapshot {
         error = Some(g.detail.clone());
     } else if g.dropped_batches > 0 {
         error = Some(format!(
-            "增量丢批 {} 次（搜索优先；重建可自愈）",
+            "增量丢批 {} 次（增量线程异常退出；重建可自愈）",
             g.dropped_batches
         ));
     } else if let Some(b) = g.build.as_ref() {
@@ -2449,7 +2455,7 @@ fn worker_loop(
     aux_ini: Option<Arc<findx2_content::ContentIndex>>,
     aux_full: Option<Arc<findx2_content::ContentIndex>>,
     rx: std::sync::mpsc::Receiver<Vec<Job>>,
-    on_commit: impl Fn() + Send + 'static,
+    on_commit: impl Fn(u64) + Send + 'static,
 ) {
     let mut since_commit = 0u64;
     let mut last_commit = Instant::now();
@@ -2492,7 +2498,7 @@ fn worker_loop(
                 }
                 since_commit = 0;
                 last_commit = Instant::now();
-                on_commit();
+                on_commit(index.num_docs());
             }
         }
     }
@@ -2503,7 +2509,7 @@ fn worker_loop(
     if let Some(a) = aux_full.as_ref() {
         let _ = a.commit();
     }
-    on_commit();
+    on_commit(index.num_docs());
     tracing::info!(
         "内容索引线程退出：upsert {upserts} / delete {deletes} / 失败 {failed}"
     );
