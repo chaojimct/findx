@@ -973,13 +973,19 @@ mod tests {
         let real = dir.path().join("local.txt");
         std::fs::write(&real, b"hello reparse fallback").unwrap();
         let missing = dir.path().join("gone.txt");
-        let rep = findx2_core::FileEntry::ATTR_REPARSE;
         // 普通条目：只凭索引 size 放行，不 stat。
         assert_eq!(should_extract_known(&missing, 16, 0), Some(16));
-        // 重解析点 + 文件真实存在：实测后按真实大小放行（不是索引里的旧 size 16）。
-        assert_eq!(should_extract_known(&real, 16, rep), Some(22));
-        // 重解析点 + 路径已不存在：跳过（证明没有直接采信索引 size）。
-        assert_eq!(should_extract_known(&missing, 16, rep), None);
+        // 重解析点实测回退只在 Windows 生效（ATTR_REPARSE 语义属于 Windows 属性）。
+        #[cfg(windows)]
+        {
+            let rep = findx2_core::FileEntry::ATTR_REPARSE;
+            // 重解析点 + 文件真实存在：实测后按真实大小放行（不是索引里的旧 size 16）。
+            assert_eq!(should_extract_known(&real, 16, rep), Some(22));
+            // 重解析点 + 路径已不存在：跳过（证明没有直接采信索引 size）。
+            assert_eq!(should_extract_known(&missing, 16, rep), None);
+        }
+        #[cfg(not(windows))]
+        let _ = &real;
     }
 }
 #[cfg(test)]
