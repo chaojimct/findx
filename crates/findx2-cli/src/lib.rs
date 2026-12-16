@@ -1145,25 +1145,40 @@ mod tests {
     }
 
     // —— 建库排除策略：默认 / --exclude-dir 合并 / --policy JSON ——
+    // 策略路径按平台规范化（Windows 认盘符、unix 认 `/` 根），测试夹具随平台切换。
+
+    #[cfg(windows)]
+    const TEST_ROOT: &str = r"C:\";
+    #[cfg(windows)]
+    const TEST_EXTRA_DIR: &str = r"C:\proj\scratch";
+    #[cfg(windows)]
+    const TEST_EXTRA_PROBE: &str = r"c:\proj\scratch\a.txt";
+    #[cfg(not(windows))]
+    const TEST_ROOT: &str = "/";
+    #[cfg(not(windows))]
+    const TEST_EXTRA_DIR: &str = "/proj/scratch";
+    #[cfg(not(windows))]
+    const TEST_EXTRA_PROBE: &str = "/proj/scratch/a.txt";
 
     #[test]
     fn build_index_policy_without_args_keeps_user_paths_searchable() {
         let policy = build_index_policy(None, &[]).expect("默认策略应可直接构造");
         let compiled =
-            findx2_core::policy::CompiledPolicy::compile(&policy, &[r"C:\".to_string()], None)
+            findx2_core::policy::CompiledPolicy::compile(&policy, &[TEST_ROOT.to_string()], None)
                 .expect("默认策略应可编译");
-        assert!(!compiled.is_excluded(
-            r"c:\users\alice\docs\report.docx",
-            findx2_core::policy::Scope::FileIndex
-        ));
+        #[cfg(windows)]
+        let user_file = r"c:\users\alice\docs\report.docx";
+        #[cfg(not(windows))]
+        let user_file = "/users/alice/docs/report.docx";
+        assert!(!compiled.is_excluded(user_file, findx2_core::policy::Scope::FileIndex));
     }
 
     #[test]
     fn build_index_policy_merges_extra_dirs_across_all_scopes() {
-        let extra = vec![r"C:\proj\scratch".to_string()];
+        let extra = vec![TEST_EXTRA_DIR.to_string()];
         let policy = build_index_policy(None, &extra).expect("应接受额外排除目录");
         let compiled =
-            findx2_core::policy::CompiledPolicy::compile(&policy, &[r"C:\".to_string()], None)
+            findx2_core::policy::CompiledPolicy::compile(&policy, &[TEST_ROOT.to_string()], None)
                 .unwrap();
         for scope in [
             findx2_core::policy::Scope::FileIndex,
@@ -1171,7 +1186,7 @@ mod tests {
             findx2_core::policy::Scope::Archive,
         ] {
             assert!(
-                compiled.is_excluded(r"c:\proj\scratch\a.txt", scope),
+                compiled.is_excluded(TEST_EXTRA_PROBE, scope),
                 "--exclude-dir 应作用于 {scope:?}"
             );
         }
@@ -1181,18 +1196,19 @@ mod tests {
     fn build_index_policy_reads_policy_json_from_disk() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.bin.policy.json");
+        #[cfg(windows)]
+        let (user_dir, root, probe) = (r"D:\only-me", r"D:\", r"d:\only-me\x.txt");
+        #[cfg(not(windows))]
+        let (user_dir, root, probe) = ("/only-me", "/", "/only-me/x.txt");
         let mut policy = findx2_core::policy::IndexPolicy::with_defaults();
-        policy.add_user_dir(r"D:\only-me".to_string(), findx2_core::policy::Scopes::ALL);
+        policy.add_user_dir(user_dir.to_string(), findx2_core::policy::Scopes::ALL);
         std::fs::write(&path, serde_json::to_vec(&policy).unwrap()).unwrap();
 
         let loaded = build_index_policy(Some(&path), &[]).expect("策略 JSON 应可加载");
         let compiled =
-            findx2_core::policy::CompiledPolicy::compile(&loaded, &[r"D:\".to_string()], None)
+            findx2_core::policy::CompiledPolicy::compile(&loaded, &[root.to_string()], None)
                 .unwrap();
-        assert!(compiled.is_excluded(
-            r"d:\only-me\x.txt",
-            findx2_core::policy::Scope::FileIndex
-        ));
+        assert!(compiled.is_excluded(probe, findx2_core::policy::Scope::FileIndex));
     }
 
     #[test]
