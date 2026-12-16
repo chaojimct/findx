@@ -67,12 +67,17 @@ $script:FxTxExcludedFiles=[Collections.Generic.HashSet[string]]::new([StringComp
 function Set-FxTxExcludedFiles([string[]]$Paths) {
     $script:FxTxExcludedFiles.Clear()
     foreach ($p in @($Paths)) {
-        if (-not [string]::IsNullOrWhiteSpace($p)) { $null = $script:FxTxExcludedFiles.Add((Get-FxTxPath $p)) }
+        if ([string]::IsNullOrWhiteSpace($p)) { continue }
+        # 仅用于和清单项做全路径比较，不需要 Get-FxTxPath 的重解析点拒绝：
+        # Setup 的 /LOG 路径经过联接点或符号链接（例如开发目录把 target 指向另一块盘）
+        # 时，拒绝会导致整个升级在启动阶段失败。
+        if (-not [IO.Path]::IsPathRooted($p) -or $p.StartsWith('\\')) { continue }
+        $null = $script:FxTxExcludedFiles.Add([IO.Path]::GetFullPath($p).TrimEnd('\'))
     }
 }
 function Test-FxTxExcludedFile([string]$Path) {
     if ($script:FxTxExcludedFiles.Count -eq 0) { return $false }
-    return $script:FxTxExcludedFiles.Contains((Get-FxTxPath $Path))
+    return $script:FxTxExcludedFiles.Contains(([IO.Path]::GetFullPath($Path).TrimEnd('\')))
 }
 function Enable-FxTxFullSecurity { $script:RequireAuditSecurity=$true }
 function Get-FxTxMetadata([string]$Path) {

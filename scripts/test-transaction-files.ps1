@@ -159,6 +159,17 @@ Case 'installer log held open inside data root is excluded by exact path' {
         Assert (-not (Test-Path -LiteralPath $y.Backup)) 'Backup created for non-excluded locked file'
     } finally { $h2.Dispose(); Set-FxTxExcludedFiles @() }
 }
+Case 'installer log path through a junction is accepted for exclusion' {
+    $x=Fixture 'log-junction';$target=Join-Path $x.Root 'real-target';$null=[IO.Directory]::CreateDirectory($target)
+    $link=Join-Path $x.Root 'link-target';$null=New-Item -ItemType Junction -Path $link -Target $target
+    $logUnderLink=Join-Path $link 'install-2.7.16.log'
+    try {
+        Set-FxTxExcludedFiles @($logUnderLink)
+        $m=New-FxTxVerifiedBackup $x.Roots $x.Backup
+        Assert (@($m.files | Where-Object { $_.relative -eq 'index.bin.policy.json' }).Count -eq 1) 'Backup lost data after junction log exclusion'
+        $null=Read-FxTxVerifiedBackup $x.Backup
+    } finally { Set-FxTxExcludedFiles @() }
+}
 $summary=[ordered]@{ at=(Get-Date -Format o); fixtureRoot=$base; passed=@($results | Where-Object {$_.passed}).Count; failed=@($results | Where-Object {-not $_.passed}).Count; cases=@($results.ToArray()); officialTouched=$false; processOrScmCalls=$false; installerIntegrated=$false; note='File-only primitives. NOT a proof of writer shutdown, save acknowledgment, or official installer integration; restore tests cover ordinary owned fixture files only.' }
 $summary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $base 'results.json') -Encoding UTF8
 $summary | ConvertTo-Json -Depth 10

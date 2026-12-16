@@ -403,7 +403,9 @@ function Test-GuiStillSame($Target){
  if(-not $fresh){return $false}
  if($fresh.CreationDate -ne $Target.CreationDate -or $fresh.SessionId -ne $Target.SessionId){ throw 'FindX 进程在退出过程中被替换，已停止安装。本次未改动。' }
  $image=Join-Path $script:s.roots.app 'FindX.exe'
- if(-not $fresh.ExecutablePath -or -not $fresh.ExecutablePath.Equals($image,[StringComparison]::OrdinalIgnoreCase)){ throw 'FindX 进程路径已变化，已停止安装。本次未改动。' }
+ # 进程正常退出过程中 Win32_Process.ExecutablePath 可能先变空；PID+CreationDate
+ # 已经证明还是同一个进程，此时应继续等待退出，不能误报“路径已变化”中断升级。
+ if($fresh.ExecutablePath -and -not $fresh.ExecutablePath.Equals($image,[StringComparison]::OrdinalIgnoreCase)){ throw 'FindX 进程路径已变化，已停止安装。本次未改动。' }
  return $true
 }
 function Wait-GuiExit($Target,[datetime]$Until){
