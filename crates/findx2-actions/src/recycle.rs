@@ -115,7 +115,11 @@ mod tests {
 
     #[test]
     fn empty_input_is_a_noop() {
+        // Windows 上空列表直接 Ok(0)；非 Windows 平台回收站本身不可用，空列表也明确报"不支持"。
+        #[cfg(windows)]
         assert_eq!(recycle_paths(&[]).expect("empty should be ok"), 0);
+        #[cfg(not(windows))]
+        assert!(recycle_paths(&[]).is_err());
     }
 
     #[cfg(windows)]
