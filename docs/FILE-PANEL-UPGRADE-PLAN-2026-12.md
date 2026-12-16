@@ -1,0 +1,270 @@
+# FindX 文件面板完善计划（2026-12，执行稿）
+
+> 依据：`docs/RUSTYFILES-COMPETITIVE-GAP-2026-12.md`（差距分析）。
+> 目标：文件面板从"功能都有、引擎老旧"提升到 **大目录不卡、外部变更实时可见、复制/移动可控可信、半成品补成成品**，且每项提升有可复现数字。
+> 范围：`crates/findx2-gui-native` + `crates/findx2-actions`（共享原语，零 UI 依赖）。不碰索引/服务/内容链路。
+
+## 0. 总览
+
+### 0.1 原则
+
+1. **引擎先于表层**：P0 的流式列举 / 目录监听 / 预览 HOLD / 传输引擎先做，再做 P1 的双栏补深、归档虚拟路径等。
+2. **先量化再动手**：M0 建基线；每个里程碑用同一套用例复测，不靠体感争论。
+3. **不确定就回退系统引擎 / 留开关**：传输、回收站等写路径保留 `IFileOperation` 回退与环境变量开关；默认行为不悄悄变。
+4. **纯逻辑可离线测**：规则、diff、冲突计划、排序键、HOLD 状态机写成纯函数；窗口只做渲染与状态机（沿用 `findx2-actions` / GUI 分层的既有约定；GUI 仍不依赖 `findx2-core`）。
+5. **每任务收尾**：编译 → `cargo test -p findx2-gui-native --lib` + `cargo test -p findx2-actions` 全绿 → 真机重启一个窗口按"验收"逐条手测 → `git commit`（一个任务一个 commit）。
+6. **构建卫生**：`target` 是 `D:\build\findx2-target` 软链（C 盘仅剩 ~2.7 GB，别往 C 盘落构建产物）；收尾跑 `powershell -File scripts/clean-stale-target-dirs.ps1 -Force`。
+
+### 0.2 里程碑
+
+| 里程碑 | 内容 | 任务 | 量级 | 前置 |
+| --- | --- | --- | --- | --- |
+| **M0 基线** | 测速改真实链路 + 记基线 + 清调试输出 | T0.1–T0.3 | 0.5 天 | — |
+| **M1 实时性基座** | 排序/发布去热路径、流式列举、目录监听、预览 HOLD + trace | T1.1–T1.5 | 4–6 天 | M0 |
+| **M2 操作引擎** | 传输 v1（冲突/字节进度/跨卷）、v2（并发/盘型）、回收站撤销+重做+快路径 | T2.1–T2.4 | 7–10 天 | M1 |
+| **M3 深度补齐** | 属性列 chooser + 多列排序、双栏补深、归档虚拟路径、Shell 右键、拖出 | T3.1–T3.6 | 5–7 天 | M1（可与 M2 交错） |
+| **M4 收口** | 基线复测、全量回归、文档回填 | T4.1–T4.3 | 1 天 | 全部 |
+
+预计 3–4 周（单 agent 连续执行口径）。顺序按 §9。
+
+---
+
+## 1. M0 基线（先量化）
+
+### T0.1 应用内测速改走真实链路
+
+- 现状：`bench.rs::run` 只 `read_dir` 取名字 + `to_lowercase().contains` + sort，不反映真实 `list_with_hidden`（metadata / 宽 DTO / 排序 / UI 发布）。
+- 改动：
+  - `bench.rs` 拆两段：`run_listing(root)` 直接调 `browser::list_with_hidden`（真实枚举 + 行构造 + 排序）；`run_sort_only(rows)` 单独计排序。`BenchReport` 增 `list_ms`、`sort_ms`、`rows_bytes`（name+path 字节 + 固定结构估算）。
+  - `FINDX_BENCH_DIR` 环境变量指定已存在的大目录；无则测当前目录。上限保持 200_000。
+  - 单测：临时 200 项目录、截断标志、取消。
+- 验收：`设置 → 应用内测速` 显示 4 段数字（枚举 / 建行 / 排序 / 合计），与真实目录打开一致。
+
+### T0.2 记录基线
+
+- 新建 `docs/FILE-PANEL-BASELINE-2026-12.md`：空目录 / 1k / 10k / 100k（在 D 盘临时目录用脚本生成）/ 2k 图片；冷、热各 3 次取中位数；进程工作集差；`FINDX_TRACE_STALL=8` 下打开/滚动/排序的 `[stall]` 计数。**具体数字执行时填，不许估。**
+- 后续每个里程碑结束用同一脚本复测并把 after 写进同一张表。
+
+### T0.3 清理遗留调试输出
+
+- `ui/main_window_media.rs::request_preview` 顶部无条件 `eprintln!("[req] …")` 删除（或收进 T1.4 的 trace 开关）。
+
+---
+
+## 2. M1 实时性基座
+
+### T1.1 排序与发布去热路径（S）
+
+- 落点：`ui/workspace.rs` 的 `sort_directory_rows`（L181）、`sort_directory_rows_property`、`sort_type_key`、`sort_rows_for_spec`（L1469）、`apply_workspace_rows`（L1701）、`set_workspace_rows`（L1498）。
+- 做法：
+  1. 三处排序里的 `a.name.to_lowercase().cmp(&b.name.to_lowercase())` 改为**排序前一次构造键**（`Vec<(usize, SortKey)>` 或 `slice::sort_by_cached_key`；键含 `!is_directory`、预计算 lower 名、数值键；属性列把 `(缺失位, 值)` 放进键），去掉每次比较 2 次 String 分配。
+  2. `sort_rows_for_spec` 从 UI 线程移到 `background_spawn`（带 `list_generation`/`filter_generation` 校验，过期丢弃后再发布）。
+  3. `apply_workspace_rows` 去掉 `self.workspace.rows.clone()` 与全量 `paths: Vec<String>`：`ui/browser_table.rs` 的 `BrowserTable.hits` 改 `Arc<Vec<SearchHitDto>>`（或 `Arc<[SearchHitDto]>`）；`resolve_tag_keys` 改收 `impl Iterator<Item = &str>`。
+- 验收：10 万项切换列排序 UI 线程单次 < 8 ms（`FINDX_TRACE_STALL=8` 无新 `[stall]`）；新增 4 个纯函数单测（排序结果与旧实现等价：目录优先、名称大小写、类型、属性缺失值最后）。
+- 注意：`ui/async_chrome_tests.rs` 有对源码字符串的断言，改函数签名/位置要同步改断言。
+
+### T1.2 流式目录列举（M）
+
+- 落点：新 `browser/list.rs`（或 `browser/` 目录化，`browser/mod.rs` 保留旧 API）；`ui/workspace.rs::workspace_navigate`（L1829 起，调用点 L2018–2075）。
+- 做法：
+  1. 新增 `browser::list_stream(path, cancel, show_hidden, reveal, on_batch: impl FnMut(Vec<SearchHitDto>)) -> Result<ListSummary, String>`；**旧 `list_with_hidden` 保留为一次性收集的薄封装**（调用方 `workspace.rs:2018`、`browser_window.rs:140`、`dual_pane.rs:72` 与旧测试零破坏）。
+  2. Windows 枚举：`FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` + `FindNextFileW`（`\\?\` 长路径走 `long_path` 等价函数；新增 `wide.rs` 已存在 `wide` 类似的要复用），一次记录拿全 name/size/attrs/ftCreation/ftLastWrite，免逐项 `metadata()`；非 Windows 保留 `read_dir` 分块。
+  3. 分批：512 项/批，首批发满 16 ms 或 ≥ 16 项即发；`std::sync::mpsc` 流到 UI；上限 100_000（常量 `MAX_LIST_ROWS`，保留"达到上限"提示）。
+  4. **最终排序在列举线程算好**（携带 `sort_spec` 快照）→ 发 `Done(sorted_rows, truncated)`；流式期间 UI 先按到达顺序追加显示，状态栏"正在读取目录… 已出现 N 项"。
+  5. UI 用 `cx.spawn` + channel 逐批消费（取代 `background_spawn(...).await` 一次拿全）；`list_generation` 防串台；缓存只存最终结果（4 目录策略不变）；`announce_locate`/reveal 行为不变。
+- 测试：临时目录流式（≥ 2 批、最终有序、取消中断）；Windows 专有（隐藏属性、大小、mtime、reparse 标记）；5 万项性能用例 `#[ignore]`。
+- 验收：10 万项目录首屏 200 项 < 100 ms（热）；全量完成 < 1.0 s；UI 每批处理 < 4 ms；打开 10 万目录不再整屏空白等待。
+
+### T1.3 目录监听（实时跟随）（S–M）
+
+- 依赖：`notify = "8"`（Cargo.lock 已有 8.2.2），只给 `findx2-gui-native` 加依赖。
+- 新 `watcher.rs`（纯逻辑 + 薄封装）：
+  - `DirWatcher`：为**当前目录 + 打开中的目录标签页 + 双栏另一栏**各挂一个非递归 watcher（仅本地盘；网络盘不挂）；
+  - 后台线程 coalesce 150 ms → `DirEvent { dir }` → UI；
+  - 标签切换/关闭/双栏开关时重建注册集合。
+- UI：`workspace.rs` 新增 `on_dir_changed(dir)`：
+  - 当前目录且非 listing：重新列举（复用 T1.2 流式）→ 按 `path → (size, mtime, is_dir)` **diff**：删消失行、插新行、更新变更行；按路径恢复 `selected`；保持 `sort_spec`；`scroll_to_row` 保选区可见；
+  - listing 中收到事件：置 `dirty`，结束后补一次；
+  - 其它 tab / 双栏：失效对应 `cache` 与 `recursive_rows`；
+  - `Search`/`Usage` 模式忽略。
+- 测试：diff 纯函数 6 个单测（增/删/改名/改大小/选区保持/大小写变体）；`watcher.rs` 用 tempdir 做真实建/删/改名集成测试（CI 抖动则 `#[ignore]`，本地必跑）。
+- 验收：外部脚本 1000 次/秒改名 5 s → 列表 ≤ 1 s 跟上且选中文件不跳；外部新建/删除 ≤ 1 s 可见；静置时 CPU 增量 ≈ 0。
+
+### T1.4 预览 HOLD 300 ms + trace（S）
+
+- 落点：`ui/workspace.rs::preview_active_selection`（L1249）、`ui/main_window_media.rs::request_preview`（L1080）、新 `preview_trace.rs`。
+- 做法：
+  1. `preview_hold_gen: u64`：选中变化 `+= 1`；`cx.background_executor().timer(300 ms)` 后若 generation 未变且 stamp 未变且非 QuickLook/强制预览 → `request_preview(cx, true)`；`FINDX_PREVIEW_HOLD_MS` 可调（0 = 关）。QuickLook（Space）与 `preview_force=Show` 直通不等。
+  2. `preview_trace.rs`：`FINDX_PREVIEW_TRACE=1` 时逐行 `eprintln!`：`[pv] t+<ms> <event> gen=<n> path=<…>`，事件 `select / hold_start / parse_start / first_content / done`；启动时打一次进程优先级（`GetPriorityClass`）与线程优先级。挂点：`preview_active_selection` 入口、`request_preview` 入口、`preview` 发布点。
+  3. 顺手做 T0.3。
+- 测试：HOLD 状态机（A→300 ms 内→B：A 取消、B 只触发一次；停留 300 ms 触发；`HOLD=0` 直通）；trace 关闭零开销（`OnceLock<bool>`）。
+- 验收：连续按 ↓ 翻 20 项，trace 里 `parse_start` 次数 = 1；关 HOLD 恢复即时；QuickLook 仍即时。
+
+### T1.5 反馈配套（S，可并入 T1.2/T1.3）
+
+- 状态栏"读取目录中… 已出现 N 项 / 共 N 项"；外部变更更新后轻提示（不抢焦点、不打断选择）；保留 10 万上限提示。
+
+---
+
+## 3. M2 操作引擎
+
+### T2.1 传输引擎 v1：冲突策略 / 字节级进度 / 跨卷目录移动（M）
+
+- 落点：新 `findx2-actions/src/transfer.rs`（纯逻辑 + Win32 原语；GUI 的 `file_transfer.rs` 改薄封装）；`ui/file_actions.rs`（冲突弹窗 / 进度 / 撤销）。
+- 冲突策略：
+  - 计划阶段（后台）：枚举源树与目标树 → `Vec<Conflict { src, dst, kind: FileExists | DirExists | TypeMismatch }>`；
+  - UI 一次列全：每项 **替换 / 跳过 / 保留两者**（`name (2).ext` 自动顺延，复用 `safe_name` 思路）+ "全部应用"；无冲突不弹窗；
+  - 计划携带答案进执行阶段，执行时不再询问。
+- 单文件复制（Windows）：`CopyFile2` + progress routine（字节级回调、取消闸门；带属性/时间戳/ADS）；目标先写 `*.findx-partial-<pid>`，校验长度后 `MoveFileEx` 换入（替换=原子覆盖；跳过/保留两者走分支）；非 Windows 保留 1 MB 分块 + 每块 `done_bytes.fetch_add`。
+- 暂停：callback 里 `Condvar` 等 pause 解除（取消优先）；v1 至少保证取消即时。
+- 跨卷目录移动：整树复制（保相对路径）→ 全部成功后逐文件删源；任一失败 → 源保持原样、报告失败项与临时副本位置；同卷保持 `MoveFile`（已存在）。
+- 失败收尾：`failed: Vec<(path, error)>` 进现有报告弹窗（`file_actions.rs` 的 `report`）；shell 重试放 v2。
+- 测试（tempdir 为主）：冲突矩阵（3 答案 × 文件/目录/多选）、取消后 partial 保留且目标不存在、替换不丢旧值（先临时名）、跨卷逻辑用可注入 mock copier 验证"失败不删源"、属性/创建时间保留断言、4 GB 单文件进度 `#[ignore]`。
+- 验收：C:→E: 10k 小文件 ≥ 5× 现状；4 GB 文件进度每 ≤ 250 ms 递增；冲突一次列全三选一；跨卷目录移动可用；取消/失败不覆盖目标、不丢源。
+
+### T2.2 传输引擎 v2：并发 + 按盘型线程 + 小文件分散（M）
+
+- `disk_kind.rs`（`findx2-actions::transfer` 内）：Win32 `IOCTL_STORAGE_QUERY_PROPERTY`（总线类型 + seek penalty）判 Hdd / Usb / Network / SataSsd / Nvme / Unknown；失败 = Unknown。
+- 线程数：HDD/USB 1、网络/未知 2、SATA SSD 4–8、NVMe 4–16（以 `available_parallelism` 夹取）。
+- 小文件分散：任务队列按"目标父目录哈希"分片，同目录不并发（每目录锁），跨目录并行；≥ 8 MB 文件走大文件通道。
+- 失败项结束交 `IFileOperation` 重试一次（保留报告）。
+- 验收：10k 小文件 ≥ 10× 现状（v1 的 5× 基础上）；HDD/移动盘路径不因并发变慢；取消即时。
+
+### T2.3 回收站：撤销删除 + 重做（M）
+
+- 先做低风险部分：
+  1. `findx2-actions::recycle::recycle_paths_mapped(paths) -> Vec<(original, recycled)>`：删除后扫 `X:\$Recycle.Bin\<SID>\$I*`（V2 头：8B 版本 + 8B 大小 + 8B FILETIME + 4B 路径字符数 + UTF-16 原始路径）匹配本次删除项 → 找对应 `$R*`；
+  2. `UndoEntry` 加 `Recycle { pairs }` 与 `Organized { … }`（整理规则整批）；`undo_last` 用 `MoveFileEx` 还原（原目录不存在 → 明确失败提示）；
+  3. **重做**：`redo: Vec<UndoEntry>`，新操作清空；`Ctrl+Y` + 菜单"重做"；栈上限 50；菜单项启用态跟随两栈。
+- 后做高风险部分（真机对照后才默认开）：
+  4. `recycle::fast_recycle`：仅"固定 NTFS + 该用户 bin 已存在 + 不超配额（`SHQueryRecycleBin`）"时：写 `$I`（V2 格式）+ 原路径 → `$R<6 随机字符><ext>` 的 `MoveFileEx`（目录整树一次 rename）；任何项失败或条件不满足 → 回退 `IFileOperation`（现有实现）。
+- 测试：`$I` 编码/解码往返单测；快路径条件判定表；撤销/重做栈单测（含清空 redо、失败还原）。
+- 验收：20k 文件回收站 ≤ 0.5 s（快路径），回退路径行为不变；Ctrl+Z 能还原删除、Ctrl+Y 重做；Explorer 回收站能正常列出/还原/清空；`%SystemDrive%` 非 NTFS 时自动回退。
+
+---
+
+## 4. M3 深度补齐
+
+### T3.1 属性列 chooser + 多列排序（S–M）
+
+- `property_columns.rs`：加 `PROPERTY_CATALOG`（约 15 个常用 PROPERTYKEY：Title、Subject、Keywords、Company、FileDescription、DateCreated、DateModified、Rating、FrameWidth、FrameHeight、AudioChannels、AudioSampleRate、ItemTypeText 等，保留现有 5 个）；`prefs` 新增 `browser_prop_columns: Vec<String>`。
+- 表头右键菜单勾选列 → 动态 `props` 列表（宽高/排序/重启保留）。
+- 多列排序：`sort_spec: Option<(usize,bool)>` → `Vec<(usize,bool)>`（上限 3 键），Shift+点列头追加、单击重置；`sort_directory_rows` 多键全序 + 名称兜底。
+- 验收：加列后排序/宽度/重启保留；Shift+点两列顺序正确；10 万项多键排序仍在后台线程完成、UI 单次 < 8 ms。
+
+### T3.2 双栏补深（M）
+
+- `ui/dual_pane.rs` + 相关绑定：
+  - "复制/移动到另一栏"快捷键 + 菜单（现有 `dual_send_from_main/to_main` 接键）；
+  - 拖拽到另一栏：复用 `FileDragPayload`，另一栏作为 drop target；
+  - 双栏比较（Shift+F2）：先做**列表标记**（仅左 / 仅右 / 左新 / 右新 / 大小不同），"选中差异项"；内容比较异步后置；
+  - 焦点切换（F6 / 点击）与每栏独立筛选、排序。
+- 验收：两栏有内容时 Shift+F2 出标记；互发后自动刷新；拖拽跨栏成功；筛选互不影响。
+
+### T3.3 归档即文件夹（M）
+
+- 把 `archive_tree` 从 Space 预览流程（`main_window_media.rs`）抬进目录页：
+  - `Workspace` / `PageContext` 加 `archive: Option<ArchiveCtx { archive_path, inner: String }>`（或扩展 location 模型，二选一以改动面小为准）；
+  - `workspace_navigate` 对 `.zip` / `.7z` / `.tar` 走 `archive_tree::children` 生成行；面包屑 `a.zip / dir / sub`；双击进入子目录、上移/后退先回 archive 内上级，再回外层目录；预览复用 `archive_entry.rs`；
+  - 归档内 `F2` / 删除等写操作先禁用（写回不在本期）。
+- 验收：目录页双击 zip → 列条目 → 进子目录 / 返回 → 预览条目 → 退回原目录，历史前进后退正确。
+
+### T3.4 Shell 上下文菜单 IContextMenu（M）
+
+- 新 `ui/shell_menu.rs`（Win32；非 Windows 空实现）：后台线程 `SHCreateItemFromParsingName` → `IShellFolder::GetUIObjectOf` 取 `IContextMenu`（支持多选 + `IDataObject` CF_HDROP）→ `QueryContextMenu` 到隐藏 HMENU → 遍历顶层项 → 追加为自绘菜单里的 **"显示更多选项"** 子菜单；点击用命令 id + `CMINVOKECOMMANDINFOEX` 调 `InvokeCommand`；默认项（粗体）置顶。
+- 自绘菜单先弹出（≤ 50 ms），系统项就绪后追加；失败静默降级。
+- 验收：右键文件 → 显示更多选项 → 打开方式/发送到/属性/第三方扩展可见可点；多选生效。
+
+### T3.5 拖出到资源管理器（S）
+
+- 新 `ui/os_drag.rs`（Windows）：选中行按下并移动 ≥ 4 px → 后台线程 `OleInitialize` + `IDataObject(CF_HDROP)` + `IDropSource` + `DoDragDrop(DROPEFFECT_COPY | MOVE)`；成功后按 effect 决定是否移动；应用内拖拽保留。
+- 风险：与 gpui 内部拖拽事件竞争，需真机矩阵手测；失败回退内部拖拽。
+- 验收：从 FindX 拖 3 个文件到 Explorer/桌面可放下（复制语义），不破坏应用内拖拽。
+
+### T3.6 杂项小补（S，穿插）
+
+- 压缩包虚拟路径外的 `publish_listed_rows` 状态提示收口；`FINDX_TRACE_LIST` 打开时打印每批条数与 UI 处理耗时（供 T4 复测）。
+- stretch（不进本期验收）：Photos/Column 视图、分组、命名会话、标签页拖动排序。
+
+---
+
+## 5. M4 收口
+
+- **T4.1 基线复测**：跑 T0.2 同一脚本，把 after 写进 `docs/FILE-PANEL-BASELINE-2026-12.md` 对照表。
+- **T4.2 全量回归**：`cargo test -p findx2-gui-native --lib`（目标 ≥ 650 passed）、`cargo test -p findx2-actions`、`cargo test --workspace --exclude findx2-gui-native -- --test-threads=1`、`cargo check --locked -p findx2-gui-native`；真机手测清单逐条打勾。
+- **T4.3 文档**：`docs/RUSTYFILES-COMPETITIVE-GAP-2026-12.md` 回填状态；README 能力章节；跑 `scripts/clean-stale-target-dirs.ps1 -Force`。
+
+---
+
+## 6. 验收指标总表（Before 等 M0 实测填）
+
+| 指标 | 目标 |
+| --- | --- |
+| 10 万项目录首屏可见（200 项） | < 100 ms（热） |
+| 10 万项目录全量可用 | < 1.0 s（热） |
+| UI 线程单次发布 / 排序 | < 8 ms；`FINDX_TRACE_STALL=8` 无 `[stall]` |
+| 外部变更跟随 | ≤ 1 s（150 ms 防抖），选区不跳 |
+| 预览快翻 20 项 parse 次数 | 1（HOLD 生效） |
+| 10k 小文件复制 C:→E: | ≥ 5× 现状（v1）/ ≥ 10×（v2） |
+| 4 GB 文件进度粒度 | ≤ 250 ms |
+| 冲突处理 | 一次列全 替换 / 跳过 / 保留两者 |
+| 跨卷目录移动 | 可用，失败不丢源 |
+| 20k 文件回收站 | ≤ 0.5 s（快路径，保持 Explorer 兼容） |
+| 撤销 / 重做 | 含回收站还原、规则整批 + redo |
+| 双栏 | + 比较 / 拖拽 / 独立筛选排序 |
+| Shell 右键菜单 / 拖出 | "显示更多选项"可用；拖到 Explorer 可用 |
+| `#[test]`（gui-native） | 524 → ≥ 650 |
+
+---
+
+## 7. 本期不做
+
+- 桌面壳层（Dock / 桌面 / HyperGlass）、Ferry / HyperDownload / 格式转换 / 视频解码 / `rarchive` 类自研解码器。
+- 默认文件管理器接管（Win+E、打开/保存对话框 COM 劫持）。
+- 多语言 / RTL；归档写回（改名/删除/添加）；Photos/Column 视图、分组、命名会话（stretch）。
+- 不新增索引/服务侧协议改动能（本计划全部在 GUI + `findx2-actions` 内完成）。
+
+## 8. 风险与回退
+
+| 风险 | 影响 | 缓解 |
+| --- | --- | --- |
+| 流式列举触及发布/筛选/标签/属性列多处 | 回归面大 | `list_with_hidden` 旧 API 薄封装 + 旧测试保留；`FINDX_STREAM_LIST=0` 可回退；逐任务提交 |
+| 源码字符串断言测试（`async_chrome_tests.rs`） | 重构后误报 | 改签名/位置时同步改断言；先写单测 |
+| 目录监听风暴 / 网络盘抖动 | CPU 高、刷新频繁 | 150 ms 防抖；仅本地盘、仅打开中的目录；dirty 合并 |
+| CopyFile2 回调里暂停 | 死锁/卡住 | Condvar + 取消优先；v1 先保证取消；单测超时 |
+| 覆盖目标 | 数据丢失 | 永远先写临时名再原子换入；失败/取消不覆盖 |
+| 快速回收站 `$I/$R` 不兼容 | Explorer 回收站异常 | 严格前置条件 + 全量回退 + 真机对照；开关可关 |
+| Shell 菜单 / DoDragDrop 与 gpui 事件冲突 | 菜单/拖拽异常 | 独立模块 + 失败降级现有菜单/内部拖拽；真机矩阵 |
+| C 盘空间（~2.7 GB） | 构建失败 | `CARGO_TARGET_DIR` 固定 D 盘 target；收尾清理脚本 |
+
+## 9. 执行顺序与状态追踪
+
+顺序：**M0 → M1（T1.1 → T1.2 → T1.3 → T1.4 → T1.5）→ M2（T2.1 → T2.2 → T2.3）→ M3（T3.1 → T3.2 → T3.3 → T3.4 → T3.5 → T3.6）→ M4**。
+每任务：读现有代码 → 补/改单测 → 实现 → `cargo test -p findx2-gui-native --lib` 全绿 → 编译 release → 真机开一窗逐条验收 → commit（`feat(gui): …` / `feat(actions): …`）→ 在本表打勾并记实测值。
+
+| 任务 | 状态 | 实测 / 备注 |
+| --- | --- | --- |
+| T0.1 测速真实链路 | ✅ f00cc9a | `bench.rs` 走 `browser::list` 真实列举 + 逆序重排计时；测速页显示 条目/列举/重排/行内存 |
+| T0.2 基线数字 | ✅ f00cc9a | `docs/FILE-PANEL-BASELINE-2026-12.md`：100k 合成目录 列举 128–129 ms（优化前 176–179 ms）、重排 23–24 ms、行内存 24.5 MB；System32 5.1k 项 10.3 ms；WinSxS 27.7k 项 69 ms |
+| T0.3 清调试输出 | ✅ f00cc9a | `request_preview` 顶部 `[req]` 删除 |
+| T1.1 排序/发布去热路径 | ✅ f00cc9a | `sort_by_cached_key` 单键/属性键（`PropSortKey`）；标签 key 仅在有标签时解析；新增排序等价单测 |
+| T1.2 流式目录列举 | ⏸ 降为 P2 | 实测热缓存 100k 全量 128 ms，首屏等待不可感知，ROI 低；保留为慢盘备选（见 §10） |
+| T1.3 目录监听 | ✅ f0c7d8c | `watcher.rs`：notify 8 + 150 ms 去抖（实测 20 连写合并为 1 条、延迟 ~170 ms）；当前目录 + 各目录标签页，UNC 不监听；列举中 dirty 补刷；地址编辑/文件操作进行中不插队 |
+| T1.4 预览 HOLD + trace | ✗ 不做 | 用户明确取消「预览 HOLD 300 ms」；trace 亦未做 |
+| T1.5 反馈配套 | ◐ 部分 | 10 万上限提示已有；「已出现 N 项」随 T1.2 流式一起延后 |
+| T2.1 传输引擎 v1 | ✅ | `findx2-actions::transfer`：冲突一次列全（替换/跳过/保留两者 + 全部应用/应用于其余项）；`CopyFileExW` 回调字节级进度（256 MB 实测 52 个中间采样，82 ms，~3.1 GB/s）；取消/暂停闸门；partial 校验后原子换入（替换）/ `MoveFileEx` 不覆盖（默认）；隐藏/属性/创建时间保留；跨卷目录移动 copy→commit→删源，失败不删源不留目标；GUI `file_transfer.rs` 接 `transfer_resolved` |
+| T2.2 传输引擎 v2 | ☐ | |
+| T2.3 回收站撤销 + 重做（+快路径） | ☐ | |
+| T3.1 属性列 chooser + 多列排序 | ☐ | |
+| T3.2 双栏补深 | ☐ | |
+| T3.3 归档即文件夹 | ☐ | |
+| T3.4 Shell 右键菜单 | ☐ | |
+| T3.5 拖出到资源管理器 | ☐ | |
+| T3.6 杂项 + trace | ☐ | |
+| T4.1–T4.3 复测/回归/文档 | ☐ | |
+
+## 10. 2026-12-17 修订
+
+- **T1.2 流式目录列举 → P2（不做本期）**：微基准显示整目录列举已 ≤130 ms（100k 项热缓存），拆批流式的体感收益不足以抵消发布/筛选/标签/属性列多处的回归面。
+- **T1.4 预览 HOLD 300 ms → 取消**：用户决定不做。
+- 其余任务按原表继续。

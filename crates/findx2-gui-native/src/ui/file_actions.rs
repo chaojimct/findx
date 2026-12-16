@@ -134,6 +134,15 @@ enum UndoEntry {
     NewFolder { path: PathBuf },
 }
 
+/// 粘贴冲突处理弹窗状态：一次列全所有同名冲突，逐项选 替换 / 跳过 / 保留两者。
+pub(super) struct PasteConflictState {
+    pub(super) target: PathBuf,
+    pub(super) conflicts: Vec<findx2_actions::transfer::Conflict>,
+    pub(super) choices: Vec<Option<findx2_actions::transfer::ConflictAction>>,
+    /// 勾选后点击某行选项会同时套用到其余尚未决定的冲突项。
+    pub(super) apply_rest: bool,
+}
+
 #[derive(Default)]
 pub(super) struct FileActions {
     pub(super) keyboard_menu: Option<Entity<PopupMenu>>,
@@ -150,6 +159,8 @@ pub(super) struct FileActions {
     pointer_event: Option<(bool, usize)>,
     anchor: Option<(String, usize)>,
     pub(super) confirm_target: Option<PathBuf>,
+    /// 粘贴冲突弹窗（非空时覆盖在确认框之上）。
+    pub(super) paste_conflicts: Option<PasteConflictState>,
     /// 最近的、可撤销的文件操作（最多 32 条，先进后出）。
     undo: Vec<UndoEntry>,
     pub(super) busy: bool,
@@ -2024,6 +2035,19 @@ impl MainWindow {
         })
         .detach();
     }
+    /// 粘贴确认 / 冲突处理任一层弹窗开着。
+    pub(super) fn has_paste_modal(&self) -> bool {
+        self.file_actions.confirm_target.is_some() || self.file_actions.paste_conflicts.is_some()
+    }
+
+    /// Esc：先关冲突弹窗，再关确认弹窗；任意一层处理了就返回 true。
+    pub(super) fn clear_paste_modal(&mut self) -> bool {
+        if self.file_actions.paste_conflicts.take().is_some() {
+            return true;
+        }
+        self.file_actions.confirm_target.take().is_some()
+    }
+
     fn execute_paste(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.file_actions.confirm_target.take() else {
             return;
@@ -2031,6 +2055,90 @@ impl MainWindow {
         if self.file_actions.busy {
             return;
         }
+        // 计划阶段：检测顶层同名冲突；无冲突直接开始，有冲突一次列全让用户三选一。
+        let sources: Vec<PathBuf> = self
+            .file_actions
+            .clipboard
+            .sources
+            .iter()
+            .map(|s| s.path.clone())
+            .collect();
+        let conflicts = findx2_actions::transfer::detect_conflicts(&sources, &target);
+        if conflicts.is_empty() {
+            self.start_paste_transfer(target, std::collections::HashMap::new(), cx);
+            return;
+        }
+        let n = conflicts.len();
+        self.file_actions.paste_conflicts = Some(PasteConflictState {
+            target,
+            conflicts,
+            choices: vec![None; n],
+            apply_rest: true,
+        });
+        cx.notify();
+    }
+
+    /// 冲突弹窗里为某一项选定处理方式；勾选「应用于其余项」时连带填满尚未决定的项。
+    fn choose_paste_conflict(
+        &mut self,
+        index: usize,
+        action: findx2_actions::transfer::ConflictAction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.file_actions.paste_conflicts.as_mut() else {
+            return;
+        };
+        if index >= state.choices.len() {
+            return;
+        }
+        state.choices[index] = Some(action);
+        if state.apply_rest {
+            for choice in state.choices.iter_mut() {
+                if choice.is_none() {
+                    *choice = Some(action);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn choose_all_paste_conflicts(
+        &mut self,
+        action: findx2_actions::transfer::ConflictAction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.file_actions.paste_conflicts.as_mut() else {
+            return;
+        };
+        for choice in state.choices.iter_mut() {
+            *choice = Some(action);
+        }
+        cx.notify();
+    }
+
+    fn confirm_paste_conflicts(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.file_actions.paste_conflicts.take() else {
+            return;
+        };
+        if self.file_actions.busy {
+            return;
+        }
+        let mut answers = std::collections::HashMap::new();
+        for (conflict, choice) in state.conflicts.iter().zip(state.choices.iter()) {
+            answers.insert(
+                file_transfer::path_key(&conflict.src),
+                choice.unwrap_or(findx2_actions::transfer::ConflictAction::Skip),
+            );
+        }
+        self.start_paste_transfer(state.target, answers, cx);
+    }
+
+    fn start_paste_transfer(
+        &mut self,
+        target: PathBuf,
+        answers: std::collections::HashMap<String, findx2_actions::transfer::ConflictAction>,
+        cx: &mut Context<Self>,
+    ) {
         self.pause_preview();
         self.file_actions.busy = true;
         self.file_actions.activity_dismissed = false;
@@ -2069,9 +2177,9 @@ impl MainWindow {
                             .batch_started
                             .map(|t| t.elapsed().as_millis() as u64)
                             .unwrap_or(0);
-                        let done = tick_progress.done_bytes.load(Ordering::Relaxed);
+                        let done = tick_progress.done_bytes();
                         this.file_actions.batch_meter.observe(now, done);
-                        let total = tick_progress.total_bytes.load(Ordering::Relaxed);
+                        let total = tick_progress.total_bytes();
                         let report = this.file_actions.batch_meter.report(now, total);
                         let speed = crate::transfer_progress::format_speed(report.speed_bps);
                         let eta = report
@@ -2100,24 +2208,26 @@ impl MainWindow {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    file_transfer::transfer_with_progress(
+                    file_transfer::transfer_resolved(
                         &clipboard,
                         &target,
                         &cancel,
                         Some(&worker_progress),
+                        &answers,
                     )
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.file_actions.busy = false;
                 this.file_actions.summary = format!(
-                    "{}，成功 {} / 失败或冲突 {}，不覆盖；索引稍后同步",
+                    "{}，成功 {} / 跳过 {} / 失败 {}，索引稍后同步",
                     if result.cancelled {
                         "操作已取消"
                     } else {
                         "操作完成"
                     },
                     result.completed.len(),
+                    result.skipped,
                     result.failed.len()
                 );
                 this.file_actions.report = result
@@ -2153,7 +2263,204 @@ impl MainWindow {
             .as_ref()
             .map(|p| workspace::display_path(p))
             .unwrap_or_default();
-        div().absolute().inset_0().occlude().bg(rgba(0x00000066)).flex().items_center().justify_center().child(v_flex().w(px(480.)).max_w_full().m_4().p_5().gap_4().rounded_lg().border_1().border_color(t.border).bg(t.surface_raised).child(format!("确认{} {} 项",if self.file_actions.clipboard.cut{"移动"}else{"复制"},self.file_actions.clipboard.sources.len())).child(div().id("paste-target-path").text_sm().text_ellipsis().aria_description(target.clone()).child(target)).child(div().text_sm().text_color(t.text_secondary).child("同名项跳过，不覆盖或合并。跨卷目录移动拒绝；取消只停止后续工作，不保证撤销已完成项。操作前释放预览并核对物理身份。")).child(h_flex().justify_end().gap_2().child(Button::new("cancel-file-paste").label("取消").on_click(cx.listener(|this,_,_,cx|{this.file_actions.confirm_target=None;cx.notify();}))).child(Button::new("confirm-file-paste").primary().label("确认粘贴").on_click(cx.listener(|this,_,_,cx|this.execute_paste(cx))))))
+        div().absolute().inset_0().occlude().bg(rgba(0x00000066)).flex().items_center().justify_center().child(v_flex().w(px(480.)).max_w_full().m_4().p_5().gap_4().rounded_lg().border_1().border_color(t.border).bg(t.surface_raised).child(format!("确认{} {} 项",if self.file_actions.clipboard.cut{"移动"}else{"复制"},self.file_actions.clipboard.sources.len())).child(div().id("paste-target-path").text_sm().text_ellipsis().aria_description(target.clone()).child(target)).child(div().text_sm().text_color(t.text_secondary).child("同名项会先列出让你选 替换 / 跳过 / 保留两者；不选择时跳过。跨卷目录移动先完整复制再删源，失败不丢源；取消只停止后续工作，不保证撤销已完成项。操作前释放预览并核对物理身份。")).child(h_flex().justify_end().gap_2().child(Button::new("cancel-file-paste").label("取消").on_click(cx.listener(|this,_,_,cx|{this.file_actions.confirm_target=None;cx.notify();}))).child(Button::new("confirm-file-paste").primary().label("确认粘贴").on_click(cx.listener(|this,_,_,cx|this.execute_paste(cx))))))
+    }
+    /// 粘贴冲突处理弹窗：一次列全 替换 / 跳过 / 保留两者，支持「应用于其余项」与批量选择。
+    pub(super) fn render_paste_conflicts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use findx2_actions::transfer::ConflictAction;
+        let t = Self::tokens(cx);
+        let Some(state) = self.file_actions.paste_conflicts.as_ref() else {
+            return div().into_any_element();
+        };
+        let target = workspace::display_path(&state.target);
+        let cut = self.file_actions.clipboard.cut;
+        let total = state.conflicts.len();
+        let unresolved = state.choices.iter().filter(|c| c.is_none()).count();
+        let apply_rest = state.apply_rest;
+        let rows = state
+            .conflicts
+            .iter()
+            .enumerate()
+            .map(|(i, conflict)| {
+                let choose = state.choices[i];
+                let name = conflict
+                    .src
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let kind = conflict.kind.label();
+                let action_btn = |action: ConflictAction, label: &'static str| -> AnyElement {
+                    let id = SharedString::from(format!("paste-conflict-{i}-{label}"));
+                    let selected = choose == Some(action);
+                    let base = if selected {
+                        Button::new(id).primary().label(label)
+                    } else {
+                        Button::new(id).ghost().label(label)
+                    };
+                    base.on_click(cx.listener(move |this, _, _, cx| {
+                        this.choose_paste_conflict(i, action, cx)
+                    }))
+                    .into_any_element()
+                };
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(t.border_soft)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_sm().text_ellipsis().child(name))
+                            .child(div().text_xs().text_color(t.text_secondary).child(kind)),
+                    )
+                    .child(action_btn(ConflictAction::Replace, "替换"))
+                    .child(action_btn(ConflictAction::Skip, "跳过"))
+                    .child(action_btn(ConflictAction::KeepBoth, "保留两者"))
+            })
+            .collect::<Vec<_>>();
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x00000066))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(560.))
+                    .max_w_full()
+                    .m_4()
+                    .p_5()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_sm().child(format!("处理 {total} 个同名冲突")))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .text_ellipsis()
+                                    .child(target),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("paste-conflict-all-replace")
+                                    .ghost()
+                                    .label("全部替换")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.choose_all_paste_conflicts(ConflictAction::Replace, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("paste-conflict-all-skip")
+                                    .ghost()
+                                    .label("全部跳过")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.choose_all_paste_conflicts(ConflictAction::Skip, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("paste-conflict-all-keep")
+                                    .ghost()
+                                    .label("全部保留两者")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.choose_all_paste_conflicts(ConflictAction::KeepBoth, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_h(px(300.))
+                            .overflow_y_scrollbar()
+                            .children(rows),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                            if let Some(state) =
+                                                this.file_actions.paste_conflicts.as_mut()
+                                            {
+                                                state.apply_rest = !state.apply_rest;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(14.))
+                                            .h(px(14.))
+                                            .rounded_sm()
+                                            .border_1()
+                                            .border_color(if apply_rest { t.accent } else { t.border })
+                                            .when(apply_rest, |d| d.bg(t.accent)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .child("应用于其余项"),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(unresolved > 0, |h| {
+                                        h.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(t.text_secondary)
+                                                .child(format!("{unresolved} 项未选择，按跳过处理")),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("cancel-paste-conflicts")
+                                            .label("取消")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.file_actions.paste_conflicts = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("confirm-paste-conflicts")
+                                            .primary()
+                                            .label(if cut { "开始移动" } else { "开始复制" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_paste_conflicts(cx)
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
     pub(super) fn render_file_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Self::tokens(cx);
@@ -2170,13 +2477,11 @@ impl MainWindow {
         let done_bytes = self
             .file_actions
             .batch_progress
-            .done_bytes
-            .load(Ordering::Relaxed);
+            .done_bytes();
         let total_bytes = self
             .file_actions
             .batch_progress
-            .total_bytes
-            .load(Ordering::Relaxed);
+            .total_bytes();
         let ratio = if total_bytes > 0 {
             (done_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
         } else if total_items > 0 {

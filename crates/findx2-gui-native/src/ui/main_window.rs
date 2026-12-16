@@ -2756,7 +2756,7 @@ impl Render for MainWindow {
                     || this.sidebar_resize.is_some()
                     || this.file_menu_is_open()
                     || this.run_pending.is_some()
-                    || this.file_actions.confirm_target.is_some()
+                    || this.has_paste_modal()
                 {
                     return;
                 }
@@ -2886,7 +2886,7 @@ impl Render for MainWindow {
                     return;
                 }
                 if this.run_pending.take().is_some()
-                    || this.file_actions.confirm_target.take().is_some()
+                    || this.clear_paste_modal()
                 {
                     cx.notify();
                     return;
@@ -2988,7 +2988,7 @@ impl Render for MainWindow {
                     || this.sidebar_resize.is_some()
                     || this.file_menu_is_open()
                     || this.run_pending.is_some()
-                    || this.file_actions.confirm_target.is_some()
+                    || this.has_paste_modal()
                 {
                     return;
                 }
@@ -3097,6 +3097,9 @@ impl Render for MainWindow {
             })
             .when(self.file_actions.confirm_target.is_some(), |view| {
                 view.child(self.render_paste_confirmation(cx))
+            })
+            .when(self.file_actions.paste_conflicts.is_some(), |view| {
+                view.child(self.render_paste_conflicts(cx))
             })
             .when(self.run_pending.is_some(), |view| {
                 view.child(self.render_run_confirmation(cx))

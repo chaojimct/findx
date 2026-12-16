@@ -44,6 +44,7 @@ pub mod organizer;
 pub mod paths;
 pub mod recycle;
 pub mod tags;
+pub mod transfer;
 
 pub use alloc::{measure as measure_allocation, AllocationInfo};
 pub use approval::{
