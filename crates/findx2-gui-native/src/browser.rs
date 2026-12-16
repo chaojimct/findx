@@ -9,6 +9,8 @@ use std::{
     },
 };
 pub type Cancel = Arc<AtomicBool>;
+/// 单目录列举的安全上限（与 `bench::MAX_ENTRIES` 对齐）。
+pub(crate) const MAX_LIST_ROWS: usize = 100_000;
 pub fn list(path: &Path, cancel: &Cancel) -> Result<(PathBuf, Vec<SearchHitDto>, bool), String> {
     list_with_hidden(path, cancel, true, None)
 }
@@ -46,16 +48,19 @@ pub fn list_with_hidden(
     let path = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
     let mut rows = Vec::new();
     let mut truncated = false;
+    // 循环外算一次：路径/文件名/可见性判断各只构造一次（原来每项 4 次分配）。
+    let reveal_text = reveal.map(|p| p.to_string_lossy().into_owned());
     for item in std::fs::read_dir(&path).map_err(|e| e.to_string())? {
         if cancel.load(Ordering::Acquire) {
             return Err("目录请求已取消".into());
         }
-        if rows.len() >= 100_000 {
+        if rows.len() >= MAX_LIST_ROWS {
             truncated = true;
             break;
         }
         let e = item.map_err(|e| e.to_string())?;
         let Ok(meta) = e.metadata() else { continue };
+        let file_name = e.file_name();
         let hidden = {
             #[cfg(windows)]
             {
@@ -64,23 +69,18 @@ pub fn list_with_hidden(
             }
             #[cfg(not(windows))]
             {
-                e.file_name().to_string_lossy().starts_with('.')
+                file_name.to_string_lossy().starts_with('.')
             }
         };
         let entry_path = e.path();
-        let reveal_text = reveal.map(|p| p.to_string_lossy().into_owned());
-        if !entry_visible(
-            show_hidden,
-            hidden,
-            &entry_path.to_string_lossy(),
-            reveal_text.as_deref(),
-        ) {
+        let path_text = entry_path.to_string_lossy();
+        if !entry_visible(show_hidden, hidden, &path_text, reveal_text.as_deref()) {
             continue;
         }
         rows.push(SearchHitDto {
             entry_idx: rows.len() as u32,
-            name: e.file_name().to_string_lossy().into_owned(),
-            path: e.path().to_string_lossy().into_owned(),
+            name: file_name.to_string_lossy().into_owned(),
+            path: path_text.into_owned(),
             size: meta.len(),
 
             mtime: meta
@@ -95,12 +95,14 @@ pub fn list_with_hidden(
             ..Default::default()
         });
     }
-    rows.sort_by(|a, b| {
-        b.is_directory
-            .cmp(&a.is_directory)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    sort_default(&mut rows);
     Ok((path, rows, truncated))
+}
+
+/// 目录默认排序：目录在前，名称不区分大小写升序。
+/// 排序键一次性预计算（小写名 + 目录位），比较阶段零分配；稳定排序保持同键顺序。
+pub(crate) fn sort_default(rows: &mut [SearchHitDto]) {
+    rows.sort_by_cached_key(|r| (!r.is_directory, r.name.to_lowercase()));
 }
 
 /// Recursive variant of [`list_with_hidden`] for the directory filter's
@@ -184,11 +186,7 @@ pub fn list_recursive(
             break;
         }
     }
-    rows.sort_by(|a, b| {
-        b.is_directory
-            .cmp(&a.is_directory)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    sort_default(&mut rows);
     Ok((root, rows, truncated))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

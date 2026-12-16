@@ -49,7 +49,7 @@ pub fn format_bitrate(bps: u64) -> String {
 
 /// 属性值的排序键：把 "1:02:05" / "1920 x 1080" / "8.0 Mbps" 归一为数字，
 /// 其余（作者、日期文本）保持大小写不敏感字符串比较。
-fn numeric_sort_value(text: &str) -> Option<f64> {
+pub(crate) fn numeric_sort_value(text: &str) -> Option<f64> {
     let t = text.trim();
     if t.is_empty() {
         return None;

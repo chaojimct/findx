@@ -156,11 +156,14 @@ impl MainWindow {
                                 .gap_2()
                                 .child(metric("条目", format!("{}", report.entries)))
                                 .child(metric(
-                                    "枚举",
+                                    "列举",
                                     format!("{:.1} ms", report.enumerate_ms),
                                 ))
-                                .child(metric("过滤", format!("{:.1} ms", report.filter_ms)))
-                                .child(metric("排序", format!("{:.1} ms", report.sort_ms))),
+                                .child(metric("重排", format!("{:.1} ms", report.sort_ms)))
+                                .child(metric(
+                                    "行内存",
+                                    format!("{:.0} KB", report.rows_bytes as f64 / 1024.0),
+                                )),
                         )
                         .child(
                             div()

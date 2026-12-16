@@ -178,25 +178,73 @@ pub(super) struct PageContext {
 
 /// Directory list ordering: folders always group first (Explorer-style),
 /// the key comparison follows the requested column and direction.
+/// 排序键在比较前一次性构造（`sort_by_cached_key`）：小写名等派生字符串
+/// 每行只算一次，比较阶段零分配（10 万项从 ~170 万次分配降到 0）。
 pub(super) fn sort_directory_rows(rows: &mut [SearchHitDto], col: usize, descending: bool) {
-    rows.sort_by(|a, b| {
-        let group = b.is_directory.cmp(&a.is_directory);
-        if group != std::cmp::Ordering::Equal {
-            return group;
+    use std::cmp::Reverse;
+    match (col, descending) {
+        (1, false) => rows.sort_by_cached_key(|r| (!r.is_directory, r.size, r.name.to_lowercase())),
+        (1, true) => {
+            rows.sort_by_cached_key(|r| (!r.is_directory, Reverse(r.size), r.name.to_lowercase()))
         }
-        let key_ord = match col {
-            1 => a.size.cmp(&b.size),
-            2 => sort_type_key(a).cmp(&sort_type_key(b)),
-            3 => a.mtime.cmp(&b.mtime),
-            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        };
-        let key_ord = if descending {
-            key_ord.reverse()
-        } else {
-            key_ord
-        };
-        key_ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+        (2, false) => {
+            rows.sort_by_cached_key(|r| (!r.is_directory, sort_type_key(r), r.name.to_lowercase()))
+        }
+        (2, true) => rows.sort_by_cached_key(|r| {
+            (
+                !r.is_directory,
+                Reverse(sort_type_key(r)),
+                r.name.to_lowercase(),
+            )
+        }),
+        (3, false) => {
+            rows.sort_by_cached_key(|r| (!r.is_directory, r.mtime, r.name.to_lowercase()))
+        }
+        (3, true) => {
+            rows.sort_by_cached_key(|r| (!r.is_directory, Reverse(r.mtime), r.name.to_lowercase()))
+        }
+        (_, false) => rows.sort_by_cached_key(|r| (!r.is_directory, r.name.to_lowercase())),
+        (_, true) => {
+            rows.sort_by_cached_key(|r| (!r.is_directory, Reverse(r.name.to_lowercase())))
+        }
+    }
+}
+/// 属性列排序键：缺失值永远最后（与升降序无关）；数字优先；其余按小写文本。
+/// `descending` 只反转"有值"项之间的顺序。
+#[derive(Clone, PartialEq)]
+enum PropSortKey {
+    Missing,
+    Number(f64),
+    Text(String),
+}
+impl Eq for PropSortKey {}
+impl PartialOrd for PropSortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for PropSortKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Missing, Self::Missing) => Ordering::Equal,
+            (Self::Missing, _) => Ordering::Greater,
+            (_, Self::Missing) => Ordering::Less,
+            (Self::Number(a), Self::Number(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+            (Self::Number(_), Self::Text(_)) => Ordering::Less,
+            (Self::Text(_), Self::Number(_)) => Ordering::Greater,
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+        }
+    }
+}
+fn prop_sort_key(value: Option<&str>) -> PropSortKey {
+    let Some(text) = value.map(str::trim).filter(|t| !t.is_empty()) else {
+        return PropSortKey::Missing;
+    };
+    match crate::property_columns::numeric_sort_value(text) {
+        Some(n) => PropSortKey::Number(n),
+        None => PropSortKey::Text(text.to_lowercase()),
+    }
 }
 /// 属性列排序：文件夹仍在前；有值的按属性值比较（数字优先），
 /// 没有值的行无论升降序都排在最后。
@@ -205,25 +253,40 @@ pub(in crate::ui) fn sort_directory_rows_property(
     values: &std::collections::HashMap<String, String>,
     descending: bool,
 ) {
-    rows.sort_by(|a, b| {
-        let group = b.is_directory.cmp(&a.is_directory);
-        if group != std::cmp::Ordering::Equal {
-            return group;
-        }
-        let va = values.get(&a.path).map(String::as_str);
-        let vb = values.get(&b.path).map(String::as_str);
-        // 缺失值的方向不跟随升降序，永远最后。
-        let order = match (va.is_some_and(|v| !v.is_empty()), vb.is_some_and(|v| !v.is_empty())) {
-            (false, false) => std::cmp::Ordering::Equal,
-            (false, true) => std::cmp::Ordering::Greater,
-            (true, false) => std::cmp::Ordering::Less,
-            (true, true) => {
-                let order = crate::property_columns::compare_values(va, vb);
-                if descending { order.reverse() } else { order }
-            }
-        };
-        order.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    use std::cmp::Ordering;
+    rows.sort_by_cached_key(|r| {
+        let key = prop_sort_key(values.get(&r.path).map(String::as_str));
+        // 缺失位单独置后（升降序都不影响）；有值项的方向由 PropSortKeyOrd 处理。
+        let missing = matches!(key, PropSortKey::Missing);
+        let lower = r.name.to_lowercase();
+        (
+            !r.is_directory,
+            missing,
+            PropSortKeyOrd { key, descending },
+            lower,
+        )
     });
+    let _ = Ordering::Equal;
+}
+#[derive(Clone, PartialEq)]
+struct PropSortKeyOrd {
+    key: PropSortKey,
+    descending: bool,
+}
+impl Eq for PropSortKeyOrd {}
+impl PartialOrd for PropSortKeyOrd {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for PropSortKeyOrd {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if self.descending {
+            other.key.cmp(&self.key)
+        } else {
+            self.key.cmp(&other.key)
+        }
+    }
 }
 
 fn sort_type_key(hit: &SearchHitDto) -> String {
@@ -1743,8 +1806,12 @@ impl MainWindow {
         if self.workspace.mode == ViewMode::Directory {
             self.schedule_property_read(cx);
         }
-        let paths: Vec<String> = self.workspace.rows.iter().map(|h| h.path.clone()).collect();
-        self.resolve_tag_keys(paths, cx);
+        // 没有任何标签时跳过整表路径克隆（resolve_tag_keys 原本也会立即返回）；
+        // 10 万项目录这里省下 10 万次 String 分配。
+        if !self.tag_ui.store.files.is_empty() {
+            let paths: Vec<String> = self.workspace.rows.iter().map(|h| h.path.clone()).collect();
+            self.resolve_tag_keys(paths, cx);
+        }
         cx.notify();
     }
     // Only the published scene may interpret pointer/inspector indices. Request
@@ -4053,6 +4120,53 @@ mod tests {
         let names: Vec<_> = rows.iter().map(|h| h.name.as_str()).collect();
         // 降序只翻转有值的行；没有值的行仍然在最后。
         assert_eq!(names, ["folder", "fast.mp4", "slow.mp4", "blank.txt"]);
+    }
+
+    #[test]
+    fn directory_sort_matches_legacy_ordering_for_every_column() {
+        use findx2_ipc::SearchHitDto;
+        let hit = |name: &str, dir: bool, size: u64, mtime: u64| SearchHitDto {
+            name: name.into(),
+            path: format!("C:\\x\\{name}"),
+            is_directory: dir,
+            size,
+            mtime,
+            ..Default::default()
+        };
+        let base = || {
+            vec![
+                hit("b.txt", false, 10, 3),
+                hit("A.txt", false, 30, 1),
+                hit("dirB", true, 0, 5),
+                hit("dira", true, 0, 2),
+                hit("c.mp4", false, 20, 2),
+            ]
+        };
+        // 名称升序：目录在前，大小写不敏感；名相同顺序稳定。
+        let mut rows = base();
+        super::sort_directory_rows(&mut rows, 0, false);
+        let names: Vec<_> = rows.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["dira", "dirB", "A.txt", "b.txt", "c.mp4"]);
+        // 名称降序：目录仍在前。
+        let mut rows = base();
+        super::sort_directory_rows(&mut rows, 0, true);
+        let names: Vec<_> = rows.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["dirB", "dira", "c.mp4", "b.txt", "A.txt"]);
+        // 大小降序：平手按名称升序。
+        let mut rows = base();
+        super::sort_directory_rows(&mut rows, 1, true);
+        let names: Vec<_> = rows.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["dira", "dirB", "A.txt", "c.mp4", "b.txt"]);
+        // 修改时间升序。
+        let mut rows = base();
+        super::sort_directory_rows(&mut rows, 3, false);
+        let names: Vec<_> = rows.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["dira", "dirB", "A.txt", "c.mp4", "b.txt"]);
+        // 类型列：扩展名排序（mp4 < txt），目录空扩展名仍在前。
+        let mut rows = base();
+        super::sort_directory_rows(&mut rows, 2, false);
+        let names: Vec<_> = rows.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["dira", "dirB", "c.mp4", "A.txt", "b.txt"]);
     }
 
     #[test]

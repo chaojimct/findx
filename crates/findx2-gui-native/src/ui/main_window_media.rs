@@ -1078,16 +1078,6 @@ impl MainWindow {
     }
 
     pub(crate) fn request_preview(&mut self, cx: &mut Context<Self>, reset_view: bool) {
-        {
-            use std::io::Write as _;
-            let _ = writeln!(
-                std::io::stderr(),
-                "[req] reset={reset_view} page={} snippet_view={} office_text={}",
-                self.pdf_options.page,
-                self.preview_snippet_view,
-                self.office_text_only
-            );
-        }
         // Same media file already on screen: don't cancel the host or rebuild
         // the card. Any other request_preview used to spawn a new player.
         let visible = self.quicklook

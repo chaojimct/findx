@@ -68,7 +68,7 @@ where F:FnMut(Option<u32>,Option<(u64,u64)>)->Fut,Fut:Future<Output=Result<Page,
  #[tokio::test]async fn changed_generation_conflicts_cursor_cycle_and_cancel_are_rejected(){
   for variant in 0..4{
    let cancel=Arc::new(AtomicBool::new(false));let c=cancel.clone();
-   let result=load("C".into(),Some((7,11)),Arc::new(Mutex::new(PageCache::default())),cancel,move|_,_|{let mut p=page(vec![],Some(5));match variant{0=>p.generation+=1,1=>p.children=vec![item(2,"../escape",1,true)],2=>{},_=>c.store(true,Ordering::Release)}async move{Ok(p)}}).await;
+   let result=load("C".into(),Some((7,11)),Arc::new(Mutex::new(PageCache::default())),cancel,move|_,_|{let mut p=page(vec![],Some(5));match variant{0=>p.generation+=1,1=>{p.children=vec![item(2,"../escape",1,true)];p.next=None},2=>{},_=>c.store(true,Ordering::Release)}async move{Ok(p)}}).await;
    if variant==1 {
      // 脏名字只跳过并标 partial，不能让整个同级菜单读取失败。
      let ok=result.expect("invalid sibling name must degrade, not fail");assert!(ok.items.partial);assert!(ok.items.entries.is_empty());
