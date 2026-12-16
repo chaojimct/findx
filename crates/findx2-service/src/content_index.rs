@@ -1542,11 +1542,8 @@ fn append_content_timing(line: &str) {
     let path = std::path::Path::new(&pd)
         .join("FindX")
         .join("content-timing.log");
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+    // 全量构建每个分片都会写计时行；长期多次构建后同样需要大小上限。
+    let _ = crate::log_file::append_line_rotating(&path, line, 8 << 20);
 }
 
 fn load_resume(final_cdir: &Path) -> Option<BuildResume> {
@@ -1928,12 +1925,6 @@ fn run_build(
             // 在这里会凭空蒸发——耗时数据必须自己落文件，否则一轮几十分钟的构建
             // 跑完什么证据都不剩（实机验证过：日志里 grep 不到任何 content 行）。
             fn log_stage_summary(st: &findx2_content::BuildStats) {
-                let Ok(pd) = std::env::var("ProgramData") else {
-                    return;
-                };
-                let path = std::path::Path::new(&pd)
-                    .join("FindX")
-                    .join("content-timing.log");
                 let s = |us: u64| us as f64 / 1e6;
                 let line = format!(
                     "[{}] 累计 | 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}\n",
@@ -1950,11 +1941,7 @@ fn run_build(
                     st.failed,
                     st.skipped,
                 );
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+                append_content_timing(&line);
             }
             let flag = cancel_flag.clone();
             let out = b.run(batch, st, threads, |s| {
@@ -2189,9 +2176,13 @@ fn run_build(
     // 这一段以前是**每片**都要付一次的固定成本，现在整轮只付一次。
     let mut final_docs: Option<u64> = None;
     if result.is_ok() {
+        // 大文件积压会在主循环结束后补建；最后一小片时计算的 want_optimize 可能仍是
+        // false。所有阶段和积压都完成后，在这里重新判定一次，避免漏掉终局合并。
+        let optimize_at_end =
+            want_optimize || (phase >= last_phase && large_backlog.is_empty());
         if let Some(b) = builder.take() {
             let t_fin = std::time::Instant::now();
-            match b.finish(want_optimize, &mut st) {
+            match b.finish(optimize_at_end, &mut st) {
                 Ok(d) => {
                     append_content_timing(&format!(
                         "[{}] 收尾完成：入库 {} 篇 · 用时 {:.1}s（commit {:.1}s · 收尾 {:.1}s · 尾段 {:.1}s）\n",
@@ -2480,6 +2471,9 @@ fn worker_loop(
 ) {
     let mut since_commit = 0u64;
     let mut last_commit = Instant::now();
+    // 增量 upsert 会持续产生旧段/删除文档。tantivy 后台合并负责段合并，但合并后的
+    // 孤儿文件仍需 GC；服务常驻时不能只等全量构建收尾。10 分钟最多回收一次。
+    let mut last_gc = Instant::now();
     let mut upserts = 0u64;
     let mut deletes = 0u64;
     let mut failed = 0u64;
@@ -2516,6 +2510,16 @@ fn worker_loop(
                 }
                 if let Some(a) = aux_full.as_ref() {
                     let _ = a.commit();
+                }
+                if last_gc.elapsed() >= Duration::from_secs(600) {
+                    let _ = index.garbage_collect();
+                    if let Some(a) = aux_ini.as_ref() {
+                        let _ = a.garbage_collect();
+                    }
+                    if let Some(a) = aux_full.as_ref() {
+                        let _ = a.garbage_collect();
+                    }
+                    last_gc = Instant::now();
                 }
                 since_commit = 0;
                 last_commit = Instant::now();

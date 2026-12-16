@@ -294,8 +294,9 @@ GUI/ops 启动时读 `pending.jsonl` 补发，成功则移除。
 （否则 AI 可能拿一次批准执行两次删除）。
 
 **GUI 侧**：`approval_ui.rs` 提供与渲染解耦的状态机
-（刷新节流、选中项、批量批准/拒绝、过期视图、托盘红点判据），10 个测试覆盖。
-GPUI 渲染层待接（见 §9 已知限制）。
+（刷新节流、选中项、批量批准/拒绝、过期视图、托盘红点判据），10 个测试覆盖；
+GPUI 独立审批窗口已落在 `findx2-gui-native/src/ui/approval_window.rs`，启动时可按需开窗。
+尚未完成的是托盘图标红点/角标提示（见 §9）。
 
 ### 3.5 通知去重与合并
 
@@ -417,7 +418,8 @@ undo  → { undo_id } → 逆操作 → { ok }
    → **已按此实现**：`default_dispatcher()` 在非 Windows 返回纯落盘 dispatcher。
 2. **审批队列放哪个窗口**：主窗口侧栏？独立窗口？设置页 tab？
    建议独立窗口（可置顶、不打断主搜索）。
-   → **状态层已就绪**（`approval_ui.rs`），GPUI 渲染待做。
+   → **已采用独立窗口**：状态层在 `approval_ui.rs`，GPUI 渲染在
+   `findx2-gui-native/src/ui/approval_window.rs`；剩余托盘红点/角标提示未做。
 3. **`findx2-actions` 抽离时 GUI 的回归范围**：现有 GUI 测试有多少覆盖 organizer/batch_rename？
    需要先盘一遍，否则抽完不知道有没有破坏。
 

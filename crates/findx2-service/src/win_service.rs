@@ -10,7 +10,6 @@
 
 use clap::Parser;
 use std::ffi::OsString;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,14 +49,15 @@ fn svc_log_production(msg: &str) {
         Some(pd) => PathBuf::from(pd).join("FindX"),
         None => return,
     };
-    let _ = std::fs::create_dir_all(&dir);
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
     let line = format!("[{stamp}] {msg}\n");
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("service-win.log"))
-        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+    // 分发层日志以前只追加不轮转；异常重启/频繁 fold 时可涨到数十 MB。
+    // 保留一份 8MB 历史，足够排查最近的服务控制与收尾问题。
+    let _ = crate::log_file::append_line_rotating(
+        &dir.join("service-win.log"),
+        &line,
+        8 << 20,
+    );
 }
 
 /// 上报服务状态（失败只记日志，不中断——状态机收尾尽力而为）。

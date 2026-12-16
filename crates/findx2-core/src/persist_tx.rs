@@ -90,6 +90,10 @@ pub fn take_clone_fallbacks() -> u64 {
 
 /// Raw Win32 error code of the most recent failed clone attempt (0 = none
 /// recorded yet this thread). -1 when the OS did not report a code.
+///
+/// 常见值 `50`（`ERROR_NOT_SUPPORTED`）表示当前卷/文件系统或文件状态不支持
+/// block clone；此时上层会回退为普通字节拷贝，`clone_fallback` 增加但提交仍然
+/// 完整成功。它是物理写放大的性能信号，不是索引损坏或事务失败。
 pub fn take_last_clone_error() -> i32 {
     LAST_CLONE_ERROR.with(|c| c.replace(0))
 }
