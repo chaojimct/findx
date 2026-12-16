@@ -123,6 +123,12 @@ impl ApprovalWindow {
     }
 }
 
+impl Drop for ApprovalWindow {
+    fn drop(&mut self) {
+        crate::ui::approval_window_closed();
+    }
+}
+
 impl Render for ApprovalWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = *cx.global::<FindxTokens>();

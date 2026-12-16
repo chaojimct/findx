@@ -69,11 +69,22 @@ pub struct UsnState {
 
 /// 取卷序列号（与 `GetVolumeInformationW`），`volume` 可为 `C:` / `C:\` / `\\.\C:`。
 pub fn get_volume_serial_number(volume: &str) -> Result<u32> {
+    Ok(volume_information(volume)?.0)
+}
+
+/// 返回卷文件系统名（如 `NTFS`、`FAT32`、`EXFAT`、`REFS`）。
+/// 查询失败时返回 `None`，调用方按未知文件系统走原有 NTFS 优先路径。
+pub fn volume_filesystem_name(volume: &str) -> Option<String> {
+    volume_information(volume).ok().map(|(_, fs)| fs)
+}
+
+fn volume_information(volume: &str) -> Result<(u32, String)> {
     let root = volume_root_for_info(volume);
     let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
     let mut serial: u32 = 0;
     let mut max_component = 0u32;
     let mut flags = 0u32;
+    let mut fs_name = [0u16; 64];
     let r = unsafe {
         GetVolumeInformationW(
             PCWSTR(wide.as_ptr()),
@@ -81,7 +92,7 @@ pub fn get_volume_serial_number(volume: &str) -> Result<u32> {
             Some(ptr::from_mut(&mut serial)),
             Some(ptr::from_mut(&mut max_component)),
             Some(ptr::from_mut(&mut flags)),
-            None,
+            Some(&mut fs_name[..]),
         )
     };
     if r.is_err() {
@@ -89,7 +100,20 @@ pub fn get_volume_serial_number(volume: &str) -> Result<u32> {
             "GetVolumeInformationW 失败: {root}"
         )));
     }
-    Ok(serial)
+    let len = fs_name.iter().position(|c| *c == 0).unwrap_or(fs_name.len());
+    let fs = String::from_utf16_lossy(&fs_name[..len]);
+    Ok((serial, fs))
+}
+
+/// 没有 MFT/USN 体系、必须依赖目录遍历和路径身份的文件系统。
+///
+/// 注意：ReFS 仍有自己的元数据/USN 能力，不能仅凭“不是 NTFS”就归入此列；
+/// 这里只列 FAT 家族与常见可移动闪存格式。
+pub fn is_path_enumerated_filesystem(fs_name: &str) -> bool {
+    matches!(
+        fs_name.trim().to_ascii_uppercase().as_str(),
+        "FAT" | "FAT12" | "FAT16" | "FAT32" | "EXFAT" | "VFAT"
+    )
 }
 
 /// `FSCTL_READ_USN_JOURNAL` 单条记录：`USN_RECORD_V2` 与 `USN_RECORD_V3` 字段偏移不同（v3 为 `FILE_ID_128`）。
@@ -740,6 +764,14 @@ mod tests {
             is_dir: false,
             file_id_128: None,
         }
+    }
+
+    #[test]
+    fn path_enumerated_filesystems_are_only_fat_family() {
+        assert!(is_path_enumerated_filesystem("exFAT"));
+        assert!(is_path_enumerated_filesystem("FAT32"));
+        assert!(!is_path_enumerated_filesystem("NTFS"));
+        assert!(!is_path_enumerated_filesystem("ReFS"));
     }
 
     #[test]

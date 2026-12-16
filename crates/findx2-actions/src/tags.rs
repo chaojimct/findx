@@ -290,6 +290,71 @@ pub fn store_path() -> PathBuf {
         .join("tags.json")
 }
 
+/// 服务可读的多用户标签快照目录。
+///
+/// GUI/MCP 仍以交互用户的 `%APPDATA%\FindX\tags.json` 为权威库；每次保存后把副本
+/// 发布到这里，LocalSystem 服务即可合并所有用户快照，而不必猜测用户配置目录。
+pub fn shared_snapshot_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("FINDX_TAGS_SHARED_DIR") {
+        let p = PathBuf::from(p);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("PROGRAMDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("FindX")
+            .join("tags-snapshots")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/var/lib/findx/tags-snapshots")
+    }
+}
+
+/// 为某个权威 tags.json 路径生成稳定的共享快照文件名。
+///
+/// 用路径哈希而不是用户名，避免域名/本地账户重名和用户名中的非法文件名字符；
+/// 同一用户的 APPDATA 路径稳定，因此始终覆盖自己的快照。
+pub fn shared_snapshot_path_for(authoritative_path: &Path) -> PathBuf {
+    let key = authoritative_path.to_string_lossy();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    shared_snapshot_dir().join(format!("{hash:016x}.json"))
+}
+
+/// 保存权威用户库，并尽力发布服务侧共享快照。
+///
+/// 共享目录不可写（例如旧安装包尚未配置 ProgramData ACL）时不影响 GUI/MCP
+/// 主保存流程；调用方仍得到用户库写入成功，只把发布错误作为返回值中的警告。
+pub fn save_user(store: &TagStore) -> std::io::Result<Option<PathBuf>> {
+    let path = store_path();
+    save_to(&path, store)?;
+    match publish_shared_snapshot(&path, store) {
+        Ok(p) => Ok(Some(p)),
+        Err(e) => {
+            eprintln!("[findx-tags] 发布服务共享快照失败（用户标签已保存）: {e}");
+            Ok(None)
+        }
+    }
+}
+
+/// 把指定标签库原子发布到共享快照目录。
+pub fn publish_shared_snapshot(
+    authoritative_path: &Path,
+    store: &TagStore,
+) -> std::io::Result<PathBuf> {
+    let target = shared_snapshot_path_for(authoritative_path);
+    save_to(&target, store)?;
+    Ok(target)
+}
+
 pub fn load_from(path: &Path) -> TagStore {
     std::fs::read_to_string(path)
         .ok()
@@ -461,6 +526,32 @@ mod tests {
         let back = load_from(&path);
         assert_eq!(back.tags().len(), 1);
         assert_eq!(back.tags_for("C|42").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_snapshot_uses_stable_hash_file_name_and_roundtrips() {
+        let old_shared = std::env::var_os("FINDX_TAGS_SHARED_DIR");
+        let dir = std::env::temp_dir().join(format!("findx-tags-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("FINDX_TAGS_SHARED_DIR", &dir);
+        let auth = std::path::Path::new(r"C:\Users\tester\AppData\Roaming\FindX\tags.json");
+
+        let mut s = store();
+        let tag = s.create("补货", TagColor::Green).id.clone();
+        s.toggle(&frn_key("E", 7), &tag);
+
+        let target = publish_shared_snapshot(auth, &s).unwrap();
+        assert_eq!(target.parent(), Some(dir.as_path()));
+        assert_eq!(target, shared_snapshot_path_for(auth));
+        let back = load_from(&target);
+        assert_eq!(back.tags_for("E|7").len(), 1);
+
+        match old_shared {
+            Some(v) => std::env::set_var("FINDX_TAGS_SHARED_DIR", v),
+            None => std::env::remove_var("FINDX_TAGS_SHARED_DIR"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

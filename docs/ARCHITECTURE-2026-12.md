@@ -47,7 +47,7 @@ findx2-gui-native 3.1MB 113 文件 依赖 ipc/policy/archive  ← GUI（不依�
 | # | 问题 | 证据 | 影响 |
 |---|---|---|---|
 | A | **能力锁在 GUI 里** | `organizer.rs`/`batch_rename.rs`/`tags.rs`/`disk_usage.rs`/`usage_scan.rs` 在 GUI crate | AI/CLI 够不着；想复用只能复制 |
-| B | **标签数据在 GUI、消费在服务，路径对不上** | `tags.json` 在 `%APPDATA%`，服务跑 `LocalSystem`，实测该路径不存在 | 内容索引 tags 字段生产环境恒空 |
+| B | **标签数据在 GUI、消费在服务，路径对不上** | `tags.json` 在 `%APPDATA%`，服务跑 `LocalSystem`，实测该路径不存在 | 已通过 `ProgramData\FindX\tags-snapshots` 多用户发布/合并解决，保留 `FINDX_TAGS_JSON` 覆盖 |
 | C | **`tag:` 没有进 core 查询** | `query.rs` 无此修饰符；GUI 侧手动剥离 | 管道发 `tag:` 直接解析失败 |
 | D | **通知能力为零** | 托盘无 `NIF_INFO`；无 WinRT；快捷方式无 AUMID | 所有「通知到位」需求无处落地 |
 | E | **IPC 是单一枚举，27 个变体，全在一个文件** | `findx2-ipc/src/lib.rs` 33KB | 每加一个能力就膨胀；AI 工具面会更夸张 |
@@ -295,8 +295,8 @@ GUI/ops 启动时读 `pending.jsonl` 补发，成功则移除。
 
 **GUI 侧**：`approval_ui.rs` 提供与渲染解耦的状态机
 （刷新节流、选中项、批量批准/拒绝、过期视图、托盘红点判据），10 个测试覆盖；
-GPUI 独立审批窗口已落在 `findx2-gui-native/src/ui/approval_window.rs`，启动时可按需开窗。
-尚未完成的是托盘图标红点/角标提示（见 §9）。
+GPUI 独立审批窗口已落在 `findx2-gui-native/src/ui/approval_window.rs`，启动时可按需开窗；
+托盘红点角标、数量提示、菜单入口和点击直达也已接入 `native_tray.rs` 与主窗口轮询。
 
 ### 3.5 通知去重与合并
 
@@ -419,7 +419,7 @@ undo  → { undo_id } → 逆操作 → { ok }
 2. **审批队列放哪个窗口**：主窗口侧栏？独立窗口？设置页 tab？
    建议独立窗口（可置顶、不打断主搜索）。
    → **已采用独立窗口**：状态层在 `approval_ui.rs`，GPUI 渲染在
-   `findx2-gui-native/src/ui/approval_window.rs`；剩余托盘红点/角标提示未做。
+   `findx2-gui-native/src/ui/approval_window.rs`；托盘红点/角标与点击入口也已完成。
 3. **`findx2-actions` 抽离时 GUI 的回归范围**：现有 GUI 测试有多少覆盖 organizer/batch_rename？
    需要先盘一遍，否则抽完不知道有没有破坏。
 
@@ -435,11 +435,12 @@ undo  → { undo_id } → 逆操作 → { ok }
 
 | # | 限制 | 影响 | 状态 |
 |---|---|---|---|
-| 1 | service 侧内容索引 `tags` 读不到交互用户快照 | 全文检索不能按标签过滤 | **仍在**。`build.rs::tags_json_path` 读 `%APPDATA%\FindX\tags.json`，服务跑 `LocalSystem` 时该路径指向 `systemprofile`，永远为空。已加 `FINDX_TAGS_JSON` 覆盖项（可指向服务可读的用户侧快照）+ 读不到时只 warning 一次不再静默；根治仍需「服务如何定位交互用户 profile」的多用户方案 |
+| 1 | service 侧内容索引 `tags` 读不到交互用户快照 | 全文检索不能按标签过滤 | **已解决（2.7.13 候选）**。GUI/MCP 保存后发布到 `C:\ProgramData\FindX\tags-snapshots\<用户库哈希>.json`，内容构建合并全部用户快照；`FINDX_TAGS_JSON` 仍作为单文件运维覆盖。多用户同名标签按各自快照内的 ID→名称映射解析 |
 | 2 | `allocated` service 不填充 | 占用数字是逻辑大小 | **已解决**：2.7.0 起 v7 索引带 `AllocationSize`，`ipc_dispatch.rs` 填 `allocated: n.allocated`；老库 `allocated_ready=false` 触发一次只补该列的 MFT 重读 |
 | 3 | L2 高危阈值未实施 | `organize_apply` 无条目/字节上限 | **已解决**：`tools_write.rs` 已有 L2 闸门（超过条目/字节阈值需额外确认） |
-| 4 | GUI 审批窗口 GPUI 渲染未做 | 用户只能手动处理队列文件 | **已解决**：`ui/approval_window.rs` 已有 `render()`，启动时按需开窗 |
+| 4 | GUI 审批窗口 GPUI 渲染未做 | 用户只能手动处理队列文件 | **已解决**：`ui/approval_window.rs` 已有 `render()`，启动时按需开窗；托盘红点/菜单/点击直达已补齐 |
 | 5 | `tag_apply` / `rename_apply` 未注册 | AI 不能打标签/批量改名 | **已解决**：`tools_meta.rs` 注册，工具面共 10 个 |
+| 6 | FAT/exFAT 等无 MFT/USN 卷不能建库 | 移动盘/存储卡无法索引 | **目录扫描已解决（2.7.13 候选）**：按文件系统分派到路径身份遍历；无 USN 实时游标，文件变更后需手动重建，目录变更监听/轮询增量仍是后续项 |
 
 仍未做（P5 / P6，不是缺陷而是排期）：
 

@@ -23,6 +23,9 @@ use crate::cli::LaunchOptions;
 use crate::session::AppSession;
 use crate::ui::main_window::MainWindow;
 use crate::ui::settings_window::SettingsWindow;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static APPROVAL_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
 
 fn launch_window_size() -> Size<Pixels> {
     if let Ok(raw) = crate::isolation::development_var("FINDX_NATIVE_WINDOW_SIZE") {
@@ -254,6 +257,10 @@ pub fn open_settings_window(session: Entity<AppSession>, cx: &mut App) {
 /// 窗口关闭后 AI 仍在等待——计划在文件系统里，用户重新打开就能看到。
 /// 这也是队列相对弹窗的核心优势：**不依赖窗口存活**。
 pub fn open_approval_window(cx: &mut App) {
+    // 托盘点击/启动轮询可能连续触发；同一进程只保留一个审批窗口。
+    if APPROVAL_WINDOW_OPEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let bounds = Bounds::centered(None, size(px(720.), px(560.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -265,8 +272,16 @@ pub fn open_approval_window(cx: &mut App) {
         cx.new(|cx| approval_window::ApprovalWindow::new(window, cx))
     }) {
         Ok(_) => {}
-        Err(err) => eprintln!("findx2-gui-native: failed to open approval window: {err:?}"),
+        Err(err) => {
+            APPROVAL_WINDOW_OPEN.store(false, Ordering::Release);
+            eprintln!("findx2-gui-native: failed to open approval window: {err:?}");
+        }
     }
+}
+
+/// 审批窗口关闭时释放单实例占位。
+pub(crate) fn approval_window_closed() {
+    APPROVAL_WINDOW_OPEN.store(false, Ordering::Release);
 }
 
 /// 启动时若有待审批项，自动打开审批窗口。

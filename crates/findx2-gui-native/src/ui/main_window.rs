@@ -1264,11 +1264,29 @@ impl MainWindow {
                                 _ => retry_left = 0,
                             }
                         }
+                        if retry_tick % 10 == 0 {
+                            let pending = crate::approval_ui::ApprovalUi::default_location()
+                                .map(|mut ui| {
+                                    ui.refresh(findx2_actions::approval::now_ms(), 0);
+                                    ui.pending_count()
+                                })
+                                .unwrap_or(0);
+                            let _ = this.update(cx, |this, _| {
+                                if let Some(tray) = this.tray.as_ref() {
+                                    tray.set_pending(pending);
+                                }
+                            });
+                        }
                         let Ok(event)=this.update(cx,|this,_|this.tray.as_ref().and_then(|t|t.event())) else {break};
                         if let Some(event)=event {
                             let _=handle.update(cx,|_,window,cx|{
                                 let _=this.update(cx,|this,cx|match event {
                                     crate::native_tray::Event::Show=>{if let Some(t)=&this.tray{t.show();}window.activate_window();},
+                                    crate::native_tray::Event::Approve=>{
+                                        if let Some(t)=&this.tray{t.show();}
+                                        window.activate_window();
+                                        crate::ui::open_approval_window(cx);
+                                    },
                                     crate::native_tray::Event::Exit=>{
                                         // A hidden window must reveal cancellation/unsaved prompts.
                                         if let Some(t)=&this.tray{t.show();}window.activate_window();

@@ -5,6 +5,7 @@ mod imp {
     use std::ffi::OsString;
     use std::mem::size_of;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::fs::MetadataExt;
 
     use findx2_core::{RawEntry, VolumeScanner};
     use std::collections::HashSet;
@@ -189,6 +190,19 @@ mod imp {
         root: &str,
         fast: bool,
     ) -> findx2_core::Result<(Vec<RawEntry>, Vec<RawEntry>)> {
+        // FAT/exFAT 等卷没有 NTFS MFT/USN 体系，卷句柄上的 extent/enum ioctl
+        // 可能直接返回 ERROR_INVALID_FUNCTION。不要先刷一串“MFT 失败”再回退，
+        // 直接走目录遍历 + Win32 元数据；身份用稳定路径哈希，避免依赖 FRN。
+        let fs_name = crate::volume_filesystem_name(root).unwrap_or_default();
+        if crate::is_path_enumerated_filesystem(&fs_name) {
+            findx2_core::progress!(
+                "检测到 {} 卷 {}：使用目录遍历索引（无 MFT/USN，实时增量需后续轮询重建）",
+                fs_name,
+                root
+            );
+            return scan_volume_walk_fallback(root, fast, true);
+        }
+
         // P1-0 extent 直读优先：自带完整元数据，一次 IO 全拿；失败则走 ENUM 原路。
         // FINDX2_MFT_SOURCE=enum 强制 ENUM，=extents 强制 extent（失败即报错），默认 auto。
         // 2.5.16 起 extent 解析前应用 NTFS USA/fixup，并对异常 size 自动回退 ENUM。
@@ -348,7 +362,7 @@ mod imp {
         let _ = unsafe { CloseHandle(h) };
 
         if files.is_empty() && dirs.is_empty() {
-            return scan_volume_walk_fallback(root, fast);
+            return scan_volume_walk_fallback(root, fast, false);
         }
 
         ensure_root_dir_entry(root, &mut dirs);
@@ -740,14 +754,24 @@ allocated: 0,
         Ok((files, dirs, had_enum_batch))
     }
 
-    /// FSCTL 不可用时的回退：目录遍历 + `GetFileInformationByHandle` 取 NTFS 文件 ID（较慢）。
+    /// FSCTL 不可用或 FAT/exFAT 卷的目录遍历回退。
+    ///
+    /// `path_identity=true` 用于没有可靠 FRN/`OpenFileById` 语义的文件系统：
+    /// 直接采用 `symlink_metadata` 的大小与 FILETIME，并用规范化完整路径的稳定
+    /// 64 位哈希构造 `file_id/parent_id`。NTFS 罕见回退仍保留旧的 FRN + 批量回填路径。
     fn scan_volume_walk_fallback(
         root: &str,
         fast: bool,
+        path_identity: bool,
     ) -> findx2_core::Result<(Vec<RawEntry>, Vec<RawEntry>)> {
         let root_path = volume_to_folder_root(root);
         findx2_core::progress!(
-            "索引方式：目录遍历（MFT 无数据时的回退，较慢）根目录: {}",
+            "索引方式：目录遍历（{}）根目录: {}",
+            if path_identity {
+                "FAT/exFAT 或路径身份卷"
+            } else {
+                "MFT 无数据时的回退，较慢"
+            },
             root_path
         );
         let mut files = Vec::new();
@@ -755,21 +779,30 @@ allocated: 0,
         // 与 USN 路径对齐：先把卷根目录本身入 dirs（WalkDir 第一项的 file_name() 为 None
         // 会被后面的空名过滤跳过，需要在循环外手动补一条），否则根下文件的 parent_id
         // 在 index.rs 的 dir_index 里找不到，会被错误归到 dir_idx=0。
-        if let Some(root_frn) = file_id_from_path(Path::new(&root_path)) {
-            dirs.push(RawEntry {
-                file_id: root_frn,
+        let root_id = if path_identity {
+            stable_path_id(Path::new(&root_path))
+        } else {
+            file_id_from_path(Path::new(&root_path)).unwrap_or(0)
+        };
+        let root_meta = std::fs::symlink_metadata(&root_path).ok();
+        dirs.push(RawEntry {
+                file_id: root_id,
                 file_id_128: None,
                 parent_id: 0,
                 name: String::new(),
                 size: 0,
-allocated: 0,
-                mtime: 0,
-                ctime: 0,
-                attrs: 0x10,
+                allocated: 0,
+                mtime: root_meta.as_ref().map(|m| m.last_write_time()).unwrap_or(0),
+                ctime: root_meta.as_ref().map(|m| m.creation_time()).unwrap_or(0),
+                attrs: root_meta
+                    .as_ref()
+                    .map(|m| m.file_attributes())
+                    .filter(|a| *a != 0)
+                    .unwrap_or(0x10),
                 is_dir: true,
             });
-        }
         let mut walked: usize = 0;
+        let mut live_since_tick: u64 = 0;
         for ent in WalkDir::new(&root_path)
             .follow_links(false)
             .into_iter()
@@ -785,23 +818,35 @@ allocated: 0,
             if name.is_empty() {
                 continue;
             }
-            let Some(fid) = file_id_from_path(path) else {
+            // 单个文件无权限或在枚举期间消失时跳过该项，不能让整个可移动卷失败。
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
                 continue;
             };
             let parent_path = path.parent().unwrap_or(Path::new(&root_path));
-            let parent_id = file_id_from_path(parent_path).unwrap_or(0);
-            let meta = std::fs::symlink_metadata(path)
-                .map_err(|e| findx2_core::Error::Platform(format!("元数据: {e}")))?;
-            let attr = if is_dir { 0x10 } else { 0 };
+            let (fid, parent_id) = if path_identity {
+                (stable_path_id(path), stable_path_id(parent_path))
+            } else {
+                let Some(fid) = file_id_from_path(path) else {
+                    continue;
+                };
+                (fid, file_id_from_path(parent_path).unwrap_or(0))
+            };
+            let attr = if meta.file_attributes() != 0 {
+                meta.file_attributes()
+            } else if is_dir {
+                0x10
+            } else {
+                0
+            };
             let entry = RawEntry {
                 file_id: fid,
                 file_id_128: None,
                 parent_id,
                 name,
                 size: meta.len(),
-allocated: 0,
-                mtime: 0,
-                ctime: 0,
+                allocated: 0,
+                mtime: meta.last_write_time(),
+                ctime: meta.creation_time(),
                 attrs: attr,
                 is_dir,
             };
@@ -811,6 +856,12 @@ allocated: 0,
                 files.push(entry);
             }
             walked += 1;
+            live_since_tick += 1;
+            if live_since_tick >= 4096 {
+                SCAN_LIVE_ENTRIES
+                    .fetch_add(live_since_tick, std::sync::atomic::Ordering::Relaxed);
+                live_since_tick = 0;
+            }
             if walked % WALK_PROGRESS_EVERY == 0 {
                 findx2_core::progress!(
                     "目录遍历：已处理 {} 项，当前 文件 {} 目录 {} …",
@@ -820,16 +871,24 @@ allocated: 0,
                 );
             }
         }
+        if live_since_tick > 0 {
+            SCAN_LIVE_ENTRIES.fetch_add(live_since_tick, std::sync::atomic::Ordering::Relaxed);
+        }
         findx2_core::progress!(
             "目录遍历完成：共 {} 项，文件 {} 目录 {}。",
             walked,
             files.len(),
             dirs.len()
         );
-        if files.is_empty() && dirs.is_empty() {
+        if files.is_empty() && dirs.len() <= 1 {
             return Err(findx2_core::Error::Platform(
-                "MFT 枚举与目录遍历均未得到条目：请以管理员运行、确认卷为本地 NTFS。".into(),
+                "目录遍历未得到条目：请确认卷已就绪、路径可访问；NTFS 卷还可尝试管理员运行。"
+                    .into(),
             ));
+        }
+        if path_identity {
+            // 元数据直接来自目录枚举，不需要 OpenFileById，也不能按 NTFS FRN 回填。
+            return Ok((files, dirs));
         }
         if fast {
             // walk_fallback 是 MFT 不可用时（极少见）的兜底，这里本来就没拿到 USN TimeStamp，
@@ -858,6 +917,27 @@ allocated: 0,
             fill_files_metadata_open_by_indices(&vol_path, &mut files, &all_indices);
         }
         Ok((files, dirs))
+    }
+
+    /// 对大小写不敏感的 Windows 路径做稳定 64 位 FNV-1a 哈希。
+    ///
+    /// 仅用于无 FRN 的 FAT/exFAT 卷；同一完整路径在多次扫描间得到同一 ID，
+    /// 父子关系由父路径哈希重建。重命名/移动会产生新 ID，这是无 USN 卷的已知边界。
+    fn stable_path_id(path: &Path) -> u64 {
+        const OFFSET: u64 = 0xcbf29ce484222325;
+        const PRIME: u64 = 0x100000001b3;
+        let mut hash = OFFSET;
+        for unit in path.as_os_str().encode_wide() {
+            let unit = if unit < 128 {
+                (unit as u8).to_ascii_uppercase() as u16
+            } else {
+                unit
+            };
+            hash ^= unit as u64;
+            hash = hash.wrapping_mul(PRIME);
+        }
+        // 0 保留给“无父节点”，与 USN/FRN 路径中的 parent_id=0 语义对齐。
+        if hash == 0 { u64::MAX } else { hash }
     }
 
     fn volume_to_folder_root(vol: &str) -> String {

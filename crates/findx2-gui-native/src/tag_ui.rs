@@ -177,7 +177,12 @@ impl TagUi {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        tags::save_to(path, &self.store)
+        tags::save_to(path, &self.store)?;
+        // 生产路径同时发布服务共享快照；测试临时路径不发布，避免污染 ProgramData。
+        if path == tags::store_path() {
+            let _ = tags::publish_shared_snapshot(path, &self.store);
+        }
+        Ok(())
     }
 
     pub fn key_for_path(&self, path: &str) -> String {

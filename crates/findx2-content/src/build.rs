@@ -107,12 +107,10 @@ pub struct PlanItem {
     pub tags: Vec<String>,
 }
 
-/// tags.json 的解析位置：`FINDX_TAGS_JSON` 显式覆盖 → 否则 `%APPDATA%\FindX\tags.json`。
+/// 单文件标签库路径；`FINDX_TAGS_JSON` 是运维显式覆盖。
 ///
-/// 覆盖项存在的理由：`findx2-service` 以 `LocalSystem` 运行时 `%APPDATA%` 指向
-/// `systemprofile`，**永远读不到交互用户的 tags.json**，内容索引的 `tags` 字段因此恒空
-/// （多用户歧义仍待独立课题解决）。有了这个变量，运维/安装侧只要把用户侧快照放到一个
-/// 服务可读的位置并指过来，就能让 `tags` 生效，不必改 IPC 协议。
+/// 普通服务场景优先读取所有交互用户发布到 ProgramData 的共享快照目录，
+/// 避免 LocalSystem 的 `%APPDATA%` 指向 systemprofile 而读不到用户标签。
 fn tags_json_path() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("FINDX_TAGS_JSON") {
         let p = std::path::PathBuf::from(p);
@@ -120,6 +118,10 @@ fn tags_json_path() -> std::path::PathBuf {
             return p;
         }
     }
+    user_tags_json_path()
+}
+
+fn user_tags_json_path() -> std::path::PathBuf {
     std::env::var_os("APPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -127,68 +129,162 @@ fn tags_json_path() -> std::path::PathBuf {
         .join("tags.json")
 }
 
+/// 与 `findx2-actions::tags::shared_snapshot_dir()` 保持同一默认布局。
+fn shared_tags_dir() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("FINDX_TAGS_SHARED_DIR") {
+        let p = std::path::PathBuf::from(p);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("PROGRAMDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"))
+            .join("FindX")
+            .join("tags-snapshots")
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from("/var/lib/findx/tags-snapshots")
+    }
+}
+
+/// 返回本次需要合并的标签文件：显式单文件覆盖 > 多用户共享目录 > 当前 APPDATA。
+fn tag_snapshot_paths() -> Vec<std::path::PathBuf> {
+    if std::env::var_os("FINDX_TAGS_JSON")
+        .map(|p| !p.as_os_str().is_empty())
+        .unwrap_or(false)
+    {
+        return vec![tags_json_path()];
+    }
+
+    let dir = shared_tags_dir();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut paths: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("json"))
+            })
+            .collect();
+        paths.sort();
+        if !paths.is_empty() {
+            return paths;
+        }
+    }
+    vec![user_tags_json_path()]
+}
+
 /// 读不到标签快照时只提醒一次（每篇文档都提醒会把日志刷爆）。
-fn warn_missing_tags_once(path: &std::path::Path) {
+fn warn_missing_tags_once(paths: &[std::path::PathBuf]) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static WARNED: AtomicBool = AtomicBool::new(false);
     if WARNED.swap(true, Ordering::Relaxed) {
         return;
     }
+    let shown = paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("; ");
     findx2_core::progress!(
-        "内容索引：读不到标签快照 {}，本次构建 tags 字段为空（服务以 LocalSystem 运行时属预期；可用 FINDX_TAGS_JSON 指向用户侧快照）",
-        path.display()
+        "内容索引：读不到标签快照（{shown}），本次构建 tags 字段为空；GUI 保存标签后会发布到共享目录，也可用 FINDX_TAGS_JSON 显式指定"
     );
 }
 
-/// tags.json 标签名查询：键 → 标签名（缓存按文件 mtime 失效）。
-/// 权威数据在 GUI 侧 `%APPDATA%\FindX\tags.json`；读不到时返回空，不阻断构建。
-fn doc_tags_snapshot() -> std::sync::Arc<std::collections::HashMap<String, Vec<String>>> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<(Option<std::time::SystemTime>, std::sync::Arc<std::collections::HashMap<String, Vec<String>>>)>> =
-        OnceLock::new();
-    let path = tags_json_path();
-    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    if mtime.is_none() {
-        warn_missing_tags_once(&path);
+type TagSnapshotMap = std::collections::HashMap<String, Vec<String>>;
+type SnapshotFingerprint = Vec<(std::path::PathBuf, Option<std::time::SystemTime>, u64)>;
+
+fn parse_tag_snapshot(raw: &str) -> TagSnapshotMap {
+    let mut by_key: TagSnapshotMap = Default::default();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return by_key;
+    };
+    // 每个用户快照必须用自己的 tag id→name 映射，不能把不同用户的同 ID 标签互相覆盖。
+    let mut names: std::collections::HashMap<String, String> = Default::default();
+    if let Some(tags) = value.get("tags").and_then(|v| v.as_array()) {
+        for tag in tags {
+            if let (Some(id), Some(name)) = (
+                tag.get("id").and_then(|v| v.as_str()),
+                tag.get("name").and_then(|v| v.as_str()),
+            ) {
+                names.insert(id.to_string(), name.to_string());
+            }
+        }
     }
-    let cache = CACHE.get_or_init(|| Mutex::new((None, std::sync::Arc::new(Default::default()))));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.0 == mtime && mtime.is_some() {
-        return guard.1.clone();
-    }
-    let mut by_key: std::collections::HashMap<String, Vec<String>> = Default::default();
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
-            let mut names: std::collections::HashMap<String, String> = Default::default();
-            if let Some(tags) = value.get("tags").and_then(|v| v.as_array()) {
-                for tag in tags {
-                    if let (Some(id), Some(name)) = (
-                        tag.get("id").and_then(|v| v.as_str()),
-                        tag.get("name").and_then(|v| v.as_str()),
-                    ) {
-                        names.insert(id.to_string(), name.to_string());
+    if let Some(files) = value.get("files").and_then(|v| v.as_object()) {
+        for (key, ids) in files {
+            let Some(arr) = ids.as_array() else { continue };
+            let mut resolved = Vec::new();
+            for id in arr.iter().filter_map(|id| id.as_str()) {
+                if let Some(name) = names.get(id) {
+                    if !resolved.iter().any(|n| n == name) {
+                        resolved.push(name.clone());
                     }
                 }
             }
-            if let Some(files) = value.get("files").and_then(|v| v.as_object()) {
-                for (key, ids) in files {
-                    let resolved: Vec<String> = ids
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|id| id.as_str())
-                                .filter_map(|id| names.get(id).cloned())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !resolved.is_empty() {
-                        by_key.insert(key.clone(), resolved);
-                    }
+            if !resolved.is_empty() {
+                by_key.insert(key.clone(), resolved);
+            }
+        }
+    }
+    by_key
+}
+
+/// 合并多个用户/来源的标签快照；同一文件键上的同名标签去重。
+fn merge_tag_snapshots(paths: &[std::path::PathBuf]) -> TagSnapshotMap {
+    let mut merged: TagSnapshotMap = Default::default();
+    for path in paths {
+        let Ok(raw) = std::fs::read_to_string(path) else { continue };
+        let snapshot = parse_tag_snapshot(&raw);
+        for (key, names) in snapshot {
+            let entry = merged.entry(key).or_default();
+            for name in names {
+                if !entry.iter().any(|n| n == &name) {
+                    entry.push(name);
                 }
             }
         }
     }
-    guard.0 = mtime;
+    merged
+}
+
+/// tags.json 标签名查询：键 → 标签名（缓存按路径集合、mtime 与长度失效）。
+/// 权威数据在 GUI/MCP 用户库；服务侧读取其发布的共享快照，读不到时返回空，不阻断构建。
+fn doc_tags_snapshot() -> std::sync::Arc<TagSnapshotMap> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<(Option<SnapshotFingerprint>, std::sync::Arc<TagSnapshotMap>)>> =
+        OnceLock::new();
+    let paths = tag_snapshot_paths();
+    let fingerprint: SnapshotFingerprint = paths
+        .iter()
+        .map(|p| {
+            let meta = std::fs::metadata(p).ok();
+            (
+                p.clone(),
+                meta.as_ref().and_then(|m| m.modified().ok()),
+                meta.map(|m| m.len()).unwrap_or(0),
+            )
+        })
+        .collect();
+    if fingerprint
+        .iter()
+        .all(|(_, mtime, len)| mtime.is_none() && *len == 0)
+    {
+        warn_missing_tags_once(&paths);
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new((None, std::sync::Arc::new(Default::default()))));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0.as_ref() == Some(&fingerprint) {
+        return guard.1.clone();
+    }
+    let by_key = merge_tag_snapshots(&paths);
+    guard.0 = Some(fingerprint);
     guard.1 = std::sync::Arc::new(by_key);
     guard.1.clone()
 }
@@ -1581,5 +1677,50 @@ mod tests {
         assert_eq!(super::doc_tag_names(1234, "v1", 42, r"C:\a.txt"), vec!["合同"]);
         // 键不匹配的文档不该被灌标签
         assert!(super::doc_tag_names(1234, "v1", 43, r"C:\b.txt").is_empty());
+    }
+
+    #[test]
+    fn merges_per_user_tag_definitions_without_id_crosswalk() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.json");
+        let b = dir.path().join("b.json");
+        std::fs::write(
+            &a,
+            r#"{"tags":[{"id":"same-id","name":"工作"}],"files":{"1|2":["same-id"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &b,
+            r#"{"tags":[{"id":"same-id","name":"合同"}],"files":{"1|2":["same-id"]}}"#,
+        )
+        .unwrap();
+
+        let merged = super::merge_tag_snapshots(&[a, b]);
+        assert_eq!(merged["1|2"], vec!["工作", "合同"]);
+    }
+
+    #[test]
+    fn shared_snapshot_directory_is_merged_by_doc_tag_lookup() {
+        let _guard = env_lock();
+        let _restore_json = RestoreEnv(std::env::var_os("FINDX_TAGS_JSON"));
+        let _restore_dir = RestoreEnv(std::env::var_os("FINDX_TAGS_SHARED_DIR"));
+        std::env::remove_var("FINDX_TAGS_JSON");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("user-a.json"),
+            r#"{"tags":[{"id":"t1","name":"妈妈"}],"files":{"9|7":["t1"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("user-b.json"),
+            r#"{"tags":[{"id":"t2","name":"补货"}],"files":{"9|7":["t2"]}}"#,
+        )
+        .unwrap();
+        std::env::set_var("FINDX_TAGS_SHARED_DIR", dir.path());
+
+        let names = super::doc_tag_names(9, "v9", 7, r"E:\orders\a.xlsx");
+        assert!(names.contains(&"妈妈".to_string()));
+        assert!(names.contains(&"补货".to_string()));
     }
 }

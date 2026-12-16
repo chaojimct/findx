@@ -229,7 +229,7 @@ impl Tool for TagApply {
             }
         }
 
-        if let Err(e) = tags::save_to(&tags::store_path(), &store) {
+        if let Err(e) = tags::save_user(&store) {
             return Err(ToolError::new(
                 codes::INTERNAL_ERROR,
                 format!("保存标签失败: {e}"),

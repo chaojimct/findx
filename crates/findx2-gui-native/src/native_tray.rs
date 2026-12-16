@@ -2,10 +2,21 @@
 //! Subclassing preserves GPUI's window procedure. All HWND calls stay on the UI thread.
 #![cfg(windows)]
 use std::{cell::Cell, mem::size_of, sync::mpsc::{self, Receiver, SyncSender}};
-use windows::{core::{w, PCWSTR}, Win32::{Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM}, UI::{Shell::*, WindowsAndMessaging::*}}};
+use windows::{core::{w, PCWSTR}, Win32::{Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM}, Graphics::Gdi::*, UI::{Shell::*, WindowsAndMessaging::*}}};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event { Show, Exit }
-struct State { callback:u32, taskbar:u32, quit:u32, data:NOTIFYICONDATAW, tx:SyncSender<Event>, ready:Cell<bool>, err:Cell<u32> }
+pub enum Event { Show, Exit, Approve }
+struct State {
+    callback:u32,
+    taskbar:u32,
+    quit:u32,
+    data:std::cell::UnsafeCell<NOTIFYICONDATAW>,
+    base_icon:HICON,
+    badge_icon:Cell<HICON>,
+    pending:Cell<usize>,
+    tx:SyncSender<Event>,
+    ready:Cell<bool>,
+    err:Cell<u32>,
+}
 fn wide(text:&str)->Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).collect() }
 pub struct Tray { hwnd:HWND, state:Box<State>, rx:Receiver<Event> }
 const SUBCLASS:usize=0x46495854;
@@ -38,13 +49,21 @@ impl Tray {
                 data.uFlags=NIF_MESSAGE|NIF_TIP;
             }
             for (out,ch) in data.szTip.iter_mut().take(127).zip(title.encode_utf16()){*out=ch;}
-            let mut state=Box::new(State{callback,taskbar,quit,data,tx,ready:Cell::new(false),err:Cell::new(0)});
+            let base_icon=data.hIcon;
+            let mut state=Box::new(State{
+                callback,taskbar,quit,
+                data:std::cell::UnsafeCell::new(data),
+                base_icon,
+                badge_icon:Cell::new(HICON::default()),
+                pending:Cell::new(0),
+                tx,ready:Cell::new(false),err:Cell::new(0),
+            });
             if !SetWindowSubclass(hwnd,Some(callback_proc),SUBCLASS,(&mut *state) as *mut State as usize).as_bool(){return None;}
             // The icon can fail. The quit subclass still has to stay, or an upgrade cannot exit.
             // 记录失败原因：Windows 会拒绝**高完整性（提权）进程**加入通知区域
             // （UIPI，GetLastError=5 ERROR_ACCESS_DENIED）。这不是缺陷，
             // 但调用方需要能区分「环境不允许」和「真的写错了」。
-            let added=Shell_NotifyIconW(NIM_ADD,&state.data).as_bool();
+            let added=Shell_NotifyIconW(NIM_ADD,&*state.data.get()).as_bool();
             state.ready.set(added);
             if !added { state.err.set(windows::Win32::Foundation::GetLastError().0); }
             Some(Self{hwnd,state,rx})
@@ -61,10 +80,58 @@ impl Tray {
     /// 用户就不必重启程序。同一 `hWnd`+`uID` 重复 NIM_ADD 是原地更新，幂等。
     pub fn retry(&self)->bool {
         unsafe {
-            let added=Shell_NotifyIconW(NIM_ADD,&self.state.data).as_bool();
+            let added=Shell_NotifyIconW(NIM_ADD,&*self.state.data.get()).as_bool();
             self.state.ready.set(added);
             self.state.err.set(if added {0} else {windows::Win32::Foundation::GetLastError().0});
             added
+        }
+    }
+    /// 更新审批待办角标与托盘提示。`0` 恢复普通图标；重复数量不重绘。
+    ///
+    /// 必须在创建托盘的 UI 线程调用；内部只做一次小位图绘制和 `NIM_MODIFY`。
+    pub fn set_pending(&self, count: usize) {
+        let count = count.min(99);
+        if self.state.pending.get() == count {
+            return;
+        }
+        self.state.pending.set(count);
+        unsafe {
+            let data = &mut *self.state.data.get();
+            let tip = if count == 0 {
+                "FindX".to_string()
+            } else if count == 1 {
+                "FindX — 1 项操作等待审批".to_string()
+            } else {
+                format!("FindX — {count} 项操作等待审批")
+            };
+            for (out, ch) in data.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
+                *out = ch;
+            }
+            data.szTip[tip.encode_utf16().count().min(127)] = 0;
+
+            let next_icon = if count == 0 {
+                self.state.base_icon
+            } else {
+                make_approval_badge(self.state.base_icon).unwrap_or(self.state.base_icon)
+            };
+            let old_badge = self.state.badge_icon.replace(if count == 0 {
+                HICON::default()
+            } else if next_icon == self.state.base_icon {
+                HICON::default()
+            } else {
+                next_icon
+            });
+            if !old_badge.is_invalid() && old_badge != self.state.base_icon {
+                let _ = DestroyIcon(old_badge);
+            }
+            if !next_icon.is_invalid() {
+                data.hIcon = next_icon;
+                data.uFlags |= NIF_ICON | NIF_TIP;
+                let ok = Shell_NotifyIconW(NIM_MODIFY, data).as_bool();
+                if !ok {
+                    self.state.err.set(windows::Win32::Foundation::GetLastError().0);
+                }
+            }
         }
     }
     pub fn event(&self)->Option<Event>{self.rx.try_recv().ok()}
@@ -72,8 +139,116 @@ impl Tray {
     pub fn show(&self){unsafe{let _=ShowWindow(self.hwnd,if IsIconic(self.hwnd).as_bool(){SW_RESTORE}else{SW_SHOW});let _=SetForegroundWindow(self.hwnd);}}
 }
 impl Drop for Tray {
-    fn drop(&mut self){unsafe{let _=Shell_NotifyIconW(NIM_DELETE,&self.state.data);let _=RemoveWindowSubclass(self.hwnd,Some(callback_proc),SUBCLASS);}}
+    fn drop(&mut self){unsafe{
+        let badge=self.state.badge_icon.get();
+        if !badge.is_invalid() && badge != self.state.base_icon {let _=DestroyIcon(badge);}
+        let _=Shell_NotifyIconW(NIM_DELETE,&*self.state.data.get());
+        let _=RemoveWindowSubclass(self.hwnd,Some(callback_proc),SUBCLASS);
+    }}
 }
+/// 在 32bpp BGRA 托盘位图右下角直接写入红色角标。
+///
+/// 不用 GDI 画刷：GDI 椭圆不会可靠维护 32bpp alpha 通道，在资源管理器托盘里
+/// 可能变成黑块。角标是纯色圆，直接写像素最简单也最可控。
+fn paint_approval_badge(bgra: &mut [u8], size: usize) {
+    let center = (size as f32) - 8.5;
+    let outer = 7.5_f32;
+    let inner = 5.8_f32;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > outer {
+                continue;
+            }
+            let Some(offset) = (y * size * 4 + x * 4).checked_add(3) else { continue };
+            if offset >= bgra.len() {
+                continue;
+            }
+            let (b, g, r) = if dist <= inner {
+                (53_u8, 57_u8, 229_u8) // #E53935
+            } else {
+                (255, 255, 255)
+            };
+            bgra[offset - 3] = b;
+            bgra[offset - 2] = g;
+            bgra[offset - 1] = r;
+            bgra[offset] = 255;
+        }
+    }
+}
+
+unsafe fn make_approval_badge(base: HICON) -> Option<HICON> {
+    unsafe {
+    if base.is_invalid() {
+        return None;
+    }
+    const SIZE: i32 = 32;
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = SIZE;
+    bmi.bmiHeader.biHeight = -SIZE; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
+
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let color = CreateDIBSection(
+        None,
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut bits,
+        None,
+        0,
+    )
+    .ok()?;
+    if color.is_invalid() || bits.is_null() {
+        return None;
+    }
+    let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        let _ = DeleteObject(color.into());
+        return None;
+    }
+    let old_bmp = SelectObject(dc, color.into());
+    let drawn = DrawIconEx(
+        dc,
+        0,
+        0,
+        base,
+        SIZE,
+        SIZE,
+        0,
+        None,
+        DI_NORMAL,
+    )
+    .is_ok();
+    if drawn {
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (SIZE * SIZE * 4) as usize);
+        paint_approval_badge(pixels, SIZE as usize);
+    }
+    let mask = CreateBitmap(SIZE, SIZE, 1, 1, None);
+    let icon = if !mask.is_invalid() {
+        let info = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        CreateIconIndirect(&info).ok()
+    } else {
+        None
+    };
+    let _ = SelectObject(dc, old_bmp);
+    let _ = DeleteDC(dc);
+    let _ = DeleteObject(mask.into());
+    let _ = DeleteObject(color.into());
+    icon
+    }
+}
+
 unsafe extern "system" fn callback_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:usize,reference:usize)->LRESULT {
     // The Box is owned by the window entity and the subclass is removed before it drops.
     let s=unsafe{&*(reference as *const State)};
@@ -82,30 +257,54 @@ unsafe extern "system" fn callback_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:
         return LRESULT(0);
     }
     if msg==s.taskbar {
-        let added=unsafe{Shell_NotifyIconW(NIM_ADD,&s.data)}.as_bool();
+        let added=unsafe{Shell_NotifyIconW(NIM_ADD,&*s.data.get())}.as_bool();
         s.ready.set(added);
         s.err.set(if added {0} else {unsafe{windows::Win32::Foundation::GetLastError().0}});
         // Failed recreation must not strand a hidden window without its icon.
         if !s.ready.get() {unsafe{let _=ShowWindow(hwnd,SW_RESTORE);}}
     } else if msg==s.callback {
         match lp.0 as u32 {
-            WM_LBUTTONUP|WM_LBUTTONDBLCLK => {let _=s.tx.try_send(Event::Show);}
+            WM_LBUTTONUP|WM_LBUTTONDBLCLK => {
+                let event = if s.pending.get() > 0 { Event::Approve } else { Event::Show };
+                let _=s.tx.try_send(event);
+            }
             WM_RBUTTONUP|WM_CONTEXTMENU => unsafe {
                 if let Ok(menu)=CreatePopupMenu(){
+                    let pending=s.pending.get();
+                    if pending>0 {
+                        let caption=if pending==1 {
+                            "审批待办（1）".to_string()
+                        } else {
+                            format!("审批待办（{pending}）")
+                        };
+                        let caption=wide(&caption);
+                        let _=AppendMenuW(menu,MF_STRING,3,PCWSTR(caption.as_ptr()));
+                        let _=AppendMenuW(menu,MF_SEPARATOR,0,None);
+                    }
                     let _=AppendMenuW(menu,MF_STRING,1,w!("显示 FindX"));
                     let quit_caption=wide(crate::gui_quit::TRAY_QUIT_CAPTION);
                     let _=AppendMenuW(menu,MF_STRING,2,PCWSTR(quit_caption.as_ptr()));
                     let mut p=POINT::default();let _=GetCursorPos(&mut p);let _=SetForegroundWindow(hwnd);
                     let id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,p.x,p.y,None,hwnd,None).0;
                     let _=DestroyMenu(menu);let _=PostMessageW(Some(hwnd),WM_NULL,WPARAM(0),LPARAM(0));
-                    match id {1=>{let _=s.tx.try_send(Event::Show);},2=>{let _=s.tx.try_send(Event::Exit);},_=>{}}
+                    match id {
+                        1=>{let _=s.tx.try_send(Event::Show);},
+                        2=>{let _=s.tx.try_send(Event::Exit);},
+                        3=>{let _=s.tx.try_send(Event::Approve);},
+                        _=>{}
+                    }
                 }
             },
             _=>{}
         }
         return LRESULT(0);
     } else if msg==WM_NCDESTROY {
-        s.ready.set(false);unsafe{let _=Shell_NotifyIconW(NIM_DELETE,&s.data);let _=RemoveWindowSubclass(hwnd,Some(callback_proc),SUBCLASS);}
+        s.ready.set(false);unsafe{
+            let badge=s.badge_icon.get();
+            if !badge.is_invalid() && badge != s.base_icon {let _=DestroyIcon(badge);}
+            let _=Shell_NotifyIconW(NIM_DELETE,&*s.data.get());
+            let _=RemoveWindowSubclass(hwnd,Some(callback_proc),SUBCLASS);
+        }
     }
     unsafe{DefSubclassProc(hwnd,msg,wp,lp)}
 }
@@ -138,7 +337,7 @@ mod tests {
 
             if tray.ready() {
                 // 有图标：只丢失本 fixture 的图标（不是 Explorer 重启），应能重建
-                assert!(Shell_NotifyIconW(NIM_DELETE,&tray.state.data).as_bool());
+                assert!(Shell_NotifyIconW(NIM_DELETE,tray.state.data.get()).as_bool());
                 SendMessageW(hwnd,tray.state.taskbar,None,None);
                 assert!(tray.ready(),"图标丢失后应能重建");
             } else {
@@ -171,6 +370,12 @@ mod tests {
             for _ in 0..100 {SendMessageW(hwnd,tray.state.callback,Some(WPARAM(1)),Some(LPARAM(WM_LBUTTONUP as isize)));}
             let mut queued=0;while tray.event().is_some(){queued+=1;}
             assert_eq!(queued,8,"事件队列应恰好保留 8 条，不得阻塞 UI 线程");
+
+            // 待办状态与角标绘制不能依赖 Shell_NotifyIcon 是否成功；菜单/轮询读的是同一计数。
+            tray.set_pending(2);
+            assert_eq!(tray.state.pending.get(), 2);
+            tray.set_pending(0);
+            assert_eq!(tray.state.pending.get(), 0);
 
             assert!(!IsWindowVisible(hwnd).as_bool());
             drop(tray);

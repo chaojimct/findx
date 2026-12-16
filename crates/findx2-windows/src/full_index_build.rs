@@ -57,38 +57,61 @@ fn index_one_volume(
         .unwrap_or('C')
         .to_ascii_uppercase() as u8;
     let serial = crate::get_volume_serial_number(volume_trim)?;
-    // ReFS/无 journal 卷：probe 失败不断整个建库（此前 `?` 直接让多卷构建全挂），
-    // journal 游标记 0 = 该卷无增量（watch 线程会报错并进健康上报，由用户决定）。
-    // P2 ReFS 审计结论：枚举有 walkdir 回退、metadata 有 OpenFileById，唯独 journal 体系
-    // （USN 不可用）需要这层降级。
-    // Establish a journal before capturing the pre-scan resume point, including first use.
-    let _ = crate::ensure_usn_journal(volume_trim);
-    let ((journal_id, next_usn), (mut files, dirs)) = capture_before_scan(
-        || match crate::UsnJournalWatcher::new(volume_trim).probe() {
-            Ok(usn) => (usn.journal_id, usn.next_usn),
-            Err(e) => {
-                findx2_core::progress!(
-                "卷 {} USN journal 不可用（{e}，如 ReFS/未格式化 journal）：该卷建库后无增量更新",
-                volume_trim
-            );
-                (0, 0)
-            }
-        },
-        || {
-            if full_stat {
-                crate::scan_volume(volume_trim)
-            } else {
-                crate::scan_volume_fast(volume_trim)
-            }
-        },
-    )?;
+    let fs_name = crate::volume_filesystem_name(volume_trim).unwrap_or_default();
+    let path_enumerated = crate::is_path_enumerated_filesystem(&fs_name);
+    // FAT/exFAT 没有 USN journal，不要发必然失败的 journal ioctl；游标记 0 后，
+    // service watch loop 会跳过实时监听并在健康状态中说明需重建。
+    let ((journal_id, next_usn), (mut files, dirs)) = if path_enumerated {
+        findx2_core::progress!(
+            "卷 {} 为 {}：使用目录遍历全量扫描，无 USN 增量游标",
+            volume_trim,
+            fs_name
+        );
+        let scanned = if full_stat {
+            crate::scan_volume(volume_trim)
+        } else {
+            crate::scan_volume_fast(volume_trim)
+        }?;
+        ((0, 0), scanned)
+    } else {
+        // ReFS/无 journal 卷：probe 失败不断整个建库（此前 `?` 直接让多卷构建全挂），
+        // journal 游标记 0 = 该卷无增量（watch 线程会报错并进健康上报，由用户决定）。
+        // P2 ReFS 审计结论：枚举有 walkdir 回退、metadata 有 OpenFileById，唯独 journal 体系
+        // （USN 不可用）需要这层降级。
+        // Establish a journal before capturing the pre-scan resume point, including first use.
+        let _ = crate::ensure_usn_journal(volume_trim);
+        capture_before_scan(
+            || match crate::UsnJournalWatcher::new(volume_trim).probe() {
+                Ok(usn) => (usn.journal_id, usn.next_usn),
+                Err(e) => {
+                    findx2_core::progress!(
+                    "卷 {} USN journal 不可用（{e}，如 ReFS/未格式化 journal）：该卷建库后无增量更新",
+                    volume_trim
+                );
+                    (0, 0)
+                }
+            },
+            || {
+                if full_stat {
+                    crate::scan_volume(volume_trim)
+                } else {
+                    crate::scan_volume_fast(volume_trim)
+                }
+            },
+        )?
+    };
     // MFT 直读在文件属性外置（$ATTRIBUTE_LIST 指向扩展记录）或稀疏/压缩
     // 大文件上拿不到 $DATA 大小，会留下 size=0。典型：WSL 的 ext4.vhdx
     // （180GB）被记成 0，占用页整卷少算上百 GB。ATTRIBUTE_LIST 解析已经
     // 覆盖大部分，剩下的用 OpenFileById 兜底补齐（空文件会原样返回 0）。
-    fill_missing_sizes(&mut files, volume_trim);
+    if path_enumerated {
+        // 路径哈希不是可用于 OpenFileById 的卷文件 ID；空文件 size=0 也是合法值。
+        findx2_core::progress!("卷 {} 目录元数据采集完成，跳过 FRN 兜底回填", volume_trim);
+    } else {
+        fill_missing_sizes(&mut files, volume_trim);
+    }
 
-    // 建库顺手保障 journal（P0-3；有管理员才成功，否则内部降级跳过）。
+    // journal 保障已在上方 NTFS/USN 分支完成；FAT/exFAT 使用 (0,0) 游标。
     let builder = IndexBuilder::new(letter, serial, journal_id, next_usn);
     findx2_core::progress!(
         "正在构建卷 {} 的内存索引结构（百万级时排序可能需数分钟，请见下方进度）…",

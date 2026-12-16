@@ -22,9 +22,9 @@ pub use mft_extents::{file_lcn_map, open_file_by_id, FileIdOpener, scan_volume_e
 pub use nt_dir_query::{fetch_dir_meta_batched, DirMetaRec};
 #[cfg(windows)]
 pub use usn::{
-    ensure_usn_journal, get_volume_serial_number, mft_extent_count, query_journal_state,
-    usn_watch_forever, volume_incurs_seek_penalty, UsnJournalWatcher, UsnResume, UsnState,
-    UsnWatchMsg,
+    ensure_usn_journal, get_volume_serial_number, is_path_enumerated_filesystem,
+    mft_extent_count, query_journal_state, usn_watch_forever, volume_filesystem_name,
+    volume_incurs_seek_penalty, UsnJournalWatcher, UsnResume, UsnState, UsnWatchMsg,
 };
 #[cfg(windows)]
 pub use volumes::{enumerate_local_drive_letters, free_bytes, is_ssd};

@@ -101,6 +101,10 @@ Name: "addpath";     Description: "将 findx2、fx 所在安装目录加入系�
 Name: "desktopicon";  Description: "创建桌面快捷方式";                            GroupDescription: "快捷方式:"; Components: clicfg; Flags: checkedonce
 Name: "postlaunch";   Description: "安装完成后启动 FindX";                        GroupDescription: "安装结束:"; Components: main;   Flags: checkedonce
 
+[Dirs]
+; 交互用户 GUI/MCP 写标签快照，LocalSystem 服务读；卸载时保留用户标签数据。
+Name: "{commonappdata}\FindX\tags-snapshots"; Permissions: users-modify; Flags: uninsneveruninstall
+
 [Files]
 Source: "{#PublishDir}\FindX.installed"; DestDir: "{app}"; Flags: ignoreversion; Components: main
 Source: "{#PublishDir}\stage-manifest.json"; DestDir: "{app}"; DestName: "payload-manifest.json"; Flags: ignoreversion; Components: main
