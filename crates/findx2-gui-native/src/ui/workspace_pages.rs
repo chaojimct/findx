@@ -1724,7 +1724,7 @@ impl MainWindow {
                         v.child(self.render_location_group("linux", "Linux", wsl_items, cx))
                     })
                     .child(self.render_remote_sidebar_section(cx))
-                    .child(self.render_virtual_folders_sidebar_section(cx))
+                    // 虚拟文件夹（含内置「最近访问」）暂不在侧栏展示，保留底层实现供后续重做。
                     .child(tag_section),
             )
     }

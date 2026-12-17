@@ -950,6 +950,7 @@ impl MainWindow {
             .into_any_element()
     }
 
+    #[allow(dead_code)] // 侧栏虚拟文件夹入口暂隐藏，保留实现供后续重做。
     pub(super) fn render_virtual_folders_sidebar_section(
         &self,
         cx: &mut Context<Self>,
