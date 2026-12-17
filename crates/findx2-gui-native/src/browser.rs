@@ -105,6 +105,163 @@ pub(crate) fn sort_default(rows: &mut [SearchHitDto]) {
     rows.sort_by_cached_key(|r| (!r.is_directory, r.name.to_lowercase()));
 }
 
+/// 慢盘/网络盘流式列举消息。批次按枚举顺序到达（未排序）；`Done` 携带后台
+/// 排序后的完整结果，UI 只在最后用完整结果替换。
+pub enum ListStreamMsg {
+    Batch { rows: Vec<SearchHitDto>, total: usize },
+    Done { path: PathBuf, rows: Vec<SearchHitDto>, truncated: bool },
+    Error(String),
+}
+
+/// 流式列举：与 [`list_with_hidden`] 同一套枚举/过滤/建行逻辑，额外按
+/// `batch_size` 或 16 ms 时间片把新增行交给 `emit`；结束时在后台完成默认排序
+/// 再发 `Done`。`emit` 返回 false 表示消费端已放弃（切换目录/取消），立即停止。
+pub fn list_with_hidden_stream(
+    path: &Path,
+    cancel: &Cancel,
+    show_hidden: bool,
+    reveal: Option<&Path>,
+    batch_size: usize,
+    emit: &mut dyn FnMut(ListStreamMsg) -> bool,
+) {
+    let path = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = emit(ListStreamMsg::Error(e.to_string()));
+            return;
+        }
+    };
+    let mut rows: Vec<SearchHitDto> = Vec::new();
+    let mut sent = 0usize;
+    let mut truncated = false;
+    let mut last_flush = std::time::Instant::now();
+    let batch_size = batch_size.max(64);
+    let reveal_text = reveal.map(|p| p.to_string_lossy().into_owned());
+    let iter = match std::fs::read_dir(&path) {
+        Ok(it) => it,
+        Err(e) => {
+            let _ = emit(ListStreamMsg::Error(e.to_string()));
+            return;
+        }
+    };
+    for item in iter {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        if rows.len() >= MAX_LIST_ROWS {
+            truncated = true;
+            break;
+        }
+        let e = match item {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = emit(ListStreamMsg::Error(e.to_string()));
+                return;
+            }
+        };
+        let Ok(meta) = e.metadata() else { continue };
+        let file_name = e.file_name();
+        let hidden = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_attributes() & 0x2 != 0
+            }
+            #[cfg(not(windows))]
+            {
+                file_name.to_string_lossy().starts_with('.')
+            }
+        };
+        let entry_path = e.path();
+        let path_text = entry_path.to_string_lossy();
+        if !entry_visible(show_hidden, hidden, &path_text, reveal_text.as_deref()) {
+            continue;
+        }
+        rows.push(SearchHitDto {
+            entry_idx: rows.len() as u32,
+            name: file_name.to_string_lossy().into_owned(),
+            path: path_text.into_owned(),
+            size: meta.len(),
+            mtime: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|t| t.as_secs())
+                .unwrap_or(0),
+            is_directory: meta.is_dir(),
+            name_highlight: vec![],
+            snippet: String::new(),
+            pinyin_hit: false,
+            snippet_window: 0,
+            snippet_total: 0,
+            ..Default::default()
+        });
+        if rows.len() > sent
+            && (rows.len() - sent >= batch_size
+                || last_flush.elapsed() >= std::time::Duration::from_millis(16))
+        {
+            let batch: Vec<SearchHitDto> = rows[sent..].to_vec();
+            sent = rows.len();
+            last_flush = std::time::Instant::now();
+            if !emit(ListStreamMsg::Batch {
+                rows: batch,
+                total: rows.len(),
+            }) {
+                return;
+            }
+        }
+    }
+    sort_default(&mut rows);
+    let _ = emit(ListStreamMsg::Done {
+        path,
+        rows,
+        truncated,
+    });
+}
+
+/// 网络位置进入前探测：在独立线程里尝试读取目录，最多等 `timeout_ms` 毫秒。
+/// 超时后不等待阻塞的 SMB 调用返回（线程自行结束），直接向 UI 报无响应。
+pub fn probe_network_path(path: &Path, timeout_ms: u64) -> Result<(), String> {
+    probe_network_path_cancel(path, timeout_ms, None)
+}
+
+/// 可取消版本：每 50 ms 检查一次 `cancel`，切换目录/刷新时可提前结束等待。
+pub fn probe_network_path_cancel(
+    path: &Path,
+    timeout_ms: u64,
+    cancel: Option<&Cancel>,
+) -> Result<(), String> {
+    use std::sync::mpsc;
+    let probe = path.to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    let spawn = std::thread::Builder::new()
+        .name("findx-netprobe".into())
+        .spawn(move || {
+            let result = std::fs::read_dir(&probe)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+    if spawn.is_err() {
+        return Ok(());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("目录请求已取消".into());
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("超过 {} ms 未响应", timeout_ms));
+        }
+        match rx.recv_timeout(remaining.min(std::time::Duration::from_millis(50))) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+}
+
 /// Recursive variant of [`list_with_hidden`] for the directory filter's
 /// "include subfolders" mode: iterative walk (no symlink descent, no loops),
 /// bounded by entry count and depth, same DTO shape and sort as flat.
@@ -516,6 +673,163 @@ mod tests {
             .is_err()
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "findx-stream-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn stream_emits_batches_then_sorted_done_matching_full_list() {
+        let dir = temp_dir("batches");
+        for i in 0..300 {
+            std::fs::write(dir.join(format!("f-{i:03}.txt")), b"x").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let cancel: Cancel = Arc::new(AtomicBool::new(false));
+        let mut batches = 0usize;
+        let mut batch_rows = 0usize;
+        let mut done: Option<(PathBuf, Vec<SearchHitDto>, bool)> = None;
+        list_with_hidden_stream(&dir, &cancel, true, None, 64, &mut |msg| match msg {
+            ListStreamMsg::Batch { rows, total } => {
+                batches += 1;
+                batch_rows += rows.len();
+                assert_eq!(total, batch_rows);
+                true
+            }
+            ListStreamMsg::Done {
+                path,
+                rows,
+                truncated,
+            } => {
+                done = Some((path, rows, truncated));
+                true
+            }
+            ListStreamMsg::Error(e) => panic!("unexpected error: {e}"),
+        });
+        let (path, rows, truncated) = done.expect("done");
+        assert!(!truncated);
+        assert!(batches >= 2, "expected multiple batches, got {batches}");
+        assert!(batch_rows > 0 && batch_rows <= 301);
+        let (_, full, _) = list_with_hidden(&dir, &cancel, true, None).unwrap();
+        assert_eq!(rows.len(), full.len());
+        assert_eq!(path, full.first().map(|_| std::fs::canonicalize(&dir).unwrap()).unwrap());
+        for (a, b) in rows.iter().zip(full.iter()) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.path, b.path);
+            assert_eq!(a.size, b.size);
+            assert_eq!(a.mtime, b.mtime);
+            assert_eq!(a.is_directory, b.is_directory);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_stops_when_consumer_returns_false_and_reports_missing_dir() {
+        let dir = temp_dir("stop");
+        for i in 0..200 {
+            std::fs::write(dir.join(format!("f-{i:03}.txt")), b"x").unwrap();
+        }
+        let cancel: Cancel = Arc::new(AtomicBool::new(false));
+        let mut seen = 0usize;
+        list_with_hidden_stream(&dir, &cancel, true, None, 64, &mut |msg| {
+            if let ListStreamMsg::Batch { .. } = msg {
+                seen += 1;
+                return false;
+            }
+            true
+        });
+        assert_eq!(seen, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let missing = dir.join("missing");
+        let mut err = None;
+        list_with_hidden_stream(&missing, &cancel, true, None, 64, &mut |msg| {
+            if let ListStreamMsg::Error(e) = msg {
+                err = Some(e);
+            }
+            true
+        });
+        assert!(err.is_some());
+    }
+
+    #[test]
+    fn network_probe_ok_for_local_dir_and_error_for_missing() {
+        let dir = temp_dir("probe");
+        assert!(probe_network_path(&dir, 1000).is_ok());
+        assert!(probe_network_path(&dir.join("nope"), 1000).is_err());
+        let cancelled: Cancel = Arc::new(AtomicBool::new(true));
+        let err = probe_network_path_cancel(&dir, 1000, Some(&cancelled)).unwrap_err();
+        assert!(err.contains("取消"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 手动实测流式列举节奏：
+    /// `FINDX_BENCH_DIR=D:\... cargo test -p findx2-gui-native --lib manual_stream_report -- --ignored --nocapture`
+    #[test]
+    #[ignore = "manual timing probe"]
+    fn manual_stream_report() {
+        let Ok(dir) = std::env::var("FINDX_BENCH_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let cancel: Cancel = Arc::new(AtomicBool::new(false));
+        let started = std::time::Instant::now();
+        let mut first_batch_ms = None;
+        let mut batches = 0usize;
+        let mut stream_rows = 0usize;
+        let mut done_rows = 0usize;
+        list_with_hidden_stream(&dir, &cancel, true, None, 2048, &mut |msg| match msg {
+            ListStreamMsg::Batch { rows, total } => {
+                batches += 1;
+                stream_rows += rows.len();
+                if first_batch_ms.is_none() {
+                    first_batch_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                eprintln!(
+                    "  batch#{batches} +{} = {stream_rows}/{} at {:.1} ms",
+                    rows.len(),
+                    total,
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+                true
+            }
+            ListStreamMsg::Done { rows, truncated, .. } => {
+                done_rows = rows.len();
+                eprintln!(
+                    "  done rows={done_rows} truncated={truncated} at {:.1} ms",
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+                true
+            }
+            ListStreamMsg::Error(e) => {
+                eprintln!("  error: {e}");
+                true
+            }
+        });
+        let full_started = std::time::Instant::now();
+        let (_, full, _) = list_with_hidden(&dir, &cancel, true, None).unwrap();
+        eprintln!(
+            "summary: dir={} first_batch={:.1} ms batches={batches} stream_rows={stream_rows} done_rows={done_rows} full={} full_ms={:.1}",
+            dir.display(),
+            first_batch_ms.unwrap_or(-1.0),
+            full.len(),
+            full_started.elapsed().as_secs_f64() * 1000.0
+        );
     }
 }
 

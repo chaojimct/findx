@@ -133,6 +133,50 @@ mod tests {
         assert_eq!(MAX_ENTRIES, 100_000);
     }
 
+    /// 手动瓶颈拆分：`FINDX_BENCH_DIR=<目录> cargo test -p findx2-gui-native --lib manual_list_breakdown -- --ignored --nocapture`
+    #[test]
+    #[ignore = "manual listing breakdown measurement"]
+    fn manual_list_breakdown() {
+        let Ok(dir) = std::env::var("FINDX_BENCH_DIR") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        let t0 = Instant::now();
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let canonical_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        let mut names = 0usize;
+        if let Ok(rd) = std::fs::read_dir(&canonical) {
+            for e in rd.flatten() {
+                let _ = e.file_name();
+                names += 1;
+            }
+        }
+        let read_dir_only_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let t2 = Instant::now();
+        let mut metas = 0usize;
+        let mut total_bytes = 0u64;
+        if let Ok(rd) = std::fs::read_dir(&canonical) {
+            for e in rd.flatten() {
+                if let Ok(m) = e.metadata() {
+                    total_bytes = total_bytes.wrapping_add(m.len());
+                    metas += 1;
+                }
+            }
+        }
+        let read_dir_meta_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let cancel = crate::browser::Cancel::new(false.into());
+        let t3 = Instant::now();
+        let listed = crate::browser::list_with_hidden(dir, &cancel, true, None);
+        let list_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        let rows = listed.as_ref().map(|(_, r, _)| r.len()).unwrap_or(0);
+        println!(
+            "breakdown: drive={:?} canonicalize={canonical_ms:.2}ms read_dir_names={read_dir_only_ms:.2}ms ({names}) read_dir+meta={read_dir_meta_ms:.2}ms ({metas}, bytes={total_bytes}) list_with_hidden={list_ms:.2}ms (rows={rows}) | {}",
+            crate::drive_profile::listing_profile(dir),
+            canonical.display()
+        );
+    }
+
     /// 手动基线：`FINDX_BENCH_DIR=<目录> cargo test -p findx2-gui-native --lib manual_bench_report -- --ignored --nocapture`
     #[test]
     #[ignore = "manual baseline measurement"]

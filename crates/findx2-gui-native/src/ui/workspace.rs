@@ -67,6 +67,12 @@ pub(super) struct ArchiveCtx {
     pub inner: String,
     pub listing: Arc<findx2_archive::ArchiveListing>,
 }
+/// 慢盘/网络盘流式列举跨线程消息（UI 任务轮询接收）。
+enum DirectoryStreamMsg {
+    Batch { rows: Vec<SearchHitDto>, total: usize },
+    Done { path: PathBuf, rows: Vec<SearchHitDto>, truncated: bool },
+    Error(String),
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Route {
     mode: ViewMode,
@@ -2345,7 +2351,201 @@ impl MainWindow {
         let show_hidden = self.workspace.show_hidden;
         let reveal_path = reveal.as_ref().map(PathBuf::from);
         let announce_locate = reveal.is_some();
+        let profile = crate::drive_profile::listing_profile(&path);
+        let trace = std::env::var_os("FINDX_TRACE_LIST").is_some();
+        let stream = std::env::var_os("FINDX_DISABLE_STREAM_LIST").is_none()
+            && (profile.prefers_streaming() || std::env::var_os("FINDX_STREAM_LIST").is_some());
+        let scope = key(&self.workspace.location);
         cx.spawn(async move |this, cx| {
+            if profile == crate::drive_profile::DriveKind::Network {
+                let probe_path = path.clone();
+                let probe_cancel = cancel.clone();
+                let probed = cx
+                    .background_spawn(async move {
+                        browser::probe_network_path_cancel(&probe_path, 2000, Some(&probe_cancel))
+                    })
+                    .await;
+                if let Err(e) = probed {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.workspace.list_generation != generation {
+                            return;
+                        }
+                        this.fail_directory_listing(&format!("网络位置无响应：{e}"), announce_locate, cx);
+                    });
+                    return;
+                }
+            }
+            if stream {
+                let (tx, rx) = std::sync::mpsc::channel::<DirectoryStreamMsg>();
+                let bg_path = path.clone();
+                let bg_cancel = cancel.clone();
+                let bg_reveal = reveal_path.clone();
+                let bg_show_hidden = show_hidden;
+                let spawn = std::thread::Builder::new()
+                    .name("findx-list-stream".into())
+                    .spawn(move || {
+                        browser::list_with_hidden_stream(
+                            &bg_path,
+                            &bg_cancel,
+                            bg_show_hidden,
+                            bg_reveal.as_deref(),
+                            512,
+                            &mut |msg| {
+                                let mapped = match msg {
+                                    browser::ListStreamMsg::Batch { rows, total } => {
+                                        DirectoryStreamMsg::Batch {
+                                            rows: rows
+                                                .into_iter()
+                                                .map(|mut h| {
+                                                    h.path = display_path(Path::new(&h.path));
+                                                    h
+                                                })
+                                                .collect(),
+                                            total,
+                                        }
+                                    }
+                                    browser::ListStreamMsg::Done { path, rows, truncated } => {
+                                        DirectoryStreamMsg::Done {
+                                            path,
+                                            rows: rows
+                                                .into_iter()
+                                                .map(|mut h| {
+                                                    h.path = display_path(Path::new(&h.path));
+                                                    h
+                                                })
+                                                .collect(),
+                                            truncated,
+                                        }
+                                    }
+                                    browser::ListStreamMsg::Error(e) => DirectoryStreamMsg::Error(e),
+                                };
+                                tx.send(mapped).is_ok()
+                            },
+                        );
+                    });
+                if spawn.is_err() {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.workspace.list_generation != generation {
+                            return;
+                        }
+                        this.fail_directory_listing("无法启动目录读取线程", announce_locate, cx);
+                    });
+                    return;
+                }
+                let started = std::time::Instant::now();
+                let mut accumulated: Vec<SearchHitDto> = Vec::new();
+                let mut last_ui_at = std::time::Instant::now();
+                let mut last_ui_count = 0usize;
+                let mut first_trace = true;
+                loop {
+                    // 已被新导航/刷新取代：立刻结束轮询，阻塞在系统调用里的读线程自行收尾。
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let mut disconnected = false;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(DirectoryStreamMsg::Batch { rows, total }) => {
+                                accumulated.extend(rows);
+                                let should_ui = last_ui_count == 0
+                                    || accumulated.len() >= last_ui_count + 2048
+                                    || last_ui_at.elapsed() >= std::time::Duration::from_millis(200);
+                                if should_ui {
+                                    last_ui_at = std::time::Instant::now();
+                                    last_ui_count = accumulated.len();
+                                    let snapshot = accumulated.clone();
+                                    let alive = this
+                                        .update(cx, |this, cx| {
+                                            if this.workspace.list_generation != generation
+                                                || this.workspace.mode != ViewMode::Directory
+                                                || key(&this.workspace.location) != scope
+                                            {
+                                                return false;
+                                            }
+                                            this.publish_stream_batch(snapshot, cx);
+                                            if trace && first_trace {
+                                                first_trace = false;
+                                                eprintln!(
+                                                    "[findx-list] batch=stream-first rows={} total={} ms={:.1} drive={}",
+                                                    last_ui_count,
+                                                    total,
+                                                    started.elapsed().as_secs_f64() * 1000.0,
+                                                    profile.label()
+                                                );
+                                            }
+                                            true
+                                        })
+                                        .unwrap_or(false);
+                                    if !alive {
+                                        return;
+                                    }
+                                }
+                            }
+                            Ok(DirectoryStreamMsg::Done { path, rows, truncated }) => {
+                                let focus_keep = focus.clone();
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.workspace.list_generation != generation
+                                        || this.workspace.mode != ViewMode::Directory
+                                        || key(&this.workspace.location) != scope
+                                    {
+                                        return;
+                                    }
+                                    let focus_keep = this
+                                        .workspace
+                                        .selected
+                                        .and_then(|ix| this.workspace.rows.get(ix).map(|h| h.path.clone()))
+                                        .or(focus_keep);
+                                    let count = rows.len();
+                                    this.finish_directory_listing(
+                                        path,
+                                        rows,
+                                        truncated,
+                                        focus_keep,
+                                        announce_locate,
+                                        cx,
+                                    );
+                                    if trace {
+                                        eprintln!(
+                                            "[findx-list] batch=stream-final rows={} truncated={} ms={:.1} drive={}",
+                                            count,
+                                            truncated,
+                                            started.elapsed().as_secs_f64() * 1000.0,
+                                            profile.label()
+                                        );
+                                    }
+                                });
+                                return;
+                            }
+                            Ok(DirectoryStreamMsg::Error(e)) => {
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.workspace.list_generation != generation {
+                                        return;
+                                    }
+                                    this.fail_directory_listing(&e, announce_locate, cx);
+                                });
+                                return;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if disconnected {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.workspace.list_generation != generation {
+                                return;
+                            }
+                            this.fail_directory_listing("目录请求已取消", announce_locate, cx);
+                        });
+                        return;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(16))
+                        .await;
+                }
+            }
             let result = cx
                 .background_spawn(async move {
                     browser::list_with_hidden(&path, &cancel, show_hidden, reveal_path.as_deref()).map(
@@ -2362,75 +2562,126 @@ impl MainWindow {
                 if this.workspace.list_generation != generation {
                     return;
                 }
-                this.workspace.listing = false;
                 match result {
                     Ok((path, rows, cap)) => {
-                        this.workspace.location = PathBuf::from(display_path(&path));
-                        this.update_location_input(cx);
-                        this.remember_directory(cx);
-                        if !announce_locate {
-                            if this.workspace.cache.len() >= 4 {
-                                this.workspace.cache.clear();
-                            }
-                            this.workspace.cache.insert(key(&path), (rows.clone(), cap));
-                        }
-                        let trace = std::env::var_os("FINDX_TRACE_LIST").is_some();
-                        let row_count = rows.len();
-                        this.workspace.status = format!(
-                            "{} 项{}",
-                            row_count,
-                            if cap {
-                                "（达到 100000 项安全上限）"
-                            } else {
-                                ""
-                            }
-                        );
-                        if this.workspace.mode != ViewMode::Search {
-                            let missing = focus.as_ref().is_some_and(|focus| {
-                                !rows.iter().any(|row| key(Path::new(&row.path)) == key(Path::new(focus)))
-                            });
-                            let t0 = std::time::Instant::now();
-                            this.publish_listed_rows(rows, focus, cx);
-                            if trace {
-                                eprintln!(
-                                    "[findx-list] batch=directory rows={row_count} cap={cap} ui_ms={:.2} status={:?}",
-                                    t0.elapsed().as_secs_f64() * 1000.0,
-                                    this.workspace.status
-                                );
-                            }
-                            this.prefetch_related(cx);
-                            if announce_locate && missing {
-                                this.transient_file_notice("无法定位：目标不在该目录中".into(), cx);
-                            }
-                        } else {
-                            this.workspace.selected_rows.clear();
-                            this.workspace.rows = rows;
-                        }
+                        this.finish_directory_listing(path, rows, cap, focus, announce_locate, cx);
                     }
-                    Err(e) => {
-                        // A terminal failure publishes an empty, non-actionable scope;
-                        // never leave another directory's rows visible indefinitely.
-                        this.workspace.all_rows = Arc::new(Vec::new());
-                        this.apply_workspace_rows(Vec::new(), None, false, cx);
-                        this.workspace.rows_epoch = None;
-                        this.pause_preview();
-                        this.workspace.status = format!("目录读取失败：{e}");
-                        if announce_locate {
-                            this.transient_file_notice("无法定位：上级目录不存在或无法访问".into(), cx);
-                        }
-                    },
-                };
-                // 列举期间目录又变了（下载落盘/解压等）：补一次刷新，
-                // 否则界面会停在跟实际不一致的快照上。
-                if this.workspace.watch_dirty {
-                    this.workspace.watch_dirty = false;
-                    this.workspace_refresh(cx);
+                    Err(e) => this.fail_directory_listing(&e, announce_locate, cx),
                 }
-                cx.notify();
             })
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    /// 目录列举完成（一次性或流式 Done）：统一发布行、写入缓存与状态栏。
+    fn finish_directory_listing(
+        &mut self,
+        path: PathBuf,
+        rows: Vec<SearchHitDto>,
+        cap: bool,
+        focus: Option<String>,
+        announce_locate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace.listing = false;
+        self.workspace.location = PathBuf::from(display_path(&path));
+        self.update_location_input(cx);
+        self.remember_directory(cx);
+        if !announce_locate {
+            if self.workspace.cache.len() >= 4 {
+                self.workspace.cache.clear();
+            }
+            self.workspace.cache.insert(key(&path), (rows.clone(), cap));
+        }
+        let trace = std::env::var_os("FINDX_TRACE_LIST").is_some();
+        let row_count = rows.len();
+        self.workspace.status = format!(
+            "{} 项{}",
+            row_count,
+            if cap {
+                "（达到 100000 项安全上限）"
+            } else {
+                ""
+            }
+        );
+        if self.workspace.mode != ViewMode::Search {
+            let missing = focus.as_ref().is_some_and(|focus| {
+                !rows.iter().any(|row| key(Path::new(&row.path)) == key(Path::new(focus)))
+            });
+            let t0 = std::time::Instant::now();
+            self.publish_listed_rows(rows, focus, cx);
+            if trace {
+                eprintln!(
+                    "[findx-list] batch=directory rows={row_count} cap={cap} ui_ms={:.2} status={:?}",
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    self.workspace.status
+                );
+            }
+            self.prefetch_related(cx);
+            if announce_locate && missing {
+                self.transient_file_notice("无法定位：目标不在该目录中".into(), cx);
+            }
+        } else {
+            self.workspace.selected_rows.clear();
+            self.workspace.rows = rows;
+        }
+        // 列举期间目录又变了（下载落盘/解压等）：补一次刷新，
+        // 否则界面会停在跟实际不一致的快照上。
+        if self.workspace.watch_dirty {
+            self.workspace.watch_dirty = false;
+            self.workspace_refresh(cx);
+        }
+        cx.notify();
+    }
+
+    /// 目录列举失败：发布空范围并终止旧快照，保留现有错误文案。
+    fn fail_directory_listing(&mut self, e: &str, announce_locate: bool, cx: &mut Context<Self>) {
+        self.workspace.listing = false;
+        self.workspace.all_rows = Arc::new(Vec::new());
+        self.apply_workspace_rows(Vec::new(), None, false, cx);
+        self.workspace.rows_epoch = None;
+        self.pause_preview();
+        self.workspace.status = format!("目录读取失败：{e}");
+        if announce_locate {
+            self.transient_file_notice("无法定位：上级目录不存在或无法访问".into(), cx);
+        }
+        if self.workspace.watch_dirty {
+            self.workspace.watch_dirty = false;
+            self.workspace_refresh(cx);
+        }
+        cx.notify();
+    }
+
+    /// 流式批次：按到达顺序先展示，不做 UI 排序；保留当前选中路径与滚动位置。
+    fn publish_stream_batch(&mut self, rows: Vec<SearchHitDto>, cx: &mut Context<Self>) {
+        let keep = self
+            .workspace
+            .selected
+            .and_then(|ix| self.workspace.rows.get(ix).map(|h| h.path.clone()));
+        self.workspace.all_rows = Arc::new(rows.clone());
+        self.workspace.rows_epoch = Some((self.workspace.list_generation, self.workspace.filter_generation));
+        let selected = keep
+            .as_ref()
+            .and_then(|p| rows.iter().position(|h| key(Path::new(&h.path)) == key(Path::new(p))));
+        self.workspace.selected = selected;
+        self.workspace.selected_rows.clear();
+        if let Some(ix) = selected {
+            self.workspace.selected_rows.insert(ix);
+        }
+        let count = rows.len();
+        self.workspace.rows = rows.clone();
+        self.workspace.table.update(cx, |t, cx| {
+            t.delegate_mut().hits = rows;
+            t.refresh(cx);
+            if let Some(ix) = selected {
+                t.set_selected_row(ix, cx);
+            } else {
+                t.clear_selection(cx);
+            }
+        });
+        self.workspace.status = format!("已加载 {count} 项，读取中…");
         cx.notify();
     }
     /// 进入压缩包（或其中的子目录）：压缩包内只读浏览。

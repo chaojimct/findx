@@ -1605,6 +1605,10 @@ impl MainWindow {
         if self.workspace.archive.is_some() {
             return;
         }
+        // 网络位置不在列举后自动批量读 Shell 属性（每次可能都是一次网络往返）。
+        if crate::drive_profile::is_network_path(&self.workspace.location) {
+            return;
+        }
         let props = self.workspace.table.read(cx).delegate().props.clone();
         if props.is_empty() {
             return;

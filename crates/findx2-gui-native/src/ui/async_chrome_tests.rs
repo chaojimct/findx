@@ -185,7 +185,7 @@ fn settings_identification_keeps_permanent_rows_and_diagnostics_viewport() {
  let files=include_str!("workspace.rs");
  let pending=files.split("self.workspace.listing = true;").nth(1).unwrap().split("let cancel =").next().unwrap();
  assert!(!pending.contains("rows.clear()")); assert!(pending.contains("freeze_preview"));
- assert!(files.contains("this.workspace.rows_epoch = None;"));
+ assert!(files.contains("this.workspace.rows_epoch = None;") || files.contains("self.workspace.rows_epoch = None;"));
  for table in [include_str!("result_table.rs"),include_str!("browser_table.rs")] { assert!(table.contains("painted_event_current")); }
 }
 #[test] fn preview_publishes_payload_and_camera_together_not_loading_placeholder() {
