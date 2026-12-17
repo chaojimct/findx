@@ -8,19 +8,24 @@
 
 # Changelog
 
+## [2.7.18] - 2026-12-17
+
+### 稳态搜索与加载（M3 部分）
+- **冷加载并行读**：v7 分段目录加载时把 `entries.dat` / `frns.dat` / `dirs.dat` / `ranges.dat` / `names.dat` / `dirpaths.dat` 六个段改为 `thread::scope` 并行 `read_exact`，把顺序 I/O 等待叠加变成并行；结果与逐段顺序读逐字节一致（`persist_v6::load_from_dir`）。
+- **拼音评测集（P4 部分）**：新增 `pinyin_fixture_tests` 固定 `ü→v` 归一化（`绿证`→`lv zheng`）、常用词首字母/全拼（`计算器`/`微信`）、同音错字全拼改写稳定性与简繁同音一致。
+- 修复 2.7.17 CHANGELOG 文本中的控制字符损坏（`\b`/`\v`/`\n` 被 shell 转义吞掉）。
 ## [2.7.17] - 2026-12-17
 
 ### 首启第一印象（M0–M1）
-- **首建直写 v7 分段目录**：uild_full_disk_index 不再写 v5 单文件 index.bin 再让服务读 v5 → 全量转 v7（三趟）；直接 6_save_full 发布 v7 首代，服务 6_load 直接命中；
-eeds_initial_build 同时识别 index.bin 与 v7 manifest。v5 仅作老库只读迁移回退。
-- **trigram 边车随首代发布**：建库期先构建 .tri 再挂回 store，随 v7 首代内嵌发布；首启第一次字面/拼音查询即走剪枝，不再等后台补建。
-- **首启基准命令**：indx2 first-run-bench（首建墙钟、加载、条目/目录、trigram、查询 P50/P95、RSS、磁盘体积，JSON 输出）。首份 v7 基线：docs/perf-baseline-2026-12-17.md（4.49M 条：加载 543 ms、RSS 383 MB）。
+- **首建直写 v7 分段目录**：`build_full_disk_index` 不再写 v5 单文件 `index.bin` 再让服务读 v5 → 全量转 v7（三趟）；直接 `v6_save_full` 发布 v7 首代，服务 `v6_load` 直接命中；`needs_initial_build` 同时识别 `index.bin` 与 v7 manifest。v5 仅作老库只读迁移回退。
+- **trigram 边车随首代发布**：建库期先构建 `.tri` 再挂回 store，随 v7 首代内嵌发布；首启第一次字面/拼音查询即走剪枝，不再等后台补建。
+- **首启基准命令**：`findx2 first-run-bench`（首建墙钟、加载、条目/目录、trigram、查询 P50/P95、RSS、磁盘体积，JSON 输出）。首份 v7 基线：`docs/perf-baseline-2026-12-17.md`（4.49M 条：加载 543 ms、RSS 383 MB）。
 - **首启感知**：向导「全文检索」步给出量化预估（10 万文档约 5–15 分钟、期间可正常按文件名搜索）。
-- **文档同步**：README「性能与内存」「建索引与元数据回填」按 2.7.16 口径重写（v7、$MFT extent 直读 ~282 s→~15 s、回填仅升级触发且为 $MFT 卷扫描）。
+- **文档同步**：README「性能与内存」「建索引与元数据回填」按 2.7.16 口径重写（v7、`$MFT` extent 直读 ~282 s→~15 s、回填仅升级触发且为 `$MFT` 卷扫描）。
 
 ### 内存与性能
-- BuildConfig::auto 增加可用物理内存档位：<8 GB 收到 ≤4 核档并进一步降堆/队列/线程，8–16 GB 收到 ≤8 核档（env 覆盖仍优先）。
-- 加载/转换完成后 	rim_working_set 归还工作集（Windows SetProcessWorkingSetSize(-1,-1)）。
+- `BuildConfig::auto` 增加可用物理内存档位：<8 GB 收到 ≤4 核档并进一步降堆/队列/线程，8–16 GB 收到 ≤8 核档（env 覆盖仍优先）。
+- 加载/转换完成后 `trim_working_set` 归还工作集（Windows `SetProcessWorkingSetSize(-1,-1)`）。
 
 ### 内容索引
 - **保存即搜**：增量 worker 批次窗口 5 s → 1 s，且每批增量处理完立即 commit（不再等 ≥500 条或 30 s），另存文档约 1–2 s 可按新词搜到。

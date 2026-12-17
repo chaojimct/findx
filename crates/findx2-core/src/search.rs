@@ -5357,3 +5357,40 @@ mod homophone_fallback_tests {
     }
 }
 
+/// P4 拼音评测集（fixture）：把拼音归一化、首字母、同音错字改写、剪枝一致性钉在 CI 上。
+#[cfg(all(feature = "pinyin", test))]
+mod pinyin_fixture_tests {
+    use super::*;
+
+    #[test]
+    fn v_to_umlaut_normalised_to_ascii_lv() {
+        // 键盘打不出 ü：索引侧与查询侧统一走 plain_ascii → "lv"。
+        let (initials, full) = findx2_pinyin::pinyin_texts("绿证");
+        assert_eq!(full, "lv zheng", "ü 应归一为 v（full={full}）");
+        assert_eq!(initials, "lz");
+    }
+
+    #[test]
+    fn common_word_initials_fixture() {
+        let (ini, full) = findx2_pinyin::pinyin_texts("计算器");
+        assert_eq!(ini, "jsq");
+        assert_eq!(full, "ji suan qi");
+        let (ini2, full2) = findx2_pinyin::pinyin_texts("微信");
+        assert_eq!(ini2, "wx");
+        assert_eq!(full2, "wei xin");
+    }
+
+    #[test]
+    fn mixed_syllable_query_rewrite_is_stable() {
+        let opt = SearchOptions { allow_pinyin: true, ..SearchOptions::default() };
+        let q = crate::QueryParser::parse("年度报高").unwrap();
+        let q2 = homophone_fallback_query(&q, &opt).unwrap();
+        let py = q2.substring.clone().unwrap_or_default();
+        // 全拼改写必须是纯 ASCII 小写且与繁体/简体同音一致。
+        assert!(py.bytes().all(|b| b.is_ascii_lowercase()), "改写串应纯 ASCII 小写: {py}");
+        let q_trad = crate::QueryParser::parse("年度報告").unwrap();
+        let q2_trad = homophone_fallback_query(&q_trad, &opt).unwrap();
+        assert_eq!(q2_trad.substring, q2.substring, "简繁同音应归一到同一拼音串");
+    }
+}
+

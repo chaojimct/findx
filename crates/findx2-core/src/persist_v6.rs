@@ -344,15 +344,29 @@ pub(crate) fn load_from_dir(
     let dir_count = m.dir_count;
 
     let esz = entry_size_for(m.version);
-    let entries = parse_entries(&read_section_in(dir, F_ENTRIES, entry_count * esz)?, esz)?;
-    let frns = parse_frns(&read_section_in(dir, F_FRNS, entry_count * FRN_SIZE)?)?;
+    // S3：v7 各段独立文件，冷加载时并行 read_exact 把 7 次顺序读变成一次并行 I/O；
+    // 结果与逐段顺序读逐字节一致。
+    let (entries_raw, frns_raw, dirs_raw, ranges_raw, names_raw, dir_paths_raw) = std::thread::scope(|sc| -> Result<_> {
+        let h_entries = sc.spawn(|| read_section_in(dir, F_ENTRIES, entry_count * esz));
+        let h_frns = sc.spawn(|| read_section_in(dir, F_FRNS, entry_count * FRN_SIZE));
+        let h_dirs = sc.spawn(|| read_section_in(dir, F_DIRS, dir_count * DIR_SIZE));
+        let h_ranges = sc.spawn(|| read_section_in(dir, F_RANGES, dir_count * RANGE_SIZE));
+        let h_names = sc.spawn(|| read_section_in(dir, F_NAMES, m.names_len));
+        let h_dirpaths = sc.spawn(|| read_section_in(dir, F_DIRPATHS, m.dir_paths_len));
+        let join = |h: std::thread::ScopedJoinHandle<'_, Result<Vec<u8>>>| -> Result<Vec<u8>> {
+            h.join().map_err(|_| crate::Error::Persist("v6 段读取线程 panic".into()))?
+        };
+        Ok((join(h_entries)?, join(h_frns)?, join(h_dirs)?, join(h_ranges)?, join(h_names)?, join(h_dirpaths)?))
+    })?;
+    let entries = parse_entries(&entries_raw, esz)?;
+    let frns = parse_frns(&frns_raw)?;
     if frns.len() != entries.len() {
         return Err(crate::Error::Persist("v6 frns 与 entries 不等长".into()));
     }
-    let dirs = parse_dirs(&read_section_in(dir, F_DIRS, dir_count * DIR_SIZE)?)?;
-    let ranges = parse_ranges(&read_section_in(dir, F_RANGES, dir_count * RANGE_SIZE)?, dir_count)?;
-    let names_buf = read_section_in(dir, F_NAMES, m.names_len)?;
-    let dir_paths_buf = read_section_in(dir, F_DIRPATHS, m.dir_paths_len)?;
+    let dirs = parse_dirs(&dirs_raw)?;
+    let ranges = parse_ranges(&ranges_raw, dir_count)?;
+    let names_buf = names_raw;
+    let dir_paths_buf = dir_paths_raw;
 
     let mut store = assemble_v6_store(entries, frns, dirs, ranges, names_buf, dir_paths_buf, m, layout_index)?;
     if tri.is_some() || pending.is_some() {
