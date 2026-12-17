@@ -8,6 +8,12 @@
 
 # Changelog
 
+## [2.7.20] - 2026-12-17
+
+### 稳态搜索（M3：S1/S2 部分）
+- **S2 局部 Top-K（堆选择）**：`select_top_k_then_sort` 在 `k × 4 < hits`（如单字符首键 `w` 53 万命中、首屏 k=1000）时改走「单遍扫 + 大小 k 最大堆」，绝大多数候选只与堆顶比 1 次即被拒，避免 `select_nth_unstable_by` 在几十万元素上做分区交换；`total_cmp` 严格全序保证结果集/排序与旧实现逐条一致（`top_k_tests` 覆盖）。
+- **ASCII 大小写不敏感匹配免拷贝**：`fused_scan_par` 对纯 ASCII needle 直接走 `contains_ascii_ci`（`memchr2` 首字节定位 + `eq_ignore_ascii_case`），不再对每个条目做栈缓冲拷贝 + 小写化；与「lower + memmem」逐字节等价（`ascii_ci_tests` 覆盖）。
+- 实测注记：本机当时宿主机负载波动较大（同一只读查询 P50 可在 180–870 ms 间漂移），`we` 两个来回从 450/224 ms 降到 370/105 ms，`w` 方向一致但噪声内；待安静环境复测。
 ## [2.7.19] - 2026-12-17
 
 ### 首建提速（M0 实测驱动）

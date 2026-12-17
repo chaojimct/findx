@@ -2771,6 +2771,34 @@ fn pinyin_candidate_ids(store: &IndexStore, q: &ParsedQuery) -> Option<Vec<u32>>
     Some(bm.iter().collect())
 }
 /// 融合扫描主体：`ids` 是并行迭代器（全表 Range 或 trigram 候选 Vec），过滤逻辑完全一致。
+/// ASCII 大小写不敏感的“是否包含 needle”检查：与「先把名字整体拷成 ASCII 小写再 memmem」
+/// 逐字节等价（>127 的字节两边都不变），但省掉每条目一次名字拷贝 + 小写转换
+/// （4.5M 条目约 60 MB 写流量/查询；单字符首键尤其明显）。
+/// `needle` 必须已由 `to_ascii_lowercase()` 归一化且非空。
+#[inline]
+fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return true;
+    }
+    let first = needle[0];
+    let mut i = 0usize;
+    while i + nlen <= hay.len() {
+        let Some(off) = memchr::memchr2(first, first.to_ascii_uppercase(), &hay[i..]) else {
+            return false;
+        };
+        let pos = i + off;
+        if pos + nlen > hay.len() {
+            return false;
+        }
+        if hay[pos..pos + nlen].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
 fn fused_scan_par<PI>(
     store: &IndexStore,
     overlay: &MetaOverlay,
@@ -2812,6 +2840,11 @@ where
         .iter()
         .map(|n| memmem::Finder::new(n.as_slice()).into_owned())
         .collect();
+    // 纯 ASCII needle + 大小写不敏感：可直接在原始名字字节上做 ASCII CI 查找，免去每条的
+    // 栈缓冲拷贝与小写转换（名字里的非 ASCII 字节两侧都原样保留，语义与 lower+memmem 一致）。
+    let ascii_ci = !q.case_sensitive
+        && !needles_owned.is_empty()
+        && needles_owned.iter().all(|n| n.is_ascii());
 
     let only_files = q.only_files;
     let only_dirs = q.only_dirs;
@@ -2911,17 +2944,26 @@ where
             // 5) 名字 substring（AND）
             // 栈缓冲做即时 ASCII 小写，无堆分配；超长名（>256B，<0.1%）兜底走 heap。
             if !finders.is_empty() {
-                let mut buf = [0u8; 256];
-                let lower_cow;
-                let nb: &[u8] = if case_sensitive {
-                    store.name_bytes(e)
+                if ascii_ci {
+                    let nb = store.name_bytes(e);
+                    for n in needles_owned.iter() {
+                        if !contains_ascii_ci(nb, n) {
+                            return Ok(acc);
+                        }
+                    }
                 } else {
-                    lower_cow = store.name_lower_into(e, &mut buf);
-                    &*lower_cow
-                };
-                for f in finders.iter() {
-                    if f.find(nb).is_none() {
-                        return Ok(acc);
+                    let mut buf = [0u8; 256];
+                    let lower_cow;
+                    let nb: &[u8] = if case_sensitive {
+                        store.name_bytes(e)
+                    } else {
+                        lower_cow = store.name_lower_into(e, &mut buf);
+                        &*lower_cow
+                    };
+                    for f in finders.iter() {
+                        if f.find(nb).is_none() {
+                            return Ok(acc);
+                        }
                     }
                 }
             }
@@ -4360,11 +4402,55 @@ where
     }
     let mut total_cmp = |a: &u32, b: &u32| cmp(a, b).then_with(|| a.cmp(b));
     if v.len() > k {
+        // S2（局部 Top-K）：大命中（如单字符「w」53 万条）+ 小 k（首屏 1000）时，
+        // 单遍扫 + 大小 k 的最大堆：绝大多数候选只与堆顶比 1 次就被拒，避免 select_nth
+        // 在 53 万元素上做分区交换。total_cmp 是严格全序，结果集与排序和
+        // select_nth_unstable_by + truncate + sort 完全一致。
+        if k.saturating_mul(4) < v.len() {
+            let mut heap: Vec<u32> = v[..k].to_vec();
+            for i in (0..k / 2).rev() {
+                sift_down_max(&mut heap, i, &mut total_cmp);
+            }
+            for &item in &v[k..] {
+                if total_cmp(&item, &heap[0]) == std::cmp::Ordering::Less {
+                    heap[0] = item;
+                    sift_down_max(&mut heap, 0, &mut total_cmp);
+                }
+            }
+            heap.sort_unstable_by(&mut total_cmp);
+            *v = heap;
+            return;
+        }
         let pivot = k - 1;
         v.select_nth_unstable_by(pivot, &mut total_cmp);
         v.truncate(k);
     }
     v.sort_unstable_by(&mut total_cmp);
+}
+
+/// 最大堆下沉：`cmp` 严格全序，堆顶是当前保留集里「最差」的元素。
+fn sift_down_max<F>(heap: &mut [u32], mut i: usize, cmp: &mut F)
+where
+    F: FnMut(&u32, &u32) -> std::cmp::Ordering,
+{
+    let n = heap.len();
+    loop {
+        let l = 2 * i + 1;
+        if l >= n {
+            break;
+        }
+        let r = l + 1;
+        let mut largest = l;
+        if r < n && cmp(&heap[r], &heap[l]) == std::cmp::Ordering::Greater {
+            largest = r;
+        }
+        if cmp(&heap[largest], &heap[i]) == std::cmp::Ordering::Greater {
+            heap.swap(i, largest);
+            i = largest;
+        } else {
+            break;
+        }
+    }
 }
 
 /// finalize 阶段一次性备好的高亮 needle（per-query 构建一次，per-hit 只读共享）。
@@ -5394,3 +5480,80 @@ mod pinyin_fixture_tests {
     }
 }
 
+
+#[cfg(test)]
+mod ascii_ci_tests {
+    use super::contains_ascii_ci;
+    use memchr::memmem;
+
+    #[test]
+    fn matches_lowercase_memmem_semantics() {
+        let names: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"Windows",
+            b"KERNEL32.DLL",
+            b"kernel32.dll",
+            "微信wx".as_bytes(),
+            b"exe",
+            b"\xff\xfeWeiXin",
+            b"a-b_c.D",
+        ];
+        let needles = ["w", "we", "win", "dll", "kernel32", "exe", "x", "z", "1", "32", ".", "-b", "kx"];
+        for name in names {
+            for n in needles {
+                let needle_lower = n.to_ascii_lowercase().into_bytes();
+                let mut lower = name.to_vec();
+                lower.make_ascii_lowercase();
+                let expect = memmem::find(&lower, &needle_lower).is_some();
+                assert_eq!(
+                    contains_ascii_ci(name, &needle_lower),
+                    expect,
+                    "name={name:?} needle={n}"
+                );
+            }
+        }
+        // 非 ASCII needle 不走该函数（由 ascii_ci 门控），单独确认不会误命中。
+        assert!(!contains_ascii_ci("微信".as_bytes(), "wx".as_bytes()));
+    }
+}
+#[cfg(test)]
+mod top_k_tests {
+    use super::select_top_k_then_sort;
+
+    #[test]
+    fn heap_path_matches_select_nth_reference() {
+        let mut seed = 0x1234_5678u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for &(n, k) in &[
+            (5000usize, 7usize),
+            (5000, 100),
+            (300, 50),
+            (1000, 0),
+            (1000, 1000),
+            (1000, 1001),
+        ] {
+            let data: Vec<u32> = (0..n).map(|_| next() % 97).collect();
+            let cmp = |a: &u32, b: &u32| a.cmp(b);
+            let mut got = data.clone();
+            select_top_k_then_sort(&mut got, k, cmp);
+            let mut want = data.clone();
+            if k == 0 {
+                want.clear();
+            } else {
+                let mut total = |a: &u32, b: &u32| cmp(a, b).then_with(|| a.cmp(b));
+                if want.len() > k {
+                    want.select_nth_unstable_by(k - 1, &mut total);
+                    want.truncate(k);
+                }
+                want.sort_unstable_by(&mut total);
+            }
+            assert_eq!(got, want, "n={n} k={k}");
+        }
+    }
+}
