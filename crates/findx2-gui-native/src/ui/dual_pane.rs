@@ -295,12 +295,40 @@ impl MainWindow {
         dual.rows.clear();
         dual.status = "正在读取另一栏…".into();
         let show_hidden = self.session.read(cx).prefs.browser_show_hidden;
+        let remote_listing = path
+            .to_str()
+            .filter(|text| crate::remote::is_remote_path(text))
+            .and_then(|text| crate::remote::RemoteUrl::parse(text).ok().map(|url| (text.to_string(), url)));
+        let connections = if remote_listing.is_some() {
+            self.session.read(cx).prefs.remote_connections.clone()
+        } else {
+            Vec::new()
+        };
         cx.spawn(async move |this, cx| {
-            let listed = cx
-                .background_spawn(async move {
+            let listed: Result<(PathBuf, Vec<SearchHitDto>, bool), String> = if let Some((url_text, url)) =
+                remote_listing.clone()
+            {
+                cx.background_spawn(async move {
+                    let secrets = crate::remote::system_secret_store();
+                    let entries = crate::remote::list_directory_cached(
+                        &url_text,
+                        &connections,
+                        secrets.as_ref(),
+                        Some(12_000),
+                    )?;
+                    let rows = entries
+                        .iter()
+                        .map(|entry| super::remote_ui::remote_hit(&url, entry))
+                        .collect();
+                    Ok((PathBuf::from(url_text), rows, false))
+                })
+                .await
+            } else {
+                cx.background_spawn(async move {
                     crate::browser::list_with_hidden(&path, &cancel, show_hidden, None)
                 })
-                .await;
+                .await
+            };
             let _ = this.update(cx, |this, cx| {
                 let recompute = {
                     let Some(dual) = this.dual.as_mut() else {
@@ -313,11 +341,15 @@ impl MainWindow {
                     match listed {
                         Ok((path, rows, cap)) => {
                             dual.location = path;
-                            dual.status = format!(
-                                "{} 项{}",
-                                rows.len(),
-                                if cap { "（达到上限）" } else { "" }
-                            );
+                            dual.status = if remote_listing.is_some() {
+                                format!("{} 项 · 远端（只读）", rows.len())
+                            } else {
+                                format!(
+                                    "{} 项{}",
+                                    rows.len(),
+                                    if cap { "（达到上限）" } else { "" }
+                                )
+                            };
                             dual.rows = rows;
                         }
                         Err(error) => dual.status = format!("读取失败：{error}"),
@@ -353,6 +385,13 @@ impl MainWindow {
         };
         if hits.is_empty() {
             self.transient_file_notice("请先在左栏选择文件".into(), cx);
+            return;
+        }
+        if let Some(kind_label) = self.location_readonly_kind() {
+            self.transient_file_notice(
+                format!("{kind_label}：不支持向其他位置发送或写入"),
+                cx,
+            );
             return;
         }
         if self.workspace.archive.is_some() {
@@ -648,6 +687,7 @@ impl MainWindow {
                             }
                             if event.click_count() >= 2
                                 && let Some(next) = double_click_target(&path_buf, is_dir)
+                                && (!crate::remote::is_remote_path(&path_string) || is_dir)
                             {
                                 this.dual_navigate(next, cx);
                             }
@@ -705,7 +745,17 @@ impl MainWindow {
                     .child("没有匹配的项"),
             );
         }
-        let up = location.parent().map(Path::to_path_buf);
+        let up = if let Some(url_text) = location
+            .to_str()
+            .filter(|text| crate::remote::is_remote_path(text))
+        {
+            crate::remote::RemoteUrl::parse(url_text)
+                .ok()
+                .and_then(|url| url.parent())
+                .map(|parent| PathBuf::from(parent.to_url_string()))
+        } else {
+            location.parent().map(Path::to_path_buf)
+        };
         let compare_on = compare.is_some();
         let compare_bar = compare.as_ref().map(|cmp| {
             h_flex()
@@ -830,6 +880,12 @@ impl MainWindow {
                                     .as_ref()
                                     .map(|d| d.location.clone())
                                     .unwrap_or_default();
+                                if path
+                                    .to_str()
+                                    .is_some_and(|text| crate::remote::is_remote_path(text))
+                                {
+                                    crate::remote::invalidate_directory_cache();
+                                }
                                 this.dual_navigate(path, cx);
                             })),
                     )

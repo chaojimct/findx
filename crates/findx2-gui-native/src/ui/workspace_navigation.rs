@@ -1138,6 +1138,131 @@ impl MainWindow {
                 )
                 .into_any_element();
         }
+        // 远程位置：面包屑 = 协议/user@host › 路径各级，点击任意一级回该层。
+        if let Some(url) = self.remote_url_of_location() {
+            let tokens = Self::tokens(cx);
+            let root_label = match &url.username {
+                Some(user) => format!(
+                    "{}://{}@{}",
+                    url.protocol.scheme(),
+                    user,
+                    url.host
+                ),
+                None => format!("{}://{}", url.protocol.scheme(), url.host),
+            };
+            let root_target = url.with_path("/").to_url_string();
+            let root_active = url.path == "/";
+            let mut crumb_row =
+                h_flex().flex_1().min_w_0().items_center().gap_1().overflow_hidden();
+            crumb_row = crumb_row.child(
+                div()
+                    .id("remote-address-root")
+                    .flex_shrink_0()
+                    .px_1()
+                    .py_0p5()
+                    .rounded_sm()
+                    .text_sm()
+                    .when(root_active, |v| v.bg(tokens.border_soft))
+                    .text_color(tokens.text_primary)
+                    .cursor_pointer()
+                    .child(root_label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace_navigate_remote(
+                            root_target.clone(),
+                            None,
+                            true,
+                            cx,
+                        );
+                    })),
+            );
+            for (i, (part, target_path)) in url.breadcrumbs().into_iter().enumerate() {
+                let target = url.with_path(&target_path).to_url_string();
+                let active = target_path == url.path;
+                crumb_row = crumb_row
+                    .child(div().flex_shrink_0().text_sm().text_color(tokens.text_tertiary).child("/"))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("remote-address-crumb-{i}")))
+                            .min_w_0()
+                            .max_w(px(180.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .px_1()
+                            .py_0p5()
+                            .rounded_sm()
+                            .text_sm()
+                            .when(active, |v| v.bg(tokens.border_soft))
+                            .text_color(tokens.text_primary)
+                            .cursor_pointer()
+                            .child(part)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.workspace_navigate_remote(
+                                    target.clone(),
+                                    None,
+                                    true,
+                                    cx,
+                                );
+                            })),
+                    );
+            }
+            crumb_row = crumb_row.child(
+                div()
+                    .id("remote-address-blank-edit")
+                    .flex_1()
+                    .min_w(px(12.))
+                    .h_full()
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| this.begin_path_edit(window, cx))),
+            );
+            return frame.child(crumb_row).into_any_element();
+        }
+        // 虚拟文件夹：只读平铺集合，单级面包屑。
+        if let Some(id) = self.virtual_id_of_location() {
+            let tokens = Self::tokens(cx);
+            let label = self
+                .session
+                .read(cx)
+                .prefs
+                .virtual_folders
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| f.name.clone())
+                .or_else(|| (id == "recent").then(|| "最近访问".to_string()))
+                .unwrap_or(id);
+            return frame
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .py_0p5()
+                                .rounded_sm()
+                                .text_sm()
+                                .bg(tokens.border_soft)
+                                .text_color(tokens.text_primary)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .id("virtual-address-blank-edit")
+                                .flex_1()
+                                .min_w(px(12.))
+                                .h_full()
+                                .cursor_text()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.begin_path_edit(window, cx)
+                                })),
+                        ),
+                )
+                .into_any_element();
+        }
         // 归档虚拟目录：面包屑 = 压缩包名 / 归档内目录 / 子目录，点击任意一级回该层。
         if let Some(archive) = self.workspace.archive.clone() {
             let tokens = Self::tokens(cx);

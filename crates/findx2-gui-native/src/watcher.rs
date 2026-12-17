@@ -58,6 +58,10 @@ pub fn watchable(path: &Path) -> bool {
     if s.starts_with(r"\\?\UNC\") || s.starts_with(r"//?/UNC/") {
         return false;
     }
+    // 远程位置 URL（sftp:// / ftp:// / ftps://）与虚拟文件夹不是本地文件系统路径。
+    if crate::remote::is_remote_path(s) || crate::remote::is_virtual_path(s) {
+        return false;
+    }
     // 纯 UNC（\\server\share）不是本地盘；\\?\ 前缀的本地 verbatim 路径允许。
     !(s.starts_with(r"\\") && !s.starts_with(r"\\?\"))
 }
@@ -223,6 +227,9 @@ mod tests {
         assert!(watchable(Path::new(r"\\?\C:\Users\public")));
         assert!(!watchable(Path::new(r"\\server\share\dir")));
         assert!(!watchable(Path::new(r"\\?\UNC\server\share\dir")));
+        assert!(!watchable(Path::new("ftp://host/dir")));
+        assert!(!watchable(Path::new("sftp://user@host/dir")));
+        assert!(!watchable(Path::new("findx-virtual:recent")));
     }
 
     #[test]

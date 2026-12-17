@@ -64,6 +64,12 @@ pub struct LocalPrefs {
     pub usage_preferred_depth: usize,
     #[serde(default)]
     pub browser_favorites: Vec<String>,
+    /// 远程位置连接元数据（不含密码；密码在系统凭据库）。
+    #[serde(default)]
+    pub remote_connections: Vec<crate::remote::RemoteConnection>,
+    /// 用户自定义虚拟文件夹（固定路径集合 / 保存查询 / 标签聚合）。
+    #[serde(default)]
+    pub virtual_folders: Vec<crate::remote::VirtualFolder>,
     #[serde(default, deserialize_with = "de_browser_recent")]
     pub browser_recent: Vec<BrowserRecentEntry>,
     #[serde(default)]
@@ -146,6 +152,8 @@ impl Default for LocalPrefs {
         reduce_motion: false,
             usage_preferred_depth: 3,
             browser_favorites: Vec::new(),
+            remote_connections: Vec::new(),
+            virtual_folders: Vec::new(),
             browser_recent: Vec::new(),
             browser_show_hidden: false,
             browser_column_schema: 0,

@@ -829,6 +829,21 @@ pub async fn load_preview_with_options(
     state
 }
 
+/// 远程等外部来源预览失败时的错误态（保留名称/远端路径供标题栏展示）。
+pub(crate) fn error_state(
+    generation: u64,
+    name: &str,
+    path: &str,
+    size: u64,
+    mtime: u64,
+    message: String,
+) -> PreviewState {
+    let mut state = PreviewState::loading(generation, meta_from_hit(name, path, size, mtime, false));
+    state.generation = generation;
+    apply_error(&mut state, message);
+    state
+}
+
 fn apply_error(state: &mut PreviewState, message: String) {
     state.kind = PreviewKind::Error;
     state.message = Some(message);

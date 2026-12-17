@@ -1654,6 +1654,8 @@ impl MainWindow {
                     .px_2()
                     .child(self.render_location_group("favorites", "收藏夹", favorites, cx))
                     .child(self.render_tree_group(cx))
+                    .child(self.render_remote_sidebar_section(cx))
+                    .child(self.render_virtual_folders_sidebar_section(cx))
                     .child(tag_section),
             )
     }

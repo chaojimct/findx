@@ -74,7 +74,7 @@ enum DirectoryStreamMsg {
     Error(String),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Route {
+pub(super) struct Route {
     mode: ViewMode,
     path: PathBuf,
     pub(in crate::ui) selected: Option<String>,
@@ -82,12 +82,12 @@ struct Route {
     archive_inner: Option<String>,
 }
 #[derive(Clone, Default)]
-struct History {
+pub(super) struct History {
     back: Vec<Route>,
     forward: Vec<Route>,
 }
 impl History {
-    fn push(&mut self, r: Route) {
+    pub(super) fn push(&mut self, r: Route) {
         if self.back.last() != Some(&r) {
             self.back.push(r);
             if self.back.len() > 128 {
@@ -571,8 +571,8 @@ pub(super) struct Workspace {
     /// Recursive enumeration cache for search-recursive filtering:
     /// (location key, show_hidden, rows). Flat listing stays in all_rows.
     recursive_rows: Option<(String, bool, Arc<Vec<SearchHitDto>>)>,
-    filter_generation: u64,
-    filter_cancel: Arc<AtomicBool>,
+    pub(super) filter_generation: u64,
+    pub(super) filter_cancel: Arc<AtomicBool>,
     pub(super) all_rows: Arc<Vec<SearchHitDto>>,
     pub(super) editing_path: bool,
     path_edit: crate::navigation::AddressEdit,
@@ -611,9 +611,9 @@ pub(super) struct Workspace {
     /// Sticky list sorting: 多列排序规格（最多 3 键）。空 = 自然顺序
     /// (folders first, name ascending). Re-applied after every listing/filter.
     pub(in crate::ui) sort_spec: Vec<SortTerm>,
-    pending_hit: Option<SearchHitDto>,
+    pub(super) pending_hit: Option<SearchHitDto>,
     reveal_focus: Option<String>,
-    history: History,
+    pub(super) history: History,
     pub(in crate::ui) cache: HashMap<String, (Vec<SearchHitDto>, bool)>,
     pub(super) list_generation: u64,
     /// 属性列异步读取状态（状态栏「已读取 N/M」）。
@@ -624,11 +624,11 @@ pub(super) struct Workspace {
     /// (Same generation-counter pattern as `list_generation`.)
     pub(in crate::ui) page_epoch: u64,
     rows_epoch: Option<(u64, u64)>,
-    list_cancel: Arc<AtomicBool>,
+    pub(super) list_cancel: Arc<AtomicBool>,
     /// 目录监听：本机打开的目录有外部变更时，经 150 ms 去抖后刷新当前目录。
     watch: crate::watcher::WatchHub,
     /// 列举进行中收到目录变更：列举完成后补一次刷新。
-    watch_dirty: bool,
+    pub(super) watch_dirty: bool,
     pub(super) listing: bool,
     /// 侧栏标签「新标签页平铺」镜像：与当前活动 PageContext.tag_flat_id 同步。
     pub(super) tag_flat_id: Option<String>,
@@ -640,7 +640,7 @@ pub(super) struct Workspace {
     /// in-flight prefetch cancel. Hover fires immediately.
     pub(super) prefetch_done: std::collections::VecDeque<String>,
     pub(super) prefetch_cancel: Arc<AtomicBool>,
-    window: AnyWindowHandle,
+    pub(super) window: AnyWindowHandle,
     pub(super) usage_depth: usize,
     usage_depth_pending: bool,
     usage_loaded_depth: usize,
@@ -651,12 +651,12 @@ pub(super) struct Workspace {
     usage_scene_more_depth: bool,
     usage_volume: crate::usage_volume::State,
     pub(super) usage_page_cache: Arc<std::sync::Mutex<crate::indexed_depth::PageCache>>,
-    inspector: crate::usage_inspector::State,
+    pub(super) inspector: crate::usage_inspector::State,
     inspector_pin: Option<(crate::usage_inspector::Source,crate::disk_usage::Node)>,
     side_buttons: [bool;2],
-    engine_usage: bool,
-    engine_busy: bool,
-    engine_cancel: Arc<AtomicBool>,
+    pub(super) engine_usage: bool,
+    pub(super) engine_busy: bool,
+    pub(super) engine_cancel: Arc<AtomicBool>,
     engine_checked: bool,
     engine_next: Option<u32>,
     pub(super) engine_generation: Option<(u64, u64)>,
@@ -674,8 +674,8 @@ pub(super) struct Workspace {
     usage_scene_generation: u64,
     usage_layout_inflight: bool,
     usage_pending_from: Option<PathBuf>,
-    usage_pending_direction:i8,
-    usage_pending_history:Option<History>,
+    pub(super) usage_pending_direction:i8,
+    pub(super) usage_pending_history:Option<History>,
     usage_tree_revision: usize,
     usage_camera: crate::usage_view::Camera,
     usage_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -699,9 +699,9 @@ pub(super) struct Workspace {
     pub(in crate::ui) scanning: bool,
     pub(in crate::ui) scan_stale: bool,
     usage_focus: Option<String>,
-    suspend_preview: bool,
+    pub(super) suspend_preview: bool,
     scan_status: String,
-    operation: Option<FileAction>,
+    pub(super) operation: Option<FileAction>,
     source: Option<SearchHitDto>,
     source_identity: Option<crate::file_identity::FileStamp>,
     target: Entity<InputState>,
@@ -1529,7 +1529,7 @@ impl MainWindow {
                 .or_else(|| Some(root_hit(&self.workspace.location)))
         }
     }
-    fn current_route(&self) -> Route {
+    pub(super) fn current_route(&self) -> Route {
         Route {
             mode: self.workspace.mode,
             path: self.workspace.location.clone(),
@@ -1643,7 +1643,7 @@ impl MainWindow {
     /// Single choke point for ViewMode changes: bumps `page_epoch` (drives
     /// the page-enter slide) only on an actual change, never on same-mode
     /// re-navigation (path moves must not replay the enter animation).
-    fn set_workspace_mode(&mut self, mode: ViewMode) {
+    pub(super) fn set_workspace_mode(&mut self, mode: ViewMode) {
         if self.workspace.mode != mode {
             // The filter belongs to directory mode. Leave it settled:
             // an empty field starts collapsed on the next directory visit,
@@ -1721,6 +1721,18 @@ impl MainWindow {
         let input = self.workspace.path.clone();
         let text = if is_home_path(&self.workspace.location) {
             HOME_LABEL.into()
+        } else if let Some(id) = crate::remote::parse_virtual_location(&display_path(&self.workspace.location)) {
+            let name = self
+                .session
+                .read(cx)
+                .prefs
+                .virtual_folders
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| f.name.clone())
+                .or_else(|| (id == "recent").then(|| "最近访问".to_string()))
+                .unwrap_or(id);
+            format!("虚拟文件夹：{name}")
         } else if let Some(archive) = &self.workspace.archive {
             crate::archive_tree::display_in_archive(
                 &display_path(&archive.archive_path),
@@ -1868,6 +1880,8 @@ impl MainWindow {
             && !query.is_empty()
             && self.workspace.mode == ViewMode::Directory
             && self.workspace.archive.is_none()
+            && !crate::remote::is_remote_path(&display_path(&self.workspace.location))
+            && !crate::remote::is_virtual_path(&display_path(&self.workspace.location))
         {
             let location = self.workspace.location.clone();
             let hidden = self.workspace.show_hidden;
@@ -2181,6 +2195,18 @@ impl MainWindow {
         // 进入真实目录/占用时退出标签平铺虚拟页。
         if mode != ViewMode::Directory || !path.to_string_lossy().starts_with("标签：") {
             self.workspace.tag_flat_id = None;
+        }
+        // 远程位置 / 虚拟文件夹：合成 URL 不经过本地文件系统与归档分支。
+        if mode == ViewMode::Directory {
+            let raw = display_path(&path);
+            if crate::remote::is_remote_path(&raw) {
+                self.workspace_navigate_remote(raw, focus, remember, cx);
+                return;
+            }
+            if crate::remote::is_virtual_path(&raw) {
+                self.workspace_navigate_virtual(raw, focus, remember, cx);
+                return;
+            }
         }
         // 归档虚拟目录：路径命中真实压缩包（a.zip 或 a.zip/dir/file）则进入归档只读浏览。
         if mode == ViewMode::Directory
@@ -2900,6 +2926,20 @@ pub(super) fn workspace_navigate_archive(
         false
     }
     pub(super) fn workspace_up(&mut self, cx: &mut Context<Self>) {
+        // 远程位置：上移在远端路径内回上级；主机根再上移回本地根/主页。
+        if let Some(url) = self.remote_url_of_location() {
+            if let Some(parent) = url.parent() {
+                let focus = Some(url.to_url_string());
+                self.workspace_navigate_remote(parent.to_url_string(), focus, true, cx);
+            } else {
+                self.workspace_navigate(PathBuf::from(HOME_PATH), ViewMode::Usage, None, true, cx);
+            }
+            return;
+        }
+        // 虚拟文件夹是平铺集合，没有文件系统上级。
+        if self.virtual_id_of_location().is_some() {
+            return;
+        }
         // 归档虚拟目录：上移先在归档内回上级；已在归档根则退回压缩包所在物理目录。
         if let Some(archive) = self.workspace.archive.clone() {
             let archive_display = display_path(&archive.archive_path);
@@ -2971,6 +3011,13 @@ pub(super) fn workspace_navigate_archive(
             } else {
                 self.start_workspace_scan(true, cx);
             }
+        } else if let Some(url) = self.remote_url_of_location() {
+            let focus = self.active_workspace_hit().map(|h| h.path);
+            crate::remote::invalidate_directory_cache();
+            self.workspace_navigate_remote(url.to_url_string(), focus, false, cx);
+        } else if let Some(id) = self.virtual_id_of_location() {
+            let focus = self.active_workspace_hit().map(|h| h.path);
+            self.workspace_navigate_virtual(crate::remote::virtual_location(&id), focus, false, cx);
         } else if let Some(tag_id) = self.workspace.tag_flat_id.clone() {
             self.reload_tag_flat_tab(&tag_id, cx);
         } else if let Some(archive) = self.workspace.archive.clone() {
@@ -2990,11 +3037,20 @@ pub(super) fn workspace_navigate_archive(
     /// 历史/搜索/占用页不挂；本机判断与去重由 `WatchHub::sync` 负责。
     fn watch_targets(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        if self.workspace.mode == ViewMode::Directory && self.workspace.tag_flat_id.is_none() && self.workspace.archive.is_none() {
+        if self.workspace.mode == ViewMode::Directory
+            && self.workspace.tag_flat_id.is_none()
+            && self.workspace.archive.is_none()
+            && !crate::remote::is_remote_path(&display_path(&self.workspace.location))
+            && !crate::remote::is_virtual_path(&display_path(&self.workspace.location))
+        {
             out.push(self.workspace.location.clone());
         }
         for tab in &self.workspace.tabs {
-            if tab.tag_flat_id.is_none() && tab.archive.is_none() {
+            if tab.tag_flat_id.is_none()
+                && tab.archive.is_none()
+                && !crate::remote::is_remote_path(&display_path(&tab.location))
+                && !crate::remote::is_virtual_path(&display_path(&tab.location))
+            {
                 out.push(tab.location.clone());
             }
         }
@@ -3100,6 +3156,14 @@ pub(super) fn workspace_navigate_archive(
             self.activate_archive_hit(hit, cx);
             return;
         }
+        if crate::remote::is_remote_path(&hit.path) {
+            if hit.is_directory {
+                self.workspace_navigate(PathBuf::from(&hit.path), ViewMode::Directory, None, true, cx);
+            } else {
+                self.open_remote_file(hit, cx);
+            }
+            return;
+        }
         if hit.is_directory {
             self.workspace_navigate(hit.path.into(), ViewMode::Directory, None, true, cx);
         } else if findx2_archive::is_archive_name(&hit.name) {
@@ -3169,6 +3233,20 @@ pub(super) fn workspace_navigate_archive(
         if let Some(h) = self.active_workspace_hit() {
             if self.workspace.archive.is_some() {
                 self.activate_archive_hit(h, cx);
+                return;
+            }
+            if crate::remote::is_remote_path(&h.path) {
+                if h.is_directory {
+                    self.workspace_navigate(
+                        PathBuf::from(&h.path),
+                        ViewMode::Directory,
+                        None,
+                        true,
+                        cx,
+                    );
+                } else {
+                    self.open_remote_file(h, cx);
+                }
                 return;
             }
             if h.is_directory {
@@ -5184,7 +5262,7 @@ mod interaction_contract_tests {
 }
 
 impl MainWindow {
-    fn remember_directory(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn remember_directory(&mut self, cx: &mut Context<Self>) {
         let path = display_path(&self.workspace.location);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

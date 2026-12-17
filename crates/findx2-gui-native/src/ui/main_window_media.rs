@@ -1183,6 +1183,8 @@ impl MainWindow {
             return;
         };
         // 新目标：模型代自增（旧目标的异步解析结果一律作废）。
+        let remote_preview = crate::remote::is_remote_path(&hit.path);
+        let remote_connections = self.session.read(cx).prefs.remote_connections.clone();
         self.model_gen = self.model_gen.wrapping_add(1);
         // 换文件时 PDF 页码归零，避免新文件继承上一个文件的当前页。
         let same_preview_file = self
@@ -1260,17 +1262,17 @@ impl MainWindow {
             // 支持的格式默认进内容视图（标题搜索/文件浏览也一样）；
             // 系统版式必须手动进入。
             self.preview_snippet_view =
-                !hit.is_directory && content_supported && !system_preview;
+                !hit.is_directory && content_supported && !system_preview && !remote_preview;
             self.preview_snippet_lock = false;
         }
         // 选中行无摘要时按需补第 0 窗（列表首屏只填前 N 行；失败静默）。
-        if hit.snippet.is_empty() {
+        if hit.snippet.is_empty() && !remote_preview {
             let entry_idx = hit.entry_idx;
             self.fetch_snippet_window(entry_idx, 0, false, cx);
         }
         // 内容视图需要预取全文/编号列表。
         let prefer_native = system_preview;
-        if self.preview_snippet_view && !hit.is_directory {
+        if self.preview_snippet_view && !hit.is_directory && !remote_preview {
             self.fetch_full_text(hit.entry_idx, cx);
             self.fetch_snippet_list(hit.entry_idx, cx);
             // docx / md：纯 Rust 块解析 → 命中上下文自绘真版式（零外部进程）。
@@ -1317,6 +1319,46 @@ impl MainWindow {
             let loaded = cx
                 .background_spawn(async move {
                     let mut hit = hit;
+                    if remote_preview {
+                        let remote_path = hit.path.clone();
+                        let secrets = crate::remote::system_secret_store();
+                        return match crate::remote::download_to_cache(
+                            &remote_path,
+                            &remote_connections,
+                            secrets.as_ref(),
+                            32 * 1024 * 1024,
+                            Some(12_000),
+                        ) {
+                            Ok(local) => {
+                                let local_text = local.to_string_lossy().into_owned();
+                                let mut loaded = preview::load_preview_with_options(
+                                    generation,
+                                    &hit.name,
+                                    &local_text,
+                                    hit.size,
+                                    hit.mtime,
+                                    false,
+                                    options,
+                                    false,
+                                    cancel,
+                                )
+                                .await;
+                                if let Some(meta) = loaded.meta.as_mut() {
+                                    meta.path = remote_path.clone();
+                                    meta.kind_label = format!("远端 · {}", meta.kind_label);
+                                }
+                                loaded
+                            }
+                            Err(error) => preview::error_state(
+                                generation,
+                                &hit.name,
+                                &remote_path,
+                                hit.size,
+                                hit.mtime,
+                                format!("远端读取失败：{error}"),
+                            ),
+                        };
+                    }
                     if local_file {
                         if let Ok(meta) = std::fs::metadata(&hit.path) {
                             hit.size = meta.len();
@@ -1375,11 +1417,17 @@ impl MainWindow {
                     );
                 }
                 this.preview = loaded;
+                let preview_remote = this
+                    .preview
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| crate::remote::is_remote_path(&m.path));
                 // 自渲染 PDF 页：顺手取本页命中框（翻页重载也会经过这里）。
                 // 预取（request 时并行发出）通常已命中：仅当框缺失/过期
                 //（页被钳制、查询已换代）才按实际页补一次，避免重复请求。
-                if let (Some(pdf), Some(meta)) =
-                    (this.preview.pdf, this.preview.meta.clone())
+                if !preview_remote
+                    && let (Some(pdf), Some(meta)) =
+                        (this.preview.pdf, this.preview.meta.clone())
                 {
                     let hl_fresh = this.preview.pdf_hl_path.as_deref()
                         == Some(meta.path.as_str())
@@ -1391,7 +1439,7 @@ impl MainWindow {
                             this.fetch_pdf_boxes(idx, pdf.page, path, cx);
                         }
                     }
-                } else if this.preview.kind == PreviewKind::Image {
+                } else if this.preview.kind == PreviewKind::Image && !preview_remote {
                     // 图片：取 OCR 行框用于预览定位（首次/换图/换查询才请求）。
                     if let (Some(meta), Some(h)) =
                         (this.preview.meta.clone(), this.active_workspace_hit())

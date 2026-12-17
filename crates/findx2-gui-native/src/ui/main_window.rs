@@ -29,6 +29,8 @@ mod file_context;
 mod search_session;
 #[path = "tag_actions.rs"]
 mod tag_actions;
+#[path = "remote_ui.rs"]
+mod remote_ui;
 use search_session::SearchSnapshot;
 #[path = "workspace.rs"]
 pub(super) mod workspace;
@@ -474,6 +476,9 @@ pub struct MainWindow {
     tag_store_path: PathBuf,
     tag_name_input: Entity<InputState>,
     tag_editor: Option<TagEditor>,
+    remote_dialog: Option<remote_ui::RemoteDialog>,
+    /// 远端/虚拟只读位置的全量行（顶部搜索框只在当前列表内筛选，不进入本地全局检索）。
+    readonly_filter_base: Vec<SearchHitDto>,
     tag_manager_open: bool,
     path_prefix: String,
     size_min: String,
@@ -975,6 +980,8 @@ impl MainWindow {
             tag_store_path,
             tag_name_input: tag_name_input.clone(),
             tag_editor: None,
+            remote_dialog: None,
+            readonly_filter_base: Vec::new(),
             tag_manager_open: false,
             path_prefix: String::new(),
             size_min: String::new(),
@@ -1607,6 +1614,10 @@ impl MainWindow {
         }
         // 网络位置不在列举后自动批量读 Shell 属性（每次可能都是一次网络往返）。
         if crate::drive_profile::is_network_path(&self.workspace.location) {
+            return;
+        }
+        let loc_text = self.workspace.location.to_string_lossy();
+        if crate::remote::is_remote_path(&loc_text) || crate::remote::is_virtual_path(&loc_text) {
             return;
         }
         let props = self.workspace.table.read(cx).delegate().props.clone();
@@ -2761,6 +2772,7 @@ impl Render for MainWindow {
                 if this.text_edit_active(window, cx)
                     || this.file_actions.busy
                     || this.workspace.archive.is_some()
+                    || this.location_readonly_kind().is_some()
                 {
                     return;
                 }
@@ -2770,6 +2782,7 @@ impl Render for MainWindow {
                 if this.text_edit_active(window, cx)
                     || this.file_actions.busy
                     || this.workspace.archive.is_some()
+                    || this.location_readonly_kind().is_some()
                 {
                     return;
                 }
@@ -3184,6 +3197,9 @@ impl Render for MainWindow {
             })
             .when(self.tag_editor.is_some(), |view| {
                 view.child(self.render_tag_editor(cx))
+            })
+            .when(self.remote_dialog.is_some(), |view| {
+                view.child(self.render_remote_dialog(cx))
             })
             .when(self.shell_more.is_some(), |view| {
                 view.child(self.render_shell_more_menu(cx))

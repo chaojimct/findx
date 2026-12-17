@@ -105,6 +105,14 @@ impl MainWindow {
     }
 
     pub(crate) fn schedule_search(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // 远端/虚拟位置：顶部搜索只筛选当前列表，不混入本地索引结果。
+        if self.workspace.mode == ViewMode::Directory
+            && self.location_readonly_kind().is_some()
+        {
+            let query = self.search.read(cx).value().to_string();
+            self.filter_readonly_rows(&query, cx);
+            return;
+        }
         if self.workspace.mode != ViewMode::Search {
             self.workspace_switch(ViewMode::Search, cx);
         }

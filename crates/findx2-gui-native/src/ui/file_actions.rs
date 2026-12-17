@@ -1082,7 +1082,8 @@ impl MainWindow {
         let directory = context == FileMenuContext::Directory;
         let busy = self.file_actions.busy || self.workspace.op_busy;
         // 归档虚拟目录只读：写操作与 Shell 宿主操作全部禁用（合成路径不是真实文件）。
-        let archive_ro = self.workspace.archive.is_some();
+        let readonly_kind = self.location_readonly_kind();
+        let archive_ro = self.workspace.archive.is_some() || readonly_kind.is_some();
         let lock = busy || archive_ro;
         let paste = !self.file_actions.clipboard.sources.is_empty()
             && !busy
@@ -1730,6 +1731,17 @@ impl MainWindow {
         };
         let single = hits.len() == 1;
         // 归档虚拟目录只读：写操作、Shell 宿主操作、暂存架/双栏发送一律拦截并提示。
+        if let Some(kind_label) = self.location_readonly_kind() {
+            if matches!(kind, 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 14 | 15 | 16 | 17 | 18) {
+                self.transient_file_notice(
+                    format!("{kind_label}：不支持修改、删除、新建或跨位置发送"),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        }
+        // 归档虚拟目录只读：写操作、Shell 宿主操作、暂存架/双栏发送一律拦截并提示。
         if self.workspace.archive.is_some() && matches!(kind, 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 14 | 15 | 16 | 17 | 18) {
             self.transient_file_notice(
                 "压缩包内为只读浏览：请先解压或复制到外部目录再操作".into(),
@@ -2122,6 +2134,25 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         if hits.is_empty() || self.file_actions.busy {
+            return;
+        }
+        if let Some(kind_label) = self.location_readonly_kind() {
+            self.transient_file_notice(
+                format!("{kind_label}：不支持把文件移入或写入"),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if target
+            .to_str()
+            .is_some_and(|text| crate::remote::is_remote_path(text) || crate::remote::is_virtual_path(text))
+        {
+            self.transient_file_notice(
+                "目标位置为远端/虚拟文件夹（只读）：首期不支持上传或写入".into(),
+                cx,
+            );
+            cx.notify();
             return;
         }
         if self.workspace.archive.is_some() {

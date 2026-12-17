@@ -302,7 +302,7 @@ impl MainWindow {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if self.workspace.archive.is_some() {
+        if self.workspace.archive.is_some() || self.location_readonly_kind().is_some() {
             return;
         }
         let mut paths: Vec<String> = self
