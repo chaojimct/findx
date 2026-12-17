@@ -1222,25 +1222,36 @@ impl IndexStore {
     }
 
     /// 按统一策略的某个作用域，把命中条目打成“策略墓碑”。
+    ///
+    /// 首建实测：4.7M 条 × 16 条规则串行跑 82 s（占首建 135 s 的 61%）。匹配只读，改为
+    /// rayon 并行求命中集（索引序保持稳定），再串行落位图/属性，语义与串行逐条一致。
     pub fn mark_excluded_entries_for_scope(&mut self, scope: findx2_policy::Scope) -> usize {
         let Some(matcher) = self.matcher.clone() else {
             return 0;
         };
+        let hits: Vec<u32> = (0..self.entries.len())
+            .into_par_iter()
+            .filter_map(|idx| {
+                let e = &self.entries[idx];
+                if e.is_deleted() {
+                    return None;
+                }
+                let is_dir = e.is_dir_entry();
+                let Ok(path) = self.entry_display_path(idx) else {
+                    return None;
+                };
+                if matcher.is_excluded_with_kind(&path, is_dir, scope) {
+                    Some(idx as u32)
+                } else {
+                    None
+                }
+            })
+            .collect();
         let mut marked = 0usize;
-        for idx in 0..self.entries.len() {
-            if self.entries[idx].is_deleted() {
-                continue;
-            }
-            let is_dir = self.entries[idx].is_dir_entry();
-            let Ok(path) = self.entry_display_path(idx) else {
-                continue;
-            };
-            if matcher.is_excluded_with_kind(&path, is_dir, scope) {
-                self.policy_excluded.insert(idx as u32);
-                self.entries[idx].attrs |=
-                    FileEntry::ATTR_POLICY_EXCLUDED;
-                marked += 1;
-            }
+        for idx in hits {
+            self.policy_excluded.insert(idx);
+            self.entries[idx as usize].attrs |= FileEntry::ATTR_POLICY_EXCLUDED;
+            marked += 1;
         }
         if marked > 0 {
             self.mark_full_resync();
@@ -1268,20 +1279,21 @@ impl IndexStore {
             .iter()
             .map(|v| v.root_prefix.clone())
             .collect();
-        let mut candidates = Vec::new();
-        for idx in 0..self.entries.len() {
-            if self.entries[idx].is_deleted() || self.entries[idx].is_dir_entry() {
-                continue;
-            }
-            let Ok(name) = self.name_str(&self.entries[idx]) else {
-                continue;
-            };
-            if name.eq_ignore_ascii_case(".gitignore") {
-                if let Ok(path) = self.entry_display_path(idx) {
-                    candidates.push(path);
+        let candidates: Vec<String> = (0..self.entries.len())
+            .into_par_iter()
+            .filter_map(|idx| {
+                let e = &self.entries[idx];
+                if e.is_deleted() || e.is_dir_entry() {
+                    return None;
                 }
-            }
-        }
+                let name = self.name_str(e).ok()?;
+                if name.eq_ignore_ascii_case(".gitignore") {
+                    self.entry_display_path(idx).ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
         let gitignore = findx2_policy::GitIgnoreSet::discover(&self.policy.gitignore, candidates);
         findx2_policy::CompiledPolicy::compile(&self.policy, &roots, gitignore)
     }

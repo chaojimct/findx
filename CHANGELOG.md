@@ -8,6 +8,11 @@
 
 # Changelog
 
+## [2.7.19] - 2026-12-17
+
+### 首建提速（M0 实测驱动）
+- **策略排除并行匹配**：`mark_excluded_entries_for_scope` 改为 rayon 并行只读求命中集（索引序稳定）再串行落位图/属性；`compile_policy` 的 `.gitignore` 候选发现同步并行化。管理员 UAC 实机首建（C:，4.79M 条 × 16 条规则）：策略阶段约 80 s → 十几秒，首建总时长 **135.3 s → 100.7 s（-25.6%）**。
+- **UAC 实机首建基线**：`docs/perf-baseline-2026-12-17.md` 增补管理员实测段（`v5_index_bytes=0`、`v7_manifest=true`、`trigram_ready=true`、`tri_pending=0`、v7 500 MB、RSS 412/489 MB），原始 JSON 存 `docs/perf-firstrun-uac-2026-12-17.json`。
 ## [2.7.18] - 2026-12-17
 
 ### 稳态搜索与加载（M3 部分）
