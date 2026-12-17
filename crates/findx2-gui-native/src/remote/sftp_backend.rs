@@ -298,6 +298,9 @@ mod tests {
             root: "/".into(),
             auth: RemoteAuthMethod::Password,
             key_path: None,
+            s3_endpoint: None,
+            s3_region: None,
+            s3_path_style: false,
         };
         let secrets = super::super::MemorySecretStore::default();
         super::super::SecretStore::set(&secrets, &conn.credential_key(), "password").unwrap();

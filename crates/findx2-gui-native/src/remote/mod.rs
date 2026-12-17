@@ -1,13 +1,15 @@
-//! 远程位置（SFTP / FTP / FTPS）与虚拟文件夹的只读提供者。
+//! 远程位置（SFTP / FTP / FTPS / S3）与虚拟文件夹的只读提供者。
 //!
-//! 位置用 `scheme://[user@]host[:port]/path` 形式表示；本地路径、归档路径与
-//! `findx-home` 仍走原有快路径，不经过本模块。远程提供者首期只读：列目录与
-//! 下载到本地临时缓存供预览/打开，不提供写回。
+//! 位置用 `scheme://[user@]host[:port]/path` 形式表示；S3 用
+//! `s3://bucket/prefix`，连接配置保存 endpoint/region/路径风格。本地路径、
+//! 归档路径与 `findx-home` 仍走原有快路径，不经过本模块。远程提供者首期
+//! 只读：列目录与下载到本地临时缓存供预览/打开，不提供写回。
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 
 pub mod ftp_backend;
+pub mod s3_backend;
 pub mod sftp_backend;
 pub mod virtual_folders;
 
@@ -22,6 +24,7 @@ pub enum RemoteProtocol {
     Ftp,
     Ftps,
     Sftp,
+    S3,
 }
 
 impl RemoteProtocol {
@@ -30,6 +33,7 @@ impl RemoteProtocol {
             Self::Ftp => "ftp",
             Self::Ftps => "ftps",
             Self::Sftp => "sftp",
+            Self::S3 => "s3",
         }
     }
 
@@ -38,6 +42,7 @@ impl RemoteProtocol {
             Self::Ftp => "FTP",
             Self::Ftps => "FTPS",
             Self::Sftp => "SFTP",
+            Self::S3 => "S3",
         }
     }
 
@@ -45,6 +50,7 @@ impl RemoteProtocol {
         match self {
             Self::Ftp | Self::Ftps => 21,
             Self::Sftp => 22,
+            Self::S3 => 443,
         }
     }
 
@@ -53,6 +59,7 @@ impl RemoteProtocol {
             "ftp" => Some(Self::Ftp),
             "ftps" => Some(Self::Ftps),
             "sftp" | "ssh" => Some(Self::Sftp),
+            "s3" => Some(Self::S3),
             _ => None,
         }
     }
@@ -88,6 +95,16 @@ pub struct RemoteConnection {
     pub auth: RemoteAuthMethod,
     #[serde(default)]
     pub key_path: Option<String>,
+    /// S3 兼容 endpoint（如 `https://s3.amazonaws.com`、`http://127.0.0.1:9000`）；
+    /// 留空走 AWS 官方 endpoint。
+    #[serde(default)]
+    pub s3_endpoint: Option<String>,
+    /// S3 region，留空使用 `us-east-1`。
+    #[serde(default)]
+    pub s3_region: Option<String>,
+    /// S3 强制 path-style 寻址（MinIO/R2/本地兼容服务常用）。
+    #[serde(default)]
+    pub s3_path_style: bool,
 }
 
 impl RemoteConnection {
@@ -99,11 +116,25 @@ impl RemoteConnection {
         normalize_path(&self.root)
     }
 
+    pub fn s3_region_or_default(&self) -> String {
+        self.s3_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("us-east-1")
+            .to_string()
+    }
+
     /// 侧栏点击该连接时打开的 URL。
     pub fn home_url(&self) -> RemoteUrl {
         RemoteUrl {
             protocol: self.protocol,
-            username: (!self.username.is_empty()).then(|| self.username.clone()),
+            username: if self.protocol == RemoteProtocol::S3 {
+                // S3 连接把 Access Key ID 保存在 username 元数据里，但不出现在 URL 中。
+                None
+            } else {
+                (!self.username.is_empty()).then(|| self.username.clone())
+            },
             host: self.host.clone(),
             port: self.port,
             path: self.root_path(),
@@ -112,6 +143,11 @@ impl RemoteConnection {
 
     pub fn credential_key(&self) -> String {
         credential_key(&self.id)
+    }
+
+    /// S3 临时凭据的 Session Token 单独存一条凭据，不写入 prefs。
+    pub fn session_token_key(&self) -> String {
+        format!("{}:session-token", credential_key(&self.id))
     }
 }
 
@@ -364,6 +400,25 @@ pub struct ResolvedAuth {
     pub secret: Option<String>,
     pub method: RemoteAuthMethod,
     pub key_path: Option<String>,
+    pub session_token: Option<String>,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub path_style: bool,
+}
+
+impl ResolvedAuth {
+    fn plain(username: String, secret: Option<String>, method: RemoteAuthMethod, key_path: Option<String>) -> Self {
+        Self {
+            username,
+            secret,
+            method,
+            key_path,
+            session_token: None,
+            endpoint: None,
+            region: None,
+            path_style: false,
+        }
+    }
 }
 
 /// 系统凭据库抽象。生产环境 Windows 走凭据管理器，其他平台与测试用内存/文件实现。
@@ -461,8 +516,13 @@ pub fn system_secret_store() -> Arc<dyn SecretStore> {
 }
 
 fn connection_matches(conn: &RemoteConnection, url: &RemoteUrl) -> bool {
-    if conn.protocol != url.protocol
-        || !conn.host.eq_ignore_ascii_case(&url.host)
+    if conn.protocol != url.protocol {
+        return false;
+    }
+    if url.protocol == RemoteProtocol::S3 {
+        return conn.host.eq_ignore_ascii_case(&url.host);
+    }
+    if !conn.host.eq_ignore_ascii_case(&url.host)
         || conn.effective_port() != url.effective_port()
     {
         return false;
@@ -477,6 +537,26 @@ fn resolve_connection<'a>(
     url: &RemoteUrl,
     connections: &'a [RemoteConnection],
 ) -> Option<&'a RemoteConnection> {
+    if url.protocol == RemoteProtocol::S3 {
+        // 优先精确匹配 bucket；否则允许一个未绑定 bucket 的 S3 连接（或唯一 S3 连接）。
+        if let Some(exact) = connections
+            .iter()
+            .find(|conn| conn.protocol == RemoteProtocol::S3 && conn.host.eq_ignore_ascii_case(&url.host))
+        {
+            return Some(exact);
+        }
+        if let Some(generic) = connections
+            .iter()
+            .find(|conn| conn.protocol == RemoteProtocol::S3 && conn.host.trim().is_empty())
+        {
+            return Some(generic);
+        }
+        let mut s3_conns = connections
+            .iter()
+            .filter(|conn| conn.protocol == RemoteProtocol::S3);
+        let first = s3_conns.next()?;
+        return s3_conns.next().is_none().then_some(first);
+    }
     connections
         .iter()
         .find(|conn| connection_matches(conn, url))
@@ -488,6 +568,31 @@ fn resolve_auth(
     secrets: &dyn SecretStore,
 ) -> Result<ResolvedAuth, String> {
     if let Some(conn) = resolve_connection(url, connections) {
+        if conn.protocol == RemoteProtocol::S3 {
+            let secret = secrets.get(&conn.credential_key())?;
+            let session_token = secrets.get(&conn.session_token_key())?;
+            if conn.username.trim().is_empty() {
+                return Err("S3 连接缺少 Access Key ID：请编辑该连接补充".into());
+            }
+            if secret.as_deref().unwrap_or("").is_empty() {
+                return Err("缺少 S3 凭据：请编辑该连接并填写 Secret Access Key".into());
+            }
+            return Ok(ResolvedAuth {
+                username: conn.username.clone(),
+                secret,
+                method: RemoteAuthMethod::Password,
+                key_path: None,
+                session_token,
+                endpoint: conn
+                    .s3_endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                region: Some(conn.s3_region_or_default()),
+                path_style: conn.s3_path_style,
+            });
+        }
         let secret = secrets.get(&conn.credential_key())?;
         let username = if conn.username.is_empty() {
             url.username.clone().unwrap_or_default()
@@ -499,37 +604,41 @@ fn resolve_auth(
                 if secret.is_none() && url.protocol == RemoteProtocol::Sftp {
                     return Err("缺少凭据：请在侧栏网络位置中编辑该连接并填写密码".into());
                 }
-                Ok(ResolvedAuth {
+                Ok(ResolvedAuth::plain(
                     username,
                     secret,
-                    method: RemoteAuthMethod::Password,
-                    key_path: None,
-                })
+                    RemoteAuthMethod::Password,
+                    None,
+                ))
             }
             RemoteAuthMethod::PrivateKey => {
                 let Some(path) = conn.key_path.clone().filter(|p| !p.trim().is_empty()) else {
                     return Err("连接配置缺少私钥文件路径".into());
                 };
-                Ok(ResolvedAuth {
+                Ok(ResolvedAuth::plain(
                     username,
                     secret,
-                    method: RemoteAuthMethod::PrivateKey,
-                    key_path: Some(path),
-                })
+                    RemoteAuthMethod::PrivateKey,
+                    Some(path),
+                ))
             }
         };
     }
     let username = url.username.clone().unwrap_or_default();
     match url.protocol {
+        RemoteProtocol::S3 => {
+            let _ = username;
+            Err("未找到该 S3 连接：请先在侧栏「网络位置」新增连接并保存凭据".into())
+        }
         RemoteProtocol::Sftp => Err("未找到该 SFTP 连接：请先在侧栏「网络位置」新增连接并保存凭据".into()),
         RemoteProtocol::Ftp | RemoteProtocol::Ftps => {
             if username.is_empty() || username.eq_ignore_ascii_case("anonymous") {
-                Ok(ResolvedAuth {
-                    username: "anonymous".into(),
-                    secret: Some("anonymous@".into()),
-                    method: RemoteAuthMethod::Password,
-                    key_path: None,
-                })
+                Ok(ResolvedAuth::plain(
+                    "anonymous".into(),
+                    Some("anonymous@".into()),
+                    RemoteAuthMethod::Password,
+                    None,
+                ))
             } else {
                 Err("未找到该 FTP 连接：请先在侧栏「网络位置」新增连接并保存凭据".into())
             }
@@ -597,6 +706,7 @@ pub fn list_directory(
     match url.protocol {
         RemoteProtocol::Sftp => sftp_backend::list(&url, &auth, timeout),
         RemoteProtocol::Ftp | RemoteProtocol::Ftps => ftp_backend::list(&url, &auth, timeout),
+        RemoteProtocol::S3 => s3_backend::list(&url, &auth, timeout),
     }
 }
 
@@ -616,6 +726,7 @@ pub fn read_file(
         RemoteProtocol::Ftp | RemoteProtocol::Ftps => {
             ftp_backend::read(&url, &auth, max_bytes, timeout)
         }
+        RemoteProtocol::S3 => s3_backend::read(&url, &auth, max_bytes, timeout),
     }
 }
 
@@ -665,35 +776,73 @@ pub fn test_connection(
     secret: Option<&str>,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<RemoteEntry>, String> {
+    test_connection_with_token(conn, secret, None, timeout_ms)
+}
+
+/// 同 `test_connection`，额外携带 S3 Session Token（临时凭据）。
+pub fn test_connection_with_token(
+    conn: &RemoteConnection,
+    secret: Option<&str>,
+    session_token: Option<&str>,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<RemoteEntry>, String> {
     let url = conn.home_url();
     let timeout = timeout_or_default(timeout_ms);
+    if conn.protocol == RemoteProtocol::S3 {
+        if conn.username.trim().is_empty() {
+            return Err("请填写 S3 Access Key ID".into());
+        }
+        let Some(secret) = secret.filter(|s| !s.is_empty()) else {
+            return Err("请填写 S3 Secret Access Key".into());
+        };
+        let auth = ResolvedAuth {
+            username: conn.username.clone(),
+            secret: Some(secret.to_string()),
+            method: RemoteAuthMethod::Password,
+            key_path: None,
+            session_token: session_token
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            endpoint: conn
+                .s3_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            region: Some(conn.s3_region_or_default()),
+            path_style: conn.s3_path_style,
+        };
+        return s3_backend::list(&url, &auth, timeout);
+    }
     match conn.auth {
         RemoteAuthMethod::Password => {
-            let auth = ResolvedAuth {
-                username: if conn.username.is_empty() {
+            let auth = ResolvedAuth::plain(
+                if conn.username.is_empty() {
                     "anonymous".into()
                 } else {
                     conn.username.clone()
                 },
-                secret: secret.map(str::to_string),
-                method: RemoteAuthMethod::Password,
-                key_path: None,
-            };
+                secret.map(str::to_string),
+                RemoteAuthMethod::Password,
+                None,
+            );
             if conn.protocol == RemoteProtocol::Sftp && auth.secret.is_none() {
                 return Err("请填写密码".into());
             }
             match conn.protocol {
                 RemoteProtocol::Sftp => sftp_backend::list(&url, &auth, timeout),
+                RemoteProtocol::S3 => unreachable!("S3 handled above"),
                 _ => ftp_backend::list(&url, &auth, timeout),
             }
         }
         RemoteAuthMethod::PrivateKey => {
-            let auth = ResolvedAuth {
-                username: conn.username.clone(),
-                secret: secret.map(str::to_string),
-                method: RemoteAuthMethod::PrivateKey,
-                key_path: conn.key_path.clone(),
-            };
+            let auth = ResolvedAuth::plain(
+                conn.username.clone(),
+                secret.map(str::to_string),
+                RemoteAuthMethod::PrivateKey,
+                conn.key_path.clone(),
+            );
             match conn.protocol {
                 RemoteProtocol::Sftp => sftp_backend::list(&url, &auth, timeout),
                 _ => Err("私钥登录仅支持 SFTP".into()),
@@ -763,6 +912,9 @@ mod tests {
             root: "/home/alice".into(),
             auth: RemoteAuthMethod::Password,
             key_path: None,
+            s3_endpoint: None,
+            s3_region: None,
+            s3_path_style: false,
         };
         let secrets = MemorySecretStore::default();
         let url = RemoteUrl::parse("sftp://nas.local/home/alice/docs").unwrap();
@@ -778,6 +930,53 @@ mod tests {
         assert_eq!(auth.username, "anonymous");
         // 未配置的 SFTP 明确报错而不是匿名尝试
         assert!(resolve_auth(&url, &[], &secrets).is_err());
+    }
+
+    #[test]
+    fn resolves_s3_url_connection_and_session_token() {
+        let url = RemoteUrl::parse("s3://My-Bucket/team/docs%20v2").unwrap();
+        assert_eq!(url.protocol, RemoteProtocol::S3);
+        assert_eq!(url.host, "my-bucket");
+        assert_eq!(url.path, "/team/docs v2");
+        assert_eq!(url.to_url_string(), "s3://my-bucket/team/docs%20v2");
+        assert!(is_remote_path("s3://bucket/prefix"));
+        assert_eq!(url.parent().unwrap().path, "/team");
+
+        let conn = RemoteConnection {
+            id: "s3-1".into(),
+            name: "bucket".into(),
+            protocol: RemoteProtocol::S3,
+            host: "my-bucket".into(),
+            port: None,
+            username: "AKIA-TEST".into(),
+            root: "/team".into(),
+            auth: RemoteAuthMethod::Password,
+            key_path: None,
+            s3_endpoint: Some("http://127.0.0.1:9000/".into()),
+            s3_region: Some("cn-north-1".into()),
+            s3_path_style: true,
+        };
+        assert_eq!(conn.home_url().to_url_string(), "s3://my-bucket/team");
+        let secrets = MemorySecretStore::default();
+        let err = resolve_auth(&url, &[conn.clone()], &secrets).unwrap_err();
+        assert!(err.contains("凭据"), "{err}");
+        secrets.set(&conn.credential_key(), "SECRET").unwrap();
+        secrets.set(&conn.session_token_key(), "TOKEN").unwrap();
+        let auth = resolve_auth(&url, &[conn.clone()], &secrets).unwrap();
+        assert_eq!(auth.username, "AKIA-TEST");
+        assert_eq!(auth.secret.as_deref(), Some("SECRET"));
+        assert_eq!(auth.session_token.as_deref(), Some("TOKEN"));
+        assert_eq!(auth.endpoint.as_deref(), Some("http://127.0.0.1:9000/"));
+        assert_eq!(auth.region.as_deref(), Some("cn-north-1"));
+        assert!(auth.path_style);
+
+        // 同一 S3 连接可打开未显式配置的另一个 bucket；多个不同 bucket 连接时不乱猜。
+        let other = RemoteUrl::parse("s3://other-bucket/x").unwrap();
+        assert!(resolve_auth(&other, &[conn.clone()], &secrets).is_ok());
+        let mut second = conn.clone();
+        second.id = "s3-2".into();
+        second.host = "another-bucket".into();
+        assert!(resolve_auth(&other, &[conn, second], &secrets).is_err());
     }
 
     #[test]

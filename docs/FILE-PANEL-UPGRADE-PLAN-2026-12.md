@@ -271,7 +271,7 @@
 
 ---
 
-## 11. 二期计划：慢盘/网络盘流式目录 + FTP/SFTP/虚拟位置（2026-12-17 增补）
+## 11. 二期计划：慢盘/网络盘流式目录 + FTP/SFTP/虚拟位置 + S3（2026-12-17 增补）
 
 ### 11.0 前提与现状
 
@@ -320,3 +320,15 @@
 | T6.3 FTP/FTPS 后端 | ✅ | 被动模式、二进制、UTF-8、`MLSD` 优先回退 `LIST`（POSIX/MLSD/DOS 解析）；`ftp://` 与显式 TLS `ftps://`（默认 21，公共 CA 根，不支持自签名/隐式 990）；连接/读写超时；地址栏和远程对话框均可直连；回环 FTP 集成测试覆盖列目录/进出子目录/读文件/上限拒绝。局限：FTPS 回环 TLS 握手未自动化（无本地证书夹具），断线自动重连提示未做（失败信息原样展示） |
 | T6.4 连接管理与凭据 | ✅ | 侧栏「网络位置」分组（点击打开、⋯编辑、＋新增）、620px 连接对话框（协议/主机/端口/用户名/密码或私钥/根路径/测试连接/保存并打开/删除）；prefs 只存元数据；密码/私钥口令写 Windows Credential Manager（keyring `findx2-remote`），删除连接清理凭据；空密码编辑保留旧凭据；主机指纹变更警告；地址栏快速连接。局限：仅显式 TLS，未提供自定义 CA/指纹手动比对界面 |
 | T6.5 面板联动（只读） | ✅（首期只读） | 远端/虚拟位置进入/上级/历史/刷新/面包屑/地址栏；顶部搜索只筛选当前只读列表、不进入本地索引；预览走临时缓存并跳过本地全文/PDF/docx/表格预取，打开远端文件下载到缓存后交系统；复制路径等只读动作可用；修改/删除/新建/粘贴/拖入/双栏发送/Undo/QuickLook 本地专属项均按只读拦截提示；双栏可在主栏打开远端后开启双栏得到「一侧本地一侧远端」，副栏支持远端列表/进出/刷新/TTL 缓存，不支持副栏独立搜索/虚拟文件夹。验证：`cargo test -p findx2-gui-native --lib --offline` 572 通过 / 15 ignored（含手动联网 SFTP 冒烟）、`cargo check --bin` 通过 |
+| T7.1 S3 协议模型与依赖接入 | ✅ | `RemoteProtocol::S3`（`s3://bucket/prefix`）；`RemoteConnection` 新增 `s3Endpoint` / `s3Region` / `s3PathStyle`（serde default 兼容旧 prefs，Access Key ID 存 username 元数据，不写入 URL）；Secret Access Key 与可选 Session Token 分存 Windows Credential Manager（`connection:<id>` 与 `connection:<id>:session-token`）；依赖 `aws-sdk-s3 = 1.166.0`（`default-features = false`, `rt-tokio` + `rustls`），工作区 `rust-version` 随 SDK 要求升至 `1.94.1` |
+| T7.2 S3 只读后端 | ✅ | `remote/s3_backend.rs`：ListObjectsV2（prefix + delimiter 模拟目录、CommonPrefixes/Contents、ContinuationToken 分页，上限 200 页）；过滤目录占位对象/`key == prefix`；HeadObject 校验大小上限后再 GetObject；独立 tokio runtime + SDK TimeoutConfig + 外层硬超时；403/NoSuchBucket/InvalidAccessKeyId/SignatureDoesNotMatch/Region/时钟偏差/连接失败/超时均映射中文提示；目录 8 秒 TTL 缓存与预览/打开缓存复用既有 `remote` 管线 |
+| T7.3 S3 面板联动与配置 UI | ✅ | 网络位置对话框新增「SFTP / FTP / FTPS」与「S3 / 兼容对象存储」模式切换；S3 字段：地址 `s3://bucket/prefix`、Endpoint（留空 AWS）、Region、Access Key ID、Secret Access Key、Session Token（可选，编辑时预填掩码，留空保存即清除）、Path-style 开关；测试连接携带 Session Token；侧栏显示 S3 标记；只读闸门、当前前缀筛选、预览临时缓存（32 MB）、打开下载（256 MB）、双栏远端侧与远端面包屑全部复用既有远端管线 |
+| T7.4 S3 测试、文档与提交 | ✅ | 回环 S3 兼容 mock 覆盖：ListObjectsV2 分页/CommonPrefixes/占位对象过滤、HeadObject 超限拒绝且不触发 GetObject、403 映射、请求超时、SigV4 Authorization 与 Session Token 头、公开 `list_directory_cached`/`read_file`/`download_to_cache`/`test_connection_with_token` 管线与缓存命中；验证：`cargo test -p findx2-gui-native --lib --offline` 580 通过 / 15 ignored、`cargo check --bin` 通过 |
+
+### 11.5 M7 S3 / S3 兼容对象存储（只读首期）
+
+- **覆盖范围**：AWS S3、MinIO、Cloudflare R2、Backblaze B2 及阿里 OSS / 腾讯 COS 等提供 S3 兼容 Endpoint 的服务；通过 Endpoint + Region + Path-style 开关接入。
+- **模型**：地址 `s3://bucket/prefix`；连接元数据保存 endpoint/region/path-style/bucket+prefix；Access Key ID 属于非敏感标识存 prefs 的 `username` 字段，Secret Access Key / Session Token 仅存系统凭据库；支持临时凭据（Session Token）。
+- **只读限制**：首期不支持上传/删除/改名/新建目录/Multipart 分片上传；不支持匿名（未签名）访问公共 bucket；不自动探测 Region；不提供自定义 CA/忽略证书校验（本地 MinIO 可用 `http://` 或受信任证书的 `https://`）；虚拟主机风格 Endpoint 仅按 SDK 规则生成；大前缀目录会一次性拉完分页（最多 200 页）后排序展示，尚未接入流式目录列举。
+- **验证记录**：`cargo test -p findx2-gui-native --lib --offline` → **580 passed / 0 failed / 15 ignored**；`cargo test ... remote::` → 20 passed / 1 ignored；`cargo check -p findx2-gui-native --bin findx2-gui-native --offline` 通过。未使用真实云账号做联网实测（无凭据），以本地回环 S3 兼容 mock 验证 SDK 请求/签名/分页/错误路径。
+- **后续可选**：对象存储写入/上传（Multipart、进度与取消）、匿名公共桶、S3 流式分页列举、WebDAV、OneDrive/WPS 本地同步目录自动发现与占位文件保护。

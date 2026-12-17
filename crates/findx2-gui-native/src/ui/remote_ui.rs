@@ -13,6 +13,12 @@ pub(super) struct RemoteDialog {
     pub(super) address: Entity<InputState>,
     pub(super) secret: Entity<InputState>,
     pub(super) key_path: Entity<InputState>,
+    pub(super) s3_endpoint: Entity<InputState>,
+    pub(super) s3_region: Entity<InputState>,
+    pub(super) access_key: Entity<InputState>,
+    pub(super) session_token: Entity<InputState>,
+    pub(super) path_style: bool,
+    pub(super) s3_mode: bool,
     pub(super) edit_id: Option<String>,
     pub(super) use_key: bool,
     pub(super) status: String,
@@ -118,15 +124,31 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (addr_text, key_text, use_key, edit_id, status) = match edit {
+        let (addr_text, key_text, use_key, edit_id, status, endpoint_text, region_text, access_text, token_text, path_style, s3_mode) = match edit {
             Some(conn) => {
+                let is_s3 = conn.protocol == RemoteProtocol::S3;
                 let use_key = conn.auth == crate::remote::RemoteAuthMethod::PrivateKey;
+                let token = if is_s3 {
+                    remote::system_secret_store()
+                        .get(&conn.session_token_key())
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 (
                     conn.home_url().to_url_string(),
                     conn.key_path.clone().unwrap_or_default(),
                     use_key,
                     Some(conn.id),
                     String::new(),
+                    conn.s3_endpoint.clone().unwrap_or_default(),
+                    conn.s3_region.clone().unwrap_or_default(),
+                    if is_s3 { conn.username.clone() } else { String::new() },
+                    token,
+                    conn.s3_path_style,
+                    is_s3,
                 )
             }
             None => (
@@ -134,25 +156,55 @@ impl MainWindow {
                 String::new(),
                 false,
                 None,
-                "输入地址后填写密码；地址形如 sftp://user@host:22/path、ftp://host/pub".to_string(),
+                "输入地址后填写凭据；地址形如 sftp://user@host:22/path、ftp://host/pub，或 S3 的 s3://bucket/prefix".to_string(),
+                String::new(),
+                "us-east-1".to_string(),
+                String::new(),
+                String::new(),
+                false,
+                false,
             ),
         };
         let address = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("sftp://user@host:22/path 或 ftp://host/path")
+                .placeholder("sftp://user@host:22/path、ftp://host/path 或 s3://bucket/prefix")
         });
         let secret = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("密码（留空则保留已保存凭据）")
+                .placeholder("密码 / Secret Access Key（留空则保留已保存凭据）")
                 .masked(true)
         });
         let key_path = cx.new(|cx| InputState::new(window, cx).placeholder("私钥文件路径（如 C:\\Users\\me\\.ssh\\id_ed25519）"));
+        let s3_endpoint = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Endpoint（留空用 AWS；MinIO 如 http://127.0.0.1:9000）")
+        });
+        let s3_region = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Region（默认 us-east-1）")
+        });
+        let access_key = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Access Key ID")
+        });
+        let session_token = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Session Token（可选，临时凭据）")
+                .masked(true)
+        });
         address.update(cx, |i, cx| i.set_value(addr_text, window, cx));
         key_path.update(cx, |i, cx| i.set_value(key_text, window, cx));
+        s3_endpoint.update(cx, |i, cx| i.set_value(endpoint_text, window, cx));
+        s3_region.update(cx, |i, cx| i.set_value(region_text, window, cx));
+        access_key.update(cx, |i, cx| i.set_value(access_text, window, cx));
+        session_token.update(cx, |i, cx| i.set_value(token_text, window, cx));
         self.remote_dialog = Some(RemoteDialog {
             address,
             secret,
             key_path,
+            s3_endpoint,
+            s3_region,
+            access_key,
+            session_token,
+            path_style,
+            s3_mode,
             edit_id,
             use_key,
             status,
@@ -173,10 +225,49 @@ impl MainWindow {
         let address = dialog.address.read(cx).value().to_string();
         let address = address.trim();
         if address.is_empty() || address == "sftp://" || address == "ftp://" {
-            return Err("请填写完整地址，例如 sftp://user@host:22/path".into());
+            return Err("请填写完整地址，例如 sftp://user@host:22/path 或 s3://bucket/prefix".into());
         }
         let url = RemoteUrl::parse(address)?;
+        if dialog.s3_mode && url.protocol != RemoteProtocol::S3 {
+            return Err("已选择 S3 模式：请把地址改为 s3://bucket/prefix".into());
+        }
         let key_path = dialog.key_path.read(cx).value().trim().to_string();
+        let id = dialog
+            .edit_id
+            .clone()
+            .unwrap_or_else(remote::new_connection_id);
+        if url.protocol == RemoteProtocol::S3 {
+            let access_key = dialog.access_key.read(cx).value().trim().to_string();
+            if access_key.is_empty() {
+                return Err("请填写 S3 Access Key ID".into());
+            }
+            let endpoint = dialog.s3_endpoint.read(cx).value().trim().trim_end_matches('/').to_string();
+            if !endpoint.is_empty()
+                && !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+            {
+                return Err("S3 Endpoint 需以 http:// 或 https:// 开头".into());
+            }
+            let region = dialog.s3_region.read(cx).value().trim().to_string();
+            let host_label = if url.path == "/" {
+                url.host.clone()
+            } else {
+                format!("{}{}", url.host, url.path)
+            };
+            return Ok(RemoteConnection {
+                id,
+                name: host_label,
+                protocol: url.protocol,
+                host: url.host,
+                port: None,
+                username: access_key,
+                root: url.path,
+                auth: crate::remote::RemoteAuthMethod::Password,
+                key_path: None,
+                s3_endpoint: (!endpoint.is_empty()).then_some(endpoint),
+                s3_region: (!region.is_empty()).then_some(region),
+                s3_path_style: dialog.path_style,
+            });
+        }
         let auth = if dialog.use_key {
             if url.protocol != RemoteProtocol::Sftp {
                 return Err("私钥登录仅支持 SFTP".into());
@@ -197,10 +288,6 @@ impl MainWindow {
             Some(user) => format!("{user}@{host_label}"),
             None => host_label,
         };
-        let id = dialog
-            .edit_id
-            .clone()
-            .unwrap_or_else(remote::new_connection_id);
         Ok(RemoteConnection {
             id,
             name,
@@ -211,6 +298,9 @@ impl MainWindow {
             root: url.path,
             auth,
             key_path: (!key_path.is_empty()).then_some(key_path),
+            s3_endpoint: None,
+            s3_region: None,
+            s3_path_style: false,
         })
     }
 
@@ -230,6 +320,11 @@ impl MainWindow {
             .as_ref()
             .map(|d| d.secret.read(cx).value().to_string())
             .unwrap_or_default();
+        let session_token = self
+            .remote_dialog
+            .as_ref()
+            .map(|d| d.session_token.read(cx).value().trim().to_string())
+            .unwrap_or_default();
         if let Some(dialog) = self.remote_dialog.as_mut() {
             dialog.busy = true;
             dialog.status = format!("正在测试 {}…", conn.home_url().display());
@@ -244,9 +339,15 @@ impl MainWindow {
             } else {
                 Some(secret)
             };
+            let token_for_bg = (conn.protocol == RemoteProtocol::S3).then_some(session_token);
             let result = cx
                 .background_spawn(async move {
-                    remote::test_connection(&conn, secret_for_bg.as_deref(), Some(8000))
+                    remote::test_connection_with_token(
+                        &conn,
+                        secret_for_bg.as_deref(),
+                        token_for_bg.as_deref().filter(|t| !t.is_empty()),
+                        Some(8000),
+                    )
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -281,8 +382,47 @@ impl MainWindow {
             .as_ref()
             .map(|d| d.secret.read(cx).value().to_string())
             .unwrap_or_default();
-        if !secret.is_empty() {
-            let store = remote::system_secret_store();
+        let session_token = self
+            .remote_dialog
+            .as_ref()
+            .map(|d| d.session_token.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let store = remote::system_secret_store();
+        if conn.protocol == RemoteProtocol::S3 {
+            if !secret.is_empty() {
+                if let Err(e) = store.set(&conn.credential_key(), &secret) {
+                    if let Some(dialog) = self.remote_dialog.as_mut() {
+                        dialog.status = format!("保存 S3 Secret Access Key 失败：{e}");
+                    }
+                    cx.notify();
+                    return;
+                }
+            } else if store
+                .get(&conn.credential_key())
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                if let Some(dialog) = self.remote_dialog.as_mut() {
+                    dialog.status = "请填写 S3 Secret Access Key".into();
+                }
+                cx.notify();
+                return;
+            }
+            let token_result = if session_token.is_empty() {
+                store.delete(&conn.session_token_key())
+            } else {
+                store.set(&conn.session_token_key(), &session_token)
+            };
+            if let Err(e) = token_result {
+                if let Some(dialog) = self.remote_dialog.as_mut() {
+                    dialog.status = format!("保存 S3 Session Token 失败：{e}");
+                }
+                cx.notify();
+                return;
+            }
+        } else if !secret.is_empty() {
             if let Err(e) = store.set(&conn.credential_key(), &secret) {
                 if let Some(dialog) = self.remote_dialog.as_mut() {
                     dialog.status = format!("保存凭据失败：{e}");
@@ -327,10 +467,16 @@ impl MainWindow {
             removed
         };
         if let Some(ref conn) = removed {
-            let _ = remote::system_secret_store().delete(&conn.credential_key());
+            let store = remote::system_secret_store();
+            let _ = store.delete(&conn.credential_key());
+            let _ = store.delete(&conn.session_token_key());
         }
         let current_matches = self.remote_url_of_location().is_some_and(|url| {
             removed.as_ref().is_some_and(|c| {
+                if c.protocol == RemoteProtocol::S3 {
+                    return url.protocol == RemoteProtocol::S3
+                        && c.host.eq_ignore_ascii_case(&url.host);
+                }
                 c.protocol == url.protocol
                     && c.host.eq_ignore_ascii_case(&url.host)
                     && c.effective_port() == url.effective_port()
@@ -763,7 +909,7 @@ impl MainWindow {
                     .py_1()
                     .text_xs()
                     .text_color(tokens.text_tertiary)
-                    .child("未配置网络位置；支持 SFTP 与 FTP/FTPS（只读）。"),
+                    .child("未配置网络位置；支持 SFTP、FTP/FTPS 与 S3（只读）。"),
             );
         }
         v_flex()
@@ -968,12 +1114,25 @@ impl MainWindow {
             "添加网络位置"
         };
         let use_key = dialog.use_key;
+        let is_s3 = dialog.s3_mode
+            || dialog
+                .address
+                .read(cx)
+                .value()
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("s3://");
+        let path_style = dialog.path_style;
         let status = dialog.status.clone();
         let busy = dialog.busy;
         let edit_id_delete = dialog.edit_id.clone();
         let address = dialog.address.clone();
         let secret = dialog.secret.clone();
         let key_path = dialog.key_path.clone();
+        let s3_endpoint = dialog.s3_endpoint.clone();
+        let s3_region = dialog.s3_region.clone();
+        let access_key = dialog.access_key.clone();
+        let session_token = dialog.session_token.clone();
         let overlay = div()
             .absolute()
             .inset_0()
@@ -1000,70 +1159,196 @@ impl MainWindow {
                             .justify_between()
                             .items_center()
                             .child(div().text_sm().font_weight(FontWeight::BOLD).child(title))
-                            .child(div().text_xs().text_color(tokens.text_tertiary).child("只读访问 · 密码存入 Windows 凭据管理器")),
+                            .child(div().text_xs().text_color(tokens.text_tertiary).child("只读访问 · 凭据存入 Windows 凭据管理器")),
                     )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(tokens.text_secondary).child("地址"))
-                            .child(Input::new(&address).w_full().h(px(30.))),
-                    )
-                    .child(
+                    .child({
+                        let address_for_sftp = address.clone();
+                        let address_for_s3 = address.clone();
                         h_flex()
                             .w_full()
                             .gap_2()
                             .items_center()
                             .child(
-                                Button::new("remote-auth-password")
+                                Button::new("remote-mode-sftp")
                                     .ghost()
-                                    .label("密码")
-                                    .selected(!use_key)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .label("SFTP / FTP / FTPS")
+                                    .selected(!is_s3)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let address = address_for_sftp.clone();
                                         if let Some(dialog) = this.remote_dialog.as_mut() {
-                                            dialog.use_key = false;
+                                            dialog.s3_mode = false;
+                                            let current = dialog
+                                                .address
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_ascii_lowercase();
+                                            if current.starts_with("s3://") {
+                                                address.update(cx, |i, cx| {
+                                                    i.set_value("sftp://", window, cx)
+                                                });
+                                            }
                                         }
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                Button::new("remote-auth-key")
+                                Button::new("remote-mode-s3")
                                     .ghost()
-                                    .label("私钥（仅 SFTP）")
-                                    .selected(use_key)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .label("S3 / 兼容对象存储")
+                                    .selected(is_s3)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let address = address_for_s3.clone();
                                         if let Some(dialog) = this.remote_dialog.as_mut() {
-                                            dialog.use_key = true;
+                                            dialog.s3_mode = true;
+                                            let current = dialog
+                                                .address
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_ascii_lowercase();
+                                            if current.is_empty()
+                                                || current.starts_with("sftp://")
+                                                || current.starts_with("ftp://")
+                                                || current.starts_with("ftps://")
+                                            {
+                                                address.update(cx, |i, cx| {
+                                                    i.set_value("s3://", window, cx)
+                                                });
+                                            }
                                         }
                                         cx.notify();
                                     })),
-                            ),
-                    )
-                    .when(!use_key, |v| {
-                        v.child(
-                            v_flex()
-                                .gap_1()
-                                .child(div().text_xs().text_color(tokens.text_secondary).child("密码"))
-                                .child(Input::new(&secret).w_full().h(px(30.))),
-                        )
+                            )
                     })
-                    .when(use_key, |v| {
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(tokens.text_secondary).child("地址（S3 用 s3://bucket/prefix）"))
+                            .child(Input::new(&address).w_full().h(px(30.))),
+                    )
+                    .when(is_s3, |v| {
                         v.child(
                             v_flex()
                                 .w_full()
                                 .gap_2()
                                 .child(
-                                    v_flex()
-                                        .gap_1()
-                                        .child(div().text_xs().text_color(tokens.text_secondary).child("私钥文件"))
-                                        .child(Input::new(&key_path).w_full().h(px(30.))),
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(div().text_xs().text_color(tokens.text_secondary).child("Access Key ID"))
+                                                .child(Input::new(&access_key).w_full().h(px(30.))),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(div().text_xs().text_color(tokens.text_secondary).child("Region"))
+                                                .child(Input::new(&s3_region).w_full().h(px(30.))),
+                                        ),
                                 )
                                 .child(
                                     v_flex()
                                         .gap_1()
-                                        .child(div().text_xs().text_color(tokens.text_secondary).child("私钥口令（无口令可留空）"))
+                                        .child(div().text_xs().text_color(tokens.text_secondary).child("Secret Access Key"))
                                         .child(Input::new(&secret).w_full().h(px(30.))),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(tokens.text_secondary).child("Session Token（可选，留空保存时清除）"))
+                                        .child(Input::new(&session_token).w_full().h(px(30.))),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(tokens.text_secondary).child("Endpoint（留空走 AWS 官方；MinIO/R2 填兼容地址）"))
+                                        .child(Input::new(&s3_endpoint).w_full().h(px(30.))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Button::new("remote-s3-path-style")
+                                                .ghost()
+                                                .label("Path-style 寻址（MinIO/R2 推荐）")
+                                                .selected(path_style)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(dialog) = this.remote_dialog.as_mut() {
+                                                        dialog.path_style = !dialog.path_style;
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
                         )
+                    })
+                    .when(!is_s3, |v| {
+                        v.child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new("remote-auth-password")
+                                        .ghost()
+                                        .label("密码")
+                                        .selected(!use_key)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(dialog) = this.remote_dialog.as_mut() {
+                                                dialog.use_key = false;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("remote-auth-key")
+                                        .ghost()
+                                        .label("私钥（仅 SFTP）")
+                                        .selected(use_key)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(dialog) = this.remote_dialog.as_mut() {
+                                                dialog.use_key = true;
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(!use_key, |v| {
+                            v.child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(tokens.text_secondary).child("密码"))
+                                    .child(Input::new(&secret).w_full().h(px(30.))),
+                            )
+                        })
+                        .when(use_key, |v| {
+                            v.child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(tokens.text_secondary).child("私钥文件"))
+                                            .child(Input::new(&key_path).w_full().h(px(30.))),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(tokens.text_secondary).child("私钥口令（无口令可留空）"))
+                                            .child(Input::new(&secret).w_full().h(px(30.))),
+                                    ),
+                            )
+                        })
                     })
                     .child(
                         div()

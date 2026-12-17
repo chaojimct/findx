@@ -151,6 +151,7 @@ pub fn list(
             Ok(parse_listing(&lines, &url.path))
         }
         super::RemoteProtocol::Sftp => Err("FTP 后端不能处理 SFTP 地址".into()),
+        super::RemoteProtocol::S3 => Err("FTP 后端不能处理 S3 地址".into()),
     }
 }
 
@@ -209,6 +210,7 @@ pub fn read(
             Ok(buf)
         }
         super::RemoteProtocol::Sftp => Err("FTP 后端不能处理 SFTP 地址".into()),
+        super::RemoteProtocol::S3 => Err("FTP 后端不能处理 S3 地址".into()),
     }
 }
 
@@ -379,6 +381,9 @@ mod tests {
             root: "/".into(),
             auth: super::super::RemoteAuthMethod::Password,
             key_path: None,
+            s3_endpoint: None,
+            s3_region: None,
+            s3_path_style: false,
         };
         let secrets = super::super::MemorySecretStore::default();
         super::super::SecretStore::set(&secrets, &conn.credential_key(), "secret").unwrap();
