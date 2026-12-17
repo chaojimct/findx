@@ -1139,7 +1139,7 @@ impl MainWindow {
             None
         }
     }
-    fn sidebar_header(
+    pub(crate) fn sidebar_header(
         &self,
         group: &'static str,
         title: &'static str,
@@ -1269,6 +1269,37 @@ impl MainWindow {
                                         s.prefs.browser_recent.clear();
                                         crate::session::persist_prefs(s.prefs.clone(), cx);
                                     });
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(group == "remote", |v| {
+                        v.child(
+                            Button::new("sidebar-remote-add")
+                                .ghost()
+                                .w(px(24.))
+                                .h(px(24.))
+                                .px_0()
+                                .icon(Icon::default().path("icons/plus.svg"))
+                                .tooltip("添加网络位置")
+                                .accessibility_label("添加网络位置")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_remote_dialog(None, window, cx);
+                                })),
+                        )
+                    })
+                    .when(group == "tags", |v| {
+                        v.child(
+                            Button::new("sidebar-tag-manage")
+                                .ghost()
+                                .w(px(24.))
+                                .h(px(24.))
+                                .px_0()
+                                .icon(Icon::default().path("icons/ellipsis.svg"))
+                                .tooltip("管理标签")
+                                .accessibility_label("管理标签")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tag_manager_open = true;
                                     cx.notify();
                                 })),
                         )

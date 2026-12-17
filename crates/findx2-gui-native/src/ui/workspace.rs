@@ -554,7 +554,7 @@ pub(super) struct Workspace {
     pub(super) show_hidden: bool,
     locations: Vec<(&'static str, &'static str, PathBuf)>,
     sidebar_source: Option<(&'static str, String)>,
-    collapsed_groups: std::collections::HashSet<&'static str>,
+    pub(super) collapsed_groups: std::collections::HashSet<&'static str>,
     /// Explorer-style folder tree: expanded keys, loaded children, in-flight loads.
     tree_expanded: HashMap<String, PathBuf>,
     tree_children: HashMap<String, Vec<(String, PathBuf)>>,

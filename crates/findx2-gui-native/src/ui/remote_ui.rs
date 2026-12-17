@@ -821,6 +821,7 @@ impl MainWindow {
 
     pub(super) fn render_remote_sidebar_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Self::tokens(cx);
+        let collapsed = self.workspace.collapsed_groups.contains("remote");
         let connections = self.session.read(cx).prefs.remote_connections.clone();
         let active_remote = self.remote_url_of_location();
         let mut rows = v_flex().w_full().gap_1();
@@ -914,39 +915,19 @@ impl MainWindow {
         }
         v_flex()
             .w_full()
+            .py_1()
             .gap_1()
-            .child(
-                div().w_full().px_2().pt_2().pb_1().child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.text_secondary)
-                                .child("网络位置"),
-                        )
-                        .child(
-                            Button::new("sidebar-remote-add")
-                                .ghost()
-                                .h(px(22.))
-                                .px_1()
-                                .tooltip("添加网络位置")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_remote_dialog(None, window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(tokens.text_tertiary)
-                                        .child("＋"),
-                                ),
-                        ),
-                ),
-            )
-            .child(rows)
+            .border_b_1()
+            .border_color(tokens.border_soft)
+            .child(self.sidebar_header(
+                "remote",
+                "网络位置",
+                connections.is_empty(),
+                cx,
+            ))
+            .when(!collapsed, |v| {
+                v.child(v_flex().w_full().px_1().gap_1().child(rows))
+            })
             .into_any_element()
     }
 

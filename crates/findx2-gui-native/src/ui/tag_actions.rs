@@ -772,10 +772,11 @@ impl MainWindow {
 
     pub(super) fn render_tag_sidebar_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Self::tokens(cx);
+        let collapsed = self.workspace.collapsed_groups.contains("tags");
         let tags = self.tag_ui.store.tags().to_vec();
         let counts = self.tag_ui.sidebar_counts();
         let selected = self.tag_ui.sidebar_filter.clone();
-        let row_width = (self.actual_sidebar_width - 16.).max(88.);
+        let row_width = (self.actual_sidebar_width - 32.).max(88.);
         let mut list = v_flex().w_full().gap_1();
         for tag in &tags {
             let id = tag.id.clone();
@@ -886,41 +887,14 @@ impl MainWindow {
         }
         v_flex()
             .w_full()
+            .py_1()
             .gap_1()
-            .child(
-                div()
-                    .w_full()
-                    .px_2()
-                    .pt_2()
-                    .pb_1()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_color(tokens.text_tertiary)
-                                    .text_xs()
-                                    .child("标签"),
-                            )
-                            .child(
-                                Button::new("sidebar-tag-manage")
-                                    .ghost()
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .px_0()
-                                    .icon(Icon::default().path("icons/ellipsis.svg"))
-                                    .tooltip("管理标签")
-                                    .accessibility_label("管理标签")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tag_manager_open = true;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .child(list)
+            .border_b_1()
+            .border_color(tokens.border_soft)
+            .child(self.sidebar_header("tags", "标签", tags.is_empty(), cx))
+            .when(!collapsed, |v| {
+                v.child(v_flex().w_full().px_1().gap_1().child(list))
+            })
             .into_any_element()
     }
 }
