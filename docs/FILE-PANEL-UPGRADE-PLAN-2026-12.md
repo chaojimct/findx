@@ -268,3 +268,55 @@
 - **T1.2 流式目录列举 → P2（不做本期）**：微基准显示整目录列举已 ≤130 ms（100k 项热缓存），拆批流式的体感收益不足以抵消发布/筛选/标签/属性列多处的回归面。
 - **T1.4 预览 HOLD 300 ms → 取消**：用户决定不做。
 - 其余任务按原表继续。
+
+---
+
+## 11. 二期计划：慢盘/网络盘流式目录 + FTP/SFTP/虚拟位置（2026-12-17 增补）
+
+### 11.0 前提与现状
+
+- **本机磁盘实测**：Disk 0 = `TOSHIBA HDWD130` 3 TB SATA **HDD**，分区 `D:`（1 TB）+ `E:`（1.77 TB）；Disk 1 = `ZHITAI Ti600` 1 TB NVMe SSD → `C:`。HDD 测试可直接用 `D:\build\findx2-hdd-bench`（或 E 盘同路径），任务结束清理。
+- **为什么 SSD 不做流式、HDD 要做**：一期 100k 热列举 128–135 ms 是 NVMe 数字。现行 `browser::list_with_hidden` 是 `read_dir` 逐项调 `DirEntry::metadata()`（每项一次额外 syscall）+ 全量排序后一次性发布；机械盘随机/元数据开销和网络盘 RTT 会把这个成本放大，不能凭 SSD 数字推断。
+- **现有虚拟位置先例**：归档 `ArchiveCtx`、标签平铺 `tag_flat_id`、此电脑 home 与 WSL 伪卷（侧栏 `prefs.rs` 卷根）已经存在，但 `workspace.location` / `SearchHitDto.path` 仍是 `PathBuf`/本地路径假设；FTP/SFTP 需要位置抽象，不直接塞进 `PathBuf`。
+- **原则**：SSD 路径零回退；慢盘/远程才走特殊路径；先拿到 HDD 实测数字再决定是否值得上流式。
+
+### 11.1 M5 慢盘 / 网络盘
+
+| 编号 | 任务 | 要点 | 验收 |
+| --- | --- | --- | --- |
+| T5.1 | HDD 基线 + 瓶颈拆分 | 在 `D:`/`E:` 建 20k / 100k 合成目录（小文件为主 + 混合目录/大文件），用 `bench::run` + `FINDX_TRACE_LIST` 记录冷/热列举；拆出 `canonicalize`、`read_dir`、逐项 `metadata`、排序各自耗时；探测盘型（`IOCTL_STORAGE_QUERY_PROPERTY` 的 seek penalty / `GetDriveTypeW` = `DRIVE_REMOTE`） | 得到 HDD 冷/热基线表写入 `docs/FILE-PANEL-BASELINE-2026-12.md`；若 HDD 100k 全量仍 <100 ms，则 T5.3 不开工并记录结论 |
+| T5.2 | 批量枚举快路径 | `browser::list_with_hidden` 增加 Windows 批量路径：`FindFirstFileExW(FIND_EX_INFO_BASIC)` 或 `NtQueryDirectoryFile(FileFullDirectoryInformation)` 一次拿一批 name/size/mtime/attrs，去掉每项 `metadata` 往返；语义与现路径逐字段对齐（hidden、symlink/reparse、长路径、拒绝访问失败项）；非 Windows/失败回退 | 单元测试对比新旧路径结果一致；HDD 100k 列举明显下降；SSD 不回退（≤135 ms） |
+| T5.3 | 慢盘/网络盘流式列举（按需触发） | 仅盘型为 HDD/USB/网络（或实测慢）时启用：后台每 512 项或 ~16 ms 时间片发 batch（带 generation/cancel），UI 增量发布并显示「已加载 N 项，读取中…」；首批前 200 项尽快可见；最终排序只在后台线程；批次到达按 path 保留选区/滚动；未完成时筛选基于已到批次，完成后收敛；切目录/取消使旧 generation 失效；watcher 事件合并 dirty 等完成再补刷 | HDD D:/E: 实测首屏前 200 项 ≤300 ms（冷盘记实际值）；全量不卡 UI（`FINDX_TRACE_STALL=8` 无 `[stall]`）；选区/滚动不跳；SSD 不触发、无耗时回退 |
+| T5.4 | 网络盘（SMB/UNC）适配 | 进入 `\\server\share` 前 2 s 后台探测（可取消），超时报「网络位置无响应」不卡 21 s；列举/属性读取可取消；网络位置禁用本地 watcher（或改轮询），F5/窗口激活刷新；属性列/缩略图懒加载，禁止列举阶段批量打网络 | 不可达 UNC 2 s 内出错误态；可用 UNC 可浏览/预览/打开；UI 不阻塞 |
+
+### 11.2 M6 FTP / SFTP / 虚拟文件夹
+
+| 编号 | 任务 | 要点 | 验收 |
+| --- | --- | --- | --- |
+| T6.1 | 位置提供者抽象 + 虚拟文件夹 | 在 `ui/workspace.rs` 引入统一位置类型（本地 `PathBuf` 快路径保留；归档复用 `ArchiveCtx`；新增 `RemoteCtx` / `VirtualCtx`），统一 dispatch：列举、进入/返回、面包屑、历史、标签页快照、刷新、预览选择；提供者先只读（`list` + `stat`/`read`），写操作显式返回只读错误。虚拟文件夹范围：系统虚拟位置（此电脑、WSL 伪卷、最近/收藏、保存的搜索/标签集合）+ 用户自定义虚拟文件夹（保存的查询/标签聚合/固定路径集合），侧栏统一入口、只读展示 | 现有本地/归档/此电脑/WSL 全部行为与单测不回退；mock provider 单测覆盖进出/快照/只读拒绝 |
+| T6.2 | SFTP 后端 | 对比 `russh`/`russh-sftp`（纯 Rust、无 OpenSSL 运行时）与 `ssh2`（成熟、需 libssh2/OpenSSL 构建），按 Windows 打包体积/构建复杂度拍板；支持密码 + 私钥、host key 校验；后台 executor 阻塞 IO + cancel 断连；目录列表 TTL 缓存；文件预览下载到临时缓存并限制大小 | 本地 loopback SFTP 测试服务可连接、列目录、进出目录、预览文本/图片；鉴权失败/超时提示清晰不卡 UI；凭据不落明文 |
+| T6.3 | FTP / FTPS 后端 | 被动模式、二进制传输、UTF-8 路径、MLSD 优先回退 LIST；显式/隐式 TLS 可选；连接/读写超时；地址栏支持 `ftp://host/path` 直接打开 | 本地 loopback FTP 测试服务可浏览/进出/预览；断线重连提示；上传/改名/删除后置不做 |
+| T6.4 | 连接管理与凭据 | 侧栏「网络位置」分组 + 连接管理器（协议/主机/端口/用户名/密码或私钥/TLS/根路径/备注/测试连接）；凭据存 Windows Credential Manager（prefs 只存元数据）；支持编辑/删除/快速连接；主机指纹变更警告 | 重启后连接保留；凭据不明文落盘；删除连接清理凭据 |
+| T6.5 | 与现有面板联动（只读首期） | 双栏可一侧本地一侧远端（跨栏复制/移动后续接传输引擎，先禁用写）；预览走临时缓存；搜索限当前远端目录、不混入本地索引；远端隐藏本地专属右键项（Shell 属性、拖出、归档等） | 远端只读浏览/预览/复制路径可用；本地专属动作明确禁用或提示 |
+
+### 11.3 顺序与依赖
+
+`T5.1 → T5.2 →（HDD 实测证明有必要才做）T5.3 → T5.4 → T6.1 → T6.2/T6.3 → T6.4/T6.5`
+
+- T5.1 是闸门：HDD 实测若不慢，直接关闭 T5.3，避免为流式而流式。
+- T6.1 是 FTP/SFTP/虚拟文件夹的共同前置；先做只读，写回/上传/回收站等远端写操作留到下一阶段。
+- 测试数据统一放仓库外 `D:\build\findx2-hdd-bench`（或 E 盘），跑完删除，遵守仓库 staging 清理约定。
+
+### 11.4 二期进度追踪
+
+| 任务 | 状态 | 说明 |
+| --- | --- | --- |
+| T5.1 HDD 基线 | ☐ | |
+| T5.2 批量枚举快路径 | ☐ | |
+| T5.3 慢盘/网络流式列举 | ☐ | 闸门：T5.1 证明有必要再做 |
+| T5.4 网络盘/UNC 适配 | ☐ | |
+| T6.1 位置提供者 + 虚拟文件夹 | ☐ | |
+| T6.2 SFTP 后端 | ☐ | |
+| T6.3 FTP/FTPS 后端 | ☐ | |
+| T6.4 连接管理与凭据 | ☐ | |
+| T6.5 面板联动（只读） | ☐ | |
