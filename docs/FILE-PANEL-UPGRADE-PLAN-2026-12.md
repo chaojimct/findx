@@ -324,6 +324,8 @@
 | T7.2 S3 只读后端 | ✅ | `remote/s3_backend.rs`：ListObjectsV2（prefix + delimiter 模拟目录、CommonPrefixes/Contents、ContinuationToken 分页，上限 200 页）；过滤目录占位对象/`key == prefix`；HeadObject 校验大小上限后再 GetObject；独立 tokio runtime + SDK TimeoutConfig + 外层硬超时；403/NoSuchBucket/InvalidAccessKeyId/SignatureDoesNotMatch/Region/时钟偏差/连接失败/超时均映射中文提示；目录 8 秒 TTL 缓存与预览/打开缓存复用既有 `remote` 管线 |
 | T7.3 S3 面板联动与配置 UI | ✅ | 网络位置对话框新增「SFTP / FTP / FTPS」与「S3 / 兼容对象存储」模式切换；S3 字段：地址 `s3://bucket/prefix`、Endpoint（留空 AWS）、Region、Access Key ID、Secret Access Key、Session Token（可选，编辑时预填掩码，留空保存即清除）、Path-style 开关；测试连接携带 Session Token；侧栏显示 S3 标记；只读闸门、当前前缀筛选、预览临时缓存（32 MB）、打开下载（256 MB）、双栏远端侧与远端面包屑全部复用既有远端管线 |
 | T7.4 S3 测试、文档与提交 | ✅ | 回环 S3 兼容 mock 覆盖：ListObjectsV2 分页/CommonPrefixes/占位对象过滤、HeadObject 超限拒绝且不触发 GetObject、403 映射、请求超时、SigV4 Authorization 与 Session Token 头、公开 `list_directory_cached`/`read_file`/`download_to_cache`/`test_connection_with_token` 管线与缓存命中；验证：`cargo test -p findx2-gui-native --lib --offline` 580 通过 / 15 ignored、`cargo check --bin` 通过 |
+| T8.1 本地云盘同步根发现 | ✅ | 新增 `local_locations.rs`：通用读取 `HKLM\...\Explorer\SyncRootManager`（按当前用户 SID 过滤 `UserSyncRoots`，解析 `DisplayNameResource` 间接字符串），自动覆盖 OneDrive、WPS 及其他 Cloud Files 客户端；OneDrive/WPS 未注册时回退各自用户配置；路径去重、同名标号、OneDrive/WPS 排序；侧栏新增「云盘」分组，本地云盘根直接走现有本地目录/预览/只读链路 |
+| T8.2 WSL / Linux 侧栏入口 | ✅ | WSL 发行版优先读 Lxss 注册表（默认发行版置前，缺失回退 `wsl.exe -l -q`）；侧栏新增「Linux」分组，列出全部已安装发行版（含未建 FindX 索引的），「此电脑」不再重复显示 WSL；WSL UNC 跳过 2s 网络探针，冷启动交给 `read_dir` 等待与流式列举 |
 
 ### 11.5 M7 S3 / S3 兼容对象存储（只读首期）
 
@@ -332,3 +334,12 @@
 - **只读限制**：首期不支持上传/删除/改名/新建目录/Multipart 分片上传；不支持匿名（未签名）访问公共 bucket；不自动探测 Region；不提供自定义 CA/忽略证书校验（本地 MinIO 可用 `http://` 或受信任证书的 `https://`）；虚拟主机风格 Endpoint 仅按 SDK 规则生成；大前缀目录会一次性拉完分页（最多 200 页）后排序展示，尚未接入流式目录列举。
 - **验证记录**：`cargo test -p findx2-gui-native --lib --offline` → **580 passed / 0 failed / 15 ignored**；`cargo test ... remote::` → 20 passed / 1 ignored；`cargo check -p findx2-gui-native --bin findx2-gui-native --offline` 通过。未使用真实云账号做联网实测（无凭据），以本地回环 S3 兼容 mock 验证 SDK 请求/签名/分页/错误路径。
 - **后续可选**：对象存储写入/上传（Multipart、进度与取消）、匿名公共桶、S3 流式分页列举、WebDAV、OneDrive/WPS 本地同步目录自动发现与占位文件保护。
+
+### 11.6 M8 本地云盘与 WSL / Linux 入口（2026-12-17 补齐）
+
+- **通用机制**：Windows 本地「云盘」本质是 Cloud Files API 注册的同步根（目录可能带云占位符/ReparsePoint）。`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager` 统一登记提供方、显示名与按 SID 存储的本地根路径；FindX 直接读取它，因此 OneDrive、WPS云盘以及后续安装的其他 Cloud Files 客户端会自动出现在侧栏「云盘」分组，无需逐个写死。
+- **回退发现**：未写入 `SyncRootManager` 的旧客户端，OneDrive 回退环境变量 + `HKCU\Software\Microsoft\OneDrive\Accounts`；WPS 回退 `HKCU\Software\Kingsoft\wpscloud\usercenter\*` 的 `wpsDrivePersonalRoot`。只展示真实存在且当前用户可访问的目录，按规范化路径去重；多个同名账号显示 `名称 (2)`。
+- **浏览语义**：云盘根直接作为本地目录进入现有文件面板，读取列表/属性走 `FindDirInfo` 元数据，不会主动读取占位文件内容；目录根为 ReparsePoint 时 `canonicalize` 保持原路径（已在真机 OneDrive/WPS 根验证）。需要下载占位文件时由系统 Cloud Files 客户端按访问触发，与资源管理器一致。
+- **WSL / Linux**：读取当前用户 `Lxss` 注册表（默认发行版优先），失败回退隐藏窗口 `wsl.exe -l -q`；侧栏「Linux」分组列出全部发行版（含未建 FindX 索引的 Ubuntu、docker-desktop 等），「此电脑」自动过滤 WSL 避免重复；WSL UNC 沿用网络流式列举但跳过 2s 网络探针，冷启动由 `read_dir` 等待。
+- **验证**：`cargo test -p findx2-gui-native --lib --offline` → **585 passed / 0 failed / 16 ignored**；`cargo check -p findx2-gui-native --bin findx2-gui-native --offline` 通过。真机（MACT-HOME）探测到 `OneDrive - 个人`、`OneDrive - 飞鸟科技`、`WPS云盘`、`\\wsl.localhost\Ubuntu`、`\\wsl.localhost\docker-desktop`；截图机（MZ）确认 `SyncRootManager` 的 OneDrive/WPS 注册与 Lxss 两项发行版，OneDrive/WPS 根目录 `GetFinalPathNameByHandleW` 返回原路径且列举不触发下载。
+- **边界/未做**：不支持仅以 COM Shell 命名空间暴露且没有本地目录的云位置（无真实目录无法复用本地预览/复制/搜索链路）；不主动维护占位文件（离线可用性、固定/释放空间、右键菜单仍由原云盘客户端负责）；未做云盘账号切换/隐藏入口设置，也未做连接建立后的运行中热刷新（当前启动时发现，重启后更新）。

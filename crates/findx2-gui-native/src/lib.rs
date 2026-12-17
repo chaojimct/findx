@@ -13,6 +13,7 @@ pub mod keybindings;
 pub mod mock_backend;
 pub mod open_path;
 pub mod prefs;
+pub mod local_locations;
 pub mod preview;
 pub mod preview_panel;
 pub mod search_logic;

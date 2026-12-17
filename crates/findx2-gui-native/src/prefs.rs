@@ -246,42 +246,10 @@ pub fn save_settings(settings: &FindxGuiSettings) -> Result<(), String> {
 }
 
 /// 在后台线程枚举可能存在的盘符/根路径，供设置页勾选。失败时返回空列表。
-/// 已安装的 WSL 发行版（UTF-16LE 输出），返回 `\\wsl.localhost\<名字>`。
-#[cfg(windows)]
-fn wsl_distro_roots() -> Vec<String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    // GUI 是窗口子系统进程；wsl.exe 是控制台程序，不隐藏窗口时每次启动 GUI
-    // 都会先闪出一个黑色 conhost 窗口。
-    let mut command = Command::new("wsl.exe");
-    command.args(["-l", "-q"]).creation_flags(0x0800_0000);
-    let Ok(out) = command.output() else {
-        return Vec::new();
-    };
-    let text = if out.stdout.len() % 2 == 0 && out.stdout.contains(&0) {
-        let units: Vec<u16> = out
-            .stdout
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-    text.lines()
-        .map(|l| l.trim().trim_matches('\u{feff}').trim_end_matches('\0').trim())
-        .filter(|l| !l.is_empty())
-        .map(|d| format!("\\\\wsl.localhost\\{d}"))
-        .collect()
-}
-
-#[cfg(not(windows))]
-fn wsl_distro_roots() -> Vec<String> {
-    Vec::new()
-}
-
+/// 同时返回全部已安装的 WSL 发行版根（侧栏 Linux 分组用全部，盘符列表只保留
+/// 已合并 FindX WSL 索引的发行版）。
 /// 服务把 WSL 索引放在 `<ProgramData>\FindX\wsl\<发行版>.index.bin`。
-/// 返回 None 表示无法判断（例如非管理员读不到 ProgramData），此时不做过滤。
+/// `wsl_index_marker` 返回 None 表示无法判断（例如非管理员读不到 ProgramData），此时不做过滤。
 #[cfg(windows)]
 fn wsl_index_marker(distro_root: &str) -> Option<String> {
     let name = distro_root.rsplit('\\').next()?.trim();
@@ -304,7 +272,7 @@ fn wsl_index_marker(_distro_root: &str) -> Option<String> {
     None
 }
 
-pub fn list_available_roots() -> Vec<String> {
+pub fn list_available_roots_and_wsl() -> (Vec<String>, Vec<String>) {
     #[cfg(windows)]
     {
         let mut out = Vec::new();
@@ -314,15 +282,16 @@ pub fn list_available_roots() -> Vec<String> {
                 out.push(root);
             }
         }
-        // WSL 发行版也作为“此电脑”里的一个卷根。只列出装了 FindX WSL 索引的
-        // 发行版（服务已合并进索引），避免对没索引的发行版发无意义请求。
-        for distro in wsl_distro_roots() {
-            let marker = wsl_index_marker(&distro);
+        let wsl = crate::local_locations::wsl_distro_roots();
+        // 盘符列表只合并装了 FindX WSL 索引的发行版（服务已合并进索引），
+        // 避免对没索引的发行版发无意义请求；侧栏 Linux 分组直接使用完整 wsl。
+        for distro in &wsl {
+            let marker = wsl_index_marker(distro);
             if marker.is_none() || marker.as_deref().is_some_and(|p| std::path::Path::new(p).exists()) {
-                out.push(distro);
+                out.push(distro.clone());
             }
         }
-        out
+        (out, wsl)
     }
     #[cfg(not(windows))]
     {
@@ -335,8 +304,12 @@ pub fn list_available_roots() -> Vec<String> {
                 out.push(home);
             }
         }
-        out
+        (out, Vec::new())
     }
+}
+
+pub fn list_available_roots() -> Vec<String> {
+    list_available_roots_and_wsl().0
 }
 
 /// Same-directory atomic replacement keeps the last good JSON intact on interrupted writes.

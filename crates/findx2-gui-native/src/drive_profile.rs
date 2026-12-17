@@ -43,6 +43,20 @@ pub fn is_network_path(path: &Path) -> bool {
     text.starts_with("//") && !text.starts_with("//?/")
 }
 
+/// WSL 的 UNC 路径（`\\wsl.localhost\<发行版>` / `\\wsl$\<发行版>`）。
+/// 盘型上按网络路径走流式列举，但不做 2s 网络探针：发行版冷启动可能超过
+/// 2 秒，探针会误杀首次访问；`read_dir` 自身会等待 WSL 拉起。
+pub fn is_wsl_unc_path(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let lower = text.to_lowercase();
+    let normalized = if let Some(rest) = lower.strip_prefix("\\\\?\\unc\\") {
+        format!("\\\\{rest}")
+    } else {
+        lower
+    };
+    normalized.starts_with("\\\\wsl.localhost\\") || normalized.starts_with("\\\\wsl$\\")
+}
+
 /// 从路径提取盘符根（`D:\`）；支持 `\\?\D:\...` 规范化前缀。
 fn drive_letter_root(path: &Path) -> Option<(char, String)> {
     let text = path.to_string_lossy();
@@ -208,6 +222,10 @@ mod tests {
         assert!(is_network_path(Path::new(r"\\?\UNC\server\share")));
         assert!(!is_network_path(Path::new(r"\\?\C:\Users")));
         assert!(!is_network_path(Path::new(r"C:\Users")));
+        assert!(is_wsl_unc_path(Path::new(r"\\wsl.localhost\Ubuntu")));
+        assert!(is_wsl_unc_path(Path::new(r"\\wsl$\Ubuntu\home")));
+        assert!(is_wsl_unc_path(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu")));
+        assert!(!is_wsl_unc_path(Path::new(r"\\server\share")));
         assert_eq!(drive_letter_root(Path::new(r"D:\build")).map(|x| x.0), Some('D'));
         assert_eq!(
             drive_letter_root(Path::new(r"\\?\d:\build")).map(|x| x.0),

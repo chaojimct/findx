@@ -1082,6 +1082,24 @@ impl MainWindow {
             }
         }
         let session = self.session.read(cx);
+        if session
+            .local_cloud_locations
+            .iter()
+            .any(|loc| key(&loc.path) == current)
+        {
+            return Some("cloud");
+        }
+        if session
+            .wsl_distro_roots
+            .iter()
+            .any(|p| key(Path::new(p)) == current)
+            || session
+                .available_roots
+                .iter()
+                .any(|p| is_wsl_root(p) && key(Path::new(p)) == current)
+        {
+            return Some("linux");
+        }
         if self
             .workspace
             .locations
@@ -1100,6 +1118,7 @@ impl MainWindow {
             || session
                 .available_roots
                 .iter()
+                .filter(|p| !is_wsl_root(p))
                 .any(|p| key(Path::new(p)) == current)
             || self.workspace.tree_children.values().any(|children| {
                 children
@@ -1585,7 +1604,11 @@ impl MainWindow {
         let roots = { self.session.read(cx).available_roots.clone() };
         let mut items = vec![("主目录".to_string(), "house".to_string(), home)];
         for drive in roots {
-            // 侧栏显示短标签（WSL\Ubuntu），导航仍用完整 UNC 根。
+            // WSL 发行版独立成 Linux 分组，不在“此电脑”下重复出现。
+            if is_wsl_root(&drive) {
+                continue;
+            }
+            // 侧栏显示短标签，导航仍用完整根路径。
             let label = friendly_root_label(&drive);
             items.push((label, "hard-drive".to_string(), PathBuf::from(drive)));
         }
@@ -1637,6 +1660,46 @@ impl MainWindow {
             }
             favorites.push(item);
         }
+        // 云盘同步根（OneDrive / WPS / 其它 Cloud Files 客户端）与 Linux 发行版。
+        // 数据在启动后台任务里发现后写入 session，首帧不被注册表/进程探测阻塞。
+        let (cloud_items, wsl_items) = {
+            let session = self.session.read(cx);
+            let cloud_items = session
+                .local_cloud_locations
+                .iter()
+                .map(|loc| {
+                    (
+                        loc.label.clone(),
+                        loc.icon().to_string(),
+                        loc.path.clone(),
+                        None,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut wsl_roots = session.wsl_distro_roots.clone();
+            for root in &session.available_roots {
+                if is_wsl_root(root)
+                    && !wsl_roots
+                        .iter()
+                        .any(|existing| key(Path::new(existing)) == key(Path::new(root)))
+                {
+                    wsl_roots.push(root.clone());
+                }
+            }
+            let wsl_items = wsl_roots
+                .into_iter()
+                .filter(|root| !root.trim().is_empty())
+                .map(|root| {
+                    (
+                        crate::local_locations::wsl_root_display_name(&root),
+                        "terminal".to_string(),
+                        PathBuf::from(root),
+                        None,
+                    )
+                })
+                .collect::<Vec<_>>();
+            (cloud_items, wsl_items)
+        };
         // 标签段挂在收藏夹/此电脑下面：文件页与搜索页同一套侧栏标签入口。
         let tag_section = self.render_tag_sidebar_section(cx);
         v_flex()
@@ -1653,7 +1716,13 @@ impl MainWindow {
                     .overflow_y_scrollbar()
                     .px_2()
                     .child(self.render_location_group("favorites", "收藏夹", favorites, cx))
+                    .when(!cloud_items.is_empty(), |v| {
+                        v.child(self.render_location_group("cloud", "云盘", cloud_items, cx))
+                    })
                     .child(self.render_tree_group(cx))
+                    .when(!wsl_items.is_empty(), |v| {
+                        v.child(self.render_location_group("linux", "Linux", wsl_items, cx))
+                    })
                     .child(self.render_remote_sidebar_section(cx))
                     .child(self.render_virtual_folders_sidebar_section(cx))
                     .child(tag_section),

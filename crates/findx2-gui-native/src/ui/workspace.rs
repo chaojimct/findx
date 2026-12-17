@@ -133,6 +133,14 @@ pub(super) fn friendly_root_label(path: &str) -> String {
     path.to_string()
 }
 
+/// 是否是 WSL 伪卷 UNC 根（`\\wsl.localhost\<发行版>` / `\\wsl$\<发行版>`）。
+pub(super) fn is_wsl_root(path: &str) -> bool {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    ["\\\\wsl.localhost\\", "\\\\wsl$\\"].iter().any(|prefix| {
+        trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+    })
+}
+
 pub(super) fn key(p: &Path) -> String {
     display_path(p)
         .replace('/', "\\")
@@ -2383,7 +2391,9 @@ impl MainWindow {
             && (profile.prefers_streaming() || std::env::var_os("FINDX_STREAM_LIST").is_some());
         let scope = key(&self.workspace.location);
         cx.spawn(async move |this, cx| {
-            if profile == crate::drive_profile::DriveKind::Network {
+            if profile == crate::drive_profile::DriveKind::Network
+                && !crate::drive_profile::is_wsl_unc_path(&path)
+            {
                 let probe_path = path.clone();
                 let probe_cancel = cancel.clone();
                 let probed = cx

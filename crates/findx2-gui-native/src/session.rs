@@ -67,6 +67,10 @@ pub struct AppSession {
     pub status_checked: String,
     pub last_error: Option<String>,
     pub available_roots: Vec<String>,
+    /// 侧栏 `Linux` 分组：全部已安装 WSL 发行版 UNC 根。
+    pub wsl_distro_roots: Vec<String>,
+    /// 侧栏 `云盘` 分组：同步根（OneDrive / WPS / 其他 Cloud Files 客户端）。
+    pub local_cloud_locations: Vec<crate::local_locations::LocalCloudLocation>,
     pub system_dark: bool,
     pub preview_theme: Option<(theme::ThemeStyle, UiThemePref)>,
     pub settings_window: Option<AnyWindowHandle>,
@@ -116,6 +120,8 @@ impl AppSession {
             status_checked: "尚未查询".into(),
             last_error: None,
             available_roots: Vec::new(),
+            wsl_distro_roots: Vec::new(),
+            local_cloud_locations: Vec::new(),
             system_dark,
             preview_theme: None,
             settings_window: None,

@@ -84,12 +84,19 @@ pub fn start(opts: LaunchOptions) {
 
             let roots_session = session.clone();
             cx.spawn(async move |cx| {
-                let roots = cx
-                    .background_spawn(async { crate::prefs::list_available_roots() })
+                let (roots, wsl_roots, cloud_locations) = cx
+                    .background_spawn(async {
+                        let (roots, wsl_roots) = crate::prefs::list_available_roots_and_wsl();
+                        let cloud_locations =
+                            crate::local_locations::discover_local_cloud_locations();
+                        (roots, wsl_roots, cloud_locations)
+                    })
                     .await;
                 crate::wsl_watch_boot::spawn_if_needed(&roots);
                 let _ = roots_session.update(cx, |session, cx| {
                     session.available_roots = roots;
+                    session.wsl_distro_roots = wsl_roots;
+                    session.local_cloud_locations = cloud_locations;
                     cx.notify();
                 });
             })
