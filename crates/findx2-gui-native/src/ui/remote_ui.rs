@@ -903,16 +903,6 @@ impl MainWindow {
             );
             let _ = edit_conn;
         }
-        if connections.is_empty() {
-            rows = rows.child(
-                div()
-                    .px_1()
-                    .py_1()
-                    .text_xs()
-                    .text_color(tokens.text_tertiary)
-                    .child("未配置网络位置；支持 SFTP、FTP/FTPS 与 S3（只读）。"),
-            );
-        }
         v_flex()
             .w_full()
             .py_1()
