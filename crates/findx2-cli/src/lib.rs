@@ -14,6 +14,7 @@ use std::sync::Arc;
 use findx2_core::{v6_try_commit, CommitBatch, CommitOutcome, IndexStore};
 #[cfg(windows)]
 mod remote;
+mod bench;
 #[cfg(windows)]
 use std::sync::mpsc;
 #[cfg(windows)]
@@ -77,6 +78,8 @@ enum Commands {
         #[arg(long, value_name = "JSON")]
         policy: Option<std::path::PathBuf>,
     },
+    /// 首启基准（F1）：空目录 → 首建 → 加载 → 查询延迟 → RSS 逐段打点，输出 JSON
+    FirstRunBench(#[command(flatten)] bench::FirstRunBenchArgs),
     /// 在已加载索引上搜索
     Search {
         /// index.bin 路径
@@ -508,6 +511,9 @@ pub fn run() -> Result<()> {
             list_tools,
         } => {
             run_mcp(&pipe, audit_dir.as_deref(), list_tools)?;
+        }
+        Commands::FirstRunBench(args) => {
+            bench::run_first_run_bench(args)?;
         }
         Commands::Status { index } => {
             // v6 优先（service 常驻后 index.bin 主文件不再更新，读 v6 才准）。

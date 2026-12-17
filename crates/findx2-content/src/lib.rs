@@ -18,6 +18,7 @@ pub mod office_media;
 pub mod pdf_boxes;
 pub mod pdf_pool;
 pub mod pinyin_aux;
+pub mod sandbox;
 pub mod snippet;
 pub use pinyin_aux::{
     aux_dir_for, build_aux_from_index, plain_ascii, full_text, initials_text, open_aux, pinyin_texts,

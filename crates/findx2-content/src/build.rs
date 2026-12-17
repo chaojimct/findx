@@ -341,6 +341,24 @@ pub struct BuildConfig {
 }
 
 impl BuildConfig {
+    /// F3：按可用物理内存再收一档——`auto()` 原来只看核数，8 核+16G 但只剩 4G 可用的机器
+    /// 会按 8 核档开 768MB 堆 + 256 队列 + 8 抽取线程，容易把系统挤到换页。
+    fn clamp_for_available_mb(&mut self, avail_mb: u64) {
+        if avail_mb < 8 * 1024 {
+            self.index_threads = self.index_threads.min(2);
+            self.heap_bytes = self.heap_bytes.min(512 << 20);
+            self.batch = self.batch.min(512);
+            self.read_mbps = if self.read_mbps == 0 { 40 } else { self.read_mbps.min(40) };
+            self.extract_threads = self.extract_threads.min(2);
+            self.queue = self.queue.min(64);
+        } else if avail_mb < 16 * 1024 {
+            self.index_threads = self.index_threads.min(4);
+            self.heap_bytes = self.heap_bytes.min(768 << 20);
+            self.extract_threads = self.extract_threads.min(8);
+            self.queue = self.queue.min(256);
+        }
+    }
+
     pub fn auto() -> Self {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -379,6 +397,10 @@ impl BuildConfig {
                 queue: 512,
             }
         };
+        if let Some(avail_mb) = available_physical_mb() {
+            // 环境变量覆盖之前先按内存收档；下面的 env 覆盖仍以用户显式设置为准。
+            cfg.clamp_for_available_mb(avail_mb);
+        }
         if let Some(v) = std::env::var("FINDX_EXTRACT_THREADS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -416,6 +438,42 @@ impl BuildConfig {
             cfg.batch = v.max(128);
         }
         cfg
+    }
+}
+
+/// 当前可用物理内存（MB）。非 Windows 或调用失败返回 None（不做内存收档）。
+fn available_physical_mb() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        unsafe {
+            let mut st: MemoryStatusEx = std::mem::zeroed();
+            st.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+            if GlobalMemoryStatusEx(&mut st) != 0 {
+                Some(st.ull_avail_phys / (1024 * 1024))
+            } else {
+                None
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -1722,5 +1780,47 @@ mod tests {
         let names = super::doc_tag_names(9, "v9", 7, r"E:\orders\a.xlsx");
         assert!(names.contains(&"妈妈".to_string()));
         assert!(names.contains(&"补货".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod mem_tier_tests {
+    use super::*;
+
+    fn big() -> BuildConfig {
+        BuildConfig { index_threads: 8, heap_bytes: 1536 << 20, batch: 1024, read_mbps: 0, extract_threads: 20, queue: 512 }
+    }
+
+    #[test]
+    fn low_memory_clamps_to_conservative_tier() {
+        let mut c = big();
+        c.clamp_for_available_mb(4 * 1024);
+        assert_eq!(c.index_threads, 2);
+        assert_eq!(c.heap_bytes, 512 << 20);
+        assert_eq!(c.batch, 512);
+        assert_eq!(c.read_mbps, 40);
+        assert_eq!(c.extract_threads, 2);
+        assert_eq!(c.queue, 64);
+    }
+
+    #[test]
+    fn mid_memory_clamps_to_8core_tier() {
+        let mut c = big();
+        c.clamp_for_available_mb(12 * 1024);
+        assert_eq!(c.index_threads, 4);
+        assert_eq!(c.heap_bytes, 768 << 20);
+        assert_eq!(c.extract_threads, 8);
+        assert_eq!(c.queue, 256);
+        assert_eq!(c.read_mbps, 0);
+    }
+
+    #[test]
+    fn plenty_of_memory_keeps_tier() {
+        let mut c = big();
+        c.clamp_for_available_mb(64 * 1024);
+        assert_eq!(c.index_threads, 8);
+        assert_eq!(c.heap_bytes, 1536 << 20);
+        assert_eq!(c.extract_threads, 20);
+        assert_eq!(c.queue, 512);
     }
 }

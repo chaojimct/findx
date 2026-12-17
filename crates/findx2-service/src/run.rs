@@ -260,7 +260,9 @@ pub(crate) fn run_foreground(
     if flags.no_watch && (!flags.no_backfill || !flags.no_everything_ipc) {
         anyhow::bail!("--no-watch requires --no-backfill --no-everything-ipc (strict isolation)");
     }
-    let needs_initial_build = !index.exists();
+    // F2：首次建库直写 v7 分段目录（manifest/published 存在即视为已有索引），不再要求 v5 `index.bin`。
+    let initial_v6 = V6Layout::for_index(&index);
+    let needs_initial_build = !index.exists() && !initial_v6.manifest_exists();
     if needs_initial_build && flags.no_watch {
         return Err(anyhow::anyhow!(
             "索引文件 {} 不存在；strict fixture 模式不会自动建库，请先准备索引。",
@@ -390,6 +392,8 @@ pub(crate) fn run_foreground(
             s
         }
     };
+    // F3：加载/转换结束后把一次性工作集还给系统（冷页进 standby，再访问不落盘）。
+    findx2_core::mem::trim_working_set();
     // v6 变更记录从此刻开始：之后的 mark/compact/USN 都会进日志，commit 时回放进分段文件。
     crate::load_state::note_custom_phase("正在回放变更日志");
     replay_wal_at_boot(&v6, &mut store);

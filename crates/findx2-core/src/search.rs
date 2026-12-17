@@ -988,7 +988,29 @@ impl SearchEngine {
         } else {
             None
         };
-        Self::search_inner(&store, q, opt, &self.metadata_overlay, None, dir_table.as_deref())
+        let (mut hits, mut total) =
+            Self::search_inner(&store, q, opt, &self.metadata_overlay, None, dir_table.as_deref())?;
+        // P2 同音错字容错：汉字 query 字面 0 结果时改写成全拼再搜一次（如「年度报高」→
+        // niandubaogao 命中「年度报告」）。只做一次、只在 0 命中时触发，不改变正常路径。
+        #[cfg(feature = "pinyin")]
+        if total == 0 {
+            if let Some(q2) = homophone_fallback_query(q, opt) {
+                if let Ok((h2, t2)) = Self::search_inner(
+                    &store,
+                    &q2,
+                    opt,
+                    &self.metadata_overlay,
+                    None,
+                    dir_table.as_deref(),
+                ) {
+                    if t2 > 0 {
+                        hits = h2;
+                        total = t2;
+                    }
+                }
+            }
+        }
+        Ok((hits, total))
     }
 
     /// 分页搜索（GUI 无限滚动 / IPC 分页用）。
@@ -2563,6 +2585,52 @@ fn build_pinyin_matcher(needle: &str) -> Result<IbRegex<'_>> {
         .ib(cfg)
         .build(needle)
         .map_err(|e| crate::Error::Query(format!("拼音 matcher 构建失败: {e}")))
+}
+
+/// 同音错字容错（P2）：把「纯汉字 needle」改写成全拼 ASCII 串，交给拼音 matcher 重搜。
+/// 仅处理单 substring / 单 name_term、无正则/glob/扩展名等结构修饰的查询；返回 None 表示不适用。
+#[cfg(feature = "pinyin")]
+fn homophone_fallback_query(q: &ParsedQuery, opt: &SearchOptions) -> Option<ParsedQuery> {
+    if !opt.allow_pinyin || q.pinyin_only || q.no_pinyin || q.case_sensitive {
+        return None;
+    }
+    if q.regex_pattern.is_some()
+        || q.glob_pattern.is_some()
+        || !q.or_branches.is_empty()
+        || q.parent_path.is_some()
+        || q.path_match.is_some()
+    {
+        return None;
+    }
+    let src: &str = if q.name_terms.len() == 1 {
+        // 解析器对单裸词会同时写 name_terms[0] 与 substring（两者一致），优先取 name_terms。
+        q.name_terms[0].as_str()
+    } else if q.name_terms.is_empty() {
+        q.substring.as_deref()?
+    } else {
+        return None;
+    };
+    if src.is_empty() || !src.chars().any(findx2_pinyin::is_cjk) {
+        return None;
+    }
+    let mut py = String::new();
+    for ch in src.chars() {
+        if ch.is_ascii_alphanumeric() {
+            py.push(ch.to_ascii_lowercase());
+        } else if findx2_pinyin::is_cjk(ch) {
+            let (full, _) = findx2_pinyin::pinyin_of(ch)?;
+            py.push_str(full);
+        } else {
+            return None; // 含符号/空格等：不做同音改写
+        }
+    }
+    if py.len() < 2 || py.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut q2 = q.clone();
+    q2.name_terms.clear();
+    q2.substring = Some(py);
+    Some(q2)
 }
 
 fn fused_scan(
@@ -5260,3 +5328,32 @@ mod tag_filter_tests {
         assert!(format!("{err}").contains("标签"), "错误应说明标签不可用: {err}");
     }
 }
+
+#[cfg(all(test, feature = "pinyin"))]
+mod homophone_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn chinese_query_rewrites_to_pinyin() {
+        let q = crate::QueryParser::parse("年度报高").unwrap();
+        let opt = SearchOptions { allow_pinyin: true, ..SearchOptions::default() };
+        let q2 = homophone_fallback_query(&q, &opt).expect("汉字 0 命中应可改写为全拼");
+        let py = q2.substring.clone().unwrap_or_default();
+        assert!(!py.is_empty());
+        assert!(py.is_ascii());
+        // 错字「高」与正字「告」同音 → 都归一为 gao，拼音串一致。
+        let q_ok = crate::QueryParser::parse("年度报告").unwrap();
+        let q2_ok = homophone_fallback_query(&q_ok, &opt).unwrap();
+        assert_eq!(q2_ok.substring, q2.substring);
+    }
+
+    #[test]
+    fn ascii_or_mixed_queries_not_rewritten() {
+        let opt = SearchOptions::default();
+        for s in ["kernel32", "年度 report", "a*b"] {
+            let q = crate::QueryParser::parse(s).unwrap();
+            assert!(homophone_fallback_query(&q, &opt).is_none(), "{s} 不应走同音改写");
+        }
+    }
+}
+

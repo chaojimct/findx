@@ -395,7 +395,7 @@ impl WelcomeWindow {
                                     div()
                                         .text_xs()
                                         .text_color(tokens.text_secondary)
-                                        .child("默认关闭。占用磁盘空间，首次构建较慢；随时可在设置里关闭。"),
+                                        .child("默认关闭。占用磁盘空间；开启后后台构建，10 万文档约需 5–15 分钟（按 CPU/磁盘与文档大小浮动），期间可正常按文件名搜索，也可随时在设置里暂停或关闭。"),
                                 ),
                         )
                         .child(
@@ -426,7 +426,7 @@ impl WelcomeWindow {
                     self.drives.join("、")
                 };
                 let content = if self.content_enabled {
-                    "开启（完成后立即在后台创建索引）"
+                    "开启（后台构建，预计约 5–15 分钟，期间可先按文件名搜索）"
                 } else {
                     "关闭（只搜文件名，可随时在设置里开启）"
                 };

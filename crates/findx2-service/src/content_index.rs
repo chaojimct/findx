@@ -2470,7 +2470,6 @@ fn worker_loop(
     on_commit: impl Fn(u64) + Send + 'static,
 ) {
     let mut since_commit = 0u64;
-    let mut last_commit = Instant::now();
     // 增量 upsert 会持续产生旧段/删除文档。tantivy 后台合并负责段合并，但合并后的
     // 孤儿文件仍需 GC；服务常驻时不能只等全量构建收尾。10 分钟最多回收一次。
     let mut last_gc = Instant::now();
@@ -2478,8 +2477,8 @@ fn worker_loop(
     let mut deletes = 0u64;
     let mut failed = 0u64;
     loop {
-        // 5 秒一批：忙时吞吐，闲时及时可见。
-        let mut batch: Vec<Job> = match rx.recv_timeout(Duration::from_secs(5)) {
+        // S5 保存即搜：1 秒一批（原 5 s），批次内是 USN 写入/关闭/改名事件；忙时仍按 5000 条封顶攒批。
+        let mut batch: Vec<Job> = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(j) => j,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Vec::new(),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -2503,7 +2502,9 @@ fn worker_loop(
                 Err(_) => failed += 1,
             }
         }
-        if since_commit >= 500 || (since_commit > 0 && last_commit.elapsed() >= Duration::from_secs(30)) {
+        // S5 保存即搜：不再等「≥500 条或 30 s」——每批增量处理完立即 commit，
+        // 另存 Word/PDF 后约 1–2 s 即可按新词搜到（原口径最坏 30 s+）。
+        if since_commit > 0 {
             if index.commit().is_ok() {
                 if let Some(a) = aux_ini.as_ref() {
                     let _ = a.commit();
@@ -2522,7 +2523,6 @@ fn worker_loop(
                     last_gc = Instant::now();
                 }
                 since_commit = 0;
-                last_commit = Instant::now();
                 on_commit(index.num_docs());
             }
         }
@@ -2959,3 +2959,4 @@ fn partial_content(index_bin: &std::path::Path) -> Option<Arc<dyn findx2_core::C
     }
     Some(ci.clone() as Arc<dyn findx2_core::ContentSearch>)
 }
+

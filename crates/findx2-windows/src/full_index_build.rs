@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use findx2_core::{merge_index_stores, save_exclude_sidecar, save_index_bin, IndexBuilder, IndexStore};
+use findx2_core::{merge_index_stores, save_exclude_sidecar, IndexBuilder, IndexStore};
 use rayon::prelude::*;
 
 /// 与 CLI `index` 子命令一致的卷列表解析。
@@ -392,7 +392,27 @@ pub fn build_full_disk_index(
     );
     findx2_core::progress!("正在写入 {} …", output.display());
     tracing::info!("正在写入 {} …", output.display());
-    save_index_bin(output, &store)?;
+    // F2：首建直写 v7 分段目录，不再「写 v5 单文件 → 服务 v6_load 失败 → 读 v5 → 全量转 v7」三趟。
+    // F4：先把 trigram 边车建到经典路径再挂回 store，随首个 v7 代一起发布——首启第一次
+    // 搜索（含拼音）即走剪枝，不用等后台补建。
+    if store.trigram.is_none() {
+        match findx2_core::build_trigram_sidecar(&store, output) {
+            Ok(()) => match findx2_core::TrigramIndex::load(&findx2_core::tri_sidecar_path(output)) {
+                Ok(Some(t)) => store.trigram = Some(std::sync::Arc::new(t)),
+                Ok(None) => {}
+                Err(e) => findx2_core::progress!("trigram 边车加载失败（搜索将回退全表扫描）: {e}"),
+            },
+            // 剪枝层缺失只影响性能（回退全表扫描），不阻断建库主流程。
+            Err(e) => findx2_core::progress!("trigram 边车构建失败（搜索将回退全表扫描）: {e}"),
+        }
+    }
+    let layout = findx2_core::V6Layout::for_index(output);
+    let generation = findx2_core::v6_save_full(&layout, &store)?;
+    findx2_core::progress!(
+        "v7 分段目录已发布（generation {generation}，{} 条，trigram={}）",
+        store.entry_count(),
+        if store.trigram.is_some() { "已内嵌" } else { "无" }
+    );
     // 新策略边车是权威；旧 `.exclude.json` 继续写一份，兼容旧版 GUI/回滚。
     findx2_core::policy_io::save(output, &policy)?;
     findx2_core::policy_io::mark_applied(output, &policy);
@@ -403,11 +423,6 @@ pub fn build_full_disk_index(
         .map(|v| ((v.volume_letter as char).to_ascii_uppercase()).to_string())
         .collect();
     findx2_core::build_id::write_new(output, "full", volumes)?;
-    // trigram 倒排边车：建库后一次性构建（service 启动时若缺失也会后台补建）。
-    if let Err(e) = findx2_core::build_trigram_sidecar(&store, output) {
-        // 剪枝层缺失只影响性能（回退全表扫描），不阻断建库主流程。
-        findx2_core::progress!("trigram 边车构建失败（搜索将回退全表扫描）: {e}");
-    }
     let _ = std::fs::remove_file(progress_path.as_ref());
     tracing::info!("已写入 {}，条目 {}", output.display(), entry_count);
     println!("已写入 {}，条目 {}", output.display(), entry_count);

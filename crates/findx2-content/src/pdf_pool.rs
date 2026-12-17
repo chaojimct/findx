@@ -51,6 +51,8 @@ struct Worker {
     /// Pool generation at spawn time; reset() invalidates stale workers so a
     /// worker started before OCR was enabled cannot be reused afterwards.
     generation: u64,
+    /// C3 沙箱：Job Object（内存上限 2 GiB / 禁子进程 / 关闭即杀）。Drop 顺序在 child 之后。
+    _job: Option<crate::sandbox::JobHandle>,
 }
 
 pub struct PdfPool {
@@ -123,6 +125,8 @@ impl PdfPool {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| Error::Extract("pdf-worker".into(), format!("启动失败: {e}")))?;
+        // C3：worker 套 Job Object（2 GiB 内存硬上限、禁子进程、主进程句柄关闭即杀）。
+        let job = crate::sandbox::attach_job(&child, 2048);
         let stdin = child.stdin.take().ok_or_else(|| {
             Error::Extract("pdf-worker".into(), "stdin 接管失败".into())
         })?;
@@ -134,6 +138,7 @@ impl PdfPool {
             stdin,
             stdout: BufReader::new(stdout),
             generation: st.generation,
+            _job: job,
         });
         st.spawned += 1;
         Ok(())

@@ -25,6 +25,7 @@ pub mod build_id;
 pub mod checkpoint_fence;
 pub mod error;
 pub mod index;
+pub mod mem;
 pub mod meta_overlay;
 pub mod persist;
 pub mod persist_v6;
