@@ -12,6 +12,7 @@
 - 下一批：B1 / 2.8.0（W1 ScanCol + v8、W2 NameBits/分片 Top-K/folderRanks、W3 压缩快照）。
 - **B1 进行中**：
   - W2「分片局部 Top-K」已落地：`search.rs` 新增 `select_top_k_then_sort_par` 与 `select_top_k_slice_then_sort_par`，对命中数 > 32K 且 `4k < hit_count` 的 Size/Modified/Created/Name/Path 排序做 rayon 分片局部有界 Top-K 再全局合并；新增 `parallel_chunk_topk_matches_serial_with_ties` 与 `parallel_keyed_chunk_topk_matches_serial_path_order` 等价性测试（含大量主键 tie）；`cargo test -p findx2-core --lib -- --test-threads=1` 通过（并行跑时既有故障注入测试会互相抢全局开关，单线程为仓内约定）。
+  - W2「NameBits」先用低内存方式落地：`fused_scan_pinyin_par` 每线程按 `name_offset` 缓存名字匹配结果（上限 4096 条，超限清空，内存有界），重复名字（index.js / README.md 等）只跑一次拼音 matcher；`--features pinyin` 编译通过。
   - 剩余：W1 ScanCol/allocated 外移/v8 分段、W2 其余（NameBits/folderRanks/特征字节）、W3 v8 压缩快照与冷加载。
 
 

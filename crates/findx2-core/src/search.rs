@@ -2892,7 +2892,9 @@ where
         0
     };
     let result = ids
-        .try_fold(Vec::new as fn() -> Vec<u32>, |mut acc, idx| -> Result<Vec<u32>> {
+        .try_fold(
+            Vec::new as fn() -> Vec<u32>,
+            |mut acc, idx| -> Result<Vec<u32>> {
             // 取消检查：每 4096 条一次（P0-1），分支可预测，热循环开销忽略。
             if idx & 0xFFF == 0 && is_cancelled(cancel) {
                 return Err(Error::Cancelled);
@@ -3082,92 +3084,102 @@ where
     // fold 的 identity 在每线程（及切分）调用一次，clone 数有界；匹配语义与共享引用一致。
     let result = ids
         .try_fold(
-            || (Vec::new(), pin_res.to_vec()),
-            |(mut acc, pin_local), idx| -> Result<(Vec<u32>, Vec<IbRegex<'_>>)> {
+            || (Vec::new(), pin_res.to_vec(), HashMap::<u32, bool>::new()),
+            |(mut acc, pin_local, mut name_cache), idx| -> Result<(Vec<u32>, Vec<IbRegex<'_>>, HashMap<u32, bool>)> {
                 // 取消检查（P0-1）：同 fused_scan_par，每 4096 条一次。
                 if idx & 0xFFF == 0 && is_cancelled(cancel) {
                     return Err(Error::Cancelled);
                 }
                 let e = unsafe { store.entries.get_unchecked(idx as usize) };
                 if e.is_deleted() {
-                    return Ok((acc, pin_local));
+                    return Ok((acc, pin_local, name_cache));
                 }
                 if check_deleted_bm && (store.deleted.contains(idx) || store.policy_excluded.contains(idx)) {
-                    return Ok((acc, pin_local));
+                    return Ok((acc, pin_local, name_cache));
                 }
                 let is_dir = e.is_dir_entry();
                 if only_files && is_dir {
-                    return Ok((acc, pin_local));
+                    return Ok((acc, pin_local, name_cache));
                 }
                 if only_dirs && !is_dir {
-                    return Ok((acc, pin_local));
+                    return Ok((acc, pin_local, name_cache));
                 }
                 if attrib_must != 0 {
                     let a = e.attrs & 0xff;
                     if (a & attrib_must) != attrib_must {
-                        return Ok((acc, pin_local));
+                        return Ok((acc, pin_local, name_cache));
                     }
                 }
                 if any_size_filter {
-                    if e.metadata_unverified() { return Ok((acc, pin_local)); }
+                    if e.metadata_unverified() { return Ok((acc, pin_local, name_cache)); }
                     if let Some(v) = size_min {
                         if e.size < v {
-                            return Ok((acc, pin_local));
+                            return Ok((acc, pin_local, name_cache));
                         }
                     }
                     if let Some(v) = size_max {
                         if e.size > v {
-                            return Ok((acc, pin_local));
+                            return Ok((acc, pin_local, name_cache));
                         }
                     }
                 }
                 if any_time_filter {
-                    if e.metadata_unverified() { return Ok((acc, pin_local)); }
+                    if e.metadata_unverified() { return Ok((acc, pin_local, name_cache)); }
                     let (_, mt, ct) = entry_meta_for_filter(overlay, store, idx);
                     if let Some(v) = mtime_min {
                         if mt < v {
-                            return Ok((acc, pin_local));
+                            return Ok((acc, pin_local, name_cache));
                         }
                     }
                     if let Some(v) = mtime_max {
                         if mt > v {
-                            return Ok((acc, pin_local));
+                            return Ok((acc, pin_local, name_cache));
                         }
                     }
                     if let Some(v) = ctime_min {
                         if ct < v {
-                            return Ok((acc, pin_local));
+                            return Ok((acc, pin_local, name_cache));
                         }
                     }
                     if let Some(v) = ctime_max {
                         if ct > v {
-                            return Ok((acc, pin_local));
+                            return Ok((acc, pin_local, name_cache));
                         }
                     }
                 }
                 // 名字匹配（AND）：lita::Regex 接 &str；name_str 在 UTF-8 校验失败时会用 lossy。
                 // 我们的索引 name 必为合法 UTF-8（建索引时强制），unsafe 走原始字节避免重复校验。
-                let name_bytes = store.name_bytes(e);
-                // SAFETY：建索引阶段已保证 entry.name 是合法 UTF-8（FRN→name 通过 OS API 取的 wide string 转过来）。
-                let name_str = unsafe { std::str::from_utf8_unchecked(name_bytes) };
-                // 用本线程 clone 的 matcher（pin_local），不碰共享实例的内部 cache pool。
-                for re in pin_local.iter() {
-                    if re.find(name_str).is_none() {
-                        return Ok((acc, pin_local));
+                // 名字按 name_offset 去重：同一名字（如大量 index.js / README.md）只跑一次
+                // 拼音 matcher，结果缓存在每线程小表内；超过上限直接清空，内存有界。
+                let matched = match name_cache.get(&e.name_offset) {
+                    Some(&m) => m,
+                    None => {
+                        let name_bytes = store.name_bytes(e);
+                        // SAFETY：建索引阶段已保证 entry.name 是合法 UTF-8。
+                        let name_str = unsafe { std::str::from_utf8_unchecked(name_bytes) };
+                        let m = pin_local.iter().all(|re| re.find(name_str).is_some());
+                        if name_cache.len() >= 4096 {
+                            name_cache.clear();
+                        }
+                        name_cache.insert(e.name_offset, m);
+                        m
                     }
+                };
+                if !matched {
+                    return Ok((acc, pin_local, name_cache));
                 }
                 acc.push(idx);
-                Ok((acc, pin_local))
+                Ok((acc, pin_local, name_cache))
             },
         )
         .try_reduce(
-            || (Vec::new(), pin_res.to_vec()),
-            |(mut a, pa), (mut b, _pb)| {
+            || (Vec::new(), pin_res.to_vec(), HashMap::new()),
+            |(mut a, pa, _ca), (mut b, _pb, _cb)| {
                 if a.len() < b.len() {
                     std::mem::swap(&mut a, &mut b);
                 }
                 a.extend_from_slice(&b);
-                Ok((a, pa))
+                Ok((a, pa, HashMap::new()))
             },
         )?
         .0;
