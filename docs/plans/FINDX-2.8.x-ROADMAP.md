@@ -11,7 +11,7 @@
 - **B0 / 2.8.0-alpha.0 已发布**（commit `7612f9b`，GitHub Release 已上架）：`bench-search` / `bench-load` / `bench-content` / `verify-content` 四个命令 + `docs/bench-w0.md`；`verify-content` fixture 端到端测试通过；预发布版本号构建修复（`win_versioninfo.rs`、`gui-native/build.rs`、`check_release_assets.py`）。
 - 下一批：B1 / 2.8.0（W1 ScanCol + v8、W2 NameBits/分片 Top-K/folderRanks、W3 压缩快照）。
 - **B1 进行中**：
-  - W2「分片局部 Top-K」已落地：`search.rs` 新增 `select_top_k_then_sort_par`，对命中数 > 32K 且 `4k < hit_count` 的 Size/Modified/Created/Name 排序做 rayon 分片局部有界 Top-K 再全局合并；新增 `parallel_chunk_topk_matches_serial_with_ties` 等价性测试（含大量主键 tie）；`cargo test -p findx2-core --lib -- --test-threads=1` 115 passed / 0 failed（并行跑时既有故障注入测试会互相抢全局开关，单线程为仓内约定）。
+  - W2「分片局部 Top-K」已落地：`search.rs` 新增 `select_top_k_then_sort_par` 与 `select_top_k_slice_then_sort_par`，对命中数 > 32K 且 `4k < hit_count` 的 Size/Modified/Created/Name/Path 排序做 rayon 分片局部有界 Top-K 再全局合并；新增 `parallel_chunk_topk_matches_serial_with_ties` 与 `parallel_keyed_chunk_topk_matches_serial_path_order` 等价性测试（含大量主键 tie）；`cargo test -p findx2-core --lib -- --test-threads=1` 通过（并行跑时既有故障注入测试会互相抢全局开关，单线程为仓内约定）。
   - 剩余：W1 ScanCol/allocated 外移/v8 分段、W2 其余（NameBits/folderRanks/特征字节）、W3 v8 压缩快照与冷加载。
 
 

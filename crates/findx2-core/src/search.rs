@@ -1886,7 +1886,7 @@ impl SearchEngine {
                         })
                         .collect();
                     // tie 决胜：路径相等时按 entry_idx 升序（理由见 select_top_k_then_sort）。
-                    let mut cmp_key =
+                    let cmp_key =
                         |a: &(u32, String), b: &(u32, String)| -> std::cmp::Ordering {
                             let primary = if desc {
                                 b.1.cmp(&a.1)
@@ -1895,12 +1895,7 @@ impl SearchEngine {
                             };
                             primary.then_with(|| a.0.cmp(&b.0))
                         };
-                    if keyed.len() > k {
-                        let pivot = k - 1;
-                        keyed.select_nth_unstable_by(pivot, &mut cmp_key);
-                        keyed.truncate(k);
-                    }
-                    keyed.sort_unstable_by(&mut cmp_key);
+                    select_top_k_slice_then_sort_par(&mut keyed, k, cmp_key);
                     keyed.into_iter().map(|(idx, _)| idx).collect()
                 }
             }
@@ -4493,6 +4488,56 @@ where
     *v = merged;
 }
 
+/// 带预计算 key 的集合版分片 Top-K（Path 排序 `(idx, path)` 使用）。
+/// 与 [`select_top_k_then_sort_par`] 同样的分片思路，但元素本身携带 key，
+/// 比较器必须是全序（Path 已把 entry_idx 纳入 tie-break）。小集合/大 k 回退串行。
+fn select_top_k_slice_then_sort_par<T, F>(v: &mut Vec<T>, k: usize, cmp: F)
+where
+    T: Clone + Send + Sync,
+    F: Fn(&T, &T) -> std::cmp::Ordering + Sync,
+{
+    fn serial<T, F>(v: &mut Vec<T>, k: usize, cmp: &F)
+    where
+        F: Fn(&T, &T) -> std::cmp::Ordering,
+    {
+        if k == 0 {
+            v.clear();
+            return;
+        }
+        if v.len() > k {
+            v.select_nth_unstable_by(k - 1, cmp);
+            v.truncate(k);
+        }
+        v.sort_unstable_by(cmp);
+    }
+    let threads = rayon::current_num_threads();
+    if k == 0 || v.len() <= 32_768 || threads <= 1 || k.saturating_mul(4) >= v.len() {
+        serial(v, k, &cmp);
+        return;
+    }
+    let target_chunks = (threads * 4).min(v.len() / 8192).max(1);
+    if k.saturating_mul(target_chunks) > v.len() {
+        serial(v, k, &cmp);
+        return;
+    }
+    let chunk_len = v.len().div_ceil(target_chunks);
+    let parts: Vec<Vec<T>> = v
+        .par_chunks(chunk_len)
+        .map(|chunk| {
+            let mut local = chunk.to_vec();
+            serial(&mut local, k, &cmp);
+            local
+        })
+        .collect();
+    let cap: usize = parts.iter().map(Vec::len).sum();
+    let mut merged = Vec::with_capacity(cap.min(v.len()));
+    for mut part in parts {
+        merged.append(&mut part);
+    }
+    serial(&mut merged, k, &cmp);
+    *v = merged;
+}
+
 /// 最大堆下沉：`cmp` 严格全序，堆顶是当前保留集里「最差」的元素。
 fn sift_down_max<F>(heap: &mut [u32], mut i: usize, cmp: &mut F)
 where
@@ -5609,7 +5654,9 @@ mod ascii_ci_tests {
 }
 #[cfg(test)]
 mod top_k_tests {
-    use super::{select_top_k_then_sort, select_top_k_then_sort_par};
+    use super::{
+        select_top_k_slice_then_sort_par, select_top_k_then_sort, select_top_k_then_sort_par,
+    };
 
     #[test]
     fn heap_path_matches_select_nth_reference() {
@@ -5666,6 +5713,31 @@ mod top_k_tests {
             let mut par = data.clone();
             select_top_k_then_sort_par(&mut par, k, cmp);
             assert_eq!(par, serial, "n={n} k={k}");
+        }
+    }
+
+    #[test]
+    fn parallel_keyed_chunk_topk_matches_serial_path_order() {
+        let data: Vec<(u32, String)> = (0..90_000u32)
+            .map(|i| (i, format!("c:\\dir{}\\file{}.txt", i % 37, i % 101)))
+            .collect();
+        let cmp = |a: &(u32, String), b: &(u32, String)| {
+            a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+        };
+        for &k in &[1usize, 33, 500, 5000, 0] {
+            let mut want = data.clone();
+            if k == 0 {
+                want.clear();
+            } else {
+                if want.len() > k {
+                    want.select_nth_unstable_by(k - 1, &cmp);
+                    want.truncate(k);
+                }
+                want.sort_unstable_by(&cmp);
+            }
+            let mut got = data.clone();
+            select_top_k_slice_then_sort_par(&mut got, k, cmp);
+            assert_eq!(got, want, "k={k}");
         }
     }
 }
