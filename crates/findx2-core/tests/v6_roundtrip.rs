@@ -147,6 +147,64 @@ fn v6_delta_commit_meta_patch_and_reload() {
     let _ = std::fs::remove_dir_all(&layout.dir);
 }
 
+/// v8 增量提交：`allocated` 列（mmap `allocated.dat`）在 Meta / MetadataBatch 下保持并更新；
+/// `PatchEntry` / Repath 不重写 `allocated.dat` 原槽位（rename/墓碑不能抹掉物理占用）。
+#[test]
+fn v8_delta_commit_preserves_and_updates_allocated_column() {
+    let (_p, layout) = tmp_index("alloc-delta");
+    let mut store = sample_store();
+    let idx = store.entries.iter().position(|e| !e.is_dir_entry()).unwrap();
+    store.allocated.set(idx, 65536);
+    v6_save_full(&layout, &store).unwrap();
+    let loaded = v6_load(&layout).unwrap();
+    assert!(
+        matches!(loaded.allocated, findx2_core::AllocCol::Mapped { .. }),
+        "v8 代际加载后 allocated 列应为 mmap 按需缺页"
+    );
+    assert_eq!(loaded.allocated.get(idx), 65536, "全量加载后 allocated 列原样读回");
+    drop(loaded);
+
+    store.set_track_mutations(true);
+    // 1) Meta（回填 size/mtime/ctime）：allocated 保留原值，独立列被写入。
+    store.patch_entry_metadata(idx, 4096, 111, 222).unwrap();
+    let batch = batch_of(&mut store);
+    match v6_try_commit(&layout, &batch).unwrap() {
+        CommitOutcome::Delta { .. } => {}
+        CommitOutcome::NeedFull { reason } => panic!("unexpected NeedFull: {reason}"),
+    }
+    let loaded = v6_load(&layout).unwrap();
+    assert_eq!(loaded.entries[idx].size, 4096);
+    assert_eq!(loaded.allocated.get(idx), 65536, "Meta 增量后 allocated 不得丢失");
+    drop(loaded);
+
+    // 2) 改 allocated 后再走 Meta：新值写进 allocated.dat。
+    store.allocated.set(idx, 8192);
+    store.patch_entry_metadata(idx, 4096, 333, 444).unwrap();
+    let batch = batch_of(&mut store);
+    match v6_try_commit(&layout, &batch).unwrap() {
+        CommitOutcome::Delta { .. } => {}
+        CommitOutcome::NeedFull { reason } => panic!("unexpected NeedFull: {reason}"),
+    }
+    let loaded = v6_load(&layout).unwrap();
+    assert_eq!(loaded.allocated.get(idx), 8192, "Meta 更新 allocated 必须落盘");
+    drop(loaded);
+
+    // 3) 删除（PatchEntry 墓碑）：entries.dat 重写，allocated.dat 槽位保留。
+    store
+        .apply_change_event(&ChangeEvent::Delete { file_id: store.frns[idx] })
+        .unwrap();
+    let batch = batch_of(&mut store);
+    assert!(batch.mutations.iter().any(|m| matches!(m, findx2_core::Mutation::PatchEntry { .. })));
+    match v6_try_commit(&layout, &batch).unwrap() {
+        CommitOutcome::Delta { .. } => {}
+        CommitOutcome::NeedFull { reason } => panic!("unexpected NeedFull: {reason}"),
+    }
+    let loaded = v6_load(&layout).unwrap();
+    assert!(loaded.entries[idx].is_deleted());
+    assert_eq!(loaded.allocated.get(idx), 8192, "PatchEntry 不改 allocated.dat 原槽位");
+    let _ = std::fs::remove_dir_all(&layout.dir);
+}
+
 #[test]
 fn v6_delta_commit_structural_changes_and_delete() {
     let (_p, layout) = tmp_index("struct");
