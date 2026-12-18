@@ -1,0 +1,362 @@
+# FindX 补齐 WinShun 短板：全量攻坚计划
+
+日期：2026-12-18
+
+目标：以 WinShun 为逐项对标对象，把上一轮对比中列出的**所有技术短板、验证空白、工程护栏和体验 / 生态项**全部纳入并做完。
+
+原则：**不设「缓做 / 暂不做 / 下轮再说」**；所有项都必须落到代码、测试、基准数字和发布版本。若某项实测不达标，继续调实现或换方案，不以「不采纳」收口。
+
+## 实施进度
+
+- **B0 / 2.8.0-alpha.0 已发布**（commit `7612f9b`，GitHub Release 已上架）：`bench-search` / `bench-load` / `bench-content` / `verify-content` 四个命令 + `docs/bench-w0.md`；`verify-content` fixture 端到端测试通过；预发布版本号构建修复（`win_versioninfo.rs`、`gui-native/build.rs`、`check_release_assets.py`）。
+- 下一批：B1 / 2.8.0（W1 ScanCol + v8、W2 NameBits/分片 Top-K/folderRanks、W3 压缩快照）。
+
+
+
+***
+
+## 0. 总目标（可验收的终局）
+
+
+
+| 维度               | WinShun 对标值                              | FindX 终局验收                                                    |
+| ---------------- | ---------------------------------------- | ------------------------------------------------------------- |
+| 名字索引扫描热区         | 9 B / 条（EntryScan）                       | 扫描列 ≤12 B / 条；热表 `FileEntry` 40→32 B 或扫描列独立；全表 scan P50 ≥30%↓ |
+| 名字快照体积           | 21 MB / 3.2M 条（压缩 + 差分）                  | v8 压缩快照 ≤150 MB @4.79M 条（现～500 MB，降幅 ≥60%）；8.5M 可外推验证         |
+| 名字索引冷加载          | 快照 1 s 内可搜                               | 4.79M ≤800 ms；8.5M ≤1.5 s                                     |
+| 8.5M 稳态 RSS      | —（3–5M 舒适区）                              | 8.5M 稳态 ≤500 MB；搜索后增量 ≤80 MB                                  |
+| 唯一名字匹配（NameBits） | 全量匹配 10→2 ms                             | 全表扫描路径（字面 + 拼音）P50 ≥30%↓；结果 / 排序 / 高亮逐条等价                     |
+| 大命中 Top-K        | 200 万命中 60 ms→几 ms                       | 429 万命中不建全量排名；峰值内存 O (chunk×k)；与旧排序逐条等价                       |
+| 路径 / 列排序         | folderRanks 整数序                          | 路径 / 名称 / 大小 / 时间排序全部整数 rank 或预计算键；路径排序 ≥10×↓                 |
+| 全文首建吞吐           | 卷直读 bulk；38 万文件 16 s；E: 550→1070 MB/s    | 10 万文件 A/B：bulk 路径吞吐 ≥1.5× 现网逐文件路径；安全回退用例 100% 过              |
+| 文档文本缓存           | 压缩 DocText + 页 / 行位置，摘要秒出                | 摘要 P50 不再受抽取耗时限制；10 MB PDF 摘要 ≤100 ms；磁盘占用入基线                 |
+| 内容指纹去重           | 96-bit gram 指纹共享 postings / 文本           | 1000 个同内容副本只抽取 1 次；索引体积不随副本线性增长                               |
+| 全文增量新鲜度          | CLOSE 唤醒 + 2 s + 脏文档直读                   | 保存文档后 ≤3 s 全文可搜新词；脏文档搜索直读兜底；不丢事件                              |
+| 抽取安全隔离           | 受限令牌 + 低完整性 + Job 内存上限 + 禁子进程 + 句柄传参     | 畸形 / 炸弹文档只杀 worker；OOXML / 压缩包也进 worker 池；服务 RSS 不动           |
+| 边缘场景             | 等候表 / 同盘串行 / 链接三态 / 未就绪退避 / Samba/WebDAV | 全部有实现与 fixture 测试；SMB/WebDAV 可配置根并支持扫描 + 增量刷新                 |
+| 零漏检验证            | `wsbench --verify`                       | `findx2 verify-content --sample N` 进 CI；抽样索引命中 ⇔ 原文含词         |
+| 离屏截图回归           | 多缩放截图验证                                  | 100/125/150/175% 四档自动化截图 + 感知哈希基线                             |
+| 工程护栏             | 多陷阱手册 / 基准                               | clippy `-D warnings` 进 CI；解析器 / 快照 / 抽取 fuzz 夜跑；全量基准按版本归档     |
+| 体验 / 生态 X1–X12   | 对标清单 22 项全覆盖                             | X1–X12 全部落地到 2.8.x，无未实现项                                      |
+
+
+
+***
+
+## 1. 基准先行（所有优化的共同前置）
+
+**W0 基准与语料**
+
+
+
+* 代码：扩展 `crates/findx2-cli/src/bench.rs`，新增子命令：
+
+
+  * `findx2 bench search --index <dir> --queries <json> --runs N`：输出名字搜索 P50/P95、扫描 / 排序 /finalize 分项、峰值 RSS。
+
+  * `findx2 bench content --index <dir> --scope <corpus> --bulk on|off`：输出 docs/s、MB/s、CPU、每阶段耗时。
+
+  * `findx2 bench load --index <dir>`：冷 / 热加载、RSS。
+
+  * `findx2 verify-content --index <dir> --sample N [--pattern <glob>]`：抽样比对「索引命中 ⇔ 原文含词」，输出漏检 / 误检数。
+
+* 语料：生成三档可重复测试库（1.85M / 4.79M / 8.5M 条目；10 万小文件语料；1000 份同内容副本语料；畸形 PDF/zip 炸弹 / OOXML 语料），脚本放 `scripts/bench-corpus.ps1`，产物放在仓库 `target/bench/`（不进 Git）。
+
+* 基线与回归：每次提交更新 `docs/perf-baseline-2026-12-18.md`（或最新日期），A/B 交替跑 5 次取中位，宿主机负载记录同写。
+
+* 验收：一条命令复现全部基线；CI 夜跑 `bench + verify-content`；数据缺失时告警而不是静默跳过。
+
+
+
+***
+
+## 2. 名字索引：内存、微优化、快照（W1–W3）
+
+### W1 内存布局：ScanCol + `allocated` 外移 + v8 分段
+
+
+
+* 代码：`crates/findx2-core/src/index.rs`、`persist_v6.rs`、`search.rs`、`persist.rs`。
+
+* 做法：
+
+1. 定义 v8 落盘布局：`entries.dat` 32 B / 条（`size` 8 + `mtime` 4 + `ctime` 4 + `name_offset` 4 + `dir_idx` 4 + `attrs` 4 + `n_len` 2 + `_pad` 2），`allocated.dat` 8 B / 条独立列。
+
+2. 新增扫描列（运行期派生、不进磁盘或可选缓存）：`ScanEntry { name_offset: u32, dir_idx: u32, flags: u16, n_len: u16 }` 12 B / 条（flags 含是否目录 / 策略排除 / 元数据可信 / 是否含非 ASCII / 扩展名长度），启动 / 加载 / 构建 /merge 后统一重建。
+
+3. `allocated` 仅在占用页 / 磁盘清理 / 排序需要时读取独立列；搜索扫描不触碰。
+
+4. 所有变更入口（USN Create/Delete/Rename/DataOrMeta、checkpoint truncate、多卷 merge、legacy 导入）走同一个 `sync_scan_entry(idx)`，确保与 `entries` 一致。
+
+* 测试：`scan_col_matches_entries`（全量 + 增量 + 回滚 + merge 随机序列）；`allocated_lazy_equivalence`。
+
+* 验收：4.79M 实测稳态 RSS 降幅 ≥20%；8.5M 稳态 ≤500 MB；全表扫描 P50 ≥30%↓；结果逐条等价。
+
+### W2 名字搜索微优化：NameBits + 分片局部 Top-K + folderRanks + 特征字节
+
+
+
+* 代码：`crates/findx2-core/src/search.rs`、`index.rs`。
+
+* 做法：
+
+1. **NameBits**：在 `IndexStore` 维护唯一名字起点表（names\_buf 构建 / 加载时生成；`append_name`、`checkpoint truncate`、多卷 `drain` 三处同步重建 / 追加），每次查询对唯一名字跑一次字面 / 拼音 matcher 得匹配位图，条目遍只查位。regex/glob/ 模糊路径不启用。支持增量：只对新名字段补算并并入位图。
+
+2. **分片局部 Top-K**：把排序键计算抽成 `HitRank`（名称相关性 / 路径 / 大小 / 时间统一比较器，最终 tie-break 用 entry idx 保证严格全序）；`fused_scan_par` 每个 rayon 分块用有界最大堆保留局部 k，`reduce` 合并全局 k；k 由 `limit`/ 分页上限决定。保留全量路径用于需要全量排序的特殊查询；两条路径对同一查询必须逐条等价。
+
+3. **folderRanks**：`DirPathTable` 增加树序 `Vec<u32>`；路径排序直接比较整数 rank；名称排序预计算小写首键或整数序（保留大小写 / 自然排序语义的对照测试）。
+
+4. **名字特征字节**：在名字记录附加 trait（扩展名长度、是否含汉字、是否含非 ASCII），供 `ext_filter`、`cjk_names`、剪枝复用，构建 / 加载 / 增量同步维护。
+
+* 测试：`namebits_equivalent_to_full_scan`（字面 / 拼音 / 多 term/startwith/endwith/ 大小写）、`namebits_invalidation_on_mutations`、`chunk_topk_equivalent_to_full_sort`（随机数据含 tie）、`path_rank_order_equivalent`、`name_trait_rebuild`。
+
+* 验收：全表查询 P50 ≥30%↓；大命中 429 万条排序 / 内存达标；既有 trigram / 拼音剪枝倍率不退化。
+
+### W3 快照压缩（v8）与冷加载
+
+
+
+* 代码：`persist_v6.rs`、`index.rs`、`findx2-service` 加载路径。
+
+* 做法：
+
+1. v8 分块压缩：`entries.dat` / `names.dat` / `dirs.dat` / `ranges.dat` / `dirpaths.dat` 每块 256 KB～1 MB 用 zstd（或 LZ4 热段）压缩，manifest 记录块索引与校验；查询加载时并行解压到内存，块内随机访问先查块表。
+
+2. 保留 v7 读取与自动升级迁移；旧 v5/v6 走既有迁移。
+
+3. 冷加载继续用 `thread::scope` 并行，并评估 `PrefetchVirtualMemory` 覆盖压缩段。
+
+* 测试：v8 roundtrip / 损坏块报错与回退；v7→v8 迁移；随机读写等价；冷加载基准。
+
+* 验收：4.79M 目录 ≤150 MB；4.79M 冷加载 ≤800 ms；8.5M ≤1.5 s；无数据损失。
+
+
+
+***
+
+## 3. 全文索引：首建吞吐、文本缓存 / 去重（W4–W5）
+
+### W4 全文首建 bulk 直读
+
+
+
+* 代码：新 `crates/findx2-windows/src/bulk_read.rs`、`crates/findx2-content/src/build.rs`、`crates/findx2-content/src/extract.rs`、`findx2-cli/src/bench.rs`。
+
+* 做法：
+
+1. 按 MFT 记录（FRN + 数据 run）直读卷：`OpenVolume` + `OpenFileById(READ_CONTROL)` 权限预检；按 LCN 物理簇序批量读（复用既有 LCN 排序），共享内存 / 32 MB 大块传递到抽取池。
+
+2. 安全边界（逐条实现，全部有测试）：会话前保存卷 USN 水位；跳过修改时间 <5 分钟的文件；VDL 尾清零（读前 / 读后校验）；压缩 / 加密 / 重解析点 / 稀疏 / 离线文件回退逐文件正常读；读后字节校验（大小 + 首尾 / 哈希抽样），失败回退并记录原因；不绕过 ACL，不做无校验直读。
+
+3. 调度：SMB/WebDAV/ 非 NTFS / 未知卷自动禁用 bulk；同物理盘多卷串行；与文件索引写锁互斥；SearchGuard 与空闲 / 电池档位继续生效。
+
+4. 大小按类型硬切（默认：代码 2 MB、数据 4 MB、网页 / 文本 16 MB、文档 100 MB，可配置高级设置）；拥挤目录（≥500 文件且 90% 同扩展名）默认后置 / 跳过。
+
+* 测试：10 万文件 A/B；压缩 / 加密 / 重解析 / 稀疏 / 并发修改 / 权限不足 fixture；校验失败回退；USN 水位前后无漏无重。
+
+* 验收：bulk 吞吐 ≥1.5× 逐文件路径（10 万语料），E: 类盘读速 ≥800 MB/s；失败回退 100% 正确；不丢文件。
+
+### W5 文档文本缓存 + 内容指纹去重
+
+
+
+* 代码：新 `crates/findx2-content/src/doctext.rs`、`snippet.rs`、`index.rs`、`build.rs`。
+
+* 做法：
+
+1. `DocTextStore`：文档抽取出的规范化文本 + 页 / 幻灯片 / 行号映射，按 `doc_id` 存储，zstd 压缩；增量 upsert 同步写入，删除 / 重建时 GC，死文本阈值（32 MB / 多于活文本）触发重写。
+
+2. `snippet.rs` 优先读缓存；缓存缺失才回退抽取并异步补缓存；页 / 行位置直接取自缓存映射。
+
+3. 内容指纹：对正文 /gram 集计算 96–128 bit 指纹（SHA-256 截断或 BLAKE3）；相同指纹共享 content id、postings 与 DocText，抽取只做一次；删除任一副本时引用计数不归零不删共享数据。
+
+4. 增量路径维护指纹表；重建后重建指纹表。
+
+* 测试：摘要页 / 行号与直接抽取一致；缓存 miss 回退；1000 副本只抽一次；副本删除后共享数据保留；GC 与重建；磁盘占用基准。
+
+* 验收：10 MB PDF 摘要 ≤100 ms；重复语料抽取次数 1 次、索引体积不线性涨；全文搜索命中 / 排序不退化。
+
+
+
+***
+
+## 4. 增量新鲜度与抽取安全（W6–W7）
+
+### W6 脏文档直读 + CLOSE 唤醒
+
+
+
+* 代码：`crates/findx2-service/src/content_index.rs`、`ipc_dispatch.rs`、`findx2-windows` USN 解析。
+
+* 做法：
+
+1. USN 解析识别 CLOSE 写完成事件；维护 `dirty: RoaringBitmap/HashSet<frn>`（Create/Write/Rename/Delete 进入，成功 upsert/commit 清除）。
+
+2. worker 在 CLOSE 后 1–2 s settle 内 commit（现有 1 s 批保留）；无 CLOSE 的兜底 15 分钟不变。
+
+3. 搜索路径：`content:` 命中或待查文档在 dirty 集合时，直接读取文件现文本验证 / 补召回（受大小上限、沙箱、超时约束），不再等 commit；搜索完成后可触发对应 job 提前提交。
+
+4. dirty 文档被删除 / 移动 / 占用失败时按旧索引结果回退，不报错不泄漏。
+
+* 测试：保存文件 → 搜索 ≤3 s 命中新词；dirty 删除 / 改名；高并发写不丢事件；SearchGuard 交互下不饿死索引。
+
+* 验收：另存 Word / 文本 / PDF 后新词 ≤3 s 可搜；索引计数最终一致。
+
+### W7 抽取沙箱补齐
+
+
+
+* 代码：`crates/findx2-content/src/sandbox.rs`、`pdf_pool.rs`、`ifilter_pool.rs`、`office.rs`、`extract.rs`。
+
+* 做法：
+
+1. worker 启动时用 `CreateRestrictedToken`（DISABLE\_MAX\_PRIVILEGE）或低完整性级别（`SetTokenInformation` TokenIntegrityLevel）降权，工作目录只读挂载 / 仅允许读系统目录。
+
+2. OOXML / 压缩包解析迁入同一 worker 池：父进程先打开只读句柄（`OpenFileById`/`CreateFile` 后 `DuplicateHandle`）传句柄参数，worker 不再按路径二次打开，消除 TOCTOU。
+
+3. 单文件硬时限（超时杀 worker 重启）、Job Object 内存上限 + 禁子进程继续保留；worker 退出回收。
+
+4. 对 pdfium/IFilter/OOXML/zip 全路径统一走沙箱接口。
+
+* 测试：畸形 PDF、zip 炸弹、XML 炸弹、1 GB 伪造 PDF、路径 TOCTOU fixture；正常抽取回归。
+
+* 验收：恶意样本只杀 worker，服务 RSS 平稳；正常文档抽取结果与旧路径一致。
+
+
+
+***
+
+## 5. 边缘场景与远程共享（W8）
+
+**W8 索引边缘能力补齐**
+
+
+
+* 代码：`findx2-windows`（MFT / 卷 / USN）、`findx2-core`（links）、服务扫描调度、`findx2-policy`。
+
+* 做法：
+
+1. **父目录晚到等候表**：边读 MFT 边建索引时，父 FRN 未出现先挂起，父到达后重链；冲突 / 循环保护；测试乱序 MFT。
+
+2. **同物理盘多卷串行**：按卷底层磁盘序编号，避免多卷同时扫描抢 IO；并行度可配。
+
+3. **链接三态判定**：硬链接（同 FRN 多路径去重）、junction、symlink；目标卷在索引内时同步 USN 镜像，目标卷缺失时降级为普通条目；测试三态与跨卷。
+
+4. **未就绪卷退避**：3 s 起指数退避到 48 s；卷上线自动恢复；可观测日志。
+
+5. **SMB / WebDAV**：新增远程根配置（`\\server\share`、`http(s)://...`），无 USN 时用目录 mtime/polling 增量刷新，独立并发与限速；协议层实现 WebDAV PROPFIND/GET（或引入成熟只读客户端库）；不可达退避；搜索 / 打开路径展示远程路径。
+
+6. **Samba 并发自适应**：依据并发探测结果调整扫描线程（1→4），失败退回串行。
+
+* 测试：乱序 MFT fixture、多卷 IO 顺序、链接三态、退避时钟、SMB/WebDAV 模拟服务器（脚本起本地 SMB 共享 / Python WebDAV fixture）。
+
+* 验收：所有场景有单测 / 集成测试；远程根可建索引、可搜、可增量刷新；不阻塞本地卷。
+
+
+
+***
+
+## 6. 体验 / 生态：X1–X12 全部落地（W9–W11）
+
+> 原方案把 X 系列排 2.8 后；本计划把它们全部纳入 2.8.x，不再留到「以后」。
+
+### W9 搜索体验（X1–X6）
+
+
+
+* **X1 全局呼出紧凑搜索框**：全局快捷键（默认双击 Ctrl 可改）+ 首启引导 / 帮助可发现性；托盘常驻；呼出后输入即搜、Esc 隐藏。
+
+* **X2 结果列表稳定性 + 最匹配排序**：悬停冻结结果并页脚提示；列宽双击适配；路径省略规则；最匹配排序权重（程序 / 脚本优先、低优先目录降权）。
+
+* **X3 预览硬时限**：预览 3 s 硬超时 + 部分结果提示；压缩包只列名单（不预解压大内容）。
+
+* **X4 MCP 工具补齐**：`read_file_text`、`list_folder`、`list_files`、`get_file_info`、`recent_files`、`open_item`、`show_in_folder`；`fx` CLI；Skill 包。
+
+* **X5 “文件在哪” 提示**：内容搜索无结果时提示未收录卷，并可一键加入索引。
+
+* **X6 搜索 lane 隔离**：内容构建 / 大查询与名字搜索的 lane 隔离（线程池 / 信号量配额），避免互相拖慢。
+
+### W10 启动、安全、远程（X7–X9）
+
+
+
+* **X7 两段式启动可搜**：旧代 v8 分段先挂可搜，后台重挂 / 合并新代；冷启动即可搜。
+
+* **X8 调用者身份校验**：内容搜索按调用者 token 做 `AccessCheck`，无权限文件不返回摘要 / 文本； IPC 层传递调用者上下文。
+
+* **X9 远程共享索引**：与 W8 的 SMB/WebDAV 合并交付，支持浏览 / 搜索 / 预览 / 打开远程文件。
+
+### W11 生态与分发（X10–X12）
+
+
+
+* **X10 插件系统最小版**：脚本型 stdio JSON-RPC + manifest + 权限声明；只读工具先行；沙箱启动。
+
+* **X11 语义搜索**：本地 / 云向量后端可插拔；先报字数与费用；默认关闭、显式开启；结果标注语义命中。
+
+* **X12 分发矩阵**：便携版、离线包、Scoop、WinGet、国内镜像、增量更新；代码签名（signing key 接入 CI、安装包 / 二进制验签）。
+
+
+
+***
+
+## 7. 工程护栏与验证补齐（W12）
+
+
+
+* **E2 扩展&#x20;**`scripts/check_repo.ps1`：BOM、禁用写法、crate 依赖方向、临时产物、版本一致性；CI 先跑。
+
+* **E3&#x20;**`scripts/test-scope.ps1`：按改动选测试；全量留夜跑。
+
+* **E4 截图回归**：新增 `scripts/screenshot-regression.ps1` 与 GUI `FINDX_SCREENSHOT_DIR` 模式；100/125/150/175% 四档（独立 `FINDX_PROFILE` 隔离）；每次生成截图与感知哈希基线对比，差异超阈值失败；CI Windows job 或每版手工触发可重复脚本。
+
+* **E5 clippy / fuzz**：清理现有 13+24 条 warning，CI 加 `cargo clippy --workspace --exclude findx2-gui-native -- -D warnings`（GUI 单独验收）；新增 `fuzz/` targets：`QueryParser`、`.tri` 解析、内容抽取入口（cargo-fuzz + 夜跑 / 定时）。
+
+* **C4 生产验证**：`verify-content --sample N` 进 CI 夜跑；结果按版本归档；零漏检门槛：漏检 = 0、误检 = 0。
+
+* **基准常驻**：`bench all` 输出写 `docs/perf-baseline-<date>.md` 并在 release notes 引用；每次优化提交带 A/B 数字。
+
+
+
+***
+
+## 8. 执行顺序与版本切片（全部纳入，无缓做项）
+
+
+
+| 批次 | 版本            | 工作包                                                             | 出口闸门                                           |
+| -- | ------------- | --------------------------------------------------------------- | ---------------------------------------------- |
+| B0 | 2.8.0-alpha.0 | W0 基准设施 + W12 部分（`verify-content`、bench 子命令）                    | 三档语料基线跑通；`verify-content` 可运行                  |
+| B1 | 2.8.0         | W1 ScanCol/v8、W2 NameBits / 分片 Top-K/folderRanks/ 特征字节、W3 v8 压缩 | 内存 / 扫描 / 快照 / 冷加载所有验收数字达标；一致性回归全绿             |
+| B2 | 2.8.1         | W4 bulk 直读、W5 DocText 缓存 + 指纹去重                                 | 10 万文件 bulk ≥1.5×；摘要 ≤100 ms；副本只抽一次            |
+| B3 | 2.8.2         | W6 脏文档直读 + CLOSE、W7 沙箱完整                                        | 保存 ≤3 s 可搜；恶意样本只杀 worker                       |
+| B4 | 2.8.3         | W8 边缘场景 + SMB/WebDAV                                            | 乱序 MFT / 多卷 / 链接三态 / 退避 / 远程 fixture 全绿        |
+| B5 | 2.8.4–2.8.5   | W9/W10 X1–X9                                                    | 全局呼出、MCP 工具、预览时限、身份校验、两段式启动、远程搜索验收             |
+| B6 | 2.8.6–2.8.7   | W11 X10–X12                                                     | 插件最小版、语义搜索开关、分发矩阵与签名验签                         |
+| B7 | 2.8.7+        | W12 收尾                                                          | clippy `-D warnings` 绿、fuzz 夜跑稳定、四档截图回归入库、基准归档 |
+
+**每批统一 Definition of Done**：实现 + 单元 / 集成 /fixture 测试 + 基准 A/B 数字 + `check_repo.ps1` + `test-scope.ps1 -Execute` + 更新 CHANGELOG/release note + 打 tag 触发 CI 与 Release 全绿。任何一项未过闸门不进入下一批；不允许把项移出计划。
+
+
+
+***
+
+## 9. 风险与兜底
+
+
+
+* **v8 格式兼容**：先双读（v8+v7）再切默认；提供一键回退到 v7 读取；迁移前自动备份 manifest。
+
+* **NameBits 与增量一致性**：以「段版本号 + 追加段位图」实现；三处 names\_buf 变更入口统一调用失效 / 重建钩子；随机变更 fuzz 回归。
+
+* **分块 Top-K tie-break**：比较器带 entry idx 最终键；属性测试与旧 `select_top_k_nth` 全量对照。
+
+* **bulk 直读数据安全**：任何校验失败 / 不支持场景走逐文件回退；先灰开关 `FINDX_BULK_READ=1` 默认关，A/B 达标且回退测试全绿后默认开。
+
+* **DocText 磁盘膨胀**：压缩率、GC 阈值、总配额（默认索引目录 20%，可配）与清理策略入基线；磁盘满自动降级为按需重抽。
+
+* **SMB/WebDAV 依赖**：纯 Rust 实现 WebDAV（reqwest/quick-xml 或自写 PROPFIND 解析）避免引入系统组件；网络不可达一律退避不阻塞本地。
+
+* **X12 签名**：签名密钥由 CI secret 管；无密钥环境跳过签名但保留验签脚本与文档。
+
+* **回归护栏**：所有批次保留上一版索引可读；发布前跑 `scripts/check_repo.ps1`、`scripts/test-scope.ps1 -Execute`、`findx2 verify-content`、`bench all`；失败不发布。
