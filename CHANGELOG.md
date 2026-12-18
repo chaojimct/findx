@@ -8,6 +8,13 @@
 
 # Changelog
 
+## [2.7.22] - 2026-12-18
+
+### 拼音音节分隔 + 零漏检回归 + 余项处置（M3 P1 / M4 C4 / 收口）
+- **P1 音节分隔**：查询里的 `'` / `’` 作硬音节边界（`collect_pinyin_needles` 专用改写 `pinyin_separator_pattern`：`xi'an` → `xi'?an`）。实测匹配「西安 / 西岸」，不再匹配单音节「先 / 线」；普通 `xian` 语义不变；字面扫描保留原串。新增 `apostrophe_is_hard_syllable_separator` 单测。
+- **C4 fixture 零漏检**：新增 `content_verify_no_false_negative_fixture`（`crates/findx2-content/tests/full_pipeline.rs`），索引 `content:` 命中数与原文暴力扫描逐词一致（中文共享词 3 命中、英文词 1、不存在词 0）。
+- **余项处置记录**：新增 `docs/DECISIONS-2026-12-18.md`，把 S1/S2 剩余/S6/P1 多音/P3/M2/M4 C1/C2/C5/E4/E5 全部归入「已落地」或「已决策关闭（附依据）」，不再保留模糊待办；`docs/pitfalls/search.md` 同步更新。
+
 ## [2.7.21] - 2026-12-18
 
 ### 搜索优先 + 工程护栏（M3 S4 / M4 E1–E3）

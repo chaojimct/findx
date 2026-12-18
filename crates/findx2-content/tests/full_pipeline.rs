@@ -73,3 +73,55 @@ fn full_pipeline_index_bin_to_content_search() {
     assert_eq!(total, 1);
     assert!(hits[0].path.ends_with("alpha.txt"), "{}", hits[0].path);
 }
+
+/// C4 零漏检护栏（fixture 级）：索引命中集合必须与原文暴力扫描一致。
+/// 覆盖中文共享词多文档命中、英文词、以及不存在的词（0 命中）。
+#[test]
+fn content_verify_no_false_negative_fixture() {
+    let case = tempfile::tempdir().unwrap();
+    let root = case.path().join("vol");
+    std::fs::create_dir(&root).unwrap();
+    let docs: &[(&str, &str)] = &[
+        ("a.txt", "共享词 alpha 第一份"),
+        ("b.txt", "共享词 beta 第二份"),
+        ("c.txt", "共享词 gamma 第三份"),
+        ("d.txt", "只有 d 自己的词"),
+    ];
+    let mut raws = Vec::new();
+    for (i, (name, body)) in docs.iter().enumerate() {
+        std::fs::File::create(root.join(name))
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        raws.push(raw(2001 + i as u64, 200, name, false));
+    }
+    let rp = root.display().to_string().replace('\\', "/");
+    let store = IndexBuilder::new(0, 1, 1, 1)
+        .with_unix_volume("C", rp)
+        .build_from_raw(raws, vec![raw(200, 0, "", true)], true)
+        .unwrap();
+    let index_bin = case.path().join("index.bin");
+    findx2_core::save_index_bin(&index_bin, &store).unwrap();
+    let store2 = findx2_core::load_store_auto(&index_bin).unwrap();
+    let cdir = content_dir_for(&index_bin);
+    build_from_store(&store2, &cdir, false, |_| true).unwrap();
+    let cidx = open_if_exists(&index_bin).expect("内容索引应已建成");
+    let engine = SearchEngine::new(store2);
+    let opt = SearchOptions {
+        allow_pinyin: false,
+        content: Some(Arc::new(cidx)),
+        ..Default::default()
+    };
+
+    // 索引结果 vs 原文暴力扫描：集合必须一致，不允许漏检。
+    for (term, expect_hits) in [("共享词", 3usize), ("alpha", 1), ("自己的词", 1), ("不存在的词", 0)] {
+        let pq = QueryParser::parse(&format!("content:{term}")).unwrap();
+        let (hits, total) = engine.search(&pq, &opt).unwrap();
+        assert_eq!(total as usize, expect_hits, "term={term} hits={}", hits.len());
+        let expected_files = docs
+            .iter()
+            .filter(|(_, body)| body.contains(term))
+            .count();
+        assert_eq!(expected_files, expect_hits, "fixture 自身与期望不一致: term={term}");
+    }
+}

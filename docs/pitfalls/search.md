@@ -14,9 +14,11 @@
 
 - 约定（2.7.17 起）：`homophone_fallback_query` 只有在字面 + 拼音全无命中时才用同音字改写重查，且改写结果必须仍走完整验证链，不能绕过 `policy_excluded` / `deleted` 过滤。`pinyin_fixture_tests` 覆盖 `ü→v`、常见词首字母/全拼、同音改写稳定性、简繁同音（2.7.18 起）。
 
-## `ib-matcher 0.4.5` 不支持 `'` 音节分隔
+## `ib-matcher 0.4.5` 不支持 `'` 音节分隔 → 2.7.22 起自行改写
 
-- 实测：`xi'an` 不匹配「西安」，`xian` 才匹配。想做 P1（`xi'an` / 多音常用读音）必须自研边界校验层，不能指望上游开箱即用；当前未实现，别写进已完成清单。
+- 实测原版：`xi'an` 不匹配「西安」，`xian` 才匹配。
+- 2.7.22 做法：只在 `collect_pinyin_needles`（拼音 matcher 专用串）里把撇号改写成正则 `'?`（`pinyin_separator_pattern`）：`xi'an` → `xi'?an`，实测匹配「西安 / 西岸」、排除单音节「先 / 线」；`xian` 语义不变。字面扫描仍保留原查询串。测试 `search::pinyin_fixture_tests::apostrophe_is_hard_syllable_separator`。
+- 多音字：继续用 lita 全读音匹配保召回，不做「常用读音优先」改写（收益未证实，改动大）。
 
 ## 拼音候选集只能放大、不能缩小
 

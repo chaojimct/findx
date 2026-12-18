@@ -2522,24 +2522,46 @@ fn collect_pinyin_needles(q: &ParsedQuery, opt: &SearchOptions) -> Vec<String> {
     }
     let mut out: Vec<String> = Vec::new();
     if !q.name_terms.is_empty() {
-        out.extend(q.name_terms.iter().filter(|s| !s.is_empty()).cloned());
+        out.extend(q.name_terms.iter().filter(|s| !s.is_empty()).map(|s| pinyin_separator_pattern(s)));
     } else if let Some(s) = q.substring.as_ref() {
         if !s.is_empty() {
-            out.push(s.clone());
+            out.push(pinyin_separator_pattern(s));
         }
     }
     // startwith/endwith 与 Windows 一样走拼音：`startwith:bei` 能命中「北京」
     if let Some(s) = q.starts_with.as_ref() {
         if !s.is_empty() && !out.iter().any(|x| x == s) {
-            out.push(s.clone());
+            out.push(pinyin_separator_pattern(s));
         }
     }
     if let Some(s) = q.ends_with.as_ref() {
         if !s.is_empty() && !out.iter().any(|x| x == s) {
-            out.push(s.clone());
+            out.push(pinyin_separator_pattern(s));
         }
     }
     out
+}
+
+/// P1 音节分隔：查询里的 `'` / `’` 作为硬音节边界。
+///
+/// ib-matcher 0.4.5 原生不支持 `xi'an`（实测只匹配带撇号的字面串）。把内部撇号改写成
+/// 正则 `'?` 后，`xi'?an` 只匹配「西 + 安 / 西 + 岸」这类两个音节拼出的名字，
+/// 不再匹配单音节 `先 / 线`；普通 `xian` 不受影响（仍匹配 西安 / 先 / 线）。
+/// 仅在 `collect_pinyin_needles`（拼音 matcher 专用串）里改写，字面匹配仍按原样保留。
+#[cfg(feature = "pinyin")]
+fn pinyin_separator_pattern(needle: &str) -> String {
+    if !needle.contains('\'') && !needle.contains('’') {
+        return needle.to_string();
+    }
+    let segs: Vec<&str> = needle
+        .split(['\'', '’'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.len() < 2 {
+        return needle.to_string();
+    }
+    let joined = segs.join("'?");
+    if joined.is_empty() { needle.to_string() } else { joined }
 }
 
 /// P0-P2（ASCII 门）：参与 pin 收集的 needle 是否全为纯 ASCII。
@@ -5477,6 +5499,31 @@ mod pinyin_fixture_tests {
         let q_trad = crate::QueryParser::parse("年度報告").unwrap();
         let q2_trad = homophone_fallback_query(&q_trad, &opt).unwrap();
         assert_eq!(q2_trad.substring, q2.substring, "简繁同音应归一到同一拼音串");
+    }
+
+    #[test]
+    fn apostrophe_is_hard_syllable_separator() {
+        assert_eq!(pinyin_separator_pattern("xi'an"), "xi'?an");
+        assert_eq!(pinyin_separator_pattern("xi’an"), "xi'?an");
+        assert_eq!(pinyin_separator_pattern("xian"), "xian");
+        assert_eq!(pinyin_separator_pattern("xi'an'g"), "xi'?an'?g");
+        assert_eq!(pinyin_separator_pattern("'"), "'");
+        let pat = pinyin_separator_pattern("xi'an");
+        let re = build_pinyin_matcher(&pat).unwrap();
+        assert!(re.find("西安").is_some(), "xi'an 应匹配 西安");
+        assert!(re.find("西岸").is_some(), "xi'an 应匹配 西岸");
+        assert!(re.find("先").is_none(), "xi'an 不应匹配单音节 先");
+        assert!(re.find("线").is_none(), "xi'an 不应匹配单音节 线");
+        // 普通全拼不改变语义：仍匹配 西安 / 先 / 线。
+        let re_plain = build_pinyin_matcher("xian").unwrap();
+        assert!(re_plain.find("西安").is_some());
+        assert!(re_plain.find("先").is_some());
+        assert!(re_plain.find("线").is_some());
+        // 查询解析后经 collect_pinyin_needles 也应带出硬分隔模式。
+        let opt = SearchOptions { allow_pinyin: true, ..SearchOptions::default() };
+        let q = crate::QueryParser::parse("xi'an").unwrap();
+        let needles = collect_pinyin_needles(&q, &opt);
+        assert!(needles.iter().any(|n| n == "xi'?an"), "needles={needles:?}");
     }
 }
 
