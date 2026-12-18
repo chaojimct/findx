@@ -7,11 +7,11 @@ from __future__ import annotations
 import argparse, re, sys
 from pathlib import Path
 
-WINDOWS_SETUP = re.compile(r"^FindX-(\d+\.\d+\.\d+)-setup\.exe$")
-LINUX_DEB = re.compile(r"^FindX-(\d+\.\d+\.\d+)-linux-x64\.deb$")
-LINUX_TAR = re.compile(r"^FindX-(\d+\.\d+\.\d+)-linux-x64\.tar\.gz$")
-MAC_DMG = re.compile(r"^FindX-(\d+\.\d+\.\d+)-macos-(x64|aarch64)\.dmg$")
-SHA = re.compile(r"^FindX-(\d+\.\d+\.\d+)-(linux-x64|macos-(x64|aarch64))\.sha256$")
+WINDOWS_SETUP = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-setup\.exe$")
+LINUX_DEB = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.deb$")
+LINUX_TAR = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.tar\.gz$")
+MAC_DMG = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-(x64|aarch64)\.dmg$")
+SHA = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-(linux-x64|macos-(x64|aarch64))\.sha256$")
 ALLOWED = (WINDOWS_SETUP, LINUX_DEB, LINUX_TAR, MAC_DMG, SHA)
 
 def classify(name: str):

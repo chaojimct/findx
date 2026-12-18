@@ -7,10 +7,17 @@ fn main() {
     println!("cargo:rustc-link-arg-bin=findx2-gui-native=/STACK:8388608");
     println!("cargo:rerun-if-changed=../../assets/icon.ico");
     let version = env::var("CARGO_PKG_VERSION").unwrap();
+    // 预发布版本（如 2.8.0-alpha.0）：数值产品版本只取前三段数字。
     let numbers: Vec<_> = version
         .split('.')
         .take(3)
-        .map(|s| s.parse::<u16>().expect("numeric product version"))
+        .map(|s| {
+            s.split(['-', '+'])
+                .next()
+                .unwrap_or(s)
+                .parse::<u16>()
+                .expect("numeric product version")
+        })
         .collect();
     assert_eq!(numbers.len(), 3);
     let numeric = format!("{},{},{},0", numbers[0], numbers[1], numbers[2]);

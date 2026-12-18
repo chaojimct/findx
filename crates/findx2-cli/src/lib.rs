@@ -80,6 +80,14 @@ enum Commands {
     },
     /// 首启基准（F1）：空目录 → 首建 → 加载 → 查询延迟 → RSS 逐段打点，输出 JSON
     FirstRunBench(#[command(flatten)] bench::FirstRunBenchArgs),
+    /// 名字搜索基准（W0）：逐查询 P50/P95 + RSS，输出 JSON
+    BenchSearch(#[command(flatten)] bench::SearchBenchArgs),
+    /// 加载基准（W0）：重复加载 min/median + RSS，输出 JSON
+    BenchLoad(#[command(flatten)] bench::LoadBenchArgs),
+    /// 内容索引首建吞吐基准（W0）：docs/s + 统计，输出 JSON
+    BenchContent(#[command(flatten)] bench::ContentBenchArgs),
+    /// 内容索引零漏检验证（C4）：抽样文本文件，索引命中 ⇔ 原文含词
+    VerifyContent(#[command(flatten)] bench::VerifyContentArgs),
     /// 在已加载索引上搜索
     Search {
         /// index.bin 路径
@@ -514,6 +522,18 @@ pub fn run() -> Result<()> {
         }
         Commands::FirstRunBench(args) => {
             bench::run_first_run_bench(args)?;
+        }
+        Commands::BenchSearch(args) => {
+            bench::run_search_bench(args)?;
+        }
+        Commands::BenchLoad(args) => {
+            bench::run_load_bench(args)?;
+        }
+        Commands::BenchContent(args) => {
+            bench::run_content_bench(args)?;
+        }
+        Commands::VerifyContent(args) => {
+            bench::run_verify_content(args)?;
         }
         Commands::Status { index } => {
             // v6 优先（service 常驻后 index.bin 主文件不再更新，读 v6 才准）。

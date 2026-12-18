@@ -8,6 +8,16 @@
 
 # Changelog
 
+## [2.8.0-alpha.0] - 2026-12-18
+
+### W0 基准与零漏检工具（补齐 WinShun 短板计划 B0）
+- **`findx2 bench-search`**：已加载索引上的名字搜索基准，逐查询输出 P50/P95/min/max、总数与 RSS，默认查询集 `weixin / jisuanqi / startwith:config / w`，支持 `--query` 与 `--runs`。
+- **`findx2 bench-load`**：重复加载基准，输出 min/median/max 与 RSS，支持 `--runs`。
+- **`findx2 bench-content`**：内容索引首建吞吐基准，输出 docs、extracted、skipped、failed、elapsed、docs/s 与 RSS。
+- **`findx2 verify-content`**：零漏检验证工具，抽样文本类文件并逐词比对「索引命中 ⇔ 原文含词」，输出 missing/extra 与 `ok`；不通过时非零退出。默认词 `findx / 索引 / 测试`，支持 `--term`、`--sample`、`--max-bytes`。
+- 文档：新增 `docs/bench-w0.md` 使用说明。
+- 构建修复：`crates/win_versioninfo.rs` 与 `crates/findx2-gui-native/build.rs` 支持预发布版本（`2.8.0-alpha.0` 在 VERSIONINFO 数值版本取前三段数字，后缀保留在字符串版本），否则 Windows 构建脚本会在解析数值版本时 panic；`scripts/check_release_assets.py` 的资产名正则同步允许预发布后缀（`X.Y.Z-alpha.N`）。
+
 ## [2.7.22] - 2026-12-18
 
 ### 拼音音节分隔 + 零漏检回归 + 余项处置（M3 P1 / M4 C4 / 收口）

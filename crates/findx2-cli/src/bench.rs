@@ -205,3 +205,310 @@ pub fn run_first_run_bench(a: FirstRunBenchArgs) -> findx2_core::Result<()> {
     );
     Ok(())
 }
+
+// ===== W0 基准与零漏检工具（2.8.0-alpha.0） =====
+
+#[derive(Args)]
+pub struct SearchBenchArgs {
+    /// index.bin 路径
+    #[arg(short, long)]
+    pub index: PathBuf,
+    /// 基准查询（可重复）；省略时用默认集
+    #[arg(long = "query")]
+    pub queries: Vec<String>,
+    /// 每个查询重复次数（取 P50/P95）
+    #[arg(long, default_value_t = 7)]
+    pub runs: usize,
+    /// 启用拼音（默认开启，与 GUI 一致）
+    #[arg(long, default_value_t = true)]
+    pub pinyin: bool,
+}
+
+#[derive(Args)]
+pub struct LoadBenchArgs {
+    /// index.bin 路径
+    #[arg(short, long)]
+    pub index: PathBuf,
+    /// 重复加载次数（取 min/median）
+    #[arg(long, default_value_t = 3)]
+    pub runs: usize,
+}
+
+#[derive(Args)]
+pub struct ContentBenchArgs {
+    /// index.bin 路径
+    #[arg(short, long)]
+    pub index: PathBuf,
+    /// 删除旧内容索引后重建
+    #[arg(long, default_value_t = false)]
+    pub rebuild: bool,
+}
+
+#[derive(Args)]
+pub struct VerifyContentArgs {
+    /// index.bin 路径
+    #[arg(short, long)]
+    pub index: PathBuf,
+    /// 抽样文本文件数
+    #[arg(long, default_value_t = 100)]
+    pub sample: usize,
+    /// 校验词（可重复）；省略时用默认集
+    #[arg(long = "term")]
+    pub terms: Vec<String>,
+    /// 文本文件大小上限（字节，默认 1 MiB）
+    #[arg(long, default_value_t = 1_048_576)]
+    pub max_bytes: u64,
+}
+
+/// W0：已加载索引上的名字搜索基准（逐查询 P50/P95 + 峰值 RSS）。
+pub fn run_search_bench(a: SearchBenchArgs) -> findx2_core::Result<()> {
+    let rss0 = rss_bytes();
+    let t_load = Instant::now();
+    let store = load_store_auto(&a.index)?;
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let entries = store.entries.len();
+    let dirs = store.dirs.len();
+    drop(store);
+    let engine = SearchEngine::new(load_store_auto(&a.index)?);
+    let rss1 = rss_bytes();
+    let queries: Vec<String> = if a.queries.is_empty() {
+        vec!["weixin".into(), "jisuanqi".into(), "startwith:config".into(), "w".into()]
+    } else {
+        a.queries.clone()
+    };
+    let opt = SearchOptions { allow_pinyin: a.pinyin, ..SearchOptions::default() };
+    let mut results = Vec::new();
+    for q in &queries {
+        let pq = QueryParser::parse(q)?;
+        let mut samples = Vec::new();
+        let mut total = 0u32;
+        let mut hit_count = 0usize;
+        let runs = a.runs.max(1);
+        for i in 0..runs {
+            let t = Instant::now();
+            let (hits, tot) = engine.search(&pq, &opt)?;
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            if i == 0 {
+                total = tot;
+                hit_count = hits.len();
+            }
+            samples.push(ms);
+        }
+        samples.sort_by(|x, y| x.total_cmp(y));
+        let s = &samples;
+        let p50 = percentile(s, 0.50);
+        let p95 = percentile(s, 0.95);
+        let min = s[0];
+        let max = s[s.len() - 1];
+        results.push(serde_json::json!({
+            "query": q,
+            "runs": runs,
+            "total": total,
+            "returned": hit_count,
+            "p50_ms": p50,
+            "p95_ms": p95,
+            "min_ms": min,
+            "max_ms": max,
+        }));
+    }
+    let rss2 = rss_bytes();
+    let report = serde_json::json!({
+        "index": a.index.display().to_string(),
+        "entries": entries,
+        "dirs": dirs,
+        "load_ms": load_ms,
+        "rss_start_mb": rss0.map(|b| b as f64 / 1048576.0),
+        "rss_after_load_mb": rss1.map(|b| b as f64 / 1048576.0),
+        "rss_after_search_mb": rss2.map(|b| b as f64 / 1048576.0),
+        "queries": results,
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into()));
+    Ok(())
+}
+
+/// W0：冷/热加载基准（重复加载取 min/median + RSS）。
+pub fn run_load_bench(a: LoadBenchArgs) -> findx2_core::Result<()> {
+    let mut samples = Vec::new();
+    let mut entries = 0usize;
+    let mut dirs = 0usize;
+    for _ in 0..a.runs.max(1) {
+        let t = Instant::now();
+        let store = load_store_auto(&a.index)?;
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        entries = store.entries.len();
+        dirs = store.dirs.len();
+        drop(store);
+        samples.push(ms);
+    }
+    samples.sort_by(|x, y| x.total_cmp(y));
+    let min = samples[0];
+    let median = samples[samples.len() / 2];
+    let max = samples[samples.len() - 1];
+    let rss = rss_bytes();
+    let report = serde_json::json!({
+        "index": a.index.display().to_string(),
+        "entries": entries,
+        "dirs": dirs,
+        "runs": a.runs.max(1),
+        "min_ms": min,
+        "median_ms": median,
+        "max_ms": max,
+        "rss_mb": rss.map(|b| b as f64 / 1048576.0),
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into()));
+    Ok(())
+}
+
+/// W0：内容索引首建吞吐基准（docs/s + 阶段统计）。
+pub fn run_content_bench(a: ContentBenchArgs) -> findx2_core::Result<()> {
+    let store = load_store_auto(&a.index)?;
+    let cdir = findx2_content::content_dir_for(&a.index);
+    let t = Instant::now();
+    let stats = findx2_content::build_from_store(&store, &cdir, a.rebuild, |_| true)?;
+    let secs = t.elapsed().as_secs_f64();
+    let rss = rss_bytes();
+    let report = serde_json::json!({
+        "index": a.index.display().to_string(),
+        "rebuild": a.rebuild,
+        "elapsed_s": secs,
+        "docs": stats.docs,
+        "extracted": stats.extracted,
+        "skipped": stats.skipped,
+        "failed": stats.failed,
+        "docs_per_s": if secs > 0.0 { stats.docs as f64 / secs } else { 0.0 },
+        "rss_mb": rss.map(|b| b as f64 / 1048576.0),
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into()));
+    Ok(())
+}
+
+/// C4：零漏检验证（抽样文本文件：索引命中 ⇔ 原文含词）。
+pub fn run_verify_content(a: VerifyContentArgs) -> findx2_core::Result<()> {
+    use std::collections::HashSet;
+    let store = load_store_auto(&a.index)?;
+    let cidx = findx2_content::open_if_exists(&a.index).ok_or_else(|| {
+        findx2_core::Error::Persist("内容索引不存在，先跑 content-index".into())
+    })?;
+    let terms: Vec<String> = if a.terms.is_empty() {
+        vec!["findx".into(), "索引".into(), "测试".into()]
+    } else {
+        a.terms.clone()
+    };
+    // 抽样：按条目顺序确定性地挑文本类文件（扩展名白名单，跳过目录/过大文件）。
+    let mut files: Vec<(String, String)> = Vec::new();
+    let text_exts = ["txt", "md", "log", "rs", "toml", "json", "csv", "xml", "html", "htm", "yml", "yaml"];
+    let n = store.entries.len();
+    for i in 0..n {
+        if files.len() >= a.sample {
+            break;
+        }
+        let Ok(path) = store.entry_display_path(i) else { continue };
+        let ext = std::path::Path::new(&path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !text_exts.contains(&ext.as_str()) {
+            continue;
+        }
+        let Ok(md) = std::fs::metadata(&path) else { continue };
+        if !md.is_file() || md.len() > a.max_bytes {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        files.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+    }
+    let engine = SearchEngine::new(load_store_auto(&a.index)?);
+    let opt = SearchOptions {
+        allow_pinyin: false,
+        content: Some(std::sync::Arc::new(cidx)),
+        ..SearchOptions::default()
+    };
+    let mut term_reports = Vec::new();
+    let mut total_missing = 0usize;
+    let mut total_extra = 0usize;
+    for term in &terms {
+        let expected: HashSet<&str> = files
+            .iter()
+            .filter(|(_, body)| body.contains(term.as_str()))
+            .map(|(p, _)| p.as_str())
+            .collect();
+        let pq = QueryParser::parse(&format!("content:{term}"))?;
+        let (hits, _total) = engine.search(&pq, &opt)?;
+        let indexed: HashSet<&str> = hits
+            .iter()
+            .map(|h| h.path.as_str())
+            .filter(|p| files.iter().any(|(fp, _)| fp == p))
+            .collect();
+        let missing: Vec<&str> = expected.difference(&indexed).copied().collect();
+        let extra: Vec<&str> = indexed.difference(&expected).copied().collect();
+        total_missing += missing.len();
+        total_extra += extra.len();
+        term_reports.push(serde_json::json!({
+            "term": term,
+            "expected": expected.len(),
+            "indexed_in_sample": indexed.len(),
+            "missing": missing,
+            "extra": extra,
+        }));
+    }
+    let report = serde_json::json!({
+        "index": a.index.display().to_string(),
+        "files_sampled": files.len(),
+        "terms": term_reports,
+        "missing_total": total_missing,
+        "extra_total": total_extra,
+        "ok": total_missing == 0 && total_extra == 0,
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into()));
+    if total_missing > 0 || total_extra > 0 {
+        return Err(findx2_core::Error::Platform(format!(
+            "verify-content 发现漏检 {total_missing} / 误检 {total_extra}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod w0_tests {
+    use super::*;
+    use findx2_core::{IndexBuilder, RawEntry};
+    use std::io::Write;
+
+    fn raw(file_id: u64, parent_id: u64, name: &str, is_dir: bool) -> RawEntry {
+        RawEntry {
+            file_id, file_id_128: None, parent_id, name: name.to_owned(),
+            size: 0, allocated: 0, mtime: 0, ctime: 0, attrs: 0, is_dir,
+        }
+    }
+
+    #[test]
+    fn verify_content_cli_fixture_ok() {
+        let case = tempfile::tempdir().unwrap();
+        let root = case.path().join("vol");
+        std::fs::create_dir(&root).unwrap();
+        let docs = [("a.txt", "共享词 alpha"), ("b.txt", "只有 b 自己的词")];
+        let mut raws = Vec::new();
+        for (i, (name, body)) in docs.iter().enumerate() {
+            std::fs::File::create(root.join(name)).unwrap().write_all(body.as_bytes()).unwrap();
+            raws.push(raw(3001 + i as u64, 300, name, false));
+        }
+        let rp = root.display().to_string().replace('\\', "/");
+        let store = IndexBuilder::new(0, 1, 1, 1)
+            .with_unix_volume("C", rp)
+            .build_from_raw(raws, vec![raw(300, 0, "", true)], true)
+            .unwrap();
+        let index = case.path().join("index.bin");
+        findx2_core::save_index_bin(&index, &store).unwrap();
+        let store2 = load_store_auto(&index).unwrap();
+        let cdir = findx2_content::content_dir_for(&index);
+        findx2_content::build_from_store(&store2, &cdir, false, |_| true).unwrap();
+        let res = run_verify_content(VerifyContentArgs {
+            index,
+            sample: 10,
+            terms: vec!["共享词".into(), "不存在的词".into()],
+            max_bytes: 1_048_576,
+        });
+        assert!(res.is_ok(), "verify-content 应通过: {res:?}");
+    }
+}
