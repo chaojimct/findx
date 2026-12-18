@@ -1771,7 +1771,7 @@ impl SearchEngine {
                             sa.cmp(&sb)
                         }
                     };
-                    select_top_k_then_sort(&mut out, k, cmp);
+                    select_top_k_then_sort_par(&mut out, k, cmp);
                     out
                 }
             }
@@ -1791,7 +1791,7 @@ impl SearchEngine {
                             sa.cmp(&sb)
                         }
                     };
-                    select_top_k_then_sort(&mut out, k, cmp);
+                    select_top_k_then_sort_par(&mut out, k, cmp);
                     out
                 }
             }
@@ -1811,7 +1811,7 @@ impl SearchEngine {
                             sa.cmp(&sb)
                         }
                     };
-                    select_top_k_then_sort(&mut out, k, cmp);
+                    select_top_k_then_sort_par(&mut out, k, cmp);
                     out
                 }
             }
@@ -1844,7 +1844,7 @@ impl SearchEngine {
                                     let nb = store.name_bytes(&store.entries[*b as usize]);
                                     na.cmp(nb)
                                 };
-                                select_top_k_then_sort(&mut rest, k - boosted.len(), cmp);
+                                select_top_k_then_sort_par(&mut rest, k - boosted.len(), cmp);
                                 let mut out = boosted;
                                 out.extend(rest);
                                 return out;
@@ -1862,7 +1862,7 @@ impl SearchEngine {
                             na.cmp(nb)
                         }
                     };
-                    select_top_k_then_sort(&mut out, k, cmp);
+                    select_top_k_then_sort_par(&mut out, k, cmp);
                     out
                 }
             }
@@ -4450,6 +4450,49 @@ where
     v.sort_unstable_by(&mut total_cmp);
 }
 
+/// W2：分片局部 Top-K。大命中集 + 小 k 时把命中切成若干块，每块独立维护
+/// 自己的有界最大堆（只保留局部 k 个），最后把所有块的局部 top-k 合并再做一次
+/// 全局选择。因为 `cmp` 已补 `entry_idx` 决胜形成严格全序，全局 top-k 必然落在
+/// 各分片局部 top-k 的并集里，结果与串行全量选择逐条等价。
+///
+/// 小命中 / 大 k / 单线程时直接回退既有串行路径，避免 rayon 切分开销与中间内存放大。
+fn select_top_k_then_sort_par<F>(v: &mut Vec<u32>, k: usize, cmp: F)
+where
+    F: Fn(&u32, &u32) -> std::cmp::Ordering + Sync,
+{
+    let threads = rayon::current_num_threads();
+    if k == 0
+        || v.len() <= 32_768
+        || threads <= 1
+        || k.saturating_mul(4) >= v.len()
+    {
+        select_top_k_then_sort(v, k, |a, b| cmp(a, b));
+        return;
+    }
+    // 每片至少 8192 条，避免小任务调度开销；分片数不超过线程数×4，防止中间 top-k 过多。
+    let target_chunks = (threads * 4).min(v.len() / 8192).max(1);
+    if k.saturating_mul(target_chunks) > v.len() {
+        select_top_k_then_sort(v, k, |a, b| cmp(a, b));
+        return;
+    }
+    let chunk_len = v.len().div_ceil(target_chunks);
+    let parts: Vec<Vec<u32>> = v
+        .par_chunks(chunk_len)
+        .map(|chunk| {
+            let mut local = chunk.to_vec();
+            select_top_k_then_sort(&mut local, k, |a, b| cmp(a, b));
+            local
+        })
+        .collect();
+    let cap: usize = parts.iter().map(Vec::len).sum();
+    let mut merged = Vec::with_capacity(cap.min(v.len()));
+    for part in parts {
+        merged.extend_from_slice(&part);
+    }
+    select_top_k_then_sort(&mut merged, k, |a, b| cmp(a, b));
+    *v = merged;
+}
+
 /// 最大堆下沉：`cmp` 严格全序，堆顶是当前保留集里「最差」的元素。
 fn sift_down_max<F>(heap: &mut [u32], mut i: usize, cmp: &mut F)
 where
@@ -5566,7 +5609,7 @@ mod ascii_ci_tests {
 }
 #[cfg(test)]
 mod top_k_tests {
-    use super::select_top_k_then_sort;
+    use super::{select_top_k_then_sort, select_top_k_then_sort_par};
 
     #[test]
     fn heap_path_matches_select_nth_reference() {
@@ -5601,6 +5644,28 @@ mod top_k_tests {
                 want.sort_unstable_by(&mut total);
             }
             assert_eq!(got, want, "n={n} k={k}");
+        }
+    }
+
+    #[test]
+    fn parallel_chunk_topk_matches_serial_with_ties() {
+        let mut seed = 0xfeed_beefu64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for &(n, k) in &[(70_000usize, 17usize), (120_000, 250), (40_000, 1024), (50_000, 0)] {
+            let data: Vec<u32> = (0..n).map(|_| next() % 131).collect();
+            // 故意制造大量主键相等：排序最终要靠 entry_idx 决胜。
+            let key = |x: &u32| *x % 131;
+            let cmp = |a: &u32, b: &u32| key(a).cmp(&key(b));
+            let mut serial = data.clone();
+            select_top_k_then_sort(&mut serial, k, cmp);
+            let mut par = data.clone();
+            select_top_k_then_sort_par(&mut par, k, cmp);
+            assert_eq!(par, serial, "n={n} k={k}");
         }
     }
 }
