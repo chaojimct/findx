@@ -34,3 +34,10 @@
 
 - 命令：`Start-Process pwsh -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',<ps1>`，内部跑 `findx2 first-run-bench --output <独立目录>\index.bin --volume C:`。
 - 不要输出到正式 `C:\ProgramData\FindX`；测得完删掉独立目录（每个 v7 目录 ~500 MB）。
+## v8 布局：`allocated` 独立列 + C 盘空间（MACT-HOME）
+
+- 现象（2026-12-18）：MACT-HOME 的 C 盘长期只剩 0.1–3 GB；`cargo check --workspace --all-targets` 往默认 `target/` 写 1 GB 后，连 PowerShell 命令通道都因「磁盘空间不足」失败（`system_error=28/112`）；test 报 `StorageFull`。
+- 约定：在这台机器上跑 cargo 一律 `$env:CARGO_TARGET_DIR='D:\cargo-target\findx-main'`（D 盘 400+ GB 空闲）。真的要清 C 盘时只清 `target\tmp-tests`、`$env:LOCALAPPDATA\Temp` 下可再生的缓存与构建产物；不要动 `C:\ProgramData\FindX` 生产数据。
+- v8 数据约定：`FileEntry` 32B（`#[repr(C)]`，同 v5 布局），`allocated` 在 `IndexStore.allocated: AllocCol`；落盘 `entries.dat`（32B/条）+ `allocated.dat`（8B/条，加载后 mmap 按需缺页）。`Mutation` / WAL 帧格式不变：`Mutation::Meta` 仍携带 allocated，`PatchEntry/Repath*` 不改 allocated.dat 槽位（语义与旧版保留原值一致）。
+- 改 `allocated` 必须同步的地方：`IndexStore` 构造点（~20 处，全部要带 `allocated`）、`replay_mutation` 的 PushFile/PushDir（要 `allocated.push(0)`）、checkpoint/rollback（`SlotSnap.allocated` + `truncate`）、`merge_stores`（列拼接）、`persist_v6::parse_entries`/`load_from_dir`、`persist_tx::save_full_generation`/`commit_delta_into`/`publish_trigram_snapshot`/legacy flat `resolve_base`、单文件 `persist.rs`。新增/删除索引条目而漏同步该列，搜索表现正常但磁盘清理/占用页会错位或 panic。
+- 老代际（v6/v7）加载可读但不原地打增量：`commit_delta_into` 遇 `base.manifest.version < 8` 返回 `NeedFull`，由上层写一次 v8 全量快照完成迁移。

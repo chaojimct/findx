@@ -13,7 +13,13 @@
 - **B1 进行中**：
   - W2「分片局部 Top-K」已落地：`search.rs` 新增 `select_top_k_then_sort_par` 与 `select_top_k_slice_then_sort_par`，对命中数 > 32K 且 `4k < hit_count` 的 Size/Modified/Created/Name/Path 排序做 rayon 分片局部有界 Top-K 再全局合并；新增 `parallel_chunk_topk_matches_serial_with_ties` 与 `parallel_keyed_chunk_topk_matches_serial_path_order` 等价性测试（含大量主键 tie）；`cargo test -p findx2-core --lib -- --test-threads=1` 通过（并行跑时既有故障注入测试会互相抢全局开关，单线程为仓内约定）。
   - W2「NameBits」先用低内存方式落地：字面 `fused_scan_par` 与拼音 `fused_scan_pinyin_par` 都按 `name_offset` 在每线程小表（上限 4096 条，超限清空，内存有界）缓存名字匹配结果，重复名字（index.js / README.md 等）只跑一次 matcher；普通与 `--features pinyin` 编译/测试均通过。
-  - 剩余：W1 ScanCol/allocated 外移/v8 分段、W2 其余（NameBits/folderRanks/特征字节）、W3 v8 压缩快照与冷加载。
+  - W1「allocated 外移 + v8 分段」已落地（commit `b3e46a9`）：
+    - 新增 `crates/findx2-core/src/alloc_col.rs`（`AllocCol`）：内存列 `Mem(Vec<u64>)` 与 v8 代际 `Mapped{mmap allocated.dat + 增量 patch/appended 覆盖层}`；支持 `get/set/push/truncate/into_vec/to_le_bytes`，单元测试覆盖内存列与 mmap 覆盖层/截断。
+    - `FileEntry` 去掉 `allocated` 字段，`#[repr(C)]` 回到 **32 字节**（= v5 紧凑布局，编译期 `assert!(size_of::<FileEntry>() == 32)`）；`IndexStore` 增加 `pub allocated: AllocCol`；`Mutation` / WAL 帧格式**不变**（`Meta` 仍携带 allocated，回放与落盘写独立列；`PatchEntry/Repath*` 只重写 entries.dat，allocated.dat 原槽位保留）；checkpoint `SlotSnap`/rollback、多卷 `merge_stores`、`IndexBuilder::build_from_raw` 同步维护该列。
+    - 段目录 `V6_VERSION = 8`：`entries.dat` 32B/条 + `allocated.dat` 8B/条；`manifest` 仍只有 `version`；读取兼容 v6(32B 无列)/v7(40B 内联拆列)/v8(32B + `allocated.dat` mmap 按需缺页，加载后稳态 RSS 不含该列页)；v7/v6 老代际首次增量提交返回 `NeedFull` 自动升级为 v8 全量快照；`publish_trigram_snapshot` / legacy flat `resolve_base` 文件清单同步纳入 `allocated.dat`；单文件 `index.bin` 仍写 v7 40B 布局（读时拆列）。
+    - 验证：`cargo test -p findx2-core --lib -- --test-threads=1` → 118 passed / 0 failed / 9 ignored；`cargo test -p findx2-core --tests -- --test-threads=1` 全绿（v6_roundtrip 19、upgrade_candidate 7 等）；`cargo check --workspace --all-targets` 通过（顺手修复 `findx2-gui-native/tests/indexed_fixture.rs` 里 ignored 用例的 `matches!` 缺 `..` 编译错）。
+    - 运维注意（MACT-HOME）：C 盘只剩 ~3 GB，cargo 构建请设 `$env:CARGO_TARGET_DIR='D:\cargo-target\findx-main'`（D 盘 400+ GB 空闲）；不要把大 target 写回 C 盘。测试仍用 `$env:TMP=$env:TEMP=<repo>\target\tmp-tests`（小体积临时文件）。
+  - 剩余：W2 其余（持久化 NameBits / folderRanks / 名字特征字节）、W3 v8 压缩快照与冷加载（W1 的 v8「未压缩快照」已就位，W3 在同一代际格式上加 zstd 分块）。
 
 
 
