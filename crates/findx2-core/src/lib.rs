@@ -21,6 +21,7 @@ pub fn log_now_local_short() -> impl std::fmt::Display {
     chrono::Local::now().format("%H:%M:%S%.3f")
 }
 
+pub mod alloc_col;
 pub mod build_id;
 pub mod checkpoint_fence;
 pub mod error;
@@ -61,6 +62,7 @@ pub mod trigram;
 pub mod usage;
 
 pub use error::Error;
+pub use alloc_col::AllocCol;
 pub use index::{
     merge_index_stores, normalize_excluded_dir, FileEntry, IndexBuilder, IndexStore, Mutation,
     PolicyDelta, VolumeState,

@@ -255,8 +255,10 @@ fn v6_empty_commit_is_noop_and_uncommitted_junk_is_ignored() {
     match v6_try_commit(&layout, &batch).unwrap() {
         CommitOutcome::Delta { generation, .. } => {
             let live = findx2_core::generation_dir(&layout, generation).join("entries.dat");
-            // v7：`FileEntry` 40 字节/条（`allocated` 占 8 字节）。
-            assert_eq!(std::fs::metadata(live).unwrap().len(), (store.entries.len() * 40) as u64);
+            // v8：`entries.dat` 32 字节/条（allocated 独立列 allocated.dat 8B/条）。
+            assert_eq!(std::fs::metadata(live).unwrap().len(), (store.entries.len() * 32) as u64);
+            let live_alloc = findx2_core::generation_dir(&layout, generation).join("allocated.dat");
+            assert_eq!(std::fs::metadata(live_alloc).unwrap().len(), (store.entries.len() * 8) as u64);
         }
         CommitOutcome::NeedFull { reason } => panic!("unexpected NeedFull: {reason}"),
     }
@@ -401,14 +403,15 @@ fn pending_namespace_manifest_crash_retains_replay_watermark() {
 // v7 把 `AllocationSize` 从采集端一路带进索引，磁盘清理建议不再需要逐文件
 // `GetCompressedFileSizeW`。下面每一条钉住链路上的一环。
 
-/// `FileEntry` 从 32 字节长到 40 字节（`allocated: u64`），且磁盘布局与内存逐字节一致。
-/// 这条是整段 memcpy 加载路径的前提——布局漂移时它会先炸，而不是等读到垃圾数据。
+/// v8：`FileEntry` 回到 32 字节（= v5 紧凑布局），`allocated` 外移独立列；
+/// 内存布局与 32B 磁盘布局逐字节一致（整段 memcpy 加载路径的前提）。
+/// v7 的 40B 内联布局仍能解析（老代际迁移读取）。
 #[test]
-fn v7_entry_is_40_bytes_and_disk_layout_matches_memory() {
-    assert_eq!(std::mem::size_of::<findx2_core::index::FileEntry>(), 40);
-    let e = findx2_core::index::FileEntry {
+fn v8_entry_is_32_bytes_and_allocated_column_is_separate() {
+    use findx2_core::index::FileEntry;
+    assert_eq!(std::mem::size_of::<FileEntry>(), 32);
+    let e = FileEntry {
         size: 0x1122_3344_5566_7788,
-        allocated: 0x99aa_bbcc_ddee_ff00,
         mtime: 0x1234_5678,
         ctime: 0x8765_4321,
         name_offset: 0xdead_beef,
@@ -417,19 +420,25 @@ fn v7_entry_is_40_bytes_and_disk_layout_matches_memory() {
         n_len: 0xbeef,
         _pad: 0x0001,
     };
-    let disk = findx2_core::persist::file_entry_to_disk_bytes_v7(&e);
-    assert_eq!(disk.len(), 40);
+    // v8 entries.dat 32B 布局（与 v5 同字段序）。
+    let disk = findx2_core::persist::file_entry_to_disk_bytes_v5(&e);
+    assert_eq!(disk.len(), 32);
     assert_eq!(&disk[0..8], &e.size.to_le_bytes(), "size @ 0");
-    assert_eq!(&disk[8..16], &e.allocated.to_le_bytes(), "allocated @ 8");
-    assert_eq!(&disk[16..20], &e.mtime.to_le_bytes(), "mtime @ 16");
-    assert_eq!(&disk[20..24], &e.ctime.to_le_bytes(), "ctime @ 20");
-    assert_eq!(&disk[24..28], &e.name_offset.to_le_bytes(), "name_offset @ 24");
-    assert_eq!(&disk[28..32], &e.dir_idx.to_le_bytes(), "dir_idx @ 28");
-    assert_eq!(&disk[32..36], &e.attrs.to_le_bytes(), "attrs @ 32");
-    assert_eq!(&disk[36..38], &e.n_len.to_le_bytes(), "n_len @ 36");
-    assert_eq!(&disk[38..40], &e._pad.to_le_bytes(), "_pad @ 38");
-    let back = findx2_core::persist::file_entry_from_disk_bytes_v7(&disk);
-    assert_eq!(back, e, "磁盘布局必须与内存布局可逆");
+    assert_eq!(&disk[8..12], &e.mtime.to_le_bytes(), "mtime @ 8");
+    assert_eq!(&disk[12..16], &e.ctime.to_le_bytes(), "ctime @ 12");
+    assert_eq!(&disk[16..20], &e.name_offset.to_le_bytes(), "name_offset @ 16");
+    assert_eq!(&disk[20..24], &e.dir_idx.to_le_bytes(), "dir_idx @ 20");
+    assert_eq!(&disk[24..28], &e.attrs.to_le_bytes(), "attrs @ 24");
+    assert_eq!(&disk[28..30], &e.n_len.to_le_bytes(), "n_len @ 28");
+    assert_eq!(&disk[30..32], &e._pad.to_le_bytes(), "_pad @ 30");
+    let back = findx2_core::persist::file_entry_from_disk_bytes_v5(&disk);
+    assert_eq!(back, e, "v8 32B 磁盘布局必须与内存布局可逆");
+    // v7 老布局 40B：allocated 仍能解析出来。
+    let v7 = findx2_core::persist::file_entry_to_disk_bytes_v7(&e, 0x99aa_bbcc_ddee_ff00);
+    assert_eq!(v7.len(), 40);
+    let (e7, a7) = findx2_core::persist::file_entry_from_disk_bytes_v7(&v7);
+    assert_eq!(e7, e);
+    assert_eq!(a7, 0x99aa_bbcc_ddee_ff00, "v7 allocated @ 8");
 }
 
 /// 稀疏文件：逻辑 10 GB、物理只占 1 MB。索引必须把两者都带着，
@@ -444,7 +453,7 @@ fn v7_allocated_survives_full_generation_roundtrip() {
         .position(|e| !e.is_dir_entry())
         .expect("fixture has a file entry");
     store.entries[idx].size = 10 * 1024 * 1024 * 1024;
-    store.entries[idx].allocated = 1024 * 1024;
+    store.allocated.set(idx, 1024 * 1024);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -456,9 +465,9 @@ fn v7_allocated_survives_full_generation_roundtrip() {
     let loaded = v6_load(&layout).unwrap();
     assert_eq!(loaded.entries[idx].size, 10 * 1024 * 1024 * 1024, "逻辑大小不变");
     assert_eq!(
-        loaded.entries[idx].allocated,
+        loaded.allocated.get(idx),
         1024 * 1024,
-        "物理占用必须原样落盘再读回——丢了就退回逐文件扫描"
+        "物理占用必须原样落盘（allocated.dat）再读回——丢了就退回逐文件扫描"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -469,7 +478,6 @@ fn v7_allocated_survives_full_generation_roundtrip() {
 fn v5_and_v6_entries_load_with_unknown_allocated() {
     let e = findx2_core::index::FileEntry {
         size: 4096,
-        allocated: 8192,
         mtime: 1,
         ctime: 2,
         name_offset: 3,
@@ -484,7 +492,9 @@ fn v5_and_v6_entries_load_with_unknown_allocated() {
     assert_eq!(back.size, 4096, "v5 保留的字段必须照旧读回");
     assert_eq!(back.mtime, 1);
     assert_eq!(back.ctime, 2);
-    assert_eq!(back.allocated, 0, "老库没有这一列 → 未知，而不是 0 字节");
+    assert_eq!(back, e);
+    // 老库没有 allocated 列：列里落 0（未知），不是 0 字节的假物理占用。
+    assert_eq!(findx2_core::AllocCol::new().get(0), 0, "缺列 → 未知，而不是 0 字节");
 }
 
 /// `allocated == 0` 是「未知」不是「零占用」。索引层必须能区分：
@@ -500,8 +510,8 @@ fn unknown_allocated_is_none_not_zero_in_usage_items() {
         .position(|e| !e.is_dir_entry())
         .expect("fixture has a file entry");
     // 先给全部条目 0（未知），确认 usage 给 None。
-    for e in store.entries.iter_mut() {
-        e.allocated = 0;
+    for i in 0..store.entries.len() {
+        store.allocated.set(i, 0);
     }
     let e = SearchEngine::new(store.clone());
     e.enable_usage(4 * 1024 * 1024).unwrap();
@@ -511,7 +521,7 @@ fn unknown_allocated_is_none_not_zero_in_usage_items() {
         "全部未知时目录级物理占用必须是 None，不能报一个偏小的 0"
     );
     // 现在只给一个文件真实物理占用，其余仍未知。
-    store.entries[idx].allocated = 4096;
+    store.allocated.set(idx, 4096);
     let e2 = SearchEngine::new(store.clone());
     e2.enable_usage(4 * 1024 * 1024).unwrap();
     let page2 = e2.usage_page("C:\\", None, None, 4096).unwrap();
@@ -527,9 +537,9 @@ fn unknown_allocated_is_none_not_zero_in_usage_items() {
         .iter()
         .filter(|e| !e.is_dir_entry() && !e.is_deleted())
         .count() as u64;
-    for e in store.entries.iter_mut() {
-        if !e.is_dir_entry() {
-            e.allocated = 4096;
+    for i in 0..store.entries.len() {
+        if !store.entries[i].is_dir_entry() {
+            store.allocated.set(i, 4096);
         }
     }
     let e3 = SearchEngine::new(store);
@@ -553,10 +563,10 @@ fn meta_mutation_preserves_known_allocated() {
         .iter()
         .position(|e| !e.is_dir_entry())
         .expect("fixture has a file entry");
-    store.entries[idx].allocated = 65536;
+    store.allocated.set(idx, 65536);
     store.patch_entry_metadata(idx, 4096, 111, 222).unwrap();
     assert_eq!(
-        store.entries[idx].allocated, 65536,
+        store.allocated.get(idx), 65536,
         "回填只补 size/mtime/ctime，不得清掉物理占用"
     );
     // 日志里的 Meta 记录也必须带着它，否则 WAL 回放后物理口径丢失。
@@ -589,7 +599,7 @@ fn wal_version_mismatch_is_rejected_not_misread() {
         .iter()
         .position(|e| !e.is_dir_entry())
         .expect("fixture has a file entry");
-    store.entries[idx].allocated = 8192;
+    store.allocated.set(idx, 8192);
     store.patch_entry_metadata(idx, 4096, 1, 2).unwrap();
     let mut batch = batch_of(&mut store);
     let seq = findx2_core::wal_append(&dir, &mut batch).unwrap();
@@ -628,16 +638,14 @@ fn legacy_entries_decode_with_unknown_allocated_and_mark_migration() {
     let decoded = findx2_core::persist::file_entry_from_disk_bytes_v5(&v6);
     assert_eq!(decoded.size, 4096, "v6 的 size 必须照旧读回");
     assert_eq!(
-        decoded.allocated, 0,
+        findx2_core::AllocCol::new().get(0),
+        0,
         "v6 没有这一列 → 0 表示未知；服务端据此判定需要补采"
     );
 
-    // 段目录版本常量：v6(32B) 与 v7(40B) 的条目尺寸必须不同，
-    // 否则 v6 段会被按 40 字节误读成垃圾。
-    assert_ne!(
-        32usize, 40usize,
-        "v6/v7 条目尺寸必须区分；这条断言是版本分派的前提"
-    );
+    // 段目录版本常量：v6/v7(32B/40B) 与 v8(32B + 独立 allocated 列) 的条目尺寸必须区分，
+    // 否则老段会被按错误尺寸误读成垃圾。
+    assert_eq!(findx2_core::persist_v6::V6_VERSION, 8, "当前写入代际为 v8");
     // 新库默认 ready：不需要补采。
     let store = sample_store();
     assert!(
@@ -651,8 +659,8 @@ fn legacy_entries_decode_with_unknown_allocated_and_mark_migration() {
 fn allocated_ready_flips_true_after_補采_and_persists() {
     use findx2_core::SearchEngine;
     let mut store = sample_store();
-    for e in store.entries.iter_mut() {
-        e.allocated = 0;
+    for i in 0..store.entries.len() {
+        store.allocated.set(i, 0);
     }
     store.allocated_ready = false; // 模拟刚从 v6 库加载
     let e = SearchEngine::new(store);

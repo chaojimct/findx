@@ -351,35 +351,29 @@ pub struct DirEntry {
     pub name_len: u16,
 }
 
-/// 单文件元数据，40 字节（v7 布局）。
+/// 单文件元数据，32 字节（v8 内存/落盘布局；与 v5 磁盘布局逐字节一致）。
 ///
 /// 历史：v4 是 40B（mtime/ctime 都 u64 FILETIME 100ns，浪费）；
 /// v5 改用 u32 秒数并压到 32B（8.5M 条目省 68 MB）；
-/// v7 加回 8 字节 `allocated`，回到 40B —— 换来「磁盘清理建议不必逐文件现算」。
-/// 200 万条目的库：139 MB → 174 MB（+35 MB）。
+/// v7 加回 8 字节 `allocated`，回到 40B；
+/// **v8 把 `allocated` 外移到独立列 [`crate::AllocCol`]**（落盘 `allocated.dat` 8B/条，
+/// 加载时 mmap 按需缺页），热表回到 32B —— 扫描热路径不再为不读的 8 字节付 cacheline。
 ///
-/// 字段顺序按 8 字节对齐手排，编译器零 padding，sizeof = 40：
+/// 字段顺序按 8 字节对齐手排，编译器零 padding，sizeof = 32：
 /// ```text
 ///   0..8   size       u64   逻辑大小
-///   8..16  allocated  u64   簇对齐后的磁盘成本（0 = 未取到）
-///  16..20  mtime      u32   秒，1970-；0 = 未知
-///  20..24  ctime      u32   秒，1970-；0 = 未知
-///  24..28  name_offset u32
-///  28..32  dir_idx    u32
-///  32..36  attrs      u32  (低 8 位 = 类型标志，bits[8..15] = ext_hash_u8)
-///  36..38  n_len      u16
-///  38..40  _pad       u16
+///   8..12  mtime      u32   秒，1970-；0 = 未知
+///  12..16  ctime      u32   秒，1970-；0 = 未知
+///  16..20  name_offset u32
+///  20..24  dir_idx    u32
+///  24..28  attrs      u32  (低 8 位 = 类型标志，bits[8..15] = ext_hash_u8)
+///  28..30  n_len      u16
+///  30..32  _pad       u16
 /// ```
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FileEntry {
     pub size: u64,
-    /// 簇对齐后的磁盘成本（`AllocationSize`）。`0` = 未取到（老索引 / 驻留小文件）。
-    ///
-    /// 磁盘清理建议必须用它而不是 `size`：逻辑大小会向用户承诺一个删不出来的
-    /// 空间量（稀疏文件可差 50000×）。以前这个数要逐文件 `GetCompressedFileSizeW`
-    /// 现算，现在建库时顺手带进索引。
-    pub allocated: u64,
     /// 秒，自 1970-01-01 UTC；0 表示「未知」（mft 首遍未回填或老索引）。
     pub mtime: u32,
     /// 秒，自 1970-01-01 UTC；0 表示「未知」。
@@ -491,6 +485,7 @@ pub struct NamespaceCheckpoint {
 struct SlotSnap {
     idx: u32,
     entry: FileEntry,
+    allocated: u64,
     frn: u64,
     deleted: bool,
     tri: bool,
@@ -503,6 +498,9 @@ struct SlotSnap {
 pub struct IndexStore {
     pub names_buf: Vec<u8>,
     pub entries: Vec<FileEntry>,
+    /// v8：与 `entries` 对齐的物理占用列（簇对齐磁盘成本，0 = 未知）。
+    /// 名字搜索扫描热路径不读它；占用页 / 磁盘清理 / 排序才 `get(idx)`。
+    pub allocated: crate::AllocCol,
     pub dirs: Vec<DirEntry>,
     pub dir_index: FrnIdxMap,
     /// 目录完整路径池（小写 UTF-8，如 `\users\alice\`，不含盘符与末尾文件名）。
@@ -827,22 +825,23 @@ impl IndexStore {
         match m {
             Mutation::MetadataBatch(items) => {
                 for (idx, b) in items {
+                    let alloc = u64::from_le_bytes(b[8..16].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
                     let e = self.entries.get_mut(*idx as usize).ok_or_else(|| format!("wal replay: meta idx {idx} OOB"))?;
                     e.size = u64::from_le_bytes(b[..8].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
-                    e.allocated = u64::from_le_bytes(b[8..16].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
                     e.mtime = u32::from_le_bytes(b[16..20].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
                     e.ctime = u32::from_le_bytes(b[20..24].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
                     e._pad = u16::from_le_bytes(b[24..26].try_into().map_err(|_| "wal replay: bad meta bytes".to_string())?);
+                    self.allocated.set(*idx as usize, alloc);
                 }
                 Ok(())
             }
             Mutation::Meta { idx, size, allocated, mtime, ctime } => {
                 let e = self.entries.get_mut(*idx as usize).ok_or_else(|| format!("wal replay: meta idx {idx} OOB"))?;
                 e.size = *size;
-                e.allocated = *allocated;
                 e.mtime = *mtime;
                 e.ctime = *ctime;
                 e.set_metadata_unverified(false);
+                self.allocated.set(*idx as usize, *allocated);
                 Ok(())
             }
             Mutation::PatchEntry { idx, entry } => {
@@ -872,6 +871,7 @@ impl IndexStore {
                 }
                 let new_idx = self.entries.len() as u32;
                 self.entries.push(*entry);
+                self.allocated.push(0);
                 self.ext_insert_idx(new_idx, entry.ext_hash_u8());
                 self.frns.push(*frn);
                 let slot = self.volume_slot_of(self.volume_letter_u8_for_dir(entry.dir_idx).unwrap_or(0)).unwrap_or(0);
@@ -891,6 +891,7 @@ impl IndexStore {
                 self.dir_index.insert_scoped(*frn, di, slot);
                 let new_idx = self.entries.len() as u32;
                 self.entries.push(*entry);
+                self.allocated.push(0);
                 self.ext_insert_idx(new_idx, entry.ext_hash_u8());
                 self.frns.push(*frn);
                 self.frn_to_entry.insert_scoped(*frn, new_idx, slot);
@@ -1405,7 +1406,6 @@ impl IndexStore {
         let new_idx = self.entries.len() as u32;
         let entry = FileEntry {
             size: raw.size,
-allocated: 0,
             mtime: filetime_to_unix_secs(raw.mtime),
             ctime: filetime_to_unix_secs(raw.ctime),
             name_offset: name_off,
@@ -1415,6 +1415,7 @@ allocated: 0,
             _pad: 0,
         };
         self.entries.push(entry);
+        self.allocated.push(0);
         let h = eh as usize;
         self.ext_filter[h]
             .get_or_insert_with(RoaringBitmap::new)
@@ -1923,7 +1924,6 @@ allocated: 0,
         let new_idx = self.entries.len() as u32;
         let entry = FileEntry {
             size: 0,
-allocated: 0,
             mtime: filetime_to_unix_secs(raw.mtime),
             ctime: filetime_to_unix_secs(raw.ctime),
             name_offset: name_off,
@@ -1939,6 +1939,7 @@ allocated: 0,
             name_len: raw.name.len() as u16,
         };
         self.entries.push(entry);
+        self.allocated.push(0);
         self.ext_insert_idx(new_idx, eh);
         self.frns.push(raw.file_id);
         self.frn_to_entry.insert_scoped(raw.file_id, new_idx, slot);
@@ -2272,6 +2273,7 @@ allocated: 0,
         ck.saved.insert(idx, SlotSnap {
             idx,
             entry,
+            allocated: self.allocated.get(idx as usize),
             frn,
             deleted: self.deleted.contains(idx),
             tri: self.tri_pending.contains(idx),
@@ -2288,6 +2290,9 @@ allocated: 0,
         if self.entries.len() > ck.entries_len {
             self.entries.truncate(ck.entries_len);
         }
+        if self.allocated.len() > ck.entries_len {
+            self.allocated.truncate(ck.entries_len);
+        }
         if self.frns.len() > ck.frns_len { self.frns.truncate(ck.frns_len); }
         if self.dirs.len() > ck.dirs_len { self.dirs.truncate(ck.dirs_len); }
         if self.dir_path_ranges.len() > ck.ranges_len { self.dir_path_ranges.truncate(ck.ranges_len); }
@@ -2301,6 +2306,7 @@ allocated: 0,
                 let old_eh = self.entries[s.idx as usize].ext_hash_u8();
                 self.ext_remove_idx(s.idx, old_eh);
                 self.entries[s.idx as usize] = s.entry;
+                self.allocated.set(s.idx as usize, s.allocated);
                 if (s.idx as usize) < self.frns.len() { self.frns[s.idx as usize] = s.frn; }
                 self.ext_insert_idx(s.idx, s.entry.ext_hash_u8());
                 if s.deleted { self.deleted.insert(s.idx); } else { self.deleted.remove(s.idx); }
@@ -2574,9 +2580,9 @@ allocated: 0,
                         if let Some(c) = ctime {
                             e.ctime = filetime_to_unix_secs(*c);
                         }
-                        // v6/v7 日志：24B 原地 patch（日常 mtime 抖动的主路径）。
-                        let (size, allocated, mtime, ctime) =
-                            (e.size, e.allocated, e.mtime, e.ctime);
+                        // v6/v8 日志：24B 原地 patch（日常 mtime 抖动的主路径）。
+                        let (size, mtime, ctime) = (e.size, e.mtime, e.ctime);
+                        let allocated = self.allocated.get(idx as usize);
                         self.log_mut(Mutation::Meta {
                             idx,
                             size,
@@ -3007,7 +3013,8 @@ allocated: 0,
         e.ctime = filetime_to_unix_secs(ctime);
         // 回填只补 size/mtime/ctime；`allocated` 由建库扫描一次带进来，
         // 这里保留原值（0 = 仍未知），不因回填而清零。
-        let (size, allocated, mtime, ctime) = (e.size, e.allocated, e.mtime, e.ctime);
+        let (size, mtime, ctime) = (e.size, e.mtime, e.ctime);
+        let allocated = self.allocated.get(idx);
         self.log_mut(Mutation::Meta {
             idx: idx as u32,
             size,
@@ -3254,6 +3261,8 @@ impl IndexBuilder {
         let first_entry_idx = 0u32;
         let mut entries: Vec<FileEntry> = Vec::new();
         let mut frns: Vec<u64> = Vec::new();
+        // v8：物理占用独立成列（与 entries 对齐；落盘 allocated.dat）。
+        let mut allocations: Vec<u64> = Vec::new();
 
         crate::progress!("索引：组装文件与目录条目 …");
         let _ = std::io::stderr().flush();
@@ -3279,11 +3288,6 @@ impl IndexBuilder {
             attrs |= (eh as u32) << 8;
             entries.push(FileEntry {
                 size: f.size,
-                // 物理占用从扫描层一路带进来（`mft_extents` 读 `$DATA` +0x28 /
-                // `nt_dir_query` 读 `AllocationSize`）。这里必须原样传递 ——
-                // 曾经写成 `allocated: 0`（批量补字段时只求编译通过），
-                // 导致建库产物的物理占用恒为 0、磁盘清理功能整条链路失效。
-                allocated: f.allocated,
                 mtime: filetime_to_unix_secs(f.mtime),
                 ctime: filetime_to_unix_secs(f.ctime),
                 name_offset: name_off,
@@ -3292,6 +3296,10 @@ impl IndexBuilder {
                 n_len: f.name.len() as u16,
                 _pad: 0,
             });
+            // 物理占用从扫描层一路带进来（`mft_extents` 读 `$DATA` +0x28 /
+            // `nt_dir_query` 读 `AllocationSize`）。v8 起它进独立列 —— 曾写成 0
+            // 导致建库产物物理占用恒空、磁盘清理整条链路失效，这里必须原样传递。
+            allocations.push(f.allocated);
             frns.push(f.file_id);
         }
 
@@ -3310,7 +3318,6 @@ impl IndexBuilder {
             }
             entries.push(FileEntry {
                 size: 0,
-allocated: 0,
                 mtime: 0,
                 ctime: 0,
                 name_offset: d.name_offset,
@@ -3319,6 +3326,7 @@ allocated: 0,
                 n_len: d.name_len,
                 _pad: 0,
             });
+            allocations.push(0);
             frns.push(d.frn);
         }
 
@@ -3418,6 +3426,7 @@ allocated: 0,
         let mut store = IndexStore {
             names_buf,
             entries,
+            allocated: crate::AllocCol::from_vec(allocations),
             dirs: dir_entries,
             dir_index,
             dir_paths_buf,
@@ -3464,6 +3473,7 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
     let mut merged_names: Vec<u8> = Vec::new();
     let mut merged_dirs: Vec<DirEntry> = Vec::new();
     let mut merged_entries: Vec<FileEntry> = Vec::new();
+    let mut merged_allocations: Vec<u64> = Vec::new();
     let mut merged_frns: Vec<u64> = Vec::new();
     let mut merged_dir_paths_buf: Vec<u8> = Vec::new();
     let mut merged_dir_path_ranges: Vec<(u32, u32)> = Vec::new();
@@ -3506,6 +3516,12 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
             e.name_offset = e.name_offset.saturating_add(names_shift);
             e.dir_idx = e.dir_idx.saturating_add(dir_base);
             merged_entries.push(e);
+        }
+        // 物理占用列随条目一起拼接（长度必须与 entries 对齐）。
+        let col = std::mem::replace(&mut store.allocated, crate::AllocCol::new()).into_vec();
+        merged_allocations.extend(col);
+        if merged_allocations.len() < merged_entries.len() {
+            merged_allocations.resize(merged_entries.len(), 0);
         }
 
         merged_frns.extend(store.frns.drain(..));
@@ -3585,6 +3601,7 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
     let mut store = IndexStore {
         names_buf: merged_names,
         entries: merged_entries,
+        allocated: crate::AllocCol::from_vec(merged_allocations),
         dirs: merged_dirs,
         dir_index,
         dir_paths_buf: merged_dir_paths_buf,
@@ -3659,14 +3676,15 @@ mod allocated_propagation_tests {
         let store = IndexBuilder::new(b'C', 1, 2, 3)
             .build_from_raw(files, dirs, true)
             .unwrap();
-        let e = store
+        let (idx, e) = store
             .entries
             .iter()
-            .find(|e| !e.is_dir_entry())
+            .enumerate()
+            .find(|(_, e)| !e.is_dir_entry())
             .expect("file entry");
         assert_eq!(e.size, 10 * 1024 * 1024 * 1024, "逻辑大小");
         assert_eq!(
-            e.allocated,
+            store.allocated.get(idx),
             1024 * 1024,
             "物理占用必须原样进索引；为 0 说明 build_from_raw 又丢字段了"
         );
@@ -3680,8 +3698,9 @@ mod allocated_propagation_tests {
         let store = IndexBuilder::new(b'C', 1, 2, 3)
             .build_from_raw(files, dirs, true)
             .unwrap();
-        for e in store.entries.iter().filter(|e| e.is_dir_entry()) {
-            assert_eq!(e.allocated, 0, "目录不该有物理占用");
+        for (i, e) in store.entries.iter().enumerate().filter(|(_, e)| e.is_dir_entry()) {
+            let _ = e;
+            assert_eq!(store.allocated.get(i), 0, "目录不该有物理占用");
         }
     }
 
@@ -3694,9 +3713,9 @@ mod allocated_propagation_tests {
         let store = IndexBuilder::new(b'C', 1, 2, 3)
             .build_from_raw(files, dirs, true)
             .unwrap();
-        let e = store.entries.iter().find(|e| !e.is_dir_entry()).unwrap();
+        let (idx, e) = store.entries.iter().enumerate().find(|(_, e)| !e.is_dir_entry()).unwrap();
         assert_eq!(e.size, 2560);
-        assert_eq!(e.allocated, 4096, "索引原样承载扫描层的簇对齐结果");
+        assert_eq!(store.allocated.get(idx), 4096, "索引原样承载扫描层的簇对齐结果");
     }
 }
 

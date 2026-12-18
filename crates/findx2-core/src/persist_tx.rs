@@ -17,8 +17,8 @@ use std::sync::Mutex;
 
 use crate::index::{IndexStore, Mutation};
 use crate::persist_v6::{
-    V6Layout, V6Manifest, V6Volume, DIR_SIZE, ENTRY_SIZE, F_DIRPATHS, F_DIRS, F_ENTRIES, F_FRNS,
-    F_MANIFEST, F_NAMES, F_RANGES, FRN_SIZE, RANGE_SIZE, V6_VERSION,
+    V6Layout, V6Manifest, V6Volume, ALLOC_SIZE, DIR_SIZE, ENTRY_SIZE, F_ALLOCATED, F_DIRPATHS,
+    F_DIRS, F_ENTRIES, F_FRNS, F_MANIFEST, F_NAMES, F_RANGES, FRN_SIZE, RANGE_SIZE, V6_VERSION,
 };
 use crate::persist_v6::{CommitBatch, CommitOutcome};
 use crate::Result;
@@ -151,7 +151,7 @@ pub fn read_published(layout: &V6Layout) -> Result<Option<PublishedPointer>> {
     if ptr.format != FORMAT {
         return Err(persist_err(format!("unsupported published format {}", ptr.format)));
     }
-    if ptr.manifest.version != V6_VERSION && ptr.manifest.version != V6_VERSION - 1 {
+    if ptr.manifest.version < 6 || ptr.manifest.version > V6_VERSION {
         return Err(persist_err(format!("published manifest version {}", ptr.manifest.version)));
     }
     Ok(Some(ptr))
@@ -231,6 +231,8 @@ fn save_full_generation_inner(layout: &V6Layout, store: &IndexStore, wal_seq: u6
     prepare_generation_dir(&dir)?;
     let mut files = BTreeMap::new();
     write_new_file(&dir, F_ENTRIES, &entries_bytes(store), &mut files)?;
+    // v8：allocated 独立列（8B/条，u64 LE）。
+    write_new_file(&dir, F_ALLOCATED, &store.allocated.to_le_bytes(), &mut files)?;
     let frn_bytes: &[u8] = unsafe {
         std::slice::from_raw_parts(store.frns.as_ptr() as *const u8, store.frns.len() * FRN_SIZE)
     };
@@ -282,6 +284,11 @@ pub fn try_commit_generation(layout: &V6Layout, batch: &CommitBatch) -> Result<C
     };
     if batch.dir_paths_len != base.manifest.dir_paths_len {
         return Ok(CommitOutcome::NeedFull { reason: "dir_paths changed; need full snapshot".into() });
+    }
+    // v6/v7 老代际（entries 内联 allocated / 版本更老）不能原地打增量：首次提交走一次全量
+    // v8 快照完成迁移（allocated 拆出独立列），之后增量照常。
+    if base.manifest.version < V6_VERSION {
+        return Ok(CommitOutcome::NeedFull { reason: "base generation older than v8; upgrade via full snapshot".into() });
     }
     *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     let gen = next_generation(layout);
@@ -347,7 +354,7 @@ fn resolve_base(layout: &V6Layout) -> Result<Option<Base>> {
     }
     if let Ok(m) = crate::persist_v6::read_legacy_manifest(layout) {
         let mut files = BTreeMap::new();
-        for name in [F_ENTRIES, F_FRNS, F_DIRS, F_RANGES, F_NAMES, F_DIRPATHS] {
+        for name in [F_ENTRIES, F_ALLOCATED, F_FRNS, F_DIRS, F_RANGES, F_NAMES, F_DIRPATHS] {
             let p = layout.dir.join(name);
             if p.is_file() { files.insert(name.to_string(), digest_file(&p)?); }
         }
@@ -364,16 +371,21 @@ fn commit_delta_into(
     for mut_ in &batch.mutations {
         match mut_ {
             Mutation::FullResync => {}
-            Mutation::MetadataBatch(_) | Mutation::Meta { .. } | Mutation::PatchEntry { .. } => touched.entries = true,
+            Mutation::MetadataBatch(_) | Mutation::Meta { .. } => {
+                touched.entries = true;
+                touched.allocated = true;
+            }
+            Mutation::PatchEntry { .. } => touched.entries = true,
             Mutation::PatchDir { .. } => touched.dirs = true,
-            Mutation::PushFile { .. } => { touched.entries = true; touched.frns = true; touched.names = true; }
-            Mutation::PushDir { .. } => { touched.entries = true; touched.frns = true; touched.dirs = true; touched.ranges = true; touched.names = true; }
+            Mutation::PushFile { .. } => { touched.entries = true; touched.frns = true; touched.names = true; touched.allocated = true; }
+            Mutation::PushDir { .. } => { touched.entries = true; touched.frns = true; touched.dirs = true; touched.ranges = true; touched.names = true; touched.allocated = true; }
             Mutation::RepathFile { .. } => { touched.entries = true; touched.names = true; }
             Mutation::RepathDir { .. } => { touched.entries = true; touched.dirs = true; touched.names = true; }
         }
     }
     let mut files = BTreeMap::new();
     let mut fe = materialize(base, dest, F_ENTRIES, touched.entries, (m.entry_count * ENTRY_SIZE) as u64, &mut files)?;
+    let mut fa = materialize(base, dest, F_ALLOCATED, touched.allocated, (m.entry_count * ALLOC_SIZE) as u64, &mut files)?;
     let mut ff = materialize(base, dest, F_FRNS, touched.frns, (m.entry_count * FRN_SIZE) as u64, &mut files)?;
     let mut fd = materialize(base, dest, F_DIRS, touched.dirs, (m.dir_count * DIR_SIZE) as u64, &mut files)?;
     let mut fr = materialize(base, dest, F_RANGES, touched.ranges, (m.dir_count * RANGE_SIZE) as u64, &mut files)?;
@@ -409,30 +421,38 @@ fn commit_delta_into(
             // indices still fail here, and the tail check pins the final shape.
             Mutation::MetadataBatch(patches) => {
                 for (idx, data) in patches {
-                    if *idx as usize >= cur_e { return Err(persist_err("metadata batch slot out of bounds, need full")); }
-                    let at = (*idx as usize * ENTRY_SIZE) as u64;
-                    // v7：size[0..8] allocated[8..16] mtime[16..20] ctime[20..24] _pad[24..26]
-                    // 盘上布局与内存一致 → 前 24 字节整段 pwrite，_pad 落偏移 38。
-                    pwrite(fe.as_mut().unwrap(), at, &data[..24], F_ENTRIES)?;
-                    pwrite(fe.as_mut().unwrap(), at + 38, &data[24..26], F_ENTRIES)?;
-                    bytes += 26;
+                    let idx = *idx as usize;
+                    if idx >= cur_e { return Err(persist_err("metadata batch slot out of bounds, need full")); }
+                    let at = (idx * ENTRY_SIZE) as u64;
+                    // 逻辑 payload 仍是 v7 字段序：[size 0..8][allocated 8..16][mtime 16..20][ctime 20..24][_pad 24..26]。
+                    // v8 落盘：entries.dat 32B=[size 0..8][mtime 8..12][ctime 12..16]…_pad[30..32]；
+                    // allocated 写独立列 allocated.dat（idx*8）。
+                    let mut e16 = [0u8; 16];
+                    e16[0..8].copy_from_slice(&data[0..8]);
+                    e16[8..12].copy_from_slice(&data[16..20]);
+                    e16[12..16].copy_from_slice(&data[20..24]);
+                    pwrite(fe.as_mut().unwrap(), at, &e16, F_ENTRIES)?;
+                    pwrite(fe.as_mut().unwrap(), at + 30, &data[24..26], F_ENTRIES)?;
+                    pwrite(fa.as_mut().unwrap(), (idx * ALLOC_SIZE) as u64, &data[8..16], F_ALLOCATED)?;
+                    bytes += 26 + ALLOC_SIZE as u64;
                 }
             }
             Mutation::Meta { idx, size, allocated, mtime, ctime } => {
                 let idx = *idx as usize;
                 if idx >= cur_e { return Err(persist_err(format!("Meta idx {idx} 越界, need full"))); }
-                let mut b = [0u8; 24];
+                let mut b = [0u8; 16];
                 b[0..8].copy_from_slice(&size.to_le_bytes());
-                b[8..16].copy_from_slice(&allocated.to_le_bytes());
-                b[16..20].copy_from_slice(&mtime.to_le_bytes());
-                b[20..24].copy_from_slice(&ctime.to_le_bytes());
+                b[8..12].copy_from_slice(&mtime.to_le_bytes());
+                b[12..16].copy_from_slice(&ctime.to_le_bytes());
                 pwrite(fe.as_mut().unwrap(), (idx * ENTRY_SIZE) as u64, &b, F_ENTRIES)?;
-                bytes += 24;
+                pwrite(fa.as_mut().unwrap(), (idx * ALLOC_SIZE) as u64, &allocated.to_le_bytes(), F_ALLOCATED)?;
+                bytes += 16 + ALLOC_SIZE as u64;
             }
             Mutation::PatchEntry { idx, entry } => {
                 let idx = *idx as usize;
                 if idx >= cur_e { return Err(persist_err(format!("PatchEntry {idx} 越界, need full"))); }
-                let b = crate::persist::file_entry_to_disk_bytes_v7(entry);
+                // v8：只重写 entries.dat 的 32B；allocated.dat 该槽位保持不变（条目补丁不改物理占用）。
+                let b = crate::persist::file_entry_to_disk_bytes_v5(entry);
                 pwrite(fe.as_mut().unwrap(), (idx * ENTRY_SIZE) as u64, &b, F_ENTRIES)?;
                 bytes += ENTRY_SIZE as u64;
             }
@@ -445,21 +465,24 @@ fn commit_delta_into(
             }
             Mutation::PushFile { entry, frn, name } => {
                 append_name(&mut fn_, entry.name_offset, name, &mut bytes)?;
-                let b = crate::persist::file_entry_to_disk_bytes_v7(entry);
+                let b = crate::persist::file_entry_to_disk_bytes_v5(entry);
                 pwrite(fe.as_mut().unwrap(), (cur_e * ENTRY_SIZE) as u64, &b, F_ENTRIES)?;
+                // 新条目 allocated 初始为 0（未知），随后由 Meta / MetadataBatch 补采。
+                pwrite(fa.as_mut().unwrap(), (cur_e * ALLOC_SIZE) as u64, &0u64.to_le_bytes(), F_ALLOCATED)?;
                 pwrite(ff.as_mut().unwrap(), (cur_e * FRN_SIZE) as u64, &frn.to_le_bytes(), F_FRNS)?;
-                bytes += (ENTRY_SIZE + FRN_SIZE) as u64;
+                bytes += (ENTRY_SIZE + ALLOC_SIZE + FRN_SIZE) as u64;
                 cur_e += 1;
             }
             Mutation::PushDir { entry, frn, dir, name } => {
                 append_name(&mut fn_, entry.name_offset, name, &mut bytes)?;
-                let eb = crate::persist::file_entry_to_disk_bytes_v7(entry);
+                let eb = crate::persist::file_entry_to_disk_bytes_v5(entry);
                 pwrite(fe.as_mut().unwrap(), (cur_e * ENTRY_SIZE) as u64, &eb, F_ENTRIES)?;
+                pwrite(fa.as_mut().unwrap(), (cur_e * ALLOC_SIZE) as u64, &0u64.to_le_bytes(), F_ALLOCATED)?;
                 pwrite(ff.as_mut().unwrap(), (cur_e * FRN_SIZE) as u64, &frn.to_le_bytes(), F_FRNS)?;
                 let db = crate::persist::dir_entry_to_bytes(dir);
                 pwrite(fd.as_mut().unwrap(), (cur_d * DIR_SIZE) as u64, &db, F_DIRS)?;
                 pwrite(fr.as_mut().unwrap(), (cur_d * RANGE_SIZE) as u64, &[0u8; RANGE_SIZE], F_RANGES)?;
-                bytes += (ENTRY_SIZE + FRN_SIZE + DIR_SIZE + RANGE_SIZE) as u64;
+                bytes += (ENTRY_SIZE + ALLOC_SIZE + FRN_SIZE + DIR_SIZE + RANGE_SIZE) as u64;
                 cur_e += 1;
                 cur_d += 1;
             }
@@ -467,7 +490,7 @@ fn commit_delta_into(
                 let idx = *idx as usize;
                 if idx >= cur_e { return Err(persist_err(format!("RepathFile idx {idx} 越界, need full"))); }
                 append_name(&mut fn_, entry.name_offset, name, &mut bytes)?;
-                let b = crate::persist::file_entry_to_disk_bytes_v7(entry);
+                let b = crate::persist::file_entry_to_disk_bytes_v5(entry);
                 pwrite(fe.as_mut().unwrap(), (idx * ENTRY_SIZE) as u64, &b, F_ENTRIES)?;
                 bytes += ENTRY_SIZE as u64;
             }
@@ -475,7 +498,7 @@ fn commit_delta_into(
                 let (idx, di) = (*idx as usize, *di as usize);
                 if idx >= cur_e || di >= cur_d { return Err(persist_err(format!("RepathDir {idx}/{di} 越界, need full"))); }
                 append_name(&mut fn_, entry.name_offset, name, &mut bytes)?;
-                let eb = crate::persist::file_entry_to_disk_bytes_v7(entry);
+                let eb = crate::persist::file_entry_to_disk_bytes_v5(entry);
                 pwrite(fe.as_mut().unwrap(), (idx * ENTRY_SIZE) as u64, &eb, F_ENTRIES)?;
                 let db = crate::persist::dir_entry_to_bytes(dir);
                 pwrite(fd.as_mut().unwrap(), (di * DIR_SIZE) as u64, &db, F_DIRS)?;
@@ -490,7 +513,7 @@ fn commit_delta_into(
         )));
     }
     for (name, file) in [
-        (F_ENTRIES, &mut fe), (F_FRNS, &mut ff), (F_DIRS, &mut fd), (F_RANGES, &mut fr), (F_NAMES, &mut fn_),
+        (F_ENTRIES, &mut fe), (F_ALLOCATED, &mut fa), (F_FRNS, &mut ff), (F_DIRS, &mut fd), (F_RANGES, &mut fr), (F_NAMES, &mut fn_),
     ] {
         if let Some(f) = file {
             f.sync_all().map_err(|e| io_err(e, "generation sync"))?;
@@ -536,7 +559,7 @@ fn commit_delta_into(
 }
 
 #[derive(Default)]
-struct Touched { entries: bool, frns: bool, dirs: bool, ranges: bool, names: bool }
+struct Touched { entries: bool, allocated: bool, frns: bool, dirs: bool, ranges: bool, names: bool }
 
 fn materialize(
     base: &Base, dest: &Path, name: &str, writable: bool, expect_len: u64,
@@ -612,7 +635,12 @@ pub fn publish_trigram_snapshot(
     let dir = generation_dir(layout, gen);
     prepare_generation_dir(&dir)?;
     let mut files = BTreeMap::new();
-    for name in [F_ENTRIES, F_FRNS, F_DIRS, F_RANGES, F_NAMES, F_DIRPATHS] {
+    let mut clone_names = vec![F_ENTRIES];
+    if base.dir.join(F_ALLOCATED).is_file() {
+        clone_names.push(F_ALLOCATED);
+    }
+    clone_names.extend([F_FRNS, F_DIRS, F_RANGES, F_NAMES, F_DIRPATHS]);
+    for name in clone_names {
         link_or_copy(&base.dir.join(name), &dir.join(name), false, name, &mut files)?;
     }
     write_pending(&dir, pending, tri_snap, &mut files)?;
@@ -652,8 +680,9 @@ fn walk_size(path: &Path) -> u64 {
 }
 
 fn entries_bytes(store: &IndexStore) -> Vec<u8> {
+    // v8：entries.dat 32B/条（= 内存 FileEntry 布局，v5 紧凑布局同字段序）。
     let mut b = Vec::with_capacity(store.entries.len() * ENTRY_SIZE);
-    for e in &store.entries { b.extend_from_slice(&crate::persist::file_entry_to_disk_bytes_v7(e)); }
+    for e in &store.entries { b.extend_from_slice(&crate::persist::file_entry_to_disk_bytes_v5(e)); }
     b
 }
 fn dirs_bytes(store: &IndexStore) -> Vec<u8> {
@@ -1380,7 +1409,6 @@ allocated: 0,
         let name = b"tmp.bin".to_vec();
         let entry = FileEntry {
             size: 123,
-allocated: 0,
             mtime: 2,
             ctime: 2,
             name_offset: base_names as u32,

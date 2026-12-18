@@ -35,28 +35,34 @@ use roaring::RoaringBitmap;
 
 use crate::index::{DirEntry, FileEntry, FrnIdxMap, IndexStore, Mutation, VolumeState};
 use crate::persist::{
-    dir_entry_from_bytes, file_entry_from_disk_bytes_v5, file_entry_from_disk_bytes_v7,
-    load_exclude_sidecar, mount_trigram_sidecars,
-    FILE_ENTRY_V7_DISK_SIZE,
+    dir_entry_from_bytes, file_entry_from_disk_bytes_v7, load_exclude_sidecar,
+    mount_trigram_sidecars, FILE_ENTRY_V7_DISK_SIZE,
 };
 use crate::Result;
 
 /// 分段目录的布局版本。
 ///
-/// v6 段目录的 `entries.dat` 是 32 字节/条；v7 因 `FileEntry` 加了 `allocated`
-/// 变成 40 字节/条。**段目录没有独立的版本字段**，版本只在 manifest 里，
-/// 所以这里必须跟着 `FileEntry` 的布局一起 bump —— 否则 v6 段目录会被按 40 字节
-/// 误读成垃圾（长度校验恰好能挡住，但报错信息会指向「文件损坏」而非「版本过旧」）。
-pub const V6_VERSION: u32 = 7;
+/// - v6：`entries.dat` 32B/条，无 `allocated`；
+/// - v7：`FileEntry` 加了 `allocated`，`entries.dat` 40B/条；
+/// - **v8**：`allocated` 外移到独立列 `allocated.dat`（8B/条），`entries.dat` 回到 32B/条
+///   （与内存 `FileEntry` 逐字节一致，整段 memcpy 可读）；加载时 `allocated.dat` 走 mmap
+///   按需缺页，稳态 RSS 近零。v6/v7 老库仍可读，首次增量提交自动触发一次 v8 全量快照。
+pub const V6_VERSION: u32 = 8;
 /// v6 段目录的 `entries.dat` 条目尺寸（`allocated` 缺失，加载时落 0）。
 pub(crate) const ENTRY_SIZE_V6: usize = 32;
-pub(crate) const ENTRY_SIZE: usize = FILE_ENTRY_V7_DISK_SIZE; // 40
+/// v8 `entries.dat` 条目尺寸（= 内存 `FileEntry` 32B）。
+pub(crate) const ENTRY_SIZE: usize = crate::persist::FILE_ENTRY_V5_DISK_SIZE; // 32
+/// v7 `entries.dat` 条目尺寸（`allocated` 内联）。
+pub(crate) const ENTRY_SIZE_V7: usize = FILE_ENTRY_V7_DISK_SIZE; // 40
+/// v8 `allocated.dat` 每条目字节数（u64 LE）。
+pub(crate) const ALLOC_SIZE: usize = 8;
 pub(crate) const FRN_SIZE: usize = 8;
 pub(crate) const DIR_SIZE: usize = 24;
 pub(crate) const RANGE_SIZE: usize = 8;
 
 pub(crate) const F_MANIFEST: &str = "manifest.json";
 pub(crate) const F_ENTRIES: &str = "entries.dat";
+pub(crate) const F_ALLOCATED: &str = "allocated.dat";
 pub(crate) const F_FRNS: &str = "frns.dat";
 pub(crate) const F_DIRS: &str = "dirs.dat";
 pub(crate) const F_RANGES: &str = "ranges.dat";
@@ -196,19 +202,19 @@ pub(crate) fn read_legacy_manifest(layout: &V6Layout) -> Result<V6Manifest> {
         .map_err(|e| crate::Error::Persist(format!("v6 读 manifest 失败 {}: {e}", p.display())))?;
     let m: V6Manifest = serde_json::from_slice(&bytes)
         .map_err(|e| crate::Error::Persist(format!("v6 manifest 解析失败: {e}")))?;
-    if m.version != V6_VERSION && m.version != V6_VERSION - 1 {
+    if m.version < 6 || m.version > V6_VERSION {
         return Err(crate::Error::Persist(format!(
-            "v6 manifest 版本 {} 不受支持（期望 {V6_VERSION} 或 {}）",
-            m.version,
-            V6_VERSION - 1
+            "v6 manifest 版本 {} 不受支持（期望 6..={V6_VERSION}）",
+            m.version
         )));
     }
     Ok(m)
 }
 
-/// 按 manifest 版本决定 `entries.dat` 的条目尺寸。
+/// 按 manifest 版本决定 `entries.dat` 的条目尺寸：v7 为 40B（内联 allocated），
+/// v6 与 v8 都是 32B。
 fn entry_size_for(version: u32) -> usize {
-    if version >= V6_VERSION { ENTRY_SIZE } else { ENTRY_SIZE_V6 }
+    if version == 7 { ENTRY_SIZE_V7 } else { ENTRY_SIZE }
 }
 
 pub fn v6_save_full(layout: &V6Layout, store: &IndexStore) -> Result<u64> {
@@ -223,27 +229,41 @@ pub fn v6_save_full_at(layout: &V6Layout, store: &IndexStore, wal_seq: u64) -> R
     crate::persist_tx::save_full_generation(layout, store, wal_seq)
 }
 
-fn parse_entries(buf: &[u8], entry_size: usize) -> Result<Vec<FileEntry>> {
+/// 解析 `entries.dat`。返回 `(条目, allocated 列)`：
+/// - v8：32B 紧凑布局 → `allocated` 列由调用方从 `allocated.dat` mmap 挂载（返回空 Vec 占位）；
+/// - v7：40B 内联布局 → 拆出 `allocated` 列（内存列）；
+/// - v6：32B 无 `allocated` → 全 0（未知）。
+fn parse_entries(buf: &[u8], version: u32) -> Result<(Vec<FileEntry>, Vec<u64>)> {
+    let entry_size = entry_size_for(version);
     if buf.len() % entry_size != 0 {
         return Err(crate::Error::Persist(format!(
             "v6 entries 长度 {} 非条目尺寸 {entry_size} 的整数倍",
             buf.len()
         )));
     }
-    let mut out = Vec::with_capacity(buf.len() / entry_size);
-    for chunk in buf.chunks_exact(entry_size) {
-        if entry_size == ENTRY_SIZE {
-            let mut a = [0u8; ENTRY_SIZE];
-            a.copy_from_slice(chunk);
-            out.push(file_entry_from_disk_bytes_v7(&a));
-        } else {
-            // v6（32 字节）没有 `allocated` → 解出 `allocated == 0`（未知）。
-            let mut v6 = [0u8; 32];
-            v6.copy_from_slice(&chunk[..32]);
-            out.push(file_entry_from_disk_bytes_v5(&v6));
-        }
+    if version >= 8 {
+        let mut out = Vec::with_capacity(buf.len() / ENTRY_SIZE);
+        crate::persist::bulk_copy_or_parse_v5(buf, &mut out);
+        return Ok((out, Vec::new()));
     }
-    Ok(out)
+    if version == 7 {
+        let n = buf.len() / ENTRY_SIZE_V7;
+        let mut out = Vec::with_capacity(n);
+        let mut allocs = Vec::with_capacity(n);
+        for chunk in buf.chunks_exact(ENTRY_SIZE_V7) {
+            let mut a = [0u8; ENTRY_SIZE_V7];
+            a.copy_from_slice(chunk);
+            let (e, al) = file_entry_from_disk_bytes_v7(&a);
+            out.push(e);
+            allocs.push(al);
+        }
+        return Ok((out, allocs));
+    }
+    // v6（32 字节）没有 `allocated` → 列全 0（未知）。
+    let mut out = Vec::with_capacity(buf.len() / ENTRY_SIZE_V6);
+    crate::persist::bulk_copy_or_parse_v5(buf, &mut out);
+    let allocs = vec![0u64; out.len()];
+    Ok((out, allocs))
 }
 
 fn parse_frns(buf: &[u8]) -> Result<Vec<u64>> {
@@ -344,8 +364,8 @@ pub(crate) fn load_from_dir(
     let dir_count = m.dir_count;
 
     let esz = entry_size_for(m.version);
-    // S3：v7 各段独立文件，冷加载时并行 read_exact 把 7 次顺序读变成一次并行 I/O；
-    // 结果与逐段顺序读逐字节一致。
+    // S3：各段独立文件，冷加载时并行 read_exact 把顺序读变成一次并行 I/O；
+    // v8 起 `allocated.dat` 不读进内存，而是 mmap 按需缺页（在 assemble 前挂载）。
     let (entries_raw, frns_raw, dirs_raw, ranges_raw, names_raw, dir_paths_raw) = std::thread::scope(|sc| -> Result<_> {
         let h_entries = sc.spawn(|| read_section_in(dir, F_ENTRIES, entry_count * esz));
         let h_frns = sc.spawn(|| read_section_in(dir, F_FRNS, entry_count * FRN_SIZE));
@@ -358,7 +378,13 @@ pub(crate) fn load_from_dir(
         };
         Ok((join(h_entries)?, join(h_frns)?, join(h_dirs)?, join(h_ranges)?, join(h_names)?, join(h_dirpaths)?))
     })?;
-    let entries = parse_entries(&entries_raw, esz)?;
+    let (entries, allocations) = parse_entries(&entries_raw, m.version)?;
+    let allocated = if m.version >= 8 {
+        // v8：allocated.dat 直接 mmap（按需缺页，稳态 RSS 近零）。
+        crate::AllocCol::map_file(&dir.join(F_ALLOCATED), entry_count)?
+    } else {
+        crate::AllocCol::from_vec(allocations)
+    };
     let frns = parse_frns(&frns_raw)?;
     if frns.len() != entries.len() {
         return Err(crate::Error::Persist("v6 frns 与 entries 不等长".into()));
@@ -368,7 +394,7 @@ pub(crate) fn load_from_dir(
     let names_buf = names_raw;
     let dir_paths_buf = dir_paths_raw;
 
-    let mut store = assemble_v6_store(entries, frns, dirs, ranges, names_buf, dir_paths_buf, m, layout_index)?;
+    let mut store = assemble_v6_store(entries, allocated, frns, dirs, ranges, names_buf, dir_paths_buf, m, layout_index)?;
     if tri.is_some() || pending.is_some() {
         let (trigram, tri_pending) = mount_generation_trigram(tri, pending, store.entries.len());
         store.trigram = trigram;
@@ -407,6 +433,7 @@ fn mount_generation_trigram(
 
 fn assemble_v6_store(
     entries: Vec<crate::index::FileEntry>,
+    allocated: crate::AllocCol,
     frns: Vec<u64>,
     dirs: Vec<crate::index::DirEntry>,
     ranges: Vec<(u32, u32)>,
@@ -450,6 +477,7 @@ fn assemble_v6_store(
     let mut store = IndexStore {
         names_buf,
         entries,
+        allocated,
         dirs,
         dir_index,
         dir_paths_buf,
@@ -470,8 +498,8 @@ fn assemble_v6_store(
         mutation_log: None,
         legacy_global_scope: false,
         // 段目录 v6 的 `entries.dat` 是 32 字节/条、没有 `allocated`；
-        // v7 起才有。老库置 false 让服务端补采一次物理占用。
-        allocated_ready: m.version >= V6_VERSION,
+        // v7 起才有（v8 起在独立列 `allocated.dat`）。老库置 false 让服务端补采一次物理占用。
+        allocated_ready: m.version >= 7,
     };
     store.rebuild_scoped_identity_maps()?;
     store.rebuild_cjk_bitmap();

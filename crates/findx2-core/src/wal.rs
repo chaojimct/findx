@@ -161,7 +161,6 @@ fn encode_entry(w: &mut Writer, e: &FileEntry) {
 fn decode_entry(r: &mut Reader) -> Result<FileEntry, String> {
     Ok(FileEntry {
         size: r.u64()?,
-allocated: 0,
         mtime: r.u32()?,
         ctime: r.u32()?,
         name_offset: r.u32()?,
@@ -958,7 +957,7 @@ mod tests {
     }
 
     fn entry(size: u64) -> FileEntry {
-        FileEntry { size, allocated: 0, mtime: 1, ctime: 2, name_offset: 0, dir_idx: 0, attrs: 0, n_len: 5, _pad: 0 }
+        FileEntry { size, mtime: 1, ctime: 2, name_offset: 0, dir_idx: 0, attrs: 0, n_len: 5, _pad: 0 }
     }
 
     fn dir() -> DirEntry {

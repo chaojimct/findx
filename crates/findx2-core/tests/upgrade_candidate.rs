@@ -138,7 +138,7 @@ fn legacy_flat_in_place_prefix_is_still_unsafe() {
     v6_save_full(&layout, &source).unwrap();
     let ptr = read_published(&layout).unwrap().unwrap();
     let gen = generation_dir(&layout, ptr.manifest.generation);
-    for name in ["entries.dat","frns.dat","dirs.dat","ranges.dat","names.dat","dirpaths.dat","manifest.json"] {
+    for name in ["entries.dat","allocated.dat","frns.dat","dirs.dat","ranges.dat","names.dat","dirpaths.dat","manifest.json"] {
         std::fs::copy(gen.join(name), layout.dir.join(name)).unwrap();
     }
     std::fs::remove_file(published_path(&layout)).unwrap();

@@ -123,15 +123,16 @@ const FLAG_METADATA_PENDING: u32 = 1;
 ///  [16..20 name_offset][20..24 dir_idx][24..28 attrs][28..30 n_len][30..32 _pad]`
 pub(crate) const FILE_ENTRY_V5_DISK_SIZE: usize = 32;
 
-/// v7 布局，40 字节（`allocated` 插在 `size` 之后，与内存 `FileEntry` 逐字节一致）：
+/// v7 布局，40 字节（`allocated` 插在 `size` 之后；v8 起内存 `FileEntry` 回到 32B，
+/// `allocated` 独立成列，但单文件 `index.bin` 老格式与 v7 代际读取仍按 40B 解析）：
 /// `[0..8 size][8..16 allocated][16..20 mtime][20..24 ctime]
 ///  [24..28 name_offset][28..32 dir_idx][32..36 attrs][36..38 n_len][38..40 _pad]`
 pub(crate) const FILE_ENTRY_V7_DISK_SIZE: usize = 40;
 
-pub fn file_entry_to_disk_bytes_v7(e: &FileEntry) -> [u8; FILE_ENTRY_V7_DISK_SIZE] {
+pub fn file_entry_to_disk_bytes_v7(e: &FileEntry, allocated: u64) -> [u8; FILE_ENTRY_V7_DISK_SIZE] {
     let mut b = [0u8; FILE_ENTRY_V7_DISK_SIZE];
     b[0..8].copy_from_slice(&e.size.to_le_bytes());
-    b[8..16].copy_from_slice(&e.allocated.to_le_bytes());
+    b[8..16].copy_from_slice(&allocated.to_le_bytes());
     b[16..20].copy_from_slice(&e.mtime.to_le_bytes());
     b[20..24].copy_from_slice(&e.ctime.to_le_bytes());
     b[24..28].copy_from_slice(&e.name_offset.to_le_bytes());
@@ -142,18 +143,21 @@ pub fn file_entry_to_disk_bytes_v7(e: &FileEntry) -> [u8; FILE_ENTRY_V7_DISK_SIZ
     b
 }
 
-pub fn file_entry_from_disk_bytes_v7(b: &[u8; FILE_ENTRY_V7_DISK_SIZE]) -> FileEntry {
-    FileEntry {
-        size: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-        allocated: u64::from_le_bytes(b[8..16].try_into().unwrap()),
-        mtime: u32::from_le_bytes(b[16..20].try_into().unwrap()),
-        ctime: u32::from_le_bytes(b[20..24].try_into().unwrap()),
-        name_offset: u32::from_le_bytes(b[24..28].try_into().unwrap()),
-        dir_idx: u32::from_le_bytes(b[28..32].try_into().unwrap()),
-        attrs: u32::from_le_bytes(b[32..36].try_into().unwrap()),
-        n_len: u16::from_le_bytes(b[36..38].try_into().unwrap()),
-        _pad: u16::from_le_bytes(b[38..40].try_into().unwrap()),
-    }
+/// 解析 v7 40B 记录：返回 `(条目, allocated)`。
+pub fn file_entry_from_disk_bytes_v7(b: &[u8; FILE_ENTRY_V7_DISK_SIZE]) -> (FileEntry, u64) {
+    (
+        FileEntry {
+            size: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            mtime: u32::from_le_bytes(b[16..20].try_into().unwrap()),
+            ctime: u32::from_le_bytes(b[20..24].try_into().unwrap()),
+            name_offset: u32::from_le_bytes(b[24..28].try_into().unwrap()),
+            dir_idx: u32::from_le_bytes(b[28..32].try_into().unwrap()),
+            attrs: u32::from_le_bytes(b[32..36].try_into().unwrap()),
+            n_len: u16::from_le_bytes(b[36..38].try_into().unwrap()),
+            _pad: u16::from_le_bytes(b[38..40].try_into().unwrap()),
+        },
+        u64::from_le_bytes(b[8..16].try_into().unwrap()),
+    )
 }
 
 pub fn file_entry_to_disk_bytes_v5(e: &FileEntry) -> [u8; FILE_ENTRY_V5_DISK_SIZE] {
@@ -172,7 +176,6 @@ pub fn file_entry_to_disk_bytes_v5(e: &FileEntry) -> [u8; FILE_ENTRY_V5_DISK_SIZ
 pub fn file_entry_from_disk_bytes_v5(b: &[u8; FILE_ENTRY_V5_DISK_SIZE]) -> FileEntry {
     FileEntry {
         size: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-allocated: 0,
         mtime: u32::from_le_bytes(b[8..12].try_into().unwrap()),
         ctime: u32::from_le_bytes(b[12..16].try_into().unwrap()),
         name_offset: u32::from_le_bytes(b[16..20].try_into().unwrap()),
@@ -236,10 +239,11 @@ pub fn write_index_bin<W: Write>(w: &mut W, store: &IndexStore) -> Result<()> {
     }
 
     // 单次拷贝到一个 40 × N 的连续缓冲后整段 write_all，保留一次大块 I/O；不再走每条 syscall。
+    // 单文件 index.bin 保持 v7 40B 布局：allocated 来自独立列。
     let mut entry_bytes: Vec<u8> =
         Vec::with_capacity(store.entries.len() * FILE_ENTRY_V7_DISK_SIZE);
-    for e in &store.entries {
-        entry_bytes.extend_from_slice(&file_entry_to_disk_bytes_v7(e));
+    for (i, e) in store.entries.iter().enumerate() {
+        entry_bytes.extend_from_slice(&file_entry_to_disk_bytes_v7(e, store.allocated.get(i)));
     }
     f.write_all(&entry_bytes)?;
 
@@ -438,8 +442,8 @@ pub(crate) fn dir_entry_to_bytes(d: &DirEntry) -> [u8; 24] {
     b
 }
 
-/// v7 磁盘 `FileEntry` 布局与内存布局逐字节一致的编译期保证（整段 memcpy 的前提）。
-const _: () = assert!(std::mem::size_of::<FileEntry>() == FILE_ENTRY_V7_DISK_SIZE);
+/// v8 内存 `FileEntry`（32B）与磁盘 v5/v8 紧凑布局逐字节一致的编译期保证（整段 memcpy 的前提）。
+const _: () = assert!(std::mem::size_of::<FileEntry>() == FILE_ENTRY_V5_DISK_SIZE);
 
 pub(crate) fn dir_entry_from_bytes(b: &[u8; 24]) -> DirEntry {
     DirEntry {
@@ -597,14 +601,22 @@ pub fn load_index_bin_with_progress(
     let n_entries = hdr.entry_count as usize;
     on_phase(LoadPhase::Entries);
     let mut entries: Vec<FileEntry> = Vec::with_capacity(n_entries);
+    let mut allocations: Vec<u64> = Vec::with_capacity(n_entries);
     if n_entries > 0 {
         if hdr.version >= FORMAT_VERSION_V7 {
             let section = take(n_entries * FILE_ENTRY_V7_DISK_SIZE)?;
-            bulk_copy_or_parse_v7(section, &mut entries);
+            for chunk in section.chunks_exact(FILE_ENTRY_V7_DISK_SIZE) {
+                let mut arr = [0u8; FILE_ENTRY_V7_DISK_SIZE];
+                arr.copy_from_slice(chunk);
+                let (e, a) = file_entry_from_disk_bytes_v7(&arr);
+                entries.push(e);
+                allocations.push(a);
+            }
         } else {
             // v5/v6：32 字节紧凑布局，没有 `allocated`（落 0 = 未知）。
             let section = take(n_entries * FILE_ENTRY_V5_DISK_SIZE)?;
             bulk_copy_or_parse_v5(section, &mut entries);
+            allocations.resize(n_entries, 0);
         }
     }
 
@@ -732,6 +744,7 @@ pub fn load_index_bin_with_progress(
     let mut store = IndexStore {
         names_buf,
         entries,
+        allocated: crate::AllocCol::from_vec(allocations),
         dirs,
         dir_index,
         dir_paths_buf,
@@ -787,35 +800,8 @@ pub fn load_index_bin_with_progress(
     Ok(store)
 }
 
-/// v7 entries 整段 memcpy；首条目序列化 roundtrip 校验布局，不一致则退回逐条解析。
-fn bulk_copy_or_parse_v7(section: &[u8], entries: &mut Vec<FileEntry>) {
-    let n = section.len() / FILE_ENTRY_V7_DISK_SIZE;
-    debug_assert_eq!(section.len(), n * FILE_ENTRY_V7_DISK_SIZE);
-    let src_aligned = (section.as_ptr() as usize) % std::mem::align_of::<FileEntry>() == 0;
-    if src_aligned && n > 0 {
-        unsafe {
-            let dst = entries.as_mut_ptr();
-            std::ptr::copy_nonoverlapping(section.as_ptr() as *const FileEntry, dst, n);
-            entries.set_len(n);
-        }
-        let layout_ok = entries.first().is_none_or(|e| {
-            file_entry_to_disk_bytes_v7(e).as_slice() == &section[..FILE_ENTRY_V7_DISK_SIZE]
-        });
-        if layout_ok {
-            return;
-        }
-    }
-    // 未对齐 / 字段序漂移（未来 FileEntry 布局改动未同步 persist）：退回逐条解析保证正确性。
-    entries.clear();
-    for chunk in section.chunks_exact(FILE_ENTRY_V7_DISK_SIZE) {
-        let mut arr = [0u8; FILE_ENTRY_V7_DISK_SIZE];
-        arr.copy_from_slice(chunk);
-        entries.push(file_entry_from_disk_bytes_v7(&arr));
-    }
-}
-
 /// v5/v6 entries 整段 memcpy；首条目序列化 roundtrip 校验布局，不一致则退回逐条解析。
-fn bulk_copy_or_parse_v5(section: &[u8], entries: &mut Vec<FileEntry>) {
+pub(crate) fn bulk_copy_or_parse_v5(section: &[u8], entries: &mut Vec<FileEntry>) {
     let n = section.len() / FILE_ENTRY_V5_DISK_SIZE;
     debug_assert_eq!(section.len(), n * FILE_ENTRY_V5_DISK_SIZE);
     // mmap 基址页对齐，但 section 在文件内的偏移由前面各段长度累加决定，

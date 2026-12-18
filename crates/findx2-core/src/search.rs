@@ -822,7 +822,7 @@ impl SearchEngine {
             self.metadata_overlay.put(idx, size, mtime, ctime);
             // 物理口径：overlay 只带逻辑大小，所以这里沿用索引里已有的 `allocated`；
             // 两侧都未知时保持 None，目录聚合如实标成「未覆盖」。
-            let alloc = guard.entries.get(idx).map(|e| e.allocated).unwrap_or(0);
+            let alloc = guard.allocated.get(idx);
             let alloc_opt = (alloc != 0).then_some(alloc);
             usage.overlay_delta(parent, old, size, was_unknown, idx, alloc_opt, alloc_opt);
         }
@@ -2026,7 +2026,7 @@ impl SearchEngine {
                         if let Some(e) = g.entries.get(idx as usize) {
                             let mut bytes = [0u8; 26];
                             bytes[..8].copy_from_slice(&e.size.to_le_bytes());
-                            bytes[8..16].copy_from_slice(&e.allocated.to_le_bytes());
+                            bytes[8..16].copy_from_slice(&g.allocated.get(idx as usize).to_le_bytes());
                             bytes[16..20].copy_from_slice(&e.mtime.to_le_bytes());
                             bytes[20..24].copy_from_slice(&e.ctime.to_le_bytes());
                             bytes[24..26].copy_from_slice(&e._pad.to_le_bytes());
@@ -2096,7 +2096,7 @@ impl SearchEngine {
                 if let Some(e) = g.entries.get(idx as usize) {
                     let mut bytes = [0u8; 26];
                     bytes[..8].copy_from_slice(&e.size.to_le_bytes());
-                    bytes[8..16].copy_from_slice(&e.allocated.to_le_bytes());
+                    bytes[8..16].copy_from_slice(&g.allocated.get(idx as usize).to_le_bytes());
                     bytes[16..20].copy_from_slice(&e.mtime.to_le_bytes());
                     bytes[20..24].copy_from_slice(&e.ctime.to_le_bytes());
                     bytes[24..26].copy_from_slice(&e._pad.to_le_bytes());
@@ -2323,7 +2323,7 @@ impl SearchEngine {
         let was_unknown = self.metadata_overlay.get(idx).is_none();
         // `patch_entry_metadata` 不改 `allocated`（回填只补 size/mtime/ctime），
         // 所以物理口径前后一致。
-        let alloc = g.entries.get(idx).map(|e| e.allocated).unwrap_or(0);
+        let alloc = g.allocated.get(idx);
         let alloc_opt = (alloc != 0).then_some(alloc);
         g.patch_entry_metadata(idx, size, mtime, ctime)?;
         self.usage.lock().metadata_sync(parent, old, size, was_unknown, idx, alloc_opt, alloc_opt);
