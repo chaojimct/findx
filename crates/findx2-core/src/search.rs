@@ -2893,8 +2893,8 @@ where
     };
     let result = ids
         .try_fold(
-            Vec::new as fn() -> Vec<u32>,
-            |mut acc, idx| -> Result<Vec<u32>> {
+            || (Vec::<u32>::new(), HashMap::<u32, bool>::new()),
+            |(mut acc, mut name_cache), idx| -> Result<(Vec<u32>, HashMap<u32, bool>)> {
             // 取消检查：每 4096 条一次（P0-1），分支可预测，热循环开销忽略。
             if idx & 0xFFF == 0 && is_cancelled(cancel) {
                 return Err(Error::Cancelled);
@@ -2902,100 +2902,111 @@ where
             let e = unsafe { store.entries.get_unchecked(idx as usize) };
             // 1) deleted（最常 false，先剪枝）
             if e.is_deleted() {
-                return Ok(acc);
+                return Ok((acc, name_cache));
             }
             if check_deleted_bm && (store.deleted.contains(idx) || store.policy_excluded.contains(idx)) {
-                return Ok(acc);
+                return Ok((acc, name_cache));
             }
             // 2) dir/file 类型
             let is_dir = e.is_dir_entry();
             if only_files && is_dir {
-                return Ok(acc);
+                return Ok((acc, name_cache));
             }
             if only_dirs && !is_dir {
-                return Ok(acc);
+                return Ok((acc, name_cache));
             }
             // 3) attribute mask
             if attrib_must != 0 {
                 let a = e.attrs & 0xff;
                 if (a & attrib_must) != attrib_must {
-                    return Ok(acc);
+                    return Ok((acc, name_cache));
                 }
             }
             // 4) 元数据：size 仅 metadata_ready 后可信；单条未验证位在全局位翻回后仍然排除。
             if any_size_filter {
-                if e.metadata_unverified() { return Ok(acc); }
+                if e.metadata_unverified() { return Ok((acc, name_cache)); }
                 if let Some(v) = size_min {
                     if e.size < v {
-                        return Ok(acc);
+                        return Ok((acc, name_cache));
                     }
                 }
                 if let Some(v) = size_max {
                     if e.size > v {
-                        return Ok(acc);
+                        return Ok((acc, name_cache));
                     }
                 }
             }
             if any_time_filter {
-                if e.metadata_unverified() { return Ok(acc); }
+                if e.metadata_unverified() { return Ok((acc, name_cache)); }
                 let (_, mt, ct) = entry_meta_for_filter(overlay, store, idx);
                 if let Some(v) = mtime_min {
                     if mt < v {
-                        return Ok(acc);
+                        return Ok((acc, name_cache));
                     }
                 }
                 if let Some(v) = mtime_max {
                     if mt > v {
-                        return Ok(acc);
+                        return Ok((acc, name_cache));
                     }
                 }
                 if let Some(v) = ctime_min {
                     if ct < v {
-                        return Ok(acc);
+                        return Ok((acc, name_cache));
                     }
                 }
                 if let Some(v) = ctime_max {
                     if ct > v {
-                        return Ok(acc);
+                        return Ok((acc, name_cache));
                     }
                 }
             }
             // 5) 名字 substring（AND）
             // 栈缓冲做即时 ASCII 小写，无堆分配；超长名（>256B，<0.1%）兜底走 heap。
+            // 与拼音路径相同：同一 name_offset 的字面匹配结果缓存在每线程小表里，
+            // 重复名字只做一次（上限 4096，超限清空，内存有界）。
             if !finders.is_empty() {
-                if ascii_ci {
-                    let nb = store.name_bytes(e);
-                    for n in needles_owned.iter() {
-                        if !contains_ascii_ci(nb, n) {
-                            return Ok(acc);
+                let matched = match name_cache.get(&e.name_offset) {
+                    Some(&m) => m,
+                    None => {
+                        let m = if ascii_ci {
+                            let nb = store.name_bytes(e);
+                            needles_owned.iter().all(|n| contains_ascii_ci(nb, n))
+                        } else {
+                            let mut buf = [0u8; 256];
+                            let lower_cow;
+                            let nb: &[u8] = if case_sensitive {
+                                store.name_bytes(e)
+                            } else {
+                                lower_cow = store.name_lower_into(e, &mut buf);
+                                &*lower_cow
+                            };
+                            finders.iter().all(|f| f.find(nb).is_some())
+                        };
+                        if name_cache.len() >= 4096 {
+                            name_cache.clear();
                         }
+                        name_cache.insert(e.name_offset, m);
+                        m
                     }
-                } else {
-                    let mut buf = [0u8; 256];
-                    let lower_cow;
-                    let nb: &[u8] = if case_sensitive {
-                        store.name_bytes(e)
-                    } else {
-                        lower_cow = store.name_lower_into(e, &mut buf);
-                        &*lower_cow
-                    };
-                    for f in finders.iter() {
-                        if f.find(nb).is_none() {
-                            return Ok(acc);
-                        }
-                    }
+                };
+                if !matched {
+                    return Ok((acc, name_cache));
                 }
             }
             acc.push(idx);
-            Ok(acc)
+            Ok((acc, name_cache))
         })
-        .try_reduce(Vec::new as fn() -> Vec<u32>, |mut a, mut b| {
-            if a.len() < b.len() {
-                std::mem::swap(&mut a, &mut b);
-            }
-            a.extend_from_slice(&b);
-            Ok(a)
-        })?;
+        .try_reduce(
+            || (Vec::<u32>::new(), HashMap::<u32, bool>::new()),
+            |(mut a, _ca), (mut b, _cb)| {
+                if a.len() < b.len() {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                a.extend_from_slice(&b);
+                Ok((a, HashMap::new()))
+            },
+        )?
+        .0;
     if _dbg {
         eprintln!(
             "[fused_scan] entries={} hits={} threads={} took={:.2}ms needles={}",
