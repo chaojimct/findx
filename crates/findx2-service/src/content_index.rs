@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -269,6 +269,40 @@ fn hub() -> &'static Mutex<Manager> {
     H.get_or_init(|| Mutex::new(Manager::new()))
 }
 
+/// S4 SearchGuard：交互搜索活跃度打点。IPC `Search` 进入/退出时调用；
+/// 内容索引的增量 worker 与全量构建在批边界通过 `findx2_content::guard::yield_to_search`
+/// 探测本模块注入的探针，搜索静默后自动恢复。
+static SEARCH_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static SEARCH_QUIET_AFTER_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 交互搜索开始：搜索进行期间内容索引让路，结束后再保持 250 ms 静默窗口（防连打）。
+pub(crate) fn note_search_begin() {
+    SEARCH_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    SEARCH_QUIET_AFTER_MS.store(now_unix_ms().saturating_add(250), Ordering::Release);
+}
+
+/// 交互搜索结束（成功/取消/报错均调用）。
+pub(crate) fn note_search_end() {
+    // 先刷新静默窗口再递减，避免并发下出现「已减到 0 但窗口还没写」的缝隙。
+    SEARCH_QUIET_AFTER_MS.store(now_unix_ms().saturating_add(250), Ordering::Release);
+    let _ = SEARCH_IN_FLIGHT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+        Some(n.saturating_sub(1))
+    });
+}
+
+/// 当前是否处于交互搜索活跃/刚结束的静默窗口内。
+pub(crate) fn search_priority_active() -> bool {
+    SEARCH_IN_FLIGHT.load(Ordering::Relaxed) > 0
+        || now_unix_ms() < SEARCH_QUIET_AFTER_MS.load(Ordering::Acquire)
+}
+
 fn stop_incremental_locked(m: &mut Manager) {
     m.tx.take();
     if let Some(h) = m.worker.take() {
@@ -305,6 +339,8 @@ fn start_incremental_locked(
 /// service 启动后调（engine 已挂 EngineSlot 时机均可，早调早跟随）。
 /// 内容索引不存在 → 返回 false（`Missing`），不报错；存在 → 挂载并返回 true。
 pub(crate) fn init(index_bin: &std::path::Path, engine: Arc<SearchEngine>) -> bool {
+    // S4：注册交互搜索优先探针（全进程一次；重复 init 忽略）。
+    findx2_content::guard::set_priority_probe(search_priority_active);
     // 顺手清理历史残留的 promote 备份（best-effort，失败不管）。
     let cdir = findx2_content::content_dir_for(index_bin);
     if let Ok(rd) = std::fs::read_dir(&cdir) {
@@ -2118,6 +2154,8 @@ fn run_build(
             let small_is_last =
                 end >= entry_len && phase == last_phase && large_backlog.is_empty();
             want_optimize = small_is_last;
+            // S4：分片边界让路（分片内每个抽取批也有 content::guard 让路点）。
+            findx2_content::guard::yield_to_search(200);
             if !small.is_empty() {
                 if let Some(b) = builder.as_ref() {
                     if let Err(e) = run(b, &small, None, &mut st) {
@@ -2477,6 +2515,8 @@ fn worker_loop(
     let mut deletes = 0u64;
     let mut failed = 0u64;
     loop {
+        // S4：交互搜索活跃/刚结束时，增量 worker 在批边界让路（最多 100 ms），避免抢锁抢 CPU。
+        findx2_content::guard::yield_to_search(100);
         // S5 保存即搜：1 秒一批（原 5 s），批次内是 USN 写入/关闭/改名事件；忙时仍按 5000 条封顶攒批。
         let mut batch: Vec<Job> = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(j) => j,
@@ -2489,7 +2529,10 @@ fn worker_loop(
                 break;
             }
         }
-        for job in &batch {
+        for (job_i, job) in batch.iter().enumerate() {
+            if job_i > 0 && job_i % 8 == 0 {
+                findx2_content::guard::yield_to_search(60);
+            }
             match apply_job(&engine, &index, aux_ini.as_ref(), aux_full.as_ref(), job) {
                 Ok(true) => {
                     since_commit += 1;

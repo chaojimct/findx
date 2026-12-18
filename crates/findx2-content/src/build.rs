@@ -1104,6 +1104,8 @@ impl ContentBuilder {
                 if cancel_ref.load(Ordering::Relaxed) {
                     break;
                 }
+                // S4：交互搜索活跃时在批边界让路（最多 150 ms），搜索静默后自动继续。
+                crate::guard::yield_to_search(150);
                 let extracted: Vec<ExtractOutcome> =
                     extract_pool.install(|| {
                         batch

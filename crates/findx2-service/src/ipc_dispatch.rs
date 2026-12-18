@@ -299,6 +299,8 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             Some(eng),
         ) => {
             let flag = register_search(request_id);
+            // S4 SearchGuard：交互搜索活跃期间，内容索引在批边界让路（见 content_index::note_search_*）。
+            crate::content_index::note_search_begin();
             // 压缩包条目命中排在全部文件命中之后：先取 [0, offset+limit) 的文件命中前缀，
             // 再由 merge_archive_page 按合并序列切出当前页（limit=0 时保持旧的第一页行为）。
             let fetch_limit = if limit == 0 {
@@ -320,6 +322,7 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 flag.as_deref(),
             );
             unregister_search(request_id);
+            crate::content_index::note_search_end();
             match outcome {
                 Ok((hits, total, elapsed_ms)) => {
                     let (hits, total) =

@@ -8,6 +8,14 @@
 
 # Changelog
 
+## [2.7.21] - 2026-12-18
+
+### 搜索优先 + 工程护栏（M3 S4 / M4 E1–E3）
+- **S4 SearchGuard**：交互搜索活跃（及结束后的安静窗口）期间，后台内容索引在批边界主动让路：`findx2-content/src/guard.rs` 进程级探针（`set_priority_probe` / `yield_to_search(cap_ms)`，10 ms 步进）；`content_index` 维护 `SEARCH_IN_FLIGHT` + 安静窗口，`ipc_dispatch` 的 `Search` 分支进出打点；让路点覆盖增量 worker 循环顶（100 ms）、批内每 8 个 job（60 ms）、全量分片边界（200 ms）、抽取生产批边界（150 ms）。单测 `guard::tests::probe_gates_yield`。
+- **E1 踩坑文档**：新增 `docs/pitfalls/{index,search,content,release}.md`（现象→根因→约定），`AGENTS.md` 增加「踩坑必读」入口。
+- **E2 仓库护栏**：新增 `scripts/check_repo.ps1`（findx2-core 分层方向、Cargo.toml/FindX.iss/release/<ver>.md 版本一致、CHANGELOG 含当前版本、target/tmp-* 残留提醒）。
+- **E3 按改动挑测试**：新增 `scripts/test-scope.ps1`（按改动文件映射测试命令，支持 `-Execute`）。
+
 ## [2.7.20] - 2026-12-17
 
 ### 稳态搜索（M3：S1/S2 部分）

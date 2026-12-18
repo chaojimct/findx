@@ -9,6 +9,7 @@ pub mod build;
 pub mod error;
 pub mod extract;
 pub mod facts;
+pub mod guard;
 pub mod ifilter;
 pub mod ifilter_pool;
 pub mod index;
