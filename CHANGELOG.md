@@ -8,6 +8,13 @@
 
 # Changelog
 
+## [2.8.6] - 2026-12-19
+
+### B6 第一批：X10 插件系统最小版 + X11 语义搜索
+
+- **X10 插件系统最小版**：`findx2-mcp/src/plugins.rs` 新增脚本型插件宿主：每个插件目录一份 `plugin.json`（`name`/`version`/`description`/`command`/`args`/`permissions`）与一个经 stdio 收发一行一条 JSON-RPC 2.0 的脚本；`validate_manifest` 强制权限只允许 `read`（写/执行权限或空权限声明在加载期拒绝），并以清空继承环境变量的最小环境（仅保留 `PATH`/`SYSTEMROOT` 等解释器定位变量）、固定 `current_dir` 为插件目录、Windows `CREATE_NO_WINDOW`、stdin/stdout/stderr 分离、10 秒调用超时强杀子进程的受限方式启动；启动后调用 `tools/list` 发现工具，按 `plugin_<插件名>_<工具名>` 注册为 `ToolTier::Read`，调用走 `tools/call` 并在 `isError` 时返回工具错误。`findx2 mcp` 新增 `--plugins-dir`（默认 `%APPDATA%\FindX\plugins`，不存在则跳过），`--list-tools` 可见已加载插件工具。测试 2 项：拒绝 write/空/非法名 manifest；真实 Windows `cmd.exe` 脚本插件完成 `tools/list` 注册只读工具并经 `ToolContext` 调用回包。
+- **X11 语义搜索**：新增 `crates/findx2-cli/src/semantic.rs` 与 `semantic-index` / `semantic-search` 子命令。本地后端为文本词/CJK 单字+二元组哈希到 128 维并 L2 归一化的零依赖向量，落盘 `<index>.semantic.json`；云后端为 OpenAI 兼容 embeddings HTTP 接口（endpoint + 环境变量 API Key，可插拔切换），调用前必须经 `--estimate-only` 或费用确认：打印字符数、估算 token 与美元费用，未带 `--confirm-cost` 一律只报预算不发送。`semantic-search` 默认拒绝执行，必须显式传 `--enable-semantic`；结果 JSON 标注 `"semantic": true` / `"match": "semantic"`，文本输出标注 `[语义命中]`。测试 2 项：近义文本余弦相似度显著高于无关文本且向量归一化；云后端未确认费用时拒绝发送、确认后通过。文档 `docs/plugins.md`、`docs/semantic-search.md`。
+
 ## [2.8.5] - 2026-12-19
 
 ### B5 收尾：X2 GUI / X5 一键加入 / X7 两段式启动 / X8 调用者身份校验

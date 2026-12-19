@@ -15,6 +15,7 @@ use findx2_core::{v6_try_commit, CommitBatch, CommitOutcome, IndexStore};
 #[cfg(windows)]
 mod remote;
 mod bench;
+mod semantic;
 #[cfg(windows)]
 use std::sync::mpsc;
 #[cfg(windows)]
@@ -148,6 +149,10 @@ enum Commands {
     BenchContent(#[command(flatten)] bench::ContentBenchArgs),
     /// 内容索引零漏检验证（C4）：抽样文本文件，索引命中 ⇔ 原文含词
     VerifyContent(#[command(flatten)] bench::VerifyContentArgs),
+    /// X11：构建语义向量索引（本地哈希 / 云 embeddings 后端；云后端先报字数与费用）
+    SemanticIndex(#[command(flatten)] semantic::SemanticIndexArgs),
+    /// X11：语义搜索（默认关闭，必须显式 --enable-semantic；结果标注 semantic=true）
+    SemanticSearch(#[command(flatten)] semantic::SemanticSearchArgs),
     /// 在已加载索引上搜索
     Search {
         /// index.bin 路径
@@ -256,6 +261,9 @@ enum Commands {
         /// 审计日志目录（默认 %LOCALAPPDATA%\FindX\audit）
         #[arg(long)]
         audit_dir: Option<std::path::PathBuf>,
+        /// X10：只读插件目录（每个子目录含 plugin.json；默认 %APPDATA%\FindX\plugins）
+        #[arg(long)]
+        plugins_dir: Option<std::path::PathBuf>,
         /// 打印工具清单后退出（不进入服务循环；用于验证安装）
         #[arg(long, default_value_t = false)]
         list_tools: bool,
@@ -713,9 +721,10 @@ pub fn run() -> Result<()> {
         Commands::Mcp {
             pipe,
             audit_dir,
+            plugins_dir,
             list_tools,
         } => {
-            run_mcp(&pipe, audit_dir.as_deref(), list_tools)?;
+            run_mcp(&pipe, audit_dir.as_deref(), plugins_dir.as_deref(), list_tools)?;
         }
         #[cfg(windows)]
         Commands::Do {
@@ -740,6 +749,12 @@ pub fn run() -> Result<()> {
         }
         Commands::VerifyContent(args) => {
             bench::run_verify_content(args)?;
+        }
+        Commands::SemanticIndex(args) => {
+            semantic::run_semantic_index(args)?;
+        }
+        Commands::SemanticSearch(args) => {
+            semantic::run_semantic_search(args)?;
         }
         Commands::Status { index } => {
             // v6 优先（service 常驻后 index.bin 主文件不再更新，读 v6 才准）。
@@ -1319,11 +1334,27 @@ fn format_filetime_local(ft: u64) -> String {
 fn run_mcp(
     pipe: &str,
     audit_dir: Option<&std::path::Path>,
+    plugins_dir: Option<&std::path::Path>,
     list_tools: bool,
 ) -> Result<()> {
-    use findx2_mcp::{default_registry, FileAudit, NullAudit, Server};
+    use findx2_mcp::{default_registry, register_plugins, FileAudit, NullAudit, Server};
 
-    let registry = default_registry();
+    let mut registry = default_registry();
+    // X10：只读脚本插件。目录缺省为 %APPDATA%\FindX\plugins；不存在时静默跳过。
+    let plugin_root = plugins_dir
+        .map(|p| p.to_path_buf())
+        .or_else(|| std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("FindX").join("plugins")));
+    if let Some(root) = plugin_root {
+        if root.is_dir() {
+            let rep = register_plugins(&mut registry, &root);
+            if !rep.loaded.is_empty() {
+                eprintln!("X10 插件已加载：{}", rep.loaded.join(", "));
+            }
+            for e in &rep.errors {
+                eprintln!("X10 插件加载失败：{e}");
+            }
+        }
+    }
     let (read_n, plan_n, apply_n) = registry.count_by_tier();
     eprintln!(
         "FindX MCP 服务启动：{} 个工具（只读 {read_n}、计划 {plan_n}、写操作 {apply_n}），管道 {pipe}",

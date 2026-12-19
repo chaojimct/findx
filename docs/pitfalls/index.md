@@ -91,3 +91,9 @@
 - **X2 悬停冻结要区分显示列表与模型列表**：`frozen_results` 存在时 `sync_table` 用快照 hits/more 且跳过 selection/scroll 重置，新结果只写 `self.hits` 并置 `results_pending_while_hovered`；移开悬停再 `sync_table(true)` 清冻结。页脚提示只在 `ViewMode::Search && frozen_results.is_some()` 拼到左侧状态后。
 - **沙箱继承 ACE 让系统 AccessCheck 报 1338**：本机 `C:\Users\Mact\dev\...` 目录继承了 `CodexSandboxUsers` 等 ACE，对其中文件调用 `AccessCheck` 会返回 1338（ERROR_INVALID_SECURITY_DESCR）而非 0 或拒绝；独立 C# 复现确认是系统行为，非 FFI 错误。X8 单测正例改用 `std::env::current_exe()`（构建目录常规 ACL），真实文件仍逐条 fail-closed。C 盘 `tmp-tests` 不可跑 `clone_large_file_in_chunks_stays_byte_identical`（需 ~400 MB，C 仅余 20–30 MB，报 os error 112），大测试临时目录必须指向 D。
 - **慢盘上 300 ms 截止过于苛刻**：`terminal_lost_reply_and_expired_original_deadline_keep_committed_seal_and_retry_identity` 在 D 盘慢盘 prepare 300 ms 内偶尔完不成 checkpoint，导致本机 `test-scope` 与 CI Windows 偶发失败；把 prepare 截止放宽到 1500 ms、过期等待改 1600 ms（仍验证“原截止过期后不再回 ACK、已提交封存保留”）后稳定通过。CLI 上 `runtime_lifecycle.rs:1134` 报 checkpoint 超时先考虑此抖动，不要误判功能回归。
+
+## W11（2.8.6）
+- **脚本插件测试的静态回包**：`cmd.exe` 插件脚本一次输出两行 JSON-RPC（`id:1` 为 `tools/list`、`id:2` 为 `tools/call`）即可覆盖注册与调用；宿主按 id 丢弃不匹配的行，不要求脚本真正解析 stdin。Windows batch `echo` 输出 JSON 时避免 `| & < >` 等重定向字符。
+- **插件环境清空仍要保留解释器定位变量**：`env_clear()` 后必须回填 `PATH`/`SYSTEMROOT`/`COMSPEC`/`WINDIR`，否则 `cmd.exe`/`sh` 找不到或系统 DLL 加载失败；云 embedding 的 API Key 只从显式环境变量名读取，不进入插件环境。
+- **语义搜索云后端先报费用再发送**：收集语料（本地读文件、不联网）后先打印字符数/token/费用，未带 `--confirm-cost` 直接返回错误；查询向量同样门禁。`semantic-search` 默认关闭，缺 `--enable-semantic` 在任何索引读取前报错。
+- **C 盘再次写满时 PowerShell 工具先失效**：`PowerShell` 工具写临时脚本报 `system_error=28` 时，可用 `omni_device_use` 的 Node REPL `fs.statfsSync('C:\\',{bigint:true})` 查真实空闲，`fs.truncateSync` 截断活跃日志、`fs.rmSync` 清理 `Doubao\User Data` 缓存目录（被占用文件跳过即可，释放部分空间后 PowerShell 恢复）。

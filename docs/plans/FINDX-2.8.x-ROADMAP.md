@@ -71,7 +71,11 @@
   - X7（两段式启动可搜，2.8.5）已落地：`persist_tx::previous_generation` / `load_previous_generation` 扫描 `gen/` 找当前 published 之前最新代并加载；service `run.rs` 在加载当前代前先挂上一代 `SearchEngine` 到共享槽位并记日志，当前代加载后覆盖；`findx2-core --lib x7_` 1 passed（当前代保持 published 且上一代可加载）。未在真实大索引上计时 UI 首屏可搜延迟（如实记录）。
   - X8（调用者身份 AccessCheck，2.8.5）已落地：`caller_access.rs`（管道线程模拟+复制模拟令牌、`GetNamedSecurityInfoW`+`AccessCheck(FILE_READ_MASK)`、`deny_all` 占位）；`process_request_with_caller` 对 6 个内容回显请求逐条过滤不可读文件；`pipe_server` 仅对有内容回显的请求捕获令牌；`findx2-service --bin findx2-service x8_` 2 passed。未用受限低权限账号经命名管道做端到端拒绝实测（如实记录）。
 - **2.8.5 已发布并全绿**：tag `v2.8.5` = `42b8e95`；CI `50477180333` 三平台 success；Build & Release `50477184528` meta/build-windows/publish 全 success；GitHub Pages `50477180341` success；Release 资产 `FindX-2.8.5-setup.exe`（31.5 MB）、`SHA256SUMS.txt` 已上架。未实测项见 `release/2.8.5.md`（X2 GUI 鼠标手测、X7 真实大索引首屏计时、X8 低权限账号端到端拒绝未实测）；X2 GUI/X5/X7/X8 实现与门禁见 `CHANGELOG.md` 2.8.5。
-- 下一批：B6（2.8.6–2.8.7：W11 X10 插件最小版 / X11 语义搜索 / X12 分发矩阵与签名）+ B7（W12 clippy -D warnings / fuzz / 四档截图回归 / 基准归档）。
+- **B6 第一批（2.8.6）已实现待发布**：
+  - X10 插件系统最小版：`crates/findx2-mcp/src/plugins.rs`（`PluginManifest` / `read_manifest` / `validate_manifest` / `register_plugins`），权限只允许 `read`，清空环境+固定工作目录+`CREATE_NO_WINDOW`+10 s 超时强杀的 stdio JSON-RPC 宿主；`findx2 mcp --plugins-dir` 加载（默认 `%APPDATA%\FindX\plugins`），`tools/list` 注册只读工具 `plugin_<插件>_<工具>`；测试 2 项（manifest 拒绝写权限/非法名；真实 `cmd.exe` 脚本插件注册并调用回包）。
+  - X11 语义搜索：`crates/findx2-cli/src/semantic.rs` + `semantic-index` / `semantic-search`；本地 128 维哈希向量写 `<index>.semantic.json`，云后端 OpenAI 兼容 embeddings 可插拔并强制费用确认（`--estimate-only` / `--confirm-cost`）；`semantic-search` 必须 `--enable-semantic`，结果标注 `semantic=true`；测试 2 项。文档 `docs/plugins.md`、`docs/semantic-search.md`。
+  - 未实测：云 embedding 真实 API 联调、插件低完整性令牌/Job 内存限制（本批为进程级受限环境）如实记录在 `release/2.8.6.md`。
+- 下一批：B6 第二批（2.8.7：X12 分发矩阵与签名）+ B7（W12 clippy -D warnings / fuzz / 四档截图回归 / 基准归档）。
   - **2.8.4 已发布并全绿**：tag `v2.8.4` = `b4db54d`；CI `50468803730` 三平台 success（Windows 首跑慢盘时序抖动 `runtime_lifecycle::tests::terminal_lost_reply_and_expired_original_deadline_keep_committed_seal_and_retry_identity` 报 checkpoint 超时，`gh run rerun --failed` 后通过）；Build & Release `50468808482` meta/build-windows/publish 全 success；GitHub Pages `50468803752` success；Release 资产 `FindX-2.8.4-setup.exe`、`SHA256SUMS.txt` 已上架。未实测项见 `release/2.8.4.md`（X4 打开弹窗未实际调用、X9 真实 SMB/WebDAV 未测、X2 GUI 冻结/列宽双击/路径省略与 X5 一键加入未实现）。
 
 

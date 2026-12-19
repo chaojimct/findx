@@ -42,6 +42,7 @@
 
 pub mod audit;
 pub mod jsonrpc;
+pub mod plugins;
 pub mod server;
 pub mod service_client;
 pub mod tool;
@@ -52,6 +53,7 @@ pub mod tools_write;
 
 pub use audit::{AuditEntry, AuditSink, FileAudit, MemoryAudit, NullAudit};
 pub use jsonrpc::{RequestId, RpcError, RpcRequest, RpcResponse};
+pub use plugins::{register_plugins, PluginLoadReport, PluginManifest};
 pub use server::{default_registry, Server};
 pub use service_client::ServiceClient;
 pub use tool::{FindxBackend, Tool, ToolContext, ToolError, ToolRegistry, ToolResult, ToolTier};

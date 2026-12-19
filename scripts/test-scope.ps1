@@ -30,6 +30,7 @@ foreach ($f in $Files) {
     '^crates/findx2-policy/'    { Add 'cargo test -p findx2-policy --lib -- --test-threads=1'; break }
     '^crates/findx2-pinyin/'    { Add 'cargo test -p findx2-pinyin --lib -- --test-threads=1'; break }
     '^crates/findx2-content/'   { Add 'cargo test -p findx2-content --lib -- --test-threads=1'; break }
+    '^crates/findx2-mcp/'       { Add 'cargo test -p findx2-mcp --lib -- --test-threads=1'; break }
     '^crates/findx2-service/'   { Add 'cargo test -p findx2-service --bins -- --test-threads=1'; break }
     '^crates/findx2-windows/'   { Add 'cargo test -p findx2-windows -- --test-threads=1'; break }
     '^crates/findx2-cli/'       { Add 'cargo check -p findx2-cli --bins'; break }
