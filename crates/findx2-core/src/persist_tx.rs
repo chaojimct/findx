@@ -17,8 +17,10 @@ use std::sync::Mutex;
 
 use crate::index::{IndexStore, Mutation};
 use crate::persist_v6::{
-    V6Layout, V6Manifest, V6Volume, ALLOC_SIZE, DIR_SIZE, ENTRY_SIZE, F_ALLOCATED, F_DIRPATHS,
-    F_DIRS, F_ENTRIES, F_FRNS, F_MANIFEST, F_NAMES, F_RANGES, FRN_SIZE, RANGE_SIZE, V6_VERSION,
+    V6Layout, V6Manifest, V6SegmentBlock, V6Volume, ALLOC_SIZE, DIR_SIZE, ENTRY_SIZE,
+    F_ALLOCATED, F_DIRPATHS, F_DIRPATHS_ZST, F_DIRS, F_DIRS_ZST, F_ENTRIES, F_ENTRIES_ZST, F_FRNS,
+    F_FRNS_ZST, F_MANIFEST, F_NAMES, F_NAMES_ZST, F_RANGES, F_RANGES_ZST, FRN_SIZE, RANGE_SIZE,
+    V6_VERSION, V8_RAW_VERSION,
 };
 use crate::persist_v6::{CommitBatch, CommitOutcome};
 use crate::Result;
@@ -230,17 +232,23 @@ fn save_full_generation_inner(layout: &V6Layout, store: &IndexStore, wal_seq: u6
     let dir = generation_dir(layout, gen);
     prepare_generation_dir(&dir)?;
     let mut files = BTreeMap::new();
-    write_new_file(&dir, F_ENTRIES, &entries_bytes(store), &mut files)?;
-    // v8：allocated 独立列（8B/条，u64 LE）。
+    let mut segments: BTreeMap<String, V6SegmentBlock> = BTreeMap::new();
+    // v9：全量快照的只读段（entries/frns/dirs/ranges/names/dirpaths）写成 512 KB 分块 zstd
+    // 容器（块索引/每块 crc 在容器内，manifest `segments` 记整段 raw_len/crc/块数）；
+    // `allocated.dat` 仍为独立原始列，加载时 mmap 按需缺页。
+    let entries_raw = entries_bytes(store);
+    write_compressed_segment(&dir, F_ENTRIES_ZST, &entries_raw, &mut files, &mut segments)?;
     write_new_file(&dir, F_ALLOCATED, &store.allocated.to_le_bytes(), &mut files)?;
     let frn_bytes: &[u8] = unsafe {
         std::slice::from_raw_parts(store.frns.as_ptr() as *const u8, store.frns.len() * FRN_SIZE)
     };
-    write_new_file(&dir, F_FRNS, frn_bytes, &mut files)?;
-    write_new_file(&dir, F_DIRS, &dirs_bytes(store), &mut files)?;
-    write_new_file(&dir, F_RANGES, &ranges_bytes(store), &mut files)?;
-    write_new_file(&dir, F_NAMES, &store.names_buf, &mut files)?;
-    write_new_file(&dir, F_DIRPATHS, &store.dir_paths_buf, &mut files)?;
+    write_compressed_segment(&dir, F_FRNS_ZST, frn_bytes, &mut files, &mut segments)?;
+    let dirs_raw = dirs_bytes(store);
+    write_compressed_segment(&dir, F_DIRS_ZST, &dirs_raw, &mut files, &mut segments)?;
+    let ranges_raw = ranges_bytes(store);
+    write_compressed_segment(&dir, F_RANGES_ZST, &ranges_raw, &mut files, &mut segments)?;
+    write_compressed_segment(&dir, F_NAMES_ZST, &store.names_buf, &mut files, &mut segments)?;
+    write_compressed_segment(&dir, F_DIRPATHS_ZST, &store.dir_paths_buf, &mut files, &mut segments)?;
     let has_trigram = store.trigram.is_some();
     let tri_snap = store.trigram.as_ref().map(|t| t.snapshot_entry_count()).unwrap_or(0);
     if has_trigram {
@@ -262,6 +270,7 @@ fn save_full_generation_inner(layout: &V6Layout, store: &IndexStore, wal_seq: u6
         // frames at or below it are folded); standalone snapshots pass the
         // live tip (they fold the whole RAM store).
         wal_seq,
+        segments,
     };
     publish_generation(layout, dir, manifest, files, has_trigram, tri_snap)?;
     Ok(gen)
@@ -286,8 +295,8 @@ pub fn try_commit_generation(layout: &V6Layout, batch: &CommitBatch) -> Result<C
         return Ok(CommitOutcome::NeedFull { reason: "dir_paths changed; need full snapshot".into() });
     }
     // v6/v7 老代际（entries 内联 allocated / 版本更老）不能原地打增量：首次提交走一次全量
-    // v8 快照完成迁移（allocated 拆出独立列），之后增量照常。
-    if base.manifest.version < V6_VERSION {
+    // v9 压缩快照完成迁移。v8（原始段）与 v9（压缩段）可增量：v9 先解压为原始 v8 代际再打补丁。
+    if base.manifest.version < V8_RAW_VERSION {
         return Ok(CommitOutcome::NeedFull { reason: "base generation older than v8; upgrade via full snapshot".into() });
     }
     *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = 0;
@@ -354,7 +363,7 @@ fn resolve_base(layout: &V6Layout) -> Result<Option<Base>> {
     }
     if let Ok(m) = crate::persist_v6::read_legacy_manifest(layout) {
         let mut files = BTreeMap::new();
-        for name in [F_ENTRIES, F_ALLOCATED, F_FRNS, F_DIRS, F_RANGES, F_NAMES, F_DIRPATHS] {
+        for name in crate::persist_v6::segment_file_names(m.version) {
             let p = layout.dir.join(name);
             if p.is_file() { files.insert(name.to_string(), digest_file(&p)?); }
         }
@@ -384,13 +393,37 @@ fn commit_delta_into(
         }
     }
     let mut files = BTreeMap::new();
-    let mut fe = materialize(base, dest, F_ENTRIES, touched.entries, (m.entry_count * ENTRY_SIZE) as u64, &mut files)?;
-    let mut fa = materialize(base, dest, F_ALLOCATED, touched.allocated, (m.entry_count * ALLOC_SIZE) as u64, &mut files)?;
-    let mut ff = materialize(base, dest, F_FRNS, touched.frns, (m.entry_count * FRN_SIZE) as u64, &mut files)?;
-    let mut fd = materialize(base, dest, F_DIRS, touched.dirs, (m.dir_count * DIR_SIZE) as u64, &mut files)?;
-    let mut fr = materialize(base, dest, F_RANGES, touched.ranges, (m.dir_count * RANGE_SIZE) as u64, &mut files)?;
-    let mut fn_ = materialize(base, dest, F_NAMES, touched.names, m.names_len as u64, &mut files)?;
-    let _dp = materialize(base, dest, F_DIRPATHS, false, m.dir_paths_len as u64, &mut files)?;
+    let mut fe;
+    let mut fa;
+    let mut ff;
+    let mut fd;
+    let mut fr;
+    let mut fn_;
+    if m.version >= 9 {
+        // v9 压缩代际：先把六段解压写成原始 v8 段文件（新代际为未压缩 v8，便于原位 pwrite 补丁），
+        // 随后同一套 mutation 循环照常在原始文件上打补丁。下一次全量快照会重新压缩。
+        let seg = crate::persist_v6::decompress_generation_segments(&base.dir, m)?;
+        write_new_file(dest, F_ENTRIES, &seg.entries, &mut files)?;
+        write_new_file(dest, F_FRNS, &seg.frns, &mut files)?;
+        write_new_file(dest, F_DIRS, &seg.dirs, &mut files)?;
+        write_new_file(dest, F_RANGES, &seg.ranges, &mut files)?;
+        write_new_file(dest, F_NAMES, &seg.names, &mut files)?;
+        write_new_file(dest, F_DIRPATHS, &seg.dirpaths, &mut files)?;
+        fa = materialize(base, dest, F_ALLOCATED, touched.allocated, (m.entry_count * ALLOC_SIZE) as u64, &mut files)?;
+        fe = Some(open_rw(&dest.join(F_ENTRIES), F_ENTRIES)?);
+        ff = Some(open_rw(&dest.join(F_FRNS), F_FRNS)?);
+        fd = Some(open_rw(&dest.join(F_DIRS), F_DIRS)?);
+        fr = Some(open_rw(&dest.join(F_RANGES), F_RANGES)?);
+        fn_ = Some(open_rw(&dest.join(F_NAMES), F_NAMES)?);
+    } else {
+        fe = materialize(base, dest, F_ENTRIES, touched.entries, (m.entry_count * ENTRY_SIZE) as u64, &mut files)?;
+        fa = materialize(base, dest, F_ALLOCATED, touched.allocated, (m.entry_count * ALLOC_SIZE) as u64, &mut files)?;
+        ff = materialize(base, dest, F_FRNS, touched.frns, (m.entry_count * FRN_SIZE) as u64, &mut files)?;
+        fd = materialize(base, dest, F_DIRS, touched.dirs, (m.dir_count * DIR_SIZE) as u64, &mut files)?;
+        fr = materialize(base, dest, F_RANGES, touched.ranges, (m.dir_count * RANGE_SIZE) as u64, &mut files)?;
+        fn_ = materialize(base, dest, F_NAMES, touched.names, m.names_len as u64, &mut files)?;
+        let _dp = materialize(base, dest, F_DIRPATHS, false, m.dir_paths_len as u64, &mut files)?;
+    }
 
     let mut cur_e = m.entry_count;
     let mut cur_d = m.dir_count;
@@ -541,7 +574,8 @@ fn commit_delta_into(
     }
     hit_fault_after_data(dest)?;
     let manifest = V6Manifest {
-        version: V6_VERSION,
+        // 增量产物恒为原始 v8 段（v9 基解压重基后也会落到 v8）；下一次全量快照再压缩为 v9。
+        version: V8_RAW_VERSION,
         generation: gen,
         entry_count: batch.entry_count,
         dir_count: batch.dir_count,
@@ -552,6 +586,7 @@ fn commit_delta_into(
         // The fold covers exactly this batch: recovery replays frames
         // with seq > wal_seq. (Set by wal_append at drain time.)
         wal_seq: batch.wal_seq,
+        segments: BTreeMap::new(),
     };
     // Delta pwrites are real disk writes (unlike cloned/linked extents).
     note_physical_bytes(bytes);
@@ -635,13 +670,12 @@ pub fn publish_trigram_snapshot(
     let dir = generation_dir(layout, gen);
     prepare_generation_dir(&dir)?;
     let mut files = BTreeMap::new();
-    let mut clone_names = vec![F_ENTRIES];
-    if base.dir.join(F_ALLOCATED).is_file() {
-        clone_names.push(F_ALLOCATED);
-    }
-    clone_names.extend([F_FRNS, F_DIRS, F_RANGES, F_NAMES, F_DIRPATHS]);
-    for name in clone_names {
-        link_or_copy(&base.dir.join(name), &dir.join(name), false, name, &mut files)?;
+    for name in crate::persist_v6::segment_file_names(base.manifest.version) {
+        let src = base.dir.join(name);
+        if !src.is_file() && name == F_ALLOCATED {
+            continue;
+        }
+        link_or_copy(&src, &dir.join(name), false, name, &mut files)?;
     }
     write_pending(&dir, pending, tri_snap, &mut files)?;
     link_or_copy(tri_path, &dir.join(F_TRIGRAM), false, F_TRIGRAM, &mut files)?;
@@ -677,6 +711,26 @@ fn walk_size(path: &Path) -> u64 {
         else if let Ok(m) = ent.metadata() { n += m.len(); }
     }
     n
+}
+
+fn write_compressed_segment(
+    dir: &Path,
+    name: &str,
+    raw: &[u8],
+    files: &mut BTreeMap<String, FileDigest>,
+    segments: &mut BTreeMap<String, V6SegmentBlock>,
+) -> Result<()> {
+    let enc = crate::persist_zst::encode_chunked(
+        raw,
+        crate::persist_zst::DEFAULT_CHUNK_RAW,
+        crate::persist_zst::COMPRESS_LEVEL,
+    )?;
+    write_new_file(dir, name, &enc.bytes, files)?;
+    segments.insert(
+        name.to_string(),
+        V6SegmentBlock { raw_len: enc.raw_len, crc32: enc.crc32, chunk_count: enc.chunk_count },
+    );
+    Ok(())
 }
 
 fn entries_bytes(store: &IndexStore) -> Vec<u8> {

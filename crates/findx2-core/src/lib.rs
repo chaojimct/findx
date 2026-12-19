@@ -31,6 +31,7 @@ pub mod meta_overlay;
 pub mod persist;
 pub mod persist_v6;
 pub mod persist_tx;
+mod persist_zst;
 pub mod policy_io;
 pub mod wal;
 

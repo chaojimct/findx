@@ -41,3 +41,11 @@
 - v8 数据约定：`FileEntry` 32B（`#[repr(C)]`，同 v5 布局），`allocated` 在 `IndexStore.allocated: AllocCol`；落盘 `entries.dat`（32B/条）+ `allocated.dat`（8B/条，加载后 mmap 按需缺页）。`Mutation` / WAL 帧格式不变：`Mutation::Meta` 仍携带 allocated，`PatchEntry/Repath*` 不改 allocated.dat 槽位（语义与旧版保留原值一致）。
 - 改 `allocated` 必须同步的地方：`IndexStore` 构造点（~20 处，全部要带 `allocated`）、`replay_mutation` 的 PushFile/PushDir（要 `allocated.push(0)`）、checkpoint/rollback（`SlotSnap.allocated` + `truncate`）、`merge_stores`（列拼接）、`persist_v6::parse_entries`/`load_from_dir`、`persist_tx::save_full_generation`/`commit_delta_into`/`publish_trigram_snapshot`/legacy flat `resolve_base`、单文件 `persist.rs`。新增/删除索引条目而漏同步该列，搜索表现正常但磁盘清理/占用页会错位或 panic。
 - 老代际（v6/v7）加载可读但不原地打增量：`commit_delta_into` 遇 `base.manifest.version < 8` 返回 `NeedFull`，由上层写一次 v8 全量快照完成迁移。
+
+## v9 分块 zstd 压缩快照：增量重基与 Windows 目录锁
+
+- 现象（2026-12-19）：W3 把全量快照升到 manifest version 9（`.zst` 分块容器）后，旧测试里两处需要跟着改：
+  1. 直接按 `entries.dat`/`names.dat` 读活代际或注入写盘故障的测试，全量快照路径要改看 `entries.zst`（`checkpoint_fence`、`runtime_lifecycle` prepare）；而 `persist_shutdown_checkpoint` 是「v9 基上的增量提交」，会先把六段解压重基为原始 v8，再写 `entries.dat`，所以 `run.rs` 的 shutdown 故障注入仍应指向 `entries.dat`。
+  2. `upgrade_candidate` 的 legacy flat 测试把旧原始段文件拷走后要 `drop(working)` 释放旧代际 `allocated.dat` 的 mmap，Windows 才允许 `rename(gen)`；并且扁平遗留目录还需要从代际目录复制 `manifest.json`。需要原始 v8 代际时，最省事是从 v9 全量快照后做一次增量提交（产物即原始 v8）。
+- 设计约定：v9 只压缩全量快照的六个只读段；`allocated.dat` 保持原始文件继续 mmap；增量提交落在原始 v8 代际（不保留 `.zst`），下次全量快照重新压缩。改 `segment_file_names`/manifest `segments` 时同步检查 `publish_trigram_snapshot`、legacy flat `resolve_base` 与 `load_from_dir` 的 v8/v9 分支。
+- 基准：`v9_cold_load_bench`（ignored，release，合成语料）：4.79M 条目 344.8 MB→71.7 MB、冷加载中位 575.9 ms；8.5M 条目 611.8 MB→127.2 MB、中位 1217.3 ms。

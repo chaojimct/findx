@@ -27,6 +27,7 @@
 //! - 崩溃在 4 之后：全部 durable。
 //! - 原地 patch（16/32B）小于扇区，NTFS 上原子。
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -46,8 +47,15 @@ use crate::Result;
 /// - v7：`FileEntry` 加了 `allocated`，`entries.dat` 40B/条；
 /// - **v8**：`allocated` 外移到独立列 `allocated.dat`（8B/条），`entries.dat` 回到 32B/条
 ///   （与内存 `FileEntry` 逐字节一致，整段 memcpy 可读）；加载时 `allocated.dat` 走 mmap
-///   按需缺页，稳态 RSS 近零。v6/v7 老库仍可读，首次增量提交自动触发一次 v8 全量快照。
-pub const V6_VERSION: u32 = 8;
+///   按需缺页，稳态 RSS 近零。
+/// - **v8 布局 + 分块 zstd 压缩快照（manifest version 9，W3）**：全量快照把 entries/frns/
+///   dirs/ranges/names/dirpaths 写成带块索引/校验的 `.zst` 容器（`persist_zst.rs`），
+///   `allocated.dat` 仍为独立原始列（mmap）；加载时按块并行解压。v8 原始段保持可读；
+///   在压缩代际上做增量提交时先解压为原始 v8 代际再原位打补丁（见 `persist_tx`），
+///   下一次全量快照重新压缩。v6/v7 老库仍可读，首次增量提交自动触发一次全量快照。
+pub const V6_VERSION: u32 = 9;
+/// 未压缩 v8 原始段代际（增量提交产物；仍可读）。
+pub(crate) const V8_RAW_VERSION: u32 = 8;
 /// v6 段目录的 `entries.dat` 条目尺寸（`allocated` 缺失，加载时落 0）。
 pub(crate) const ENTRY_SIZE_V6: usize = 32;
 /// v8 `entries.dat` 条目尺寸（= 内存 `FileEntry` 32B）。
@@ -68,6 +76,39 @@ pub(crate) const F_DIRS: &str = "dirs.dat";
 pub(crate) const F_RANGES: &str = "ranges.dat";
 pub(crate) const F_NAMES: &str = "names.dat";
 pub(crate) const F_DIRPATHS: &str = "dirpaths.dat";
+
+/// v9 压缩快照的段文件名（分块 zstd 容器）。
+pub(crate) const F_ENTRIES_ZST: &str = "entries.zst";
+pub(crate) const F_FRNS_ZST: &str = "frns.zst";
+pub(crate) const F_DIRS_ZST: &str = "dirs.zst";
+pub(crate) const F_RANGES_ZST: &str = "ranges.zst";
+pub(crate) const F_NAMES_ZST: &str = "names.zst";
+pub(crate) const F_DIRPATHS_ZST: &str = "dirpaths.zst";
+
+/// manifest 里记录的单个压缩段块信息（块索引/校验摘要）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct V6SegmentBlock {
+    /// 解压后的原始字节数。
+    pub raw_len: u64,
+    /// 解压后原始字节的 crc32（整段）。
+    pub crc32: u32,
+    /// 容器内的块数。
+    pub chunk_count: u32,
+}
+
+/// 某代际版本下快照由哪些文件承载（含 `allocated.dat`；v6 无该列）。
+pub(crate) fn segment_file_names(version: u32) -> Vec<&'static str> {
+    if version >= 9 {
+        vec![
+            F_ENTRIES_ZST, F_ALLOCATED, F_FRNS_ZST, F_DIRS_ZST, F_RANGES_ZST, F_NAMES_ZST,
+            F_DIRPATHS_ZST,
+        ]
+    } else if version >= 7 {
+        vec![F_ENTRIES, F_ALLOCATED, F_FRNS, F_DIRS, F_RANGES, F_NAMES, F_DIRPATHS]
+    } else {
+        vec![F_ENTRIES, F_FRNS, F_DIRS, F_RANGES, F_NAMES, F_DIRPATHS]
+    }
+}
 
 /// v6 存储目录定位。`index.bin` → `index.bin.v6/`。
 #[derive(Debug, Clone)]
@@ -155,6 +196,9 @@ pub struct V6Manifest {
     /// recovery replays everything found).
     #[serde(default)]
     pub wal_seq: u64,
+    /// v9 压缩快照：各 `.zst` 段的块数/原始长度/整段 crc32；老版本为空。
+    #[serde(default)]
+    pub segments: BTreeMap<String, V6SegmentBlock>,
 }
 
 /// commit 时调用方（持有 store 锁）一次性快照的提交批。
@@ -366,18 +410,24 @@ pub(crate) fn load_from_dir(
     let esz = entry_size_for(m.version);
     // S3：各段独立文件，冷加载时并行 read_exact 把顺序读变成一次并行 I/O；
     // v8 起 `allocated.dat` 不读进内存，而是 mmap 按需缺页（在 assemble 前挂载）。
-    let (entries_raw, frns_raw, dirs_raw, ranges_raw, names_raw, dir_paths_raw) = std::thread::scope(|sc| -> Result<_> {
-        let h_entries = sc.spawn(|| read_section_in(dir, F_ENTRIES, entry_count * esz));
-        let h_frns = sc.spawn(|| read_section_in(dir, F_FRNS, entry_count * FRN_SIZE));
-        let h_dirs = sc.spawn(|| read_section_in(dir, F_DIRS, dir_count * DIR_SIZE));
-        let h_ranges = sc.spawn(|| read_section_in(dir, F_RANGES, dir_count * RANGE_SIZE));
-        let h_names = sc.spawn(|| read_section_in(dir, F_NAMES, m.names_len));
-        let h_dirpaths = sc.spawn(|| read_section_in(dir, F_DIRPATHS, m.dir_paths_len));
-        let join = |h: std::thread::ScopedJoinHandle<'_, Result<Vec<u8>>>| -> Result<Vec<u8>> {
-            h.join().map_err(|_| crate::Error::Persist("v6 段读取线程 panic".into()))?
-        };
-        Ok((join(h_entries)?, join(h_frns)?, join(h_dirs)?, join(h_ranges)?, join(h_names)?, join(h_dirpaths)?))
-    })?;
+    // v9：各段为分块 zstd 容器，六个段各起一线程并发读取+按块并行解压。
+    let (entries_raw, frns_raw, dirs_raw, ranges_raw, names_raw, dir_paths_raw) = if m.version >= 9 {
+        let r = read_all_raw_segments(dir, m)?;
+        (r.entries, r.frns, r.dirs, r.ranges, r.names, r.dirpaths)
+    } else {
+        std::thread::scope(|sc| -> Result<_> {
+            let h_entries = sc.spawn(|| read_section_in(dir, F_ENTRIES, entry_count * esz));
+            let h_frns = sc.spawn(|| read_section_in(dir, F_FRNS, entry_count * FRN_SIZE));
+            let h_dirs = sc.spawn(|| read_section_in(dir, F_DIRS, dir_count * DIR_SIZE));
+            let h_ranges = sc.spawn(|| read_section_in(dir, F_RANGES, dir_count * RANGE_SIZE));
+            let h_names = sc.spawn(|| read_section_in(dir, F_NAMES, m.names_len));
+            let h_dirpaths = sc.spawn(|| read_section_in(dir, F_DIRPATHS, m.dir_paths_len));
+            let join = |h: std::thread::ScopedJoinHandle<'_, Result<Vec<u8>>>| -> Result<Vec<u8>> {
+                h.join().map_err(|_| crate::Error::Persist("v6 段读取线程 panic".into()))?
+            };
+            Ok((join(h_entries)?, join(h_frns)?, join(h_dirs)?, join(h_ranges)?, join(h_names)?, join(h_dirpaths)?))
+        })?
+    };
     let (entries, allocations) = parse_entries(&entries_raw, m.version)?;
     let allocated = if m.version >= 8 {
         // v8：allocated.dat 直接 mmap（按需缺页，稳态 RSS 近零）。
@@ -531,6 +581,95 @@ fn read_section_in(dir: &std::path::Path, name: &str, expect_len: usize) -> Resu
             .map_err(|e| crate::Error::Persist(format!("v6 读段失败: {e}")))?;
     }
     Ok(buf)
+}
+
+/// v9 压缩代际解压后的六段原始字节（用于加载与增量提交时的解压重基）。
+pub(crate) struct RawSegments {
+    pub entries: Vec<u8>,
+    pub frns: Vec<u8>,
+    pub dirs: Vec<u8>,
+    pub ranges: Vec<u8>,
+    pub names: Vec<u8>,
+    pub dirpaths: Vec<u8>,
+}
+
+/// manifest 推导某压缩段的期望原始长度。
+fn compressed_segment_raw_len(m: &V6Manifest, name: &str) -> usize {
+    match name {
+        F_ENTRIES_ZST => m.entry_count * entry_size_for(m.version),
+        F_FRNS_ZST => m.entry_count * FRN_SIZE,
+        F_DIRS_ZST => m.dir_count * DIR_SIZE,
+        F_RANGES_ZST => m.dir_count * RANGE_SIZE,
+        F_NAMES_ZST => m.names_len,
+        F_DIRPATHS_ZST => m.dir_paths_len,
+        _ => 0,
+    }
+}
+
+/// 读取并校验一个分块 zstd 段文件，返回解压后的原始字节。
+/// manifest 的 `segments` 记录（若存在）提供整段 crc 与块数双重校验。
+pub(crate) fn read_compressed_section(
+    dir: &std::path::Path,
+    name: &str,
+    expected_raw_len: usize,
+    meta: Option<&V6SegmentBlock>,
+) -> Result<Vec<u8>> {
+    let p = dir.join(name);
+    let file = std::fs::read(&p)
+        .map_err(|e| crate::Error::Persist(format!("v9 缺压缩段 {}: {e}", p.display())))?;
+    if let Some(b) = meta {
+        if b.raw_len != expected_raw_len as u64 {
+            return Err(crate::Error::Persist(format!(
+                "v9 压缩段 {name} manifest raw_len {} 与推导长度 {expected_raw_len} 不一致",
+                b.raw_len
+            )));
+        }
+    }
+    crate::persist_zst::decode_chunked(
+        &file,
+        expected_raw_len,
+        meta.map(|b| b.crc32),
+        meta.map(|b| b.chunk_count),
+    )
+    .map_err(|e| crate::Error::Persist(format!("{e}（段 {name}）")))
+}
+
+fn read_all_raw_segments(dir: &std::path::Path, m: &V6Manifest) -> Result<RawSegments> {
+    let spec = |name: &'static str| (name, compressed_segment_raw_len(m, name), m.segments.get(name));
+    std::thread::scope(|sc| -> Result<RawSegments> {
+        let (n_e, l_e, b_e) = spec(F_ENTRIES_ZST);
+        let (n_f, l_f, b_f) = spec(F_FRNS_ZST);
+        let (n_d, l_d, b_d) = spec(F_DIRS_ZST);
+        let (n_r, l_r, b_r) = spec(F_RANGES_ZST);
+        let (n_n, l_n, b_n) = spec(F_NAMES_ZST);
+        let (n_dp, l_dp, b_dp) = spec(F_DIRPATHS_ZST);
+        let h_entries = sc.spawn(move || read_compressed_section(dir, n_e, l_e, b_e));
+        let h_frns = sc.spawn(move || read_compressed_section(dir, n_f, l_f, b_f));
+        let h_dirs = sc.spawn(move || read_compressed_section(dir, n_d, l_d, b_d));
+        let h_ranges = sc.spawn(move || read_compressed_section(dir, n_r, l_r, b_r));
+        let h_names = sc.spawn(move || read_compressed_section(dir, n_n, l_n, b_n));
+        let h_dirpaths = sc.spawn(move || read_compressed_section(dir, n_dp, l_dp, b_dp));
+        let join = |h: std::thread::ScopedJoinHandle<'_, Result<Vec<u8>>>| -> Result<Vec<u8>> {
+            h.join()
+                .map_err(|_| crate::Error::Persist("v9 段解压线程 panic".into()))?
+        };
+        Ok(RawSegments {
+            entries: join(h_entries)?,
+            frns: join(h_frns)?,
+            dirs: join(h_dirs)?,
+            ranges: join(h_ranges)?,
+            names: join(h_names)?,
+            dirpaths: join(h_dirpaths)?,
+        })
+    })
+}
+
+/// 增量提交遇到压缩代际（v9）时：解压六段原始字节，供调用方写出原始 v8 代际后在原位打补丁。
+pub(crate) fn decompress_generation_segments(
+    dir: &std::path::Path,
+    m: &V6Manifest,
+) -> Result<RawSegments> {
+    read_all_raw_segments(dir, m)
 }
 
 /// 优先 published 代际 / 旧扁平 v6，回退 v5。

@@ -702,8 +702,8 @@ fn legacy_entries_decode_with_unknown_allocated_and_mark_migration() {
     );
 
     // 段目录版本常量：v6/v7(32B/40B) 与 v8(32B + 独立 allocated 列) 的条目尺寸必须区分，
-    // 否则老段会被按错误尺寸误读成垃圾。
-    assert_eq!(findx2_core::persist_v6::V6_VERSION, 8, "当前写入代际为 v8");
+    // 否则老段会被按错误尺寸误读成垃圾。v9 = v8 布局 + 分块 zstd 压缩快照（W3）。
+    assert_eq!(findx2_core::persist_v6::V6_VERSION, 9, "当前写入代际为 v9（v8 布局 + 分块 zstd）");
     // 新库默认 ready：不需要补采。
     let store = sample_store();
     assert!(

@@ -889,7 +889,8 @@ mod tests {
             (
                 1,
                 PersistFault::ShortWrite {
-                    file: "entries.dat".into(),
+                    // v9 全量快照 entries 段为 entries.zst（分块 zstd）。
+                    file: "entries.zst".into(),
                     max_bytes: 0,
                 },
                 "injected short write",
@@ -897,7 +898,7 @@ mod tests {
             (
                 2,
                 PersistFault::AccessDenied {
-                    file: "entries.dat".into(),
+                    file: "entries.zst".into(),
                 },
                 "injected access failure",
             ),

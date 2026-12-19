@@ -2556,6 +2556,7 @@ allocated: 0,
         use findx2_core::PersistFault;
         for (label, fault, expected) in [
             ("quota", PersistFault::DiskFull { max_bytes: 0 }, "disk full (injected quota"),
+            // 该路径是 v9 基上的增量提交：先解压重基为原始 v8 段，故障注入落在 entries.dat。
             ("short", PersistFault::ShortWrite { file: "entries.dat".into(), max_bytes: 0 }, "injected short write: entries.dat"),
             ("access", PersistFault::AccessDenied { file: "entries.dat".into() }, "injected access failure: entries.dat"),
             ("synced", PersistFault::AfterDataSync, "injected failure after data sync"),

@@ -359,7 +359,8 @@ allocated: 0,
             (
                 "short",
                 crate::PersistFault::ShortWrite {
-                    file: "entries.dat".into(),
+                    // 全量快照（v9）的 entries 段是分块 zstd 容器 entries.zst。
+                    file: "entries.zst".into(),
                     max_bytes: 0,
                 },
                 "injected short write",
@@ -367,7 +368,7 @@ allocated: 0,
             (
                 "access",
                 crate::PersistFault::AccessDenied {
-                    file: "entries.dat".into(),
+                    file: "entries.zst".into(),
                 },
                 "injected access failure",
             ),

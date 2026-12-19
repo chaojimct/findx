@@ -27,7 +27,17 @@
   - 测试：`namebits_equivalent_to_full_scan`（字面单子串/大小写/非 ASCII/多点后缀/多 term AND/case-sensitive 与暴力参考+旧路径三方逐条等价；`startwith:`/`endwith:` 经 SearchEngine 与暴力参考一致）；`namebits_pinyin_equivalent_to_full_scan`（`--features pinyin`，4 组拼音 + 多 needle AND，bits vs cache vs 暴力三方一致）；`namebits_invalidation_on_mutations`（PushFile 增量追加、RepathFile 改名失效、rollback 截回 checkpoint、旧表项不变）；`name_trait_rebuild`（升序/特征重算一致/cjk 位图重建一致/幂等/ext 剪枝语义）。
   - 合成语料 A/B（`namebits_ab_bench` ignored，release）：80 万条目 / 13.5 万唯一名字全表字面扫描 `item00500`，每线程缓存路径 P50 **6.08 ms** → NameBits **2.83 ms（2.15×）**。
   - 验证：`cargo test -p findx2-core --lib -- --test-threads=1` → 122 passed / 0 failed / 10 ignored；`--features pinyin` → 129 passed / 0 failed / 10 ignored；`cargo test -p findx2-core --tests -- --test-threads=1` 全绿；`cargo check --workspace --all-targets` 通过。
-- 剩余：W3 v8 压缩快照与冷加载（W1 的 v8「未压缩快照」已就位，W3 在同一代际格式上加 zstd 分块）；W2 的全表 P50 验收需在 W3 完成后用真实语料 `bench-search` 归档 `docs/bench-w0.md`。
+- W3「分块 zstd 压缩快照（manifest version 9，v8 布局之上）+ 并行解压 + 迁移」已落地（`persist_zst.rs` + `persist_v6.rs` + `persist_tx.rs`）：
+  - 新模块 `persist_zst.rs`：`FXZ1` 容器（24B 头 + `chunk_count×24B` 块索引：raw_len/comp_len/块 crc32/payload_off + 独立 zstd 帧载荷），默认每块 512 KB、zstd level 3；`encode_chunked` 按块 rayon 并行压缩，`decode_chunked` 按块表并行解压并逐块校验 raw_len + crc32、整段校验总长 + 整段 crc（块数/整段 crc 由 manifest `segments` 提供第二重校验），任何截断/越界/位翻转/块数不符都返回含「压缩段损坏」的 Persist 错误，不 panic。
+  - manifest 增 `segments: BTreeMap<V6SegmentBlock{raw_len, crc32, chunk_count}>`（老 manifest 缺省为空）；`V6_VERSION=9`。全量快照写 `entries.zst`/`frns.zst`/`dirs.zst`/`ranges.zst`/`names.zst`/`dirpaths.zst` + 原始 `allocated.dat`（仍 mmap 按需缺页）。加载 v9 时六段各起一线程并发读取 + 段内并行解压；v8 原始段、v7（40B 内联 allocated）、v6 扁平布局仍可读。
+  - 增量提交：v9 基先并行解压六段重基为原始 v8 代际（`write_new_file`，`allocated.dat` 走既有 materialize），再走原 mutation 循环原位 pwrite，新代际 manifest version=8；下一次全量快照重新压缩为 v9。v6/v7 基仍返回 `NeedFull` 触发一次全量 v9 快照完成升级迁移（含 allocated 保留）。
+  - 兼容修正：`publish_trigram_snapshot` / legacy flat `resolve_base` 用 `segment_file_names(version)` 按代际取段文件名；故障注入测试中全量快照路径（checkpoint_fence / runtime_lifecycle prepare）改注入 `entries.zst`，增量路径（run.rs shutdown）仍注入重基写出的 `entries.dat`。
+  - 测试：`tests/v9_compressed_snapshot.rs` 4 个必跑用例（40k 条目/多块 roundtrip + 逐条/逐字节/allocated/派生名字表等价 + manifest 块数与压缩率断言 + 搜索命中；v9 增量→v8 原始→再增量→全量重压缩；末块位翻转/截断/manifest crc 篡改均报「压缩段损坏」且 `load_store_auto` 回退 v5 副本无损、恢复后正常加载；手工 v7 扁平 40B 遗留库读取→NeedFull→v9 全量迁移且 allocated 保留）+ 模块内 2 个容器单测。`findx2-core` 全量测试：124 passed（lib）/ 各集成套件全绿（含新增 4 passed、1 ignored）；`cargo check --workspace --all-targets` 通过；受影响的 service 故障注入测试通过。
+  - 冷加载/体积实测（release，合成语料，`v9_cold_load_bench` ignored，MACT-HOME D 盘、3 次中位）：
+    - 4.79M 条目：原始 344.8 MB → 落盘 **71.7 MB**（ratio 0.208）≤150 MB；冷加载 **[574.7, 575.9, 648.6] ms，中位 575.9 ms** ≤800 ms；全量压缩保存 336 ms。
+    - 8.5M 条目：原始 611.8 MB → 落盘 **127.2 MB**；冷加载中位 **1217.3 ms** ≤1.5 s；保存 563 ms。
+    - 200k 条目：raw 14.4 MB → 2.9 MB（ratio 0.198），冷加载中位 27.8 ms。
+- 剩余（B1 收尾）：用真实语料运行 `bench-search`/`bench-load` 把 W2 全表 P50 与 W3 冷加载数字归档进 `docs/bench-w0.md`；随后执行 2.8.0 版本文件更新（CHANGELOG / release/2.8.0.md / installer / Cargo.toml + Cargo.lock）、`scripts/check_repo.ps1`、`scripts/test-scope.ps1 -Execute`、`python scripts/check_release.py --expected-version 2.8.0 --require-ready`、commit/tag/push 与 CI/Release 全绿。
 
 
 
