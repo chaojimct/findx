@@ -2639,13 +2639,13 @@ allocated: 0,
     ///
     /// 增量 Create/CreatePending 追加的条目会超出原始 first_entry_idx 范围，
     /// `volume_for_entry` 会错误地选择最后一个卷。此方法通过父目录的所属卷来推导。
-    fn directory_for_display(&self, frn:u64, parent:u32)->Option<u32>{
+    pub(crate) fn directory_for_display(&self, frn:u64, parent:u32)->Option<u32>{
         let volume=self.volume_for_dir_idx(parent)?;
         let slot=self.volume_slot_of(volume.volume_letter)?;
         self.dir_index.get_scoped(frn,slot)
     }
 
-    fn volume_for_entry_by_parent(&self, idx: usize) -> Option<&VolumeState> {
+    pub(crate) fn volume_for_entry_by_parent(&self, idx: usize) -> Option<&VolumeState> {
         let e = self.entries.get(idx)?;
 
         // 对于目录条目，从 frn 查找 dir_idx

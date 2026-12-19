@@ -982,8 +982,10 @@ impl SearchEngine {
     pub fn search(&self, q: &ParsedQuery, opt: &SearchOptions) -> Result<(Vec<SearchHit>, u32)> {
         let store = self.store.read();
         let rev = self.revision.load(Ordering::Relaxed);
-        // P0-3：`path:` 查询复用缓存表（非 path: 查询零开销，见 `dir_path_table_cached`）。
-        let dir_table = if q.path_match.is_some() {
+        // P0-3：`path:` 查询复用缓存表；W2 起 `sort:path` 排序也复用同一张表（零分配路径键）。
+        let dir_table = if q.path_match.is_some()
+            || effective_sort_field(&store, q) == SortField::Path
+        {
             self.dir_path_table_cached(&store, rev)
         } else {
             None
@@ -1110,7 +1112,10 @@ impl SearchEngine {
                 };
                 // P0-3：`path:` 查询复用按 revision 缓存的目录表（只建一次；
                 // 非 path: 查询不进这里，零开销；SMALL_HITS 小路也用此表，免逐条回溯）。
-                let dir_table = if q.path_match.is_some() {
+                // W2：`sort:path` 排序也用同一张表构造无分配路径键。
+                let dir_table = if q.path_match.is_some()
+                    || effective_sort_field(&store, q) == SortField::Path
+                {
                     self.dir_path_table_cached(&store, rev_now)
                 } else {
                     None
@@ -1164,11 +1169,11 @@ impl SearchEngine {
                             top_try
                         } else {
                             let k = want_end.max(PAGE_CACHE_TOP).min(filtered.len());
-                            Self::sort_top_k(&store, &self.metadata_overlay, &filtered, q, k, opt.launch_path_scores.as_deref())
+                            Self::sort_top_k(&store, &self.metadata_overlay, &filtered, q, k, opt.launch_path_scores.as_deref(), dir_table_ref)
                         }
                     } else {
                         let k = want_end.max(PAGE_CACHE_TOP).min(filtered.len());
-                        Self::sort_top_k(&store, &self.metadata_overlay, &filtered, q, k, opt.launch_path_scores.as_deref())
+                        Self::sort_top_k(&store, &self.metadata_overlay, &filtered, q, k, opt.launch_path_scores.as_deref(), dir_table_ref)
                     };
                     // P0-2：续写后刷新会话基（收窄集 + 新 top，下一次继续复用）。
                     self.session_store(
@@ -1179,7 +1184,7 @@ impl SearchEngine {
                 } else {
                     let total = unordered.len() as u32;
                     let k = want_end.max(PAGE_CACHE_TOP).min(unordered.len());
-                    let top = Self::sort_top_k(&store, &self.metadata_overlay, &unordered, q, k, opt.launch_path_scores.as_deref());
+                    let top = Self::sort_top_k(&store, &self.metadata_overlay, &unordered, q, k, opt.launch_path_scores.as_deref(), dir_table_ref);
                     // P0-2：miss 全量扫描后刷新会话基（续写链越走集合越小）。
                     // 带启动历史时不写会话基：加权顺序只属于本次查询，不能污染后续无加权复用。
                     if opt.launch_path_scores.is_none() {
@@ -1276,7 +1281,7 @@ impl SearchEngine {
         let flat_us = t_flat.elapsed().as_micros();
         let total = hits.len() as u32;
         let t_fin = std::time::Instant::now();
-        let out = Self::finalize_hits(store, &mut hits, q, opt, overlay, pin_res_ref)?;
+        let out = Self::finalize_hits(store, &mut hits, q, opt, overlay, pin_res_ref, dir_table)?;
         let fin_us = t_fin.elapsed().as_micros();
         if dbg {
             eprintln!(
@@ -1709,6 +1714,7 @@ impl SearchEngine {
         opt: &SearchOptions,
         overlay: &MetaOverlay,
         pin_res: &PinList<'_>,
+        dir_table: Option<&DirPathTable>,
     ) -> Result<Vec<SearchHit>> {
         let limit = q.limit as usize;
         if limit == 0 {
@@ -1717,8 +1723,15 @@ impl SearchEngine {
         let _dbg_fin = std::env::var("FINDX2_DEBUG_SEARCH").is_ok();
         let _t_sort = std::time::Instant::now();
         let _hits_total = hits.len();
-        let ordered: Vec<u32> =
-            Self::sort_top_k(store, overlay, hits, q, limit, opt.launch_path_scores.as_deref());
+        let ordered: Vec<u32> = Self::sort_top_k(
+            store,
+            overlay,
+            hits,
+            q,
+            limit,
+            opt.launch_path_scores.as_deref(),
+            dir_table,
+        );
         let _sort_us = _t_sort.elapsed().as_micros();
         let (out, stats) =
             Self::build_hit_page(store, &ordered, q, opt, overlay, pin_res, _dbg_fin)?;
@@ -1748,6 +1761,7 @@ impl SearchEngine {
         q: &ParsedQuery,
         k: usize,
         launch: Option<&std::collections::HashMap<String, u64>>,
+        dir_table: Option<&DirPathTable>,
     ) -> Vec<u32> {
         if k == 0 || hits.is_empty() {
             return vec![];
@@ -1874,6 +1888,9 @@ impl SearchEngine {
                 let v = hits;
                 if v.is_empty() {
                     vec![]
+                } else if let Some(table) = dir_table {
+                    // W2 folderRanks：无分配分段键（与旧 String 路径比较逐条等价）。
+                    sort_path_keys(store, table, v, k, q.sort_desc)
                 } else {
                     let desc = q.sort_desc;
                     let mut keyed: Vec<(u32, String)> = v
@@ -3538,6 +3555,232 @@ fn build_dir_path_table(store: &IndexStore) -> DirPathTable {
         ranges[i] = (start as u32, len as u32);
     }
     DirPathTable { buf, ranges }
+}
+
+/// 路径排序键（W2 folderRanks）：把「卷前缀 + 目录路径 + 文件名」拆成借用分段，
+/// 排序时按分段流式比较，**不再为每个 hit 构造全路径 `String`**。
+///
+/// 旧实现（Schwartzian `Vec<(u32, String)>`）在 429 万命中下要分配数百 MB 的路径串
+/// 并逐条做 `entry_display_path`；分段键的拼接结果与 [`IndexStore::entry_display_path`]
+/// **逐字节相同**（普通盘符 / WSL UNC 前缀 / 目录条目 / 大小写规则），tie 仍由
+/// entry_idx 决胜，因此排序与旧实现逐条等价。
+///
+/// 注：计划里的「目录整数 rank」在根目录文件与子目录竞争时（`C:\z` vs `C:\a\x`、
+/// `C:\_x` vs `C:\a\x`）并不等价于整串字节序——`\`(0x5C) 分隔符本身参与比较，
+/// 整串序不是 (目录, 名字) 元组序；所以这里用精确的无分配分段比较来落地目录排序加速。
+#[derive(Clone)]
+enum PathKeyBody {
+    /// 文件：`vol_prefix + 目录(去首尾 '\') + ["\"] + name(原始大小写)`。
+    File { dir_idx: u32 },
+    /// 目录条目：`vol_prefix + 目录自身小写路径(去首尾 '\')`，整段取自 [`DirPathTable`]。
+    Dir { dir_idx: u32 },
+    /// 兜底（表项缺失 / unix / 异常）：直接存 `entry_display_path` 的结果。
+    Own(String),
+}
+
+#[derive(Clone)]
+struct PathKey {
+    idx: u32,
+    vol: u16,
+    body: PathKeyBody,
+}
+
+/// 每卷的路径前缀字节（与 `compose_volume_dir_path` 的非 unix 分支一致）：
+/// 下标 0 = 无卷信息时的缺省前缀 `C:\`；下标 i+1 对应 `store.volumes[i]`。
+fn build_vol_prefixes(store: &IndexStore) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(store.volumes.len() + 1);
+    out.push(b"C:\\".to_vec());
+    for v in &store.volumes {
+        let bytes: Vec<u8> = if v.is_unix() {
+            Vec::new()
+        } else {
+            let prefix = v.root_prefix.trim_end_matches('\\');
+            let rb = v.root_prefix.as_bytes();
+            let drive_like =
+                v.root_prefix.len() == 3 && rb[1] == b':' && rb[0].is_ascii_alphabetic();
+            if !prefix.is_empty() && !drive_like {
+                let mut s = prefix.as_bytes().to_vec();
+                s.push(b'\\');
+                s
+            } else {
+                let letter = if v.volume_letter == 0 {
+                    'C'
+                } else {
+                    (v.volume_letter as char).to_ascii_uppercase()
+                };
+                format!("{letter}:\\").into_bytes()
+            }
+        };
+        out.push(bytes);
+    }
+    out
+}
+
+#[inline]
+fn trim_bs(mut s: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = s.split_first() {
+        if b == b'\\' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&b, rest)) = s.split_last() {
+        if b == b'\\' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn make_path_key(store: &IndexStore, table: &DirPathTable, idx: u32) -> PathKey {
+    let i = idx as usize;
+    let own = |store: &IndexStore| PathKey {
+        idx,
+        vol: 0,
+        body: PathKeyBody::Own(store.entry_display_path(i).unwrap_or_default()),
+    };
+    let Some(e) = store.entries.get(i) else {
+        return own(store);
+    };
+    let vol = store
+        .volume_for_entry_by_parent(i)
+        .or_else(|| store.volume_for_entry(i));
+    if vol.map(|v| v.is_unix()).unwrap_or(false) {
+        return own(store);
+    }
+    let vol_id = match vol {
+        Some(v) => store
+            .volumes
+            .iter()
+            .position(|x| std::ptr::eq(x, v))
+            .map(|p| p as u16 + 1)
+            .unwrap_or(0),
+        None => 0,
+    };
+    if e.is_dir_entry() {
+        let fr = store.frns.get(i).copied().unwrap_or(0);
+        if let Some(di) = store.directory_for_display(fr, e.dir_idx) {
+            if !trim_bs(table.get(di)).is_empty() {
+                return PathKey {
+                    idx,
+                    vol: vol_id,
+                    body: PathKeyBody::Dir { dir_idx: di },
+                };
+            }
+        }
+        return own(store);
+    }
+    let rel = table.get(e.dir_idx);
+    if rel.is_empty() && !store.resolve_dir_path_lower(e.dir_idx).is_empty() {
+        // 表项缺失但目录确实非根（拓扑序异常等兜底）：走 Own，绝不静默丢目录段。
+        return own(store);
+    }
+    PathKey {
+        idx,
+        vol: vol_id,
+        body: PathKeyBody::File {
+            dir_idx: e.dir_idx,
+        },
+    }
+}
+
+/// 取路径键的分段借用视图（最多 4 段：卷前缀 / 目录 / 分隔符 / 文件名）。
+#[inline]
+fn path_key_segments<'a>(
+    k: &'a PathKey,
+    store: &'a IndexStore,
+    table: &'a DirPathTable,
+    vols: &'a [Vec<u8>],
+) -> ([&'a [u8]; 4], usize) {
+    const E: &[u8] = b"";
+    match &k.body {
+        PathKeyBody::Own(s) => ([s.as_bytes(), E, E, E], 1),
+        PathKeyBody::Dir { dir_idx } => {
+            let vp: &[u8] = &vols[k.vol as usize];
+            let rel = trim_bs(table.get(*dir_idx));
+            ([vp, rel, E, E], 2)
+        }
+        PathKeyBody::File { dir_idx } => {
+            let vp: &[u8] = &vols[k.vol as usize];
+            let rel = trim_bs(table.get(*dir_idx));
+            let ent = &store.entries[k.idx as usize];
+            let name = store.name_bytes(ent);
+            if rel.is_empty() {
+                // 根目录文件：`C:\` + name（卷前缀已含结尾分隔符）
+                ([vp, name, E, E], 2)
+            } else {
+                ([vp, rel, b"\\", name], 4)
+            }
+        }
+    }
+}
+
+/// 两串「分段拼接后的字节流」做字典序比较（零分配）。
+#[inline]
+fn cmp_concat(a: &[&[u8]], b: &[&[u8]]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut i, mut j) = (0usize, 0usize);
+    let (mut ai, mut bi) = (0usize, 0usize);
+    loop {
+        while i < a.len() && ai >= a[i].len() {
+            i += 1;
+            ai = 0;
+        }
+        while j < b.len() && bi >= b[j].len() {
+            j += 1;
+            bi = 0;
+        }
+        if i >= a.len() || j >= b.len() {
+            break;
+        }
+        let x = &a[i][ai..];
+        let y = &b[j][bi..];
+        let m = x.len().min(y.len());
+        match x[..m].cmp(&y[..m]) {
+            Ordering::Equal => {
+                ai += m;
+                bi += m;
+            }
+            ord => return ord,
+        }
+    }
+    match (i >= a.len(), j >= b.len()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        _ => Ordering::Equal,
+    }
+}
+
+/// 路径排序的无分配实现：并行构键（每 hit 一个 `PathKey`）→ 分片有界 Top-K → 返回 idx。
+fn sort_path_keys(
+    store: &IndexStore,
+    table: &DirPathTable,
+    hits: &[u32],
+    k: usize,
+    desc: bool,
+) -> Vec<u32> {
+    if k == 0 || hits.is_empty() {
+        return vec![];
+    }
+    let vols = build_vol_prefixes(store);
+    let mut keys: Vec<PathKey> = hits
+        .par_iter()
+        .with_min_len(1024)
+        .map(|&idx| make_path_key(store, table, idx))
+        .collect();
+    let cmp_key = |a: &PathKey, b: &PathKey| -> std::cmp::Ordering {
+        let (sa, na) = path_key_segments(a, store, table, &vols);
+        let (sb, nb) = path_key_segments(b, store, table, &vols);
+        let primary = cmp_concat(&sa[..na], &sb[..nb]);
+        let primary = if desc { primary.reverse() } else { primary };
+        primary.then_with(|| a.idx.cmp(&b.idx))
+    };
+    select_top_k_slice_then_sort_par(&mut keys, k, cmp_key);
+    keys.into_iter().map(|key| key.idx).collect()
 }
 
 /// 用预建目录表取「全路径小写字节」：卷符 + 目录路径 + `\` + 小写名。
@@ -5761,6 +6004,92 @@ mod top_k_tests {
             let mut got = data.clone();
             select_top_k_slice_then_sort_par(&mut got, k, cmp);
             assert_eq!(got, want, "k={k}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod path_sort_tests {
+    use super::*;
+    use crate::index::IndexBuilder;
+    use crate::platform::RawEntry;
+
+    fn raw(id: u64, parent: u64, name: &str, dir: bool) -> RawEntry {
+        RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name: name.into(),
+            size: 1,
+            allocated: 0,
+            mtime: 1,
+            ctime: 1,
+            attrs: if dir { 0x10 } else { 0 },
+            is_dir: dir,
+        }
+    }
+
+    fn tricky_store() -> IndexStore {
+        let dirs_raw: Vec<RawEntry> = vec![
+            raw(100, 0, "root", true),
+            raw(101, 100, "a", true),
+            raw(102, 100, "ab", true),
+            raw(103, 100, "a b", true),
+            raw(104, 100, "_x", true),
+            raw(105, 100, "1dir", true),
+            raw(106, 101, "inner", true),
+            raw(107, 102, "inner", true),
+            raw(108, 100, "中文目录", true),
+            raw(109, 100, "UPPER", true),
+        ];
+        let mut files_raw: Vec<RawEntry> = Vec::new();
+        let dir_ids = [100u64, 101, 102, 103, 104, 105, 106, 107, 108, 109];
+        let names = [
+            "z", "_x", "a", "A.txt", "a.txt", "1", "ab", " b", "~", "中.txt", "readme.MD", "x\ty",
+        ];
+        let mut id = 1000u64;
+        for &d in &dir_ids {
+            for n in names {
+                files_raw.push(raw(id, d, n, false));
+                id += 1;
+            }
+        }
+        IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files_raw, dirs_raw, true)
+            .unwrap()
+    }
+
+    fn reference_path_sorted(store: &IndexStore, hits: &[u32], k: usize, desc: bool) -> Vec<u32> {
+        let mut keyed: Vec<(u32, String)> = hits
+            .iter()
+            .map(|&idx| (idx, store.entry_display_path(idx as usize).unwrap_or_default()))
+            .collect();
+        let cmp_key = |a: &(u32, String), b: &(u32, String)| {
+            let primary = if desc { b.1.cmp(&a.1) } else { a.1.cmp(&b.1) };
+            primary.then_with(|| a.0.cmp(&b.0))
+        };
+        select_top_k_slice_then_sort_par(&mut keyed, k, cmp_key);
+        keyed.into_iter().map(|(idx, _)| idx).collect()
+    }
+
+    #[test]
+    fn path_rank_order_equivalent() {
+        let store = tricky_store();
+        let table = build_dir_path_table(&store);
+        let hits: Vec<u32> = (0..store.entries.len() as u32).collect();
+        // 确认走的是无分配分段键热路径（不是集体退回 Own 兜底）。
+        let keys: Vec<PathKey> = hits.iter().map(|&i| make_path_key(&store, &table, i)).collect();
+        let own = keys
+            .iter()
+            .filter(|k| matches!(k.body, PathKeyBody::Own(_)))
+            .count();
+        assert_eq!(own, 0, "正常多卷/单卷目录下不应有条件外的 Own 兜底");
+        for desc in [false, true] {
+            for k in [1usize, 3, 17, hits.len()] {
+                let want = reference_path_sorted(&store, &hits, k, desc);
+                let got = sort_path_keys(&store, &table, &hits, k, desc);
+                assert_eq!(got, want, "desc={desc} k={k}");
+            }
         }
     }
 }

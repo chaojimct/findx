@@ -19,7 +19,8 @@
     - 段目录 `V6_VERSION = 8`：`entries.dat` 32B/条 + `allocated.dat` 8B/条；`manifest` 仍只有 `version`；读取兼容 v6(32B 无列)/v7(40B 内联拆列)/v8(32B + `allocated.dat` mmap 按需缺页，加载后稳态 RSS 不含该列页)；v7/v6 老代际首次增量提交返回 `NeedFull` 自动升级为 v8 全量快照；`publish_trigram_snapshot` / legacy flat `resolve_base` 文件清单同步纳入 `allocated.dat`；单文件 `index.bin` 仍写 v7 40B 布局（读时拆列）。
     - 验证：`cargo test -p findx2-core --lib -- --test-threads=1` → 118 passed / 0 failed / 9 ignored；`cargo test -p findx2-core --tests -- --test-threads=1` 全绿（v6_roundtrip 19、upgrade_candidate 7 等）；`cargo check --workspace --all-targets` 通过（顺手修复 `findx2-gui-native/tests/indexed_fixture.rs` 里 ignored 用例的 `matches!` 缺 `..` 编译错）。
     - 运维注意（MACT-HOME）：C 盘只剩 ~3 GB，cargo 构建请设 `$env:CARGO_TARGET_DIR='D:\cargo-target\findx-main'`（D 盘 400+ GB 空闲）；不要把大 target 写回 C 盘。测试仍用 `$env:TMP=$env:TEMP=<repo>\target\tmp-tests`（小体积临时文件）。
-  - 剩余：W2 其余（持久化 NameBits / folderRanks / 名字特征字节）、W3 v8 压缩快照与冷加载（W1 的 v8「未压缩快照」已就位，W3 在同一代际格式上加 zstd 分块）。
+  - W2「folderRanks / 路径整数序」已落地（`search.rs`）：新增 `PathKey`（`File{dir_idx}` / `Dir{dir_idx}` / `Own` 兜底）+ `path_key_segments` + `cmp_concat`，`sort:path` 排序改为「卷前缀 + 目录路径（借用 `DirPathTable`）+ 分隔符 + 文件名」分段流式比较，不再为每个 hit 调 `entry_display_path` 分配全路径 `String`；每 hit 仅 1 个小结构体（~32B，无堆分配）。`sort_top_k` / `finalize_hits` 增加 `dir_table` 参数，`search()` 与 `search_paged()` 在 `sort:path` 时也复用按 revision 缓存的 `DirPathTable`（unix 卷或表缺失时回退旧 String 路径）。**为何不用目录整数 rank**：根目录文件与子目录竞争时（`C:\z` vs `C:\a\x`、`C:\_x` vs `C:\a\x`）`\`(0x5C) 分隔符参与字节比较，整串序 ≠ (目录, 名字) 元组序，整数 rank 不等价；分段比较精确且零分配。新增单测 `path_rank_order_equivalent`：构造含根目录文件 / 前缀目录（`a`、`ab`、`a b`、`_x`、`1dir`、`UPPER`、`中文目录`）/ 同名大小写变体 / 目录条目自身的 130 条 fixture，与旧 `String` 路径比较在 asc/desc × k={1,3,17,all} 下逐条等价，并断言 0 条走 `Own` 兜底；`cargo test -p findx2-core --lib -- --test-threads=1` → 119 passed / 0 failed / 9 ignored；`cargo check --workspace --all-targets` 通过。
+  - 剩余：W2 其余（持久化 NameBits / 名字特征字节）、W3 v8 压缩快照与冷加载（W1 的 v8「未压缩快照」已就位，W3 在同一代际格式上加 zstd 分块）。
 
 
 
