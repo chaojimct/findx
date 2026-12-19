@@ -106,3 +106,5 @@ pub mod installer_health;
 pub mod gui_quit;
 
 pub mod legacy_compat;
+
+pub mod screenshot_mode;

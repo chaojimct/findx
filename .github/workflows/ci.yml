@@ -51,6 +51,8 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -60,6 +62,9 @@ jobs:
       - name: 工作区测试（不含 GUI）
         # 串行：并行跑时 temp 目录 + 超时类测试相互抖动（本地已验证：串行全绿，并行随机红）。
         run: cargo test --workspace --locked --exclude findx2-gui-native -- --test-threads=1
+
+      - name: clippy -D warnings（非 GUI 工作区，E5）
+        run: cargo clippy --workspace --locked --exclude findx2-gui-native -- -D warnings
 
       - name: xdoc 可复用库发布前校验（元数据/依赖链/发布顺序/gpui-kit pin）
         run: python3 scripts/check_xdoc_publish.py

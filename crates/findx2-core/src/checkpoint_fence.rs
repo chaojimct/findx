@@ -303,7 +303,9 @@ allocated: 0,
         }
     }
     fn deadline() -> Instant {
-        Instant::now() + Duration::from_secs(2)
+        // 慢盘（Windows D: HDD / 高负载 CI）上 2 s 会把正常 checkpoint 误判超时；
+        // 超时语义测试使用显式短 deadline，本 helper 只给正常路径留足余量。
+        Instant::now() + Duration::from_secs(10)
     }
     #[test]
     fn checkpoint_fence_actual_generation_instance_nonce_and_raw_writer_exclusion() {

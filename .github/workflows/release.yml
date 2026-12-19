@@ -101,6 +101,51 @@ jobs:
           $publishArg = '/DPublishDir=' + ($stageAbs.Replace('\', '/'))
           & $iscc /DUpgradeGatesApproved=1 /DMyAppVersion=$v $publishArg $iss
 
+      - name: X12 代码签名（可选，CI secret）
+        shell: pwsh
+        env:
+          FINDX_SIGNING_PFX_B64: ${{ secrets.FINDX_SIGNING_PFX_B64 }}
+          FINDX_SIGNING_PFX_PASSWORD: ${{ secrets.FINDX_SIGNING_PFX_PASSWORD }}
+        run: |
+          $v = "${{ needs.meta.outputs.version }}"
+          $targets = @()
+          foreach ($f in @("installer\stage\FindX.exe","installer\stage\findx2.exe","installer\stage\fx.exe","installer\stage\findx2-service.exe","dist\FindX-$v-setup.exe")) {
+            if (Test-Path $f) { $targets += $f }
+          }
+          if ($targets.Count -gt 0) { & pwsh -NoProfile -File scripts/sign-artifacts.ps1 -Path ($targets -join ',') }
+
+      - name: X12 分发矩阵打包（便携版/离线包/Scoop/WinGet/更新清单）
+        shell: pwsh
+        run: |
+          $v = "${{ needs.meta.outputs.version }}"
+          & pwsh -NoProfile -File scripts/package-dist-matrix.ps1 -Version $v -Stage "installer\stage" -Dist "dist"
+
+      - name: X12 验签与 SHA256 校验
+        shell: pwsh
+        env:
+          FINDX_SIGNING_PFX_B64: ${{ secrets.FINDX_SIGNING_PFX_B64 }}
+        run: |
+          $v = "${{ needs.meta.outputs.version }}"
+          $targets = @()
+          foreach ($f in @("installer\stage\FindX.exe","installer\stage\findx2.exe","installer\stage\fx.exe","installer\stage\findx2-service.exe","dist\FindX-$v-setup.exe")) {
+            if (Test-Path $f) { $targets += $f }
+          }
+          if ($env:FINDX_SIGNING_PFX_B64) {
+            & pwsh -NoProfile -File scripts/verify-signatures.ps1 -Path ($targets -join ',') -RequireSigned
+          } else {
+            & pwsh -NoProfile -File scripts/verify-signatures.ps1 -Path ($targets -join ',')
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: X12 国内镜像同步（可选，配置 secret 后生效）
+        shell: pwsh
+        env:
+          FINDX_CN_MIRROR_ROOT: ${{ secrets.FINDX_CN_MIRROR_ROOT }}
+        run: |
+          $v = "${{ needs.meta.outputs.version }}"
+          if ($env:FINDX_CN_MIRROR_ROOT) { & pwsh -NoProfile -File scripts/sync-cn-mirror.ps1 -Dist "dist" -Version $v }
+          else { Write-Host "未配置 FINDX_CN_MIRROR_ROOT，跳过国内镜像同步" }
+
       - name: Collect artifacts
         shell: pwsh
         run: |

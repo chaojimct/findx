@@ -868,6 +868,7 @@ impl MainWindow {
             let s = session.read(cx);
             s.prefs.onboarding_version < super::welcome_window::ONBOARDING_VERSION
                 && !crate::installer_health::active()
+                && !crate::screenshot_mode::active()
                 && crate::isolation::development_var_os("FINDX_NATIVE_USAGE_OPEN").is_none()
                 && crate::isolation::development_var_os("FINDX_NATIVE_SKIP_ONBOARDING").is_none()
         };

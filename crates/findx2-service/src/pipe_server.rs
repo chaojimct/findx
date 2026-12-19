@@ -114,7 +114,7 @@ pub async fn pipe_accept_loop(pipe_path: String, slot: EngineSlot) -> anyhow::Re
     }
     // 任一 worker 退出（无论 Ok 还是 Err）都视为致命：accept 能力缺损必须让
     // 外层 main 看到（沿用旧语义：listener 起不来不静默 hang，而是直接报错退出）。
-    while let Some(r) = set.join_next().await {
+    if let Some(r) = set.join_next().await {
         match r {
             Err(e) => return Err(anyhow::anyhow!("accept worker 崩溃: {e}")),
             Ok(Err(e)) => return Err(e),

@@ -97,3 +97,13 @@
 - **插件环境清空仍要保留解释器定位变量**：`env_clear()` 后必须回填 `PATH`/`SYSTEMROOT`/`COMSPEC`/`WINDIR`，否则 `cmd.exe`/`sh` 找不到或系统 DLL 加载失败；云 embedding 的 API Key 只从显式环境变量名读取，不进入插件环境。
 - **语义搜索云后端先报费用再发送**：收集语料（本地读文件、不联网）后先打印字符数/token/费用，未带 `--confirm-cost` 直接返回错误；查询向量同样门禁。`semantic-search` 默认关闭，缺 `--enable-semantic` 在任何索引读取前报错。
 - **C 盘再次写满时 PowerShell 工具先失效**：`PowerShell` 工具写临时脚本报 `system_error=28` 时，可用 `omni_device_use` 的 Node REPL `fs.statfsSync('C:\\',{bigint:true})` 查真实空闲，`fs.truncateSync` 截断活跃日志、`fs.rmSync` 清理 `Doubao\User Data` 缓存目录（被占用文件跳过即可，释放部分空间后 PowerShell 恢复）。
+
+## W12（2.8.7）
+- **C 盘满导致测试进程异常退出**：C 盘仅剩 ~163 MB 时 `cargo test` 子进程以 `0x81000070` 异常退出且无测试输出；用 Node REPL 清理 `gecko_cache`/`Default\\Cache`/Temp 并截断 `sdk_storage\\log` 大日志释放空间后同命令通过。构建统一 `CARGO_TARGET_DIR=D:\\cargo-target\\findx-main`、临时目录 `D:\\findx-tmp-tests`。
+- **GPUI `Window::set_scale_factor` 仅 test/test-support 可见**：截图模式不要调用 `set_scale_factor`；改用公开的 `window.set_rem_size(gpui_kit::px(16.0 * scale))` 以 rem 基准缩放整 UI；`cx.quit()` 需 `use gpui_kit::AppContext as _;`。
+- **clippy 历史基线**：~700 条历史 warning 不适合在 2.8.7 一次性改写，采用非 GUI crate 根文件集中 `#![allow(...)]` 显式豁免 + CI `-D warnings` 防新增；真实逻辑阻断（`pipe_server.rs` `while let` 单次循环）必须修代码而非豁免。
+- **GitHub API 经本机代理 TLS 握手超时**：`gh run list`/`curl` 偶发 `TLS handshake timeout`；先确认代码/门禁/推送结果，网络恢复后重查 Actions 与 Release 资产，不凭超时判失败。
+- **`checkpoint_fence` 测试的 2 s 正常 deadline 在慢盘偶发失败**：本机 D: HDD 上 `checkpoint_fence_admitted_writer_drain_timeout_then_retry` 第二次正常 checkpoint 报 `checkpoint cancelled/timed out after IO`；正常路径 helper `deadline()` 从 2 s 放宽到 10 s（超时语义测试本身用显式 15/100 ms deadline，不受影响），core lib pinyin 全量 140 passed。
+- **`make_bench_fixture` 的目录必须放 `build_from_raw` 第二参数**：第一参数是文件、第二参数是目录；把子目录当文件塞进第一参数会导致路径退化为根目录扁平路径，内容索引虽然报候选 500 但抽不到真实路径（成功 0 篇）。
+- **`runtime_lifecycle` 正常路径测试的 2–3 s 等待在慢盘超时**：D: HDD 上 `runtime_actual_precaptured_persister_drains_before_frozen_observation`、`runtime_failed_prepare_real_writer_stages_keep_ram_reopen_and_retry`、`runtime_real_metadata_pipeline_and_queued_child_finish_while_closing` 报 `checkpoint cancelled/timed out after IO` 或 `Timeout`；`until()` 3→10 s、结果通道 `recv_timeout` 2→8 s 后稳定通过。显式超时语义测试仍用 15/100 ms 短 deadline，不在放宽范围内。
+- **独立 `fuzz/` workspace 需自带锁文件且 API 走子模块**：`cargo check --offline --manifest-path fuzz/Cargo.toml` 无 `Cargo.lock` 时解析 `pin-project-lite 0.2.17` 被 yanked 直接失败；复制根 `Cargo.lock` 让 cargo 离线生成 `fuzz/Cargo.lock` 后通过（提交锁文件）。`extract_text_from_bytes` 未在 `findx2-content` 根重导出，须写 `findx2_content::extract::extract_text_from_bytes`。

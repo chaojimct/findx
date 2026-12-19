@@ -8,6 +8,18 @@
 
 # Changelog
 
+## [2.8.7] - 2026-12-19
+
+### B6 第二批：X12 分发矩阵与签名 + B7：W12 工程护栏
+
+- **X12 增量更新检查**：新增 `findx2 update-check --current-version <ver> --manifest <file|url> [--channel stable] --json`（`crates/findx2-cli/src/update.rs`），semver 比较并返回最新版本、`update_available` 与资产清单；测试 `x12_version_compare_and_manifest_update_check`。
+- **X12 分发矩阵**：`scripts/package-dist-matrix.ps1` 生成便携版 zip、离线 zip、Scoop 清单、WinGet 清单 zip、增量更新 JSON 与分发索引 JSON；`scripts/sign-artifacts.ps1`（CI secret 驱动 signtool SHA-256 + 时间戳，无密钥跳过）、`scripts/verify-signatures.ps1`（Authenticode 状态 + SHA-256 + 可选强制验签/清单校验）、`scripts/sync-cn-mirror.ps1`（本地目录/rclone 远端，`-DryRun`，无配置跳过）；`release.yml` 接入这些步骤，`check_release_assets.py` 放行新产物；文档 `docs/distribution.md`。
+- **W12 E5 clippy**：CI 新增 `cargo clippy --workspace --locked --exclude findx2-gui-native -- -D warnings`；非 GUI crate 根文件集中豁免历史低风险风格 lint；修复 `pipe_server.rs` `while let` 永不循环阻断（改 `if let`）。
+- **W12 E5 fuzz 夜跑**：新增独立 `fuzz/` crate（`query_parser` / `tri_parse` / `content_extract` 三个 libFuzzer target）与 `.github/workflows/nightly.yml`（每日 19:30 UTC 定时 + 手动触发，每 target 60 s）。
+- **W12 C4 verify-content 夜跑**：`nightly.yml` 用 `examples/make_verify_fixture.rs` 生成夹具并跑 `verify-content --sample 10`，按版本上传 JSON 工件。
+- **W12 E4 截图回归**：`findx2-gui-native` 增加 `screenshot_mode`（`FINDX_SCREENSHOT_DIR` / `FINDX_SCREENSHOT_SCALE` / `FINDX_PROFILE`，按比例调整 rem、跳过 onboarding、自动退出）；`scripts/screenshot-regression.ps1` 四档 100/125/150/175% 抓窗 + 16×16 均值哈希对比基线（`docs/screenshots-baseline/`）。
+- **W12 基准常驻**：新增 `scripts/bench-all.ps1` 串联 `bench-search`/`bench-load`/`bench-content` 输出 `docs/perf-baseline-<date>.md` 与可复现夹具 `examples/make_bench_fixture.rs`。
+
 ## [2.8.6] - 2026-12-19
 
 ### B6 第一批：X10 插件系统最小版 + X11 语义搜索
