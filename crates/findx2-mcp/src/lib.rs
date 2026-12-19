@@ -31,6 +31,7 @@
 //! - [`tool`]：工具注册表与危险分级
 //! - [`audit`]：审计日志
 //! - [`service_client`]：命名管道客户端
+//! - [`tools_fs`]：读文件 / 列目录 / 元数据 / 最近修改 / 打开与定位
 //! - [`tools_read`]：只读工具
 //! - [`server`]：MCP 主循环
 //!
@@ -44,8 +45,9 @@ pub mod jsonrpc;
 pub mod server;
 pub mod service_client;
 pub mod tool;
-pub mod tools_read;
+pub mod tools_fs;
 pub mod tools_meta;
+pub mod tools_read;
 pub mod tools_write;
 
 pub use audit::{AuditEntry, AuditSink, FileAudit, MemoryAudit, NullAudit};

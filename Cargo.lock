@@ -2198,6 +2198,7 @@ dependencies = [
  "findx2-linux",
  "findx2-macos",
  "findx2-mcp",
+ "findx2-notify",
  "findx2-windows",
  "pdfium-render",
  "rayon",

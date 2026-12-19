@@ -264,8 +264,16 @@ pub fn default_registry() -> ToolRegistry {
     r.register(Box::new(crate::tools_read::UsageTop));
     r.register(Box::new(crate::tools_read::DiskReport));
     r.register(Box::new(crate::tools_read::ListTags));
+    // X4：文件系统查询与定位（只读/定位，不修改文件）
+    r.register(Box::new(crate::tools_fs::ReadFileText));
+    r.register(Box::new(crate::tools_fs::ListFolder));
+    r.register(Box::new(crate::tools_fs::ListFiles));
+    r.register(Box::new(crate::tools_fs::GetFileInfo));
+    r.register(Box::new(crate::tools_fs::RecentFiles));
     // 计划（不改文件，无需审批）
     r.register(Box::new(crate::tools_write::OrganizePlan));
+    r.register(Box::new(crate::tools_fs::OpenItem));
+    r.register(Box::new(crate::tools_fs::ShowInFolder));
     // 写操作（必须审批）
     r.register(Box::new(crate::tools_write::OrganizeApply));
     r.register(Box::new(crate::tools_write::UndoOperation));

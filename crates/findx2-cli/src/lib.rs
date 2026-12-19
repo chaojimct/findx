@@ -222,6 +222,24 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         list_tools: bool,
     },
+    /// 直接调用一个 MCP 工具并把 JSON 结果打印到 stdout（脚本 / AI / 排障用；
+    /// 与 `findx2 mcp` 共用同一套工具实现与审计）。示例：
+    /// `fx do read_file_text --args "{\"path\":\"C:\\\\a.txt\"}"`。
+    #[cfg(windows)]
+    #[command(alias = "tool")]
+    Do {
+        /// 工具名（见 `findx2 mcp --list-tools`）
+        tool: String,
+        /// 工具参数 JSON（默认 `{}`）
+        #[arg(long, default_value = "{}")]
+        args: String,
+        /// 连接 findx2-service 的管道名（默认 findx2）
+        #[arg(long, default_value = "findx2")]
+        pipe: String,
+        /// 审计日志目录（默认 %LOCALAPPDATA%\FindX\audit）
+        #[arg(long)]
+        audit_dir: Option<std::path::PathBuf>,
+    },
     /// 加载索引并轮询 USN 增量，周期性将 `last_usn` 写回 index.bin（别名 `daemon`）
     #[cfg(windows)]
     #[command(alias = "daemon")]
@@ -580,6 +598,15 @@ pub fn run() -> Result<()> {
             list_tools,
         } => {
             run_mcp(&pipe, audit_dir.as_deref(), list_tools)?;
+        }
+        #[cfg(windows)]
+        Commands::Do {
+            tool,
+            args,
+            pipe,
+            audit_dir,
+        } => {
+            run_do(&tool, &args, &pipe, audit_dir.as_deref())?;
         }
         Commands::FirstRunBench(args) => {
             bench::run_first_run_bench(args)?;
@@ -1212,6 +1239,56 @@ fn run_mcp(
         .map_err(|e| findx2_core::Error::Platform(format!("MCP stdio 循环失败: {e}")))?;
     eprintln!("FindX MCP 服务退出（处理 {handled} 条请求）");
     Ok(())
+}
+
+/// 直接调用一个 MCP 工具（与 `findx2 mcp` 共用注册表、后端与审计）。
+///
+/// stdout 只输出工具结果 JSON，人类可读错误通过 `Err` 返回。
+#[cfg(windows)]
+fn run_do(
+    tool_name: &str,
+    args_json: &str,
+    pipe: &str,
+    audit_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    use findx2_mcp::{default_registry, FileAudit, NullAudit};
+    let registry = default_registry();
+    let tool = registry.get(tool_name).ok_or_else(|| {
+        let names: Vec<&str> = registry.all().iter().map(|t| t.name()).collect();
+        findx2_core::Error::Platform(format!(
+            "未知工具 {tool_name}；可用工具：{}",
+            names.join(", ")
+        ))
+    })?;
+    let args: serde_json::Value = serde_json::from_str(args_json)
+        .map_err(|e| findx2_core::Error::Platform(format!("--args 不是合法 JSON: {e}")))?;
+    let audit: Box<dyn findx2_mcp::AuditSink> = match audit_dir {
+        Some(dir) => Box::new(FileAudit::new(dir)),
+        None => match FileAudit::default_location() {
+            Some(a) => Box::new(a),
+            None => Box::new(NullAudit),
+        },
+    };
+    let backend = findx2_mcp::ServiceClient::new(pipe);
+    let mut notifier = findx2_notify::Dispatcher::new(findx2_notify::DispatcherConfig {
+        capacity: 16,
+        spool_dir: findx2_notify::default_spool_dir(),
+    });
+    let mut ctx = findx2_mcp::tool::ToolContext {
+        backend: &backend,
+        notifier: &mut notifier,
+        audit: &*audit,
+    };
+    match tool.call(&mut ctx, &args) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v)?);
+            Ok(())
+        }
+        Err(e) => Err(findx2_core::Error::Platform(format!(
+            "工具 {tool_name} 失败: {}",
+            e.message
+        ))),
+    }
 }
 
 #[cfg(test)]
