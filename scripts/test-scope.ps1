@@ -44,8 +44,16 @@ if ($cmds.Count -eq 0) {
   exit 0
 }
 
-$env:TMP = Join-Path $root 'target\tmp-tests'
-$env:TEMP = $env:TMP
+$tmpOverride = $env:FINDX_TEST_TMP
+if ($tmpOverride) {
+  # 系统盘紧张时允许把测试临时目录放到其它卷；注意必须是真实路径（不要用指向其它卷的 junction，
+  # 否则 Windows 测试按路径盘符推导卷根会与真实 FRN 所在卷不一致，OpenFileById 会 open_failed）。
+  $env:TMP = $tmpOverride
+  $env:TEMP = $tmpOverride
+} else {
+  $env:TMP = Join-Path $root 'target\tmp-tests'
+  $env:TEMP = $env:TMP
+}
 New-Item -ItemType Directory -Force $env:TMP | Out-Null
 
 $failed = @()

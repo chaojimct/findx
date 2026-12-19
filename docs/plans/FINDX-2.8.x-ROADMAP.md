@@ -42,7 +42,13 @@
   - `bench-load` v7 中位 2343.1 ms（min 2107.6 / max 14129.7 首次冷盘）。
   - W3 `v9_real_corpus_bench`：原始段 964.4 MB → 落盘 **320.4 MB**（ratio 0.332），全量压缩保存 3102 ms，冷加载 **[1900.8, 1999.3, 2067.7] ms 中位 1999.3 ms**（同语料 v7 2343 ms；对比 8.5M 验收口径 1.5 s 按条目线性外推约 1.17 s）。
   - 2.8.0 版本文件（Cargo.toml/Cargo.lock/installer/CHANGELOG/release/2.8.0.md）已更新；`scripts/check_repo.ps1`、`scripts/test-scope.ps1 -Execute`（修复脚本补齐 `--test-threads=1`，否则 core 故障注入测试并发互抢）、`python scripts/check_release.py --expected-version 2.8.0 --require-ready` 通过，tag `v2.8.0` CI 三平台与 Release 构建/发布全绿。
-- 下一批：B2 / 2.8.1（W4 bulk 直读、W5 DocText 缓存 + 指纹去重）。
+- **B2 / 2.8.1 已发布**（tag `v2.8.1`，见 `release/2.8.1.md`）：W4 bulk 直读 + W5 DocText 缓存 / 内容指纹去重核心落地。
+  - W4：新增 `crates/findx2-windows/src/bulk_read.rs`（`BulkMode::{RawVolume,FileId,Disabled}`、`check_bulk_safe`、`OpenFileById(READ_CONTROL)` ACL 预检、`GetFileInformationByHandle` 复核、RawVolume VDL + LCN 序 32 MB 块读 + 首尾 4 KB 抽样回退）、`crates/findx2-content/src/bulk.rs`（类型阈值 / `FINDX_BULK_READ` 开关 / 拥挤目录 / 纯文本字节直读）、`build.rs` 接入与统计、`bench-content --bulk on|off`。
+  - W4 验收（MACT-HOME，非管理员 FileId 模式，C: NVMe 临时语料+索引，10 万文件，每目录 250）：off 35.11 s（2848 docs/s）→ on 20.60 s（4853 docs/s）**1.70×**（要求 ≥1.5×）；bulk_reads=100000、bulk_bytes=11,038,378、bulk_fallbacks=0、failed=0、A/B 不漏文件且搜索一致。1 万文件校准 3.32→1.82 s（1.83×）。
+  - W5：`doctext.rs` 单 `pack.dat` 追加（`FXD1` + raw_len + crc32 + zstd level 1 + 行/页表）+ `refs.json` 每 256 变更原子落盘、128-bit SHA-256 指纹共享、64 MB LRU、死文本 >32 MB 或 >活文本 GC；`snippet.rs` 优先命中 + 缺失异步回填；PPTX `\x0c` 分页；`DocMeta.fingerprint`；`FINDX_DEDUPE` 开关。测试：1000 副本 dedup_hits=999 / record_count=2、pack 近常数、删源后摘要命中、共享删除安全、缓存缺失异步回填、10 MB 文本摘要 48–50 ms（≤100 ms）；`w4_bulk.rs` 2 功能 + 1 ignored 10 万基准、`w5_doctext_fingerprint.rs` 3 测试、`doctext` 5 单测全过。
+  - 踩坑/容错：DocText refs 写盘失败清零 pending 计数（否则每篇重试刷盘刷日志）+ 失败日志首条/每 1000 条限流；10 万语料放 C 盘曾触发 `os error 112` 污染 A/B，大基准用 `FINDX_W4_INDEX_DIR` 分离索引输出；记录于 `docs/pitfalls/index.md`。
+  - **未在本机实测 / 后续补齐（不宣称完成）**：当前会话非管理员 → `RawVolume`（整卷 SYSTEM 直读）未实测、E: 类盘 ≥800 MB/s 未测（本机 D:/E: 为 SATA HDD，C: NVMe 仅剩 ~0.2 GB 且生产服务持续写代际）；同物理盘多卷串行、bulk 与文件索引写锁互斥 / SearchGuard 空闲与电池档位联动、USN 水位前后比对未接入实测；10 MB PDF 摘要目前以 10 MB 文本 fixture 覆盖，PDF 样本待补。
+- 下一批：B3 / 2.8.2（W6 脏文档直读 + CLOSE 唤醒、W7 抽取沙箱补齐；同时补 W4 上述提权/多卷联动实测项）。
 
 
 

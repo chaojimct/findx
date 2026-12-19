@@ -2712,6 +2712,7 @@ fn apply_job(
                 size,
                 meta: t.meta.clone(),
                 tags: doc_tags,
+                fingerprint: None,
             };
             index.index_doc(&meta, &t.text).map_err(|_| ())?;
             // 辅库同写：拼音文本由原文派生（与回填同一算法），失败不影响主库。
@@ -2825,6 +2826,7 @@ mod merged_search_tests {
                     size: body.len() as u64,
                     meta: Default::default(),
                     tags: Vec::new(),
+                    fingerprint: None,
                 },
                 body,
             )

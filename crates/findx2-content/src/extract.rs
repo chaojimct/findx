@@ -697,6 +697,20 @@ fn is_probably_text(path: &Path) -> bool {
     !buf[..n].contains(&0)
 }
 
+/// W4/W5：对已读入内存的纯文本/代码字节直接解码抽取（bulk 直读与指纹去重共用）。
+/// 仅用于纯文本类（非富格式/非图片）；语义与 `extract_plain` 一致（三级解码 + 入库上限截断）。
+pub fn extract_text_from_bytes(path: &Path, bytes: &[u8]) -> Result<ExtractedText> {
+    let cap = indexed_text_cap().min(max_text_bytes()) as usize;
+    let raw = &bytes[..bytes.len().min(cap)];
+    let (text, _) = decode_best_effort(raw);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    Ok(finish(path, &ext, text, raw.len() as u64, (0, 0)))
+}
+
 /// 纯文本/代码路径：整读 → UTF-8 / GB18030 / lossy 三级解码。
 fn extract_plain(path: &Path) -> Result<ExtractedText> {
     // 只读到「入库文本上限」，不整读大文件：

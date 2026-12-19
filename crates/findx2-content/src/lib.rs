@@ -5,7 +5,9 @@
 //!   `volume_id + frn` 与 `IndexStore` 做关联（Rename 零重抽，Delete 删 doc）。
 //! - schema v1 冻结字段，升级走版本号 + 重建，不做在线迁移。
 
+pub mod bulk;
 pub mod build;
+pub mod doctext;
 pub mod error;
 pub mod extract;
 pub mod facts;

@@ -10,7 +10,9 @@
 //! 因此拆成两步：`plan_range_from_store`（store 读锁只拿毫秒级）
 //! + `build_from_plan`（无锁抽取入库）。CLI 单线程独占，直接用 `build_from_store`。
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use findx2_core::{volume_key_for, IndexStore};
 use rayon::prelude::*;
@@ -20,6 +22,61 @@ use crate::{
     should_extract_known,
     DocMeta, Error, Result,
 };
+
+/// W5 去重缓存单条：同指纹只做一次抽取（`OnceLock` 让并发重复文件等待首个完成）。
+struct DedupText {
+    meta: crate::extract::ExtractMeta,
+    text: String,
+    raw_bytes: u64,
+}
+
+#[derive(Clone)]
+enum DedupOutcome {
+    Ok { meta: crate::extract::ExtractMeta, text: Arc<String>, raw_bytes: u64 },
+    Cloud,
+    Err(String),
+}
+
+type DedupeSlot = Arc<OnceLock<DedupOutcome>>;
+type DedupeMap = HashMap<[u8; 16], DedupeSlot>;
+
+fn ext_lower_of(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn parent_dir_key(path: &str) -> String {
+    match path.rfind(['\\', '/']) {
+        Some(i) => path[..i].to_ascii_lowercase(),
+        None => String::new(),
+    }
+}
+
+/// W4：拥挤目录（≥ `crowded_min` 个文件且 ≥ `crowded_pct`% 同扩展名）默认后置/跳过 bulk。
+fn crowded_dirs(items: &[PlanItem], th: &crate::bulk::BulkThresholds) -> HashSet<String> {
+    let mut exact: HashMap<String, (usize, HashMap<String, usize>)> = HashMap::new();
+    for it in items {
+        let e = exact
+            .entry(parent_dir_key(&it.path))
+            .or_insert_with(|| (0, HashMap::new()));
+        e.0 += 1;
+        *e.1.entry(ext_lower_of(&it.path)).or_insert(0) += 1;
+    }
+    exact
+        .into_iter()
+        .filter(|(_, (total, exts))| {
+            if *total < th.crowded_min || *total == 0 {
+                return false;
+            }
+            let top = exts.values().copied().max().unwrap_or(0);
+            top * 100 >= *total * th.crowded_pct as usize
+        })
+        .map(|(k, _)| k)
+        .collect()
+}
 
 /// PDF 抽取诊断：全盘只有几千个 PDF，却出现「索引里搜得到文件名、搜不到正文」
 /// 且失败样本里看不到一条 PDF 的情况，说明它们在某个环节被静默吞掉了。
@@ -85,6 +142,13 @@ pub struct BuildStats {
     /// 收尾段总耗时（最终 commit + 段合并等待 + drop writer），微秒。
     /// 里面已单独计过 `commit_us` / `finish_us`，剩下的差值是 drop 成本。
     pub tail_us: u64,
+    /// W5：指纹去重命中数（同内容副本只抽一次）与 bulk（W4）统计。
+    pub dedup_hits: u64,
+    pub bulk_reads: u64,
+    pub bulk_bytes: u64,
+    pub bulk_fallbacks: u64,
+    /// bulk 回退原因样本（前 100 条）。
+    pub bulk_fallback_reasons: Vec<String>,
     /// 前 100 个失败样本（路径 + 原因），供诊断失败构成用；多了不存。
     pub failed_samples: Vec<String>,
 }
@@ -949,6 +1013,10 @@ pub struct ContentBuilder {
     fresh: bool,
     since_commit: std::cell::Cell<u64>,
     last_commit: std::cell::Cell<std::time::Instant>,
+    /// W5：内容指纹 → 一次性抽取结果（跨批次/并发共享）。
+    dedupe: Mutex<DedupeMap>,
+    /// W4：bulk 直读会话（开关 / 阈值 / 按卷读取器缓存）。
+    bulk: crate::bulk::BulkSession,
 }
 
 /// 中途 commit 阈值：入库篇数到这个数就提交一次。
@@ -989,6 +1057,8 @@ impl ContentBuilder {
             fresh,
             since_commit: std::cell::Cell::new(0),
             last_commit: std::cell::Cell::new(std::time::Instant::now()),
+            dedupe: Mutex::new(HashMap::new()),
+            bulk: crate::bulk::BulkSession::new(),
         })
     }
 
@@ -1024,7 +1094,7 @@ impl ContentBuilder {
     use std::sync::mpsc;
 
     enum BuildMsg {
-        Doc(DocMeta, String, u64),
+        Doc(DocMeta, String, u64, bool),
         Batch {
             skipped: u64,
             failed: u64,
@@ -1038,6 +1108,13 @@ impl ContentBuilder {
             stat_us: u64,
             extract_us: u64,
             send_us: u64,
+            /// W5：本批去重命中数（复用已有抽取结果，未重复抽取）。
+            dedup_hits: u64,
+            /// W4：本批 bulk 直读成功次数 / 字节数 / 回退次数与原因样本。
+            bulk_reads: u64,
+            bulk_bytes: u64,
+            bulk_fallbacks: u64,
+            bulk_reasons: Vec<String>,
             /// 本批按卷汇总：`(卷键, 尝试数, 抽取微秒)`。
             per_volume: Vec<(String, u64, u64)>,
         },
@@ -1052,6 +1129,9 @@ impl ContentBuilder {
         stat_us: u64,
         extract_us: u64,
         volume: String,
+        dedup_hit: bool,
+        bulk_read_bytes: u64,
+        bulk_fallback: Option<&'static str>,
     }
 
     const SAMPLE_PER_BATCH: usize = 16;
@@ -1092,6 +1172,19 @@ impl ContentBuilder {
         cancelled = true;
         cancel.store(true, Ordering::Relaxed);
     }
+    // W4：拥挤目录整批预计算（只在 bulk 开关开启时需要）。
+    let crowded = if self.bulk.enabled {
+        crowded_dirs(items, &self.bulk.thresholds)
+    } else {
+        HashSet::new()
+    };
+    let crowded_ref = &crowded;
+    let dedupe_ref = &self.dedupe;
+    let bulk_ref = &self.bulk;
+    let dedupe_on = !matches!(
+        std::env::var("FINDX_DEDUPE").as_deref().map(str::trim),
+        Ok("0") | Ok("off") | Ok("false")
+    );
 
     std::thread::scope(|scope| {
         // 生产者：分批并行抽取，结果入队。
@@ -1131,50 +1224,156 @@ impl ContentBuilder {
                                         stat_us,
                                         extract_us: 0,
                                         volume: item.volume_key.clone(),
+                                        dedup_hit: false,
+                                        bulk_read_bytes: 0,
+                                        bulk_fallback: None,
                                     };
                                 }
+                                let ext = ext_lower_of(&item.path);
+                                let mut fp: Option<[u8; 16]> = None;
+                                let mut pre: Option<Vec<u8>> = None;
+                                let mut bulk_read_bytes = 0u64;
+                                let mut bulk_fallback: Option<&'static str> = None;
                                 let t0 = std::time::Instant::now();
-                                let r = extract_text(path);
+                                if bulk_ref.enabled {
+                                    if !crate::bulk::bytes_extractable(&ext) {
+                                        bulk_fallback = Some("rich_or_image");
+                                    } else if crowded_ref.contains(&parent_dir_key(&item.path)) {
+                                        bulk_fallback = Some("crowded_dir");
+                                    } else if let Some(root) = crate::bulk::drive_root(&item.path) {
+                                        match bulk_ref.fetch(
+                                            &root,
+                                            item.frn,
+                                            &item.path,
+                                            item.size,
+                                            item.attrs,
+                                            item.mtime,
+                                        ) {
+                                            crate::bulk::BulkFetch::Read(bytes) => {
+                                                bulk_read_bytes = bytes.len() as u64;
+                                                fp = Some(crate::doctext::fingerprint_bytes(&bytes));
+                                                pre = Some(bytes);
+                                            }
+                                            crate::bulk::BulkFetch::Fallback(r) => {
+                                                bulk_fallback = Some(r)
+                                            }
+                                        }
+                                    } else {
+                                        bulk_fallback = Some("non_drive");
+                                    }
+                                }
+                                let t0 = t0;
+                                let mut dedup_hit = false;
+                                let extracted_one = |pre: &Option<Vec<u8>>| match pre {
+                                    Some(b) => crate::extract::extract_text_from_bytes(path, b),
+                                    None => extract_text(path),
+                                };
+                                // W5 内容指纹去重：同指纹只抽取一次（并发重复等待首个结果）。
+                                let outcome: Option<std::result::Result<DedupOutcome, Error>> =
+                                    if dedupe_on {
+                                        let fp_opt = match fp {
+                                            Some(f) => Some(f),
+                                            None => crate::doctext::fingerprint_path(path).ok(),
+                                        };
+                                        if let Some(f) = fp_opt {
+                                            let slot = {
+                                                let mut map = dedupe_ref
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                map.entry(f)
+                                                    .or_insert_with(|| Arc::new(OnceLock::new()))
+                                                    .clone()
+                                            };
+                                            let mut init = false;
+                                            let out = slot
+                                                .get_or_init(|| {
+                                                    init = true;
+                                                    match extracted_one(&pre) {
+                                                        Ok(t) => DedupOutcome::Ok {
+                                                            meta: t.meta,
+                                                            text: Arc::new(t.text),
+                                                            raw_bytes: t.raw_bytes,
+                                                        },
+                                                        Err(e) if e.is_cloud_unavailable() => {
+                                                            DedupOutcome::Cloud
+                                                        }
+                                                        Err(e) => DedupOutcome::Err(e.to_string()),
+                                                    }
+                                                })
+                                                .clone();
+                                            dedup_hit = !init;
+                                            fp = Some(f);
+                                            Some(match out {
+                                                DedupOutcome::Err(msg) => {
+                                                    Err(Error::Extract(item.path.clone(), msg))
+                                                }
+                                                other => Ok(other),
+                                            })
+                                        } else {
+                                            Some(extracted_one(&pre).map(|t| DedupOutcome::Ok {
+                                                meta: t.meta,
+                                                text: Arc::new(t.text),
+                                                raw_bytes: t.raw_bytes,
+                                            }))
+                                        }
+                                    } else {
+                                        Some(extracted_one(&pre).map(|t| DedupOutcome::Ok {
+                                            meta: t.meta,
+                                            text: Arc::new(t.text),
+                                            raw_bytes: t.raw_bytes,
+                                        }))
+                                    };
                                 let dt = t0.elapsed();
                                 let extract_us = dt.as_micros() as u64;
                                 if dt.as_secs() >= 10 {
                                     eprintln!("[content] slow extract {:?} {}", dt, item.path);
                                 }
                                 if is_pdf_path(&item.path) && pdf_diag_on() {
-                                    match &r {
-                                        Ok(t) => pdf_diag_log(&format!(
+                                    match &outcome {
+                                        Some(Ok(DedupOutcome::Ok { text, .. })) => pdf_diag_log(&format!(
                                             "[pdf-diag] OK {} chars={}",
                                             item.path,
-                                            t.text.chars().count()
+                                            text.chars().count()
                                         )),
-                                        Err(e) => {
+                                        Some(Err(e)) => {
                                             pdf_diag_log(&format!("[pdf-diag] FAIL {} -> {e}", item.path))
                                         }
+                                        _ => {}
                                     }
                                 }
                                 ExtractOutcome {
-                                    outcome: match r {
-                                        Ok(t) => Some(Ok((
+                                    outcome: match outcome {
+                                        None => None,
+                                        Some(Err(e)) => Some(Err(e)),
+                                        Some(Ok(DedupOutcome::Cloud)) => None,
+                                        Some(Ok(DedupOutcome::Err(msg))) => {
+                                            Some(Err(Error::Extract(item.path.clone(), msg)))
+                                        }
+                                        Some(Ok(DedupOutcome::Ok {
+                                            meta,
+                                            text,
+                                            raw_bytes,
+                                        })) => Some(Ok((
                                             DocMeta {
                                                 frn: item.frn,
                                                 volume_id: item.volume_key.clone(),
                                                 path: item.path.clone(),
                                                 mtime: item.mtime,
                                                 size: item.size,
-                                                meta: t.meta.clone(),
+                                                meta,
                                                 tags: item.tags.clone(),
+                                                fingerprint: fp,
                                             },
-                                            t.text,
-                                            t.raw_bytes,
+                                            (*text).clone(),
+                                            raw_bytes,
                                         ))),
-                                        // 云占位在云文件提供程序没跑/断网时读取报 ERROR_CLOUD_FILE_*（如 362）：
-                                        // 属于「这次读不到」不是文件损坏，计跳过而不是失败。
-                                        Err(e) if e.is_cloud_unavailable() => None,
-                                        Err(e) => Some(Err(e)),
                                     },
                                     stat_us,
                                     extract_us,
                                     volume: item.volume_key.clone(),
+                                    dedup_hit,
+                                    bulk_read_bytes,
+                                    bulk_fallback,
                                 }
                             })
                             .collect()
@@ -1188,6 +1387,11 @@ impl ContentBuilder {
                 let mut too_large = 0u64;
                 let mut damaged = 0u64;
                 let mut samples: Vec<String> = Vec::new();
+                let mut dedup_hits = 0u64;
+                let mut bulk_reads = 0u64;
+                let mut bulk_bytes = 0u64;
+                let mut bulk_fallbacks = 0u64;
+                let mut bulk_reasons: Vec<String> = Vec::new();
                 // 本批计时：随 Batch 消息回传，消费者单线程累加进 BuildStats。
                 let (mut stat_us, mut extract_us, mut send_us) = (0u64, 0u64, 0u64);
                 let mut per_volume: std::collections::HashMap<String, (u64, u64)> =
@@ -1195,6 +1399,17 @@ impl ContentBuilder {
                 for item in extracted {
                     stat_us += item.stat_us;
                     extract_us += item.extract_us;
+                    dedup_hits += u64::from(item.dedup_hit);
+                    if item.bulk_read_bytes > 0 {
+                        bulk_reads += 1;
+                        bulk_bytes += item.bulk_read_bytes;
+                    }
+                    if let Some(reason) = item.bulk_fallback {
+                        bulk_fallbacks += 1;
+                        if bulk_reasons.len() < SAMPLE_PER_BATCH {
+                            bulk_reasons.push(reason.to_string());
+                        }
+                    }
                     let vol = per_volume.entry(item.volume).or_default();
                     vol.0 += 1;
                     vol.1 += item.extract_us;
@@ -1220,7 +1435,7 @@ impl ContentBuilder {
                             throttle.add(raw_bytes);
                             // 阻塞在这里 = 入库侧跟不上（队列满），这正是要量出来的背压。
                             let t_send = std::time::Instant::now();
-                            let sent = tx.send(BuildMsg::Doc(meta, text, raw_bytes));
+                            let sent = tx.send(BuildMsg::Doc(meta, text, raw_bytes, item.dedup_hit));
                             send_us += t_send.elapsed().as_micros() as u64;
                             if sent.is_err() {
                                 return; // 消费者已退出（取消）
@@ -1241,6 +1456,11 @@ impl ContentBuilder {
                         stat_us,
                         extract_us,
                         send_us,
+                        dedup_hits,
+                        bulk_reads,
+                        bulk_bytes,
+                        bulk_fallbacks,
+                        bulk_reasons,
                         per_volume: per_volume
                             .into_iter()
                             .map(|(k, (n, us))| (k, n, us))
@@ -1256,7 +1476,7 @@ impl ContentBuilder {
         // 消费者（主线程）：写倒排 + 汇报进度。抽取在别的线程并行推进。
         for msg in rx {
             match msg {
-                BuildMsg::Doc(mut meta, text, raw_bytes) => {
+                BuildMsg::Doc(mut meta, text, raw_bytes, _dedup_hit) => {
                     let t0 = std::time::Instant::now();
                     st.encrypted += u64::from(meta.meta.facts.encrypted);
                     st.rights_managed += u64::from(meta.meta.facts.rights_managed);
@@ -1328,11 +1548,25 @@ impl ContentBuilder {
                     stat_us,
                     extract_us,
                     send_us,
+                    dedup_hits,
+                    bulk_reads,
+                    bulk_bytes,
+                    bulk_fallbacks,
+                    bulk_reasons,
                     per_volume,
                 } => {
                     st.stat_us += stat_us;
                     st.extract_us += extract_us;
                     st.send_us += send_us;
+                    st.dedup_hits += dedup_hits;
+                    st.bulk_reads += bulk_reads;
+                    st.bulk_bytes += bulk_bytes;
+                    st.bulk_fallbacks += bulk_fallbacks;
+                    if st.bulk_fallback_reasons.len() < 100 {
+                        let room = 100 - st.bulk_fallback_reasons.len();
+                        st.bulk_fallback_reasons
+                            .extend(bulk_reasons.into_iter().take(room));
+                    }
                     for (vol, attempts, us) in per_volume {
                         let e = vol_time.entry(vol).or_default();
                         e.0 += attempts;

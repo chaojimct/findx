@@ -38,6 +38,7 @@ fn m0_roundtrip_zh_en_with_snippet() {
                 size: e.raw_bytes,
                 meta: e.meta.clone(),
                 tags: Vec::new(),
+                fingerprint: None,
             },
             &e.text,
         )
@@ -68,6 +69,7 @@ fn m0_roundtrip_zh_en_with_snippet() {
             size: e.raw_bytes,
             meta: e.meta.clone(),
             tags: Vec::new(),
+            fingerprint: None,
         },
         &e.text,
     )

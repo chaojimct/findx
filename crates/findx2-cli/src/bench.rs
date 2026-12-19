@@ -242,6 +242,9 @@ pub struct ContentBenchArgs {
     /// 删除旧内容索引后重建
     #[arg(long, default_value_t = false)]
     pub rebuild: bool,
+    /// W4：bulk 直读开关覆盖（on / off；缺省用环境变量/默认值）
+    #[arg(long)]
+    pub bulk: Option<String>,
 }
 
 #[derive(Args)]
@@ -361,6 +364,17 @@ pub fn run_load_bench(a: LoadBenchArgs) -> findx2_core::Result<()> {
 
 /// W0：内容索引首建吞吐基准（docs/s + 阶段统计）。
 pub fn run_content_bench(a: ContentBenchArgs) -> findx2_core::Result<()> {
+    if let Some(b) = a.bulk.as_deref() {
+        let v = match b.trim().to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" => "1",
+            "off" | "0" | "false" => "0",
+            other => {
+                eprintln!("--bulk 只接受 on/off，收到 {other}");
+                return Err(findx2_core::Error::Platform("invalid --bulk".into()));
+            }
+        };
+        std::env::set_var("FINDX_BULK_READ", v);
+    }
     let store = load_store_auto(&a.index)?;
     let cdir = findx2_content::content_dir_for(&a.index);
     let t = Instant::now();
@@ -370,11 +384,17 @@ pub fn run_content_bench(a: ContentBenchArgs) -> findx2_core::Result<()> {
     let report = serde_json::json!({
         "index": a.index.display().to_string(),
         "rebuild": a.rebuild,
+        "bulk": std::env::var("FINDX_BULK_READ").unwrap_or_else(|_| "default_on".into()),
         "elapsed_s": secs,
         "docs": stats.docs,
         "extracted": stats.extracted,
         "skipped": stats.skipped,
         "failed": stats.failed,
+        "dedup_hits": stats.dedup_hits,
+        "bulk_reads": stats.bulk_reads,
+        "bulk_bytes": stats.bulk_bytes,
+        "bulk_fallbacks": stats.bulk_fallbacks,
+        "bulk_fallback_reasons": stats.bulk_fallback_reasons,
         "docs_per_s": if secs > 0.0 { stats.docs as f64 / secs } else { 0.0 },
         "rss_mb": rss.map(|b| b as f64 / 1048576.0),
     });

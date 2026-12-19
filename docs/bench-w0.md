@@ -71,3 +71,11 @@ cargo test --release -p findx2-core --test v9_compressed_snapshot v9_real_corpus
 | 冷加载（3 次） | 2107.6 / 2343.1 / 14129.7 ms（中位 2343.1） | 1900.8 / 1999.3 / 2067.7 ms（中位 **1999.3 ms**） |
 
 说明：14.58M 条目下 v9 冷加载 1999 ms，较同语料 v7（2343 ms）降低 14.7%；对照 8.5M ≤1.5 s 验收口径，按条目线性外推约 1.17 s，4.79M 合成语料直接实测 575.9 ms。真实语料未单独跑 4.79M/8.5M 子集；W3 合成语料 4.79M/8.5M 数字见上一节表格。真实语料 v9 落盘含 `entries/frns/dirs/ranges/names/dirpaths.zst` + `allocated.dat`（未含 trigram 边车）。
+
+## W4 10 万文件 bulk A/B 基准（2.8.1，MACT-HOME 非管理员 FileId 模式）
+
+- 命令（C: NVMe 临时语料/索引；C 盘剩余空间 <0.3 GB 时必须先清理临时目录再跑）：
+  `$env:TMP=$env:TEMP='C:\Users\Mact\AppData\Local\Temp'; $env:FINDX_W4_INDEX_DIR='C:\Users\Mact\AppData\Local\Temp\findx-w4-idx'; cargo test --release -p findx2-content --test w4_bulk w4_bulk_ab_bench_100k -- --ignored --nocapture --test-threads=1`
+- 结果：`off=35.11 s (2848 docs/s)` → `on=20.60 s (4853 docs/s)`，**1.70×**（要求 ≥1.5×）；bulk_reads=100000 / bulk_bytes=11,038,378 / bulk_fallbacks=0 / failed=0；语料创建 70.6 s；content_0/1 各 26.5 MB。
+- 同机 1 万文件校准：`off=3.32 s → on=1.82 s (5507 docs/s)`，1.83×。语料在 D: HDD、索引也在 D: HDD 时创建慢（6.1 ms/文件，10 万需 ~10 min）且索引 close 的 1.7 s 共同开销把加速比稀释到 1.41×（10k）；分离索引输出到 C: NVMe 后恢复 1.8×。
+- 注意：`FINDX_W4_INDEX_DIR` 仅用于测试输出分离（默认仍与语料同在 TempDir）；测试里语料 volume_key 取语料所在盘符，不能用硬编码 `C:`。

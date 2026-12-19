@@ -10,6 +10,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::Arc;
 
 use parking_lot::RwLock;
 use tantivy::collector::TopDocs;
@@ -425,6 +426,8 @@ pub struct DocMeta {
     pub meta: crate::extract::ExtractMeta,
     /// 标签名（来自 tags.json，构建规划阶段灌入；空 = 无标签）。
     pub tags: Vec<String>,
+    /// W5：原始文件字节指纹（构建期流式哈希）；None 时按 body 字节现算。
+    pub fingerprint: Option<crate::doctext::Fingerprint>,
 }
 
 pub struct ContentHit {
@@ -451,6 +454,8 @@ pub struct ContentIndex {
     writer: RwLock<Option<IndexWriter>>,
     /// 按需 snippet 池（回读原文 + 缓存）。
     snippets: crate::snippet::SnippetPool,
+    /// W5：DocText 压缩文本缓存（按 doc_id / 指纹共享）。
+    doctext: Arc<crate::doctext::DocTextStore>,
 }
 
 /// 内容索引目录定位：默认 `<index>.content/`（与 `.bin.v6/` 并列）。
@@ -533,12 +538,16 @@ pub fn open_or_create(dir: &Path) -> Result<ContentIndex> {
     let writer = RwLock::new(Some(
         index.writer_with_num_threads(cfg.index_threads, cfg.heap_bytes)?,
     ));
+    let doctext = Arc::new(crate::doctext::DocTextStore::open(dir)?);
+    let snippets = crate::snippet::SnippetPool::new();
+    snippets.set_doctext(doctext.clone());
     Ok(ContentIndex {
         index: index.clone(),
         fields,
         reader,
         writer,
-        snippets: crate::snippet::SnippetPool::new(),
+        snippets,
+        doctext,
     })
 }
 
@@ -591,20 +600,47 @@ impl ContentIndex {
             }
         }
         w.add_document(document)?;
+        // W5：同步写入 DocText 缓存（按指纹共享）；磁盘满等失败降级为按需重抽，不阻断入库。
+        let dkey = doc_key(&meta.volume_id, meta.frn);
+        let fp = meta
+            .fingerprint
+            .unwrap_or_else(|| crate::doctext::fingerprint_bytes(body.as_bytes()));
+        if let Err(e) = self.doctext.upsert(dkey, fp, body) {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static DOCTEXT_FAILS: AtomicU64 = AtomicU64::new(0);
+            let n = DOCTEXT_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n % 1000 == 0 {
+                findx2_core::progress!(
+                    "[content] DocText 缓存写入跳过（{e}，累计 {n} 次），搜索时按需重抽"
+                );
+            }
+        }
         Ok(())
     }
 
+    /// W5：DocText 缓存访问入口。
+    pub fn doctext_store(&self) -> &Arc<crate::doctext::DocTextStore> {
+        &self.doctext
+    }
+
+    /// W5：显式 GC（重建/维护时用）。
+    pub fn gc_doctext(&self) -> Result<crate::doctext::DocTextGcStats> {
+        self.doctext.gc()
+    }
+
     pub fn delete_by_frn(&self, volume_id: &str, frn: u64) -> Result<()> {
+        let key = doc_key(volume_id, frn);
         let w = self.writer.read();
         let Some(w) = w.as_ref() else {
             return Err(Error::Index(
                 "content writer released (build in progress)".into(),
             ));
         };
-        w.delete_term(Term::from_field_u64(
-            self.fields.key,
-            doc_key(volume_id, frn),
-        ));
+        w.delete_term(Term::from_field_u64(self.fields.key, key));
+        // W5：删除副本只减引用计数（共享文本不立即删，归零后由 GC 回收）。
+        if let Err(e) = self.doctext.remove_doc(key) {
+            findx2_core::progress!("[content] DocText 引用移除失败（{e}）");
+        }
         Ok(())
     }
 
@@ -617,6 +653,10 @@ impl ContentIndex {
                 ));
             };
             w.commit()?;
+        }
+        // W5：文档提交时把 DocText refs 表批量落盘（每 256 条或 commit 刷一次）。
+        if let Err(e) = self.doctext.flush() {
+            findx2_core::progress!("[content] DocText refs 刷盘失败（{e}）");
         }
         self.reader.reload()?;
         Ok(())
@@ -1177,7 +1217,7 @@ impl ContentIndex {
             }
             if let Some((html, total, window_used)) = self
                 .snippets
-                .for_doc_windowed(path, mtime, query_text, &terms, window_idx)
+                .for_doc_windowed_key(Some(*key), path, mtime, query_text, &terms, window_idx)
             {
                 out.insert(*key, (html, total, window_used));
             }
@@ -1288,7 +1328,7 @@ impl ContentIndex {
             .unwrap_or(0);
         Ok(self
             .snippets
-            .all_windows(path, mtime, query_text, &terms, cap))
+            .all_windows_key(Some(key), path, mtime, query_text, &terms, cap))
     }
 
     /// 全文文本预览用：一次抽取（缓存）+ 命中 spans；输出截断到 `wire_cap`
@@ -1326,7 +1366,7 @@ impl ContentIndex {
             .get_first(self.fields.mtime)
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let text = match self.snippets.full_text(path, mtime) {
+        let text = match self.snippets.full_text_with_key(Some(key), path, mtime) {
             Some(t) => t,
             None => return Ok(None),
         };
@@ -1384,7 +1424,13 @@ impl ContentIndex {
                     String::new()
                 } else {
                     self.snippets
-                        .for_doc(path, mtime, query_text, &terms)
+                        .for_doc_key(
+                            Some(doc_key(&volume_id, frn)),
+                            path,
+                            mtime,
+                            query_text,
+                            &terms,
+                        )
                         .unwrap_or_default()
                 }
             } else {
@@ -1585,6 +1631,7 @@ mod tests {
             size: 0,
             meta: Default::default(),
             tags: Vec::new(),
+            fingerprint: None,
         };
         idx.index_doc(&meta(1), "我与青松——马春天采访文稿").unwrap();
         idx.index_doc(&meta(2), "马加入春天").unwrap();
@@ -1656,6 +1703,7 @@ mod tests {
             size: 0,
             meta: Default::default(),
             tags: Vec::new(),
+            fingerprint: None,
         };
         meta.meta.facts.macros = true;
         meta.meta.facts.encrypted = false;
@@ -1693,6 +1741,7 @@ mod tests {
             size: 0,
             meta: Default::default(),
             tags: tags.iter().map(|s| s.to_string()).collect(),
+            fingerprint: None,
         };
         idx.index_doc(&meta(1, &["合同", "2026"]), "季度报告 青松").unwrap();
         idx.index_doc(&meta(2, &["合同归档"]), "季度报告 青松").unwrap();
@@ -1748,11 +1797,15 @@ pub fn open_reader(dir: &Path) -> Result<ContentIndex> {
         .reader_builder()
         .reload_policy(ReloadPolicy::Manual)
         .try_into()?;
+    let doctext = Arc::new(crate::doctext::DocTextStore::open(dir)?);
+    let snippets = crate::snippet::SnippetPool::new();
+    snippets.set_doctext(doctext.clone());
     Ok(ContentIndex {
         index,
         fields,
         reader,
         writer: RwLock::new(None),
-        snippets: crate::snippet::SnippetPool::new(),
+        snippets,
+        doctext,
     })
 }

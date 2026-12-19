@@ -44,6 +44,7 @@ fn main() {
         size: ex.raw_bytes,
         meta: ex.meta.clone(),
         tags: Vec::new(),
+        fingerprint: None,
     };
     match idx.index_doc(&meta, &ex.text) {
         Ok(()) => println!("入库：OK"),

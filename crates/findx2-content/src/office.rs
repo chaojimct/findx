@@ -481,6 +481,8 @@ pub fn extract_pptx(path: &Path) -> Result<String> {
         let mut tmp = String::new();
         if collect_xml_text(&xml, &mut tmp).is_ok() {
             out.push_str(&tmp);
+            // W5 DocText 映射：幻灯片之间用换页符分隔，缓存文本可按 \x0c 还原页码。
+            out.push('\u{000c}');
             out.push('\n');
         }
     }

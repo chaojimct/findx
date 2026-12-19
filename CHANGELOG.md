@@ -8,6 +8,24 @@
 
 # Changelog
 
+## [2.8.1] - 2026-12-19
+
+### 全文首建 bulk 直读 + 文档文本缓存 / 内容指纹去重（补齐 WinShun 短板计划 B2：W4–W5）
+
+- **W4 bulk 直读**：
+  - 新增 `findx2-windows/src/bulk_read.rs`：`BulkReader` 支持 `RawVolume` / `FileId` / `Disabled` 三档；`check_bulk_safe` 安全门（目录、空文件、压缩、加密、重解析点、稀疏、离线、修改时间 <5 分钟、超类型阈值）逐条拦截并记录原因；`OpenFileById(FILE_READ_DATA|FILE_READ_ATTRIBUTES|READ_CONTROL)` 做 ACL 预检，`GetFileInformationByHandle` 复核实时大小/属性/mtime；RawVolume 路径校验 VDL 与 retrieval extents（按 LCN 物理簇序 32 MB 大块读 + 首尾 4 KB 抽样与正常句柄比对，不一致回退）；任何失败返回 `Fallback(reason)` 走原路径。非 NTFS/UNC/WebDAV 自动 `Disabled`。
+  - 新增 `findx2-content/src/bulk.rs`：类型阈值（代码 2 MB / 数据 4 MB / 网页文本 16 MB / 文档 100 MB，env `FINDX_BULK_MAX_MB_{CODE,DATA,WEB,DOC}` 可配）、拥挤目录规则（同父目录 ≥500 文件且 90% 同扩展名回退 `crowded_dir`）、纯文本类字节直读（富格式/图片回退 `rich_or_image`）；`FINDX_BULK_READ=0|off|false` 灰开关可关（默认开）。
+  - `build.rs` 接入 bulk：命中后直接内存字节抽取 + 指纹，统计 `bulk_reads/bulk_bytes/bulk_fallbacks/bulk_fallback_reasons`；`findx2-cli bench-content` 增 `--bulk on|off` 与对应 JSON 字段。
+  - **验收（MACT-HOME，非管理员 FileId 模式，10 万文件，C: NVMe 临时语料 + 独立 `FINDX_W4_INDEX_DIR`）**：`off=35.11 s (2848 docs/s)` → `on=20.60 s (4853 docs/s)`，**1.70×**（要求 ≥1.5×）；`bulk_reads=100000`、`bulk_bytes=11,038,378`、`bulk_fallbacks=0`、`failed=0`、A/B 不漏文件、两边搜索命中一致。功能测试覆盖 recent/rich_or_image/over_limit/UNC/http/crowded_dir 回退与逐篇字节等价。
+- **W5 文档文本缓存 + 内容指纹去重**：
+  - 新增 `doctext.rs`：`DocTextStore` 以 SHA-256 截断 128-bit 指纹共享文本；`pack.dat` 追加写（`FXD1` + raw_len + crc32 + zstd level 1，记录含行/页起点表），`refs.json` 每 256 次变更 / commit / flush 原子批量落盘；内存 LRU 缓存上限 64 MB；删除副本引用计数归零累计 `dead_bytes`，超过 32 MB 或大于活文本触发 `gc()` 重写 pack 并清理临时/旧文件；`DocTextMap` 支持 `\n` 行与 `\x0c` 页的 `page_of / line_col / locate`。
+  - `extract.rs` 增 `extract_text_from_bytes`（纯文本三级解码 + 上限截断）；`office.rs` PPTX 每页文本后补 `\x0c` 还原页映射；`snippet.rs` 摘要/全文优先命中 DocText（缺失回退抽取并异步线程回填缓存）；`ContentIndex` 打开即绑定 store，`index_doc` 同步 upsert、`delete_by_frn` 递减引用、`commit` 落盘。
+  - 指纹去重：`build.rs` 按内容指纹（bulk 字节哈希或 `fingerprint_path`）只抽取一次，`DocMeta.fingerprint: Option<[u8;16]>` 随文档入库；`FINDX_DEDUPE=0|off|false` 可关。
+  - **验收**：1000 个重复副本 + 1 个唯一文件 → `extracted=1001 / failed=0 / dedup_hits=999 / record_count=2`，pack 近常数增长；页/行映射（页=2/行=3）正确；删源文件后前 5 条摘要仍命中缓存且与直接抽取一致；删共享副本之一不影响其余；缓存缺失回退抽取并异步回填成功；10 MB 文本 fixture 摘要读取 48–50 ms（≤100 ms）。
+- **限流与容错修复**：DocText refs 写盘失败（如磁盘满）时清零 pending 计数避免每篇文档重试刷盘刷日志；`ContentIndex` 缓存失败日志按首条 + 每 1000 条限流。
+- **测试与构建**：新增 `w4_bulk.rs`（2 功能 + 1 ignored 10 万 A/B）与 `w5_doctext_fingerprint.rs`（3 测试）全过；`findx2-content` / `findx2-windows` / `findx2-service` / `findx2-cli` `cargo check --all-targets` 通过；`scripts/check_repo.ps1`、`scripts/test-scope.ps1 -Execute`、`python scripts/check_release.py --expected-version 2.8.1 --require-ready` 通过。
+- **未在本机实测 / 后续补齐（如实记录）**：当前 MACT-HOME 会话非管理员，`RawVolume`（整卷 SYSTEM 直读）、E: 类盘 ≥800 MB/s 吞吐、同物理盘多卷串行、bulk 与文件索引写锁互斥 / SearchGuard 空闲与电池档位联动、USN 水位前后比对尚未在本机实测；10 MB PDF 摘要验收目前用 10 MB 文本 fixture 覆盖，PDF 10 MB 样本待补。上述不夸大为本版已验收。
+
 ## [2.8.0] - 2026-12-19
 
 ### 名字索引：内存布局、搜索热路径、压缩快照（补齐 WinShun 短板计划 B1：W1–W3）

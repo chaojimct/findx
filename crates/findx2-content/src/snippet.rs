@@ -8,7 +8,7 @@
 //! 大文件：extract 已有 20MB 上限；窗口搜索是字节扫描，毫秒级。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::extract_text;
 
@@ -64,6 +64,7 @@ fn escape(s: &str) -> String {
             '<' => o.push_str("&lt;"),
             '>' => o.push_str("&gt;"),
             '"' => o.push_str("&quot;"),
+            '\u{000c}' => o.push(' '),
             _ => o.push(c),
         }
     }
@@ -369,6 +370,8 @@ impl SnippetCache {
 pub struct SnippetPool {
     cache: Mutex<SnippetCache>,
     texts: Mutex<TextCache>,
+    /// W5：DocText 缓存（按 doc_id 优先命中；缺失回退抽取并异步补写）。
+    doctext: Mutex<Option<Arc<crate::doctext::DocTextStore>>>,
 }
 
 /// 原文缓存（全文预览 + 摘要回读共用一次抽取）：key 为 (path, mtime)，
@@ -398,12 +401,54 @@ impl SnippetPool {
                 order: VecDeque::new(),
                 bytes: 0,
             }),
+            doctext: Mutex::new(None),
         }
     }
 
-    /// 回读原文（带缓存）：命中上下文全文预览与摘要窗口共用一次抽取。
+    /// 绑定 DocText 缓存（ContentIndex 打开时调用）。
+    pub fn set_doctext(&self, store: Arc<crate::doctext::DocTextStore>) {
+        if let Ok(mut g) = self.doctext.lock() {
+            *g = Some(store);
+        }
+    }
+
+    fn doctext_store(&self) -> Option<Arc<crate::doctext::DocTextStore>> {
+        self.doctext.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 缓存缺失回退抽取后的异步补写（按原始文件字节指纹去重）。
+    fn backfill_doctext(&self, key: Option<u64>, path: &str, text: Arc<String>) {
+        let (Some(k), Some(store)) = (key, self.doctext_store()) else {
+            return;
+        };
+        let path_owned = path.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("findx-doctext-backfill".into())
+            .spawn(move || {
+                let fp = crate::doctext::fingerprint_path(std::path::Path::new(&path_owned))
+                    .unwrap_or_else(|_| crate::doctext::fingerprint_bytes(text.as_bytes()));
+                let _ = store.upsert(k, fp, &text);
+            });
+    }
+
+    /// 回读原文（带缓存）：优先读 W5 DocText 缓存；缺失回退抽取并异步补缓存。
     /// 超大文件（> `FULL_TEXT_MAX_BYTES`）/抽取失败返回 None（调用方降级）。
     pub fn full_text(&self, path: &str, mtime: u64) -> Option<std::sync::Arc<String>> {
+        self.full_text_with_key(None, path, mtime)
+    }
+
+    /// 同 `full_text`，但可按 doc_id 命中 DocText 缓存。
+    pub fn full_text_with_key(
+        &self,
+        key: Option<u64>,
+        path: &str,
+        mtime: u64,
+    ) -> Option<std::sync::Arc<String>> {
+        if let (Some(k), Some(store)) = (key, self.doctext_store()) {
+            if let Some(d) = store.get(k) {
+                return Some(d.text.clone());
+            }
+        }
         if let Ok(t) = self.texts.lock() {
             if let Some(hit) = t.map.get(&(path.to_string(), mtime)) {
                 return Some(hit.clone());
@@ -432,6 +477,7 @@ impl SnippetPool {
                 }
             }
         }
+        self.backfill_doctext(key, path, text.clone());
         Some(text)
     }
 
@@ -447,6 +493,19 @@ impl SnippetPool {
             .map(|(html, _, _)| html)
     }
 
+    /// 按 doc_id 生成首窗摘要（W5：优先命中 DocText 缓存）。
+    pub fn for_doc_key(
+        &self,
+        key: Option<u64>,
+        path: &str,
+        mtime: u64,
+        query_text: &str,
+        terms: &[String],
+    ) -> Option<String> {
+        self.for_doc_windowed_key(key, path, mtime, query_text, terms, 0)
+            .map(|(html, _, _)| html)
+    }
+
     /// 第 window_idx 个匹配点的上下文窗口 + 全文共多少个匹配点（上一个/下一个用）。
     /// 窗口越界钳到最后一个；缓存键带窗口号。
     pub fn for_doc_windowed(
@@ -457,25 +516,38 @@ impl SnippetPool {
         terms: &[String],
         window_idx: usize,
     ) -> Option<(String, usize, usize)> {
-        let key = (
+        self.for_doc_windowed_key(None, path, mtime, query_text, terms, window_idx)
+    }
+
+    /// 同 `for_doc_windowed`，按 doc_id 优先读 DocText 缓存。
+    pub fn for_doc_windowed_key(
+        &self,
+        key: Option<u64>,
+        path: &str,
+        mtime: u64,
+        query_text: &str,
+        terms: &[String],
+        window_idx: usize,
+    ) -> Option<(String, usize, usize)> {
+        let ckey = (
             path.to_string(),
             mtime,
             query_text.to_string(),
             window_idx,
         );
         if let Ok(c) = self.cache.lock() {
-            if let Some(hit) = c.get(&key) {
+            if let Some(hit) = c.get(&ckey) {
                 return Some(hit);
             }
         }
-        let text = self.full_text(path, mtime)?;
+        let text = self.full_text_with_key(key, path, mtime)?;
         let (html, total, window_used) = match make_snippet_windowed(&text, terms, window_idx) {
             Some(t) => t,
             None if query_text.is_ascii() && window_idx == 0 => (head_snippet(&text)?, 1, 0),
             None => return None,
         };
         if let Ok(mut c) = self.cache.lock() {
-            c.put(key, (html.clone(), total, window_used));
+            c.put(ckey, (html.clone(), total, window_used));
         }
         Some((html, total, window_used))
     }
@@ -492,10 +564,23 @@ impl SnippetPool {
         terms: &[String],
         cap: usize,
     ) -> Option<(Vec<(usize, String)>, usize)> {
+        self.all_windows_key(None, path, mtime, query_text, terms, cap)
+    }
+
+    /// 同 `all_windows`，按 doc_id 优先读 DocText 缓存。
+    pub fn all_windows_key(
+        &self,
+        doc: Option<u64>,
+        path: &str,
+        mtime: u64,
+        query_text: &str,
+        terms: &[String],
+        cap: usize,
+    ) -> Option<(Vec<(usize, String)>, usize)> {
         if terms.is_empty() || cap == 0 {
             return None;
         }
-        let text = self.full_text(path, mtime)?;
+        let text = self.full_text_with_key(doc, path, mtime)?;
         let spans = match_spans(&text, terms);
         if spans.is_empty() {
             if !query_text.is_ascii() {
