@@ -84,13 +84,17 @@ pub(crate) fn worker_exe() -> Option<PathBuf> {
     const WORKER: &str = "pdf-worker.exe";
     #[cfg(not(windows))]
     const WORKER: &str = "pdf-worker";
-    // exe 同目录（service/GUI/CLI 正式布局），或上一级（cargo test 的 deps/ 下）。
-    let cand = dir.join(WORKER);
-    if cand.is_file() {
-        return Some(cand);
+    // exe 同目录（service/GUI/CLI 正式布局），或向上查找（cargo test 的 deps/ 与 build-script 包装目录）。
+    let mut cur = Some(dir);
+    for _ in 0..6 {
+        let d = cur?;
+        let cand = d.join(WORKER);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        cur = d.parent();
     }
-    let up = dir.parent()?.join(WORKER);
-    up.is_file().then_some(up)
+    None
 }
 
 impl PdfPool {

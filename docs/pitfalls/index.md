@@ -58,3 +58,10 @@
 - **测试临时目录别放 C 盘**：MACT-HOME 的 C 盘只剩 ~0.2 GB 且 `C:\ProgramData\FindX` 生产服务在持续写新代际（gen 183→184），10 万文件基准放 C 盘会 `os error 112 磁盘空间不足` 并污染 A/B 数字；大基准改 `$env:TMP=$env:TEMP=D:\findx-tmp-tests`（D 为 HDD，适合容量但吞吐低于 NVMe；E: 同为 HDD）。`target\tmp-tests` 只放小体量单测临时目录。`scripts/test-scope.ps1` 现支持 `$env:FINDX_TEST_TMP` 覆盖 TMP/TEMP（必须是真实目录，不能用 junction：路径盘符与真实 FRN 卷不一致会让 windows 相关测试假失败）。
 - **Win11 26300 delete-pending 语义差异（pre-existing）**：本机 10.0.26300 上 classic `FileDispositionInfo` 删除句柄会让 `GetFinalPathNameByHandle` 显示 `$RECYCLE.BIN\...\$R*`、`FileStandardInfo.DeletePending=false`，且最后链接关闭后按 FileId 仍可重开（POSIX 删除同样可重开）。`crates/findx2-windows/tests/deleted_identity_semantics.rs` 旧断言只在 CI 旧 Windows runner 成立；测试对 classic 分支和「最后链接仍可重开」分支打印 `T164_*_ON_THIS_WINDOWS_BUILD` 并跳过，其余断言与 CI 路径不变。这不是 2.8.1 引入的回归，不要为它改生产 resolver 的 OpenFileById 访问掩码。
 - **服务端时限测试怕慢盘 TMP**：`test-scope.ps1 -Execute` 用 `FINDX_TEST_TMP=D:\findx-tmp-tests`（SATA HDD）跑 `findx2-service --bins` 时，`runtime_lifecycle::tests::terminal_lost_reply_and_expired_original_deadline_keep_committed_seal_and_retry_identity` 曾在 checkpoint 超时（整包 161s）；同一测试换 C 盘 `target\tmp-tests` 单跑 0.67s 通过。该测试依赖真实 IO 时限，慢盘上属环境性抖动；小体量复跑用 C，大基准/大语料用 D 并避开时限类测试。
+
+## W6/W7（2.8.2）
+- **USN CLOSE 不进核心 ChangeEvent**：`UsnWatchMsg::Close` 是独立消息，`publish_watch_batch` 必须显式转发（原 `_ => {}` 会静默丢弃）；顺序为 `NamespaceBatch` → `Close` → `StatBatch` → `Checkpoint`，`run.rs` 收到 Close 先 flush 再 `notify_close`。
+- **dirty 清理不能放在 apply_job 成功时**：否则 commit 前搜索直读窗口消失；应在 commit 成功后按 `last_event_ms <= cutoff` 清理，失败保留。搜索直读预算（32 篇/250 ms/32 MB）防慢盘拖死搜索。
+- **worker 自降权需转 impersonation token**：`CreateRestrictedToken` 产出主令牌，`SetThreadToken` 会失败；必须 `DuplicateTokenEx(..., SecurityImpersonation, TokenImpersonation)` 后再设置。低完整性令牌下 worker 只能读常规 ACL 可读文件，父进程仍需先按原权限打开句柄 `DuplicateHandle` 进子进程（std `Command` 无法携带 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 限制，重复句柄协议绕开该限制）。
+- **cargo test 找不到 pdf-worker**：测试 exe 被 build.rs 包装在 `target/debug/build/<crate>/<hash>/out/`，`worker_exe()` 需向上多层查找（现 6 层），否则相关测试静默 SKIP。
+- **10 MB 摘要耗时在 debug CI 上**：主要开销是 `to_ascii_lowercase` 整段复制；小写英文词快路径可直接在原文查找。

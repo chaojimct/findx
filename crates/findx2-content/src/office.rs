@@ -5,7 +5,7 @@
 //! - pdf 用 `pdf-extract`（排版文本抽取；扫描版图片型 PDF 无文本层，M2 走 OCR）。
 //! - 毒文件（zip 炸弹/损坏 XML/加密 pdf）一律返回 `Error::Extract`，调用方计数跳过。
 
-use std::io::Read;
+use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
 use crate::{Error, Result};
@@ -35,9 +35,18 @@ fn collect_zip_xml_text(zip_path: &Path, inner_names: &[&str]) -> Result<String>
 fn collect_zip_xml_text_any(zip_path: &Path, fixed: &[&str], prefixes: &[&str]) -> Result<String> {
     let f =
         std::fs::File::open(zip_path).map_err(|e| Error::Io(zip_path.display().to_string(), e))?;
-    let mut zip = zip::ZipArchive::new(f).map_err(|e| {
-        Error::Extract(zip_path.display().to_string(), format!("zip 打开失败: {e}"))
-    })?;
+    collect_zip_xml_text_any_reader(&zip_path.display().to_string(), f, fixed, prefixes)
+}
+
+/// W7：从已打开的只读文件/句柄解析 zip/XML，不再按路径二次打开（消除 TOCTOU）。
+fn collect_zip_xml_text_any_reader<R: Read + Seek>(
+    tag: &str,
+    reader: R,
+    fixed: &[&str],
+    prefixes: &[&str],
+) -> Result<String> {
+    let mut zip = zip::ZipArchive::new(reader)
+        .map_err(|e| Error::Extract(tag.to_string(), format!("zip 打开失败: {e}")))?;
     let mut names: Vec<String> = fixed.iter().map(|s| (*s).to_string()).collect();
     if !prefixes.is_empty() {
         let mut matched: Vec<String> = zip
@@ -63,7 +72,7 @@ fn collect_zip_xml_text_any(zip_path: &Path, fixed: &[&str], prefixes: &[&str]) 
         let limit = budget.min(RICH_MAX_XML_BYTES as u64);
         if entry.size() > limit {
             return Err(Error::Extract(
-                zip_path.display().to_string(),
+                tag.to_string(),
                 format!("{inner} 过大（{}B），超过解压预算", entry.size()),
             ));
         }
@@ -72,23 +81,17 @@ fn collect_zip_xml_text_any(zip_path: &Path, fixed: &[&str], prefixes: &[&str]) 
             .take(limit.saturating_add(1))
             .read_to_string(&mut xml)
             .map_err(|e| {
-                Error::Extract(
-                    zip_path.display().to_string(),
-                    format!("{inner} 读取失败: {e}"),
-                )
+                Error::Extract(tag.to_string(), format!("{inner} 读取失败: {e}"))
             })?;
         if xml.len() as u64 > limit {
             return Err(Error::Extract(
-                zip_path.display().to_string(),
+                tag.to_string(),
                 format!("{inner} 实际解压超过预算（{}B）", xml.len()),
             ));
         }
         budget = budget.saturating_sub(xml.len() as u64);
         collect_xml_text(&xml, &mut out).map_err(|e| {
-            Error::Extract(
-                zip_path.display().to_string(),
-                format!("{inner} 解析失败: {e}"),
-            )
+            Error::Extract(tag.to_string(), format!("{inner} 解析失败: {e}"))
         })?;
         out.push('\n');
     }
@@ -159,14 +162,18 @@ fn collect_xml_text(xml: &str, out: &mut String) -> std::result::Result<(), Stri
 /// (embedded images) is skipped.
 pub fn extract_odf_text(path: &Path) -> Result<String> {
     let f = std::fs::File::open(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
-    let mut zip = zip::ZipArchive::new(f)
-        .map_err(|e| Error::Extract(path.display().to_string(), format!("zip 打开失败: {e}")))?;
+    extract_odf_reader(&path.display().to_string(), f)
+}
+
+fn extract_odf_reader<R: Read + Seek>(tag: &str, reader: R) -> Result<String> {
+    let mut zip = zip::ZipArchive::new(reader)
+        .map_err(|e| Error::Extract(tag.to_string(), format!("zip 打开失败: {e}")))?;
     let mut entry = zip.by_name("content.xml").map_err(|e| {
-        Error::Extract(path.display().to_string(), format!("缺少 content.xml: {e}"))
+        Error::Extract(tag.to_string(), format!("缺少 content.xml: {e}"))
     })?;
     if entry.size() > RICH_MAX_XML_BYTES as u64 {
         return Err(Error::Extract(
-            path.display().to_string(),
+            tag.to_string(),
             "content.xml 超过解压上限".into(),
         ));
     }
@@ -175,14 +182,11 @@ pub fn extract_odf_text(path: &Path) -> Result<String> {
         .take(RICH_MAX_XML_BYTES as u64 + 1)
         .read_to_string(&mut xml)
         .map_err(|e| {
-            Error::Extract(
-                path.display().to_string(),
-                format!("content.xml 读取失败: {e}"),
-            )
+            Error::Extract(tag.to_string(), format!("content.xml 读取失败: {e}"))
         })?;
     if xml.len() > RICH_MAX_XML_BYTES {
         return Err(Error::Extract(
-            path.display().to_string(),
+            tag.to_string(),
             "content.xml 超过解压上限".into(),
         ));
     }
@@ -236,7 +240,7 @@ pub fn extract_odf_text(path: &Path) -> Result<String> {
         .join("\n");
     if text.is_empty() {
         return Err(Error::Extract(
-            path.display().to_string(),
+            tag.to_string(),
             "odf 无文本（图片型文档走 OCR）".into(),
         ));
     }
@@ -244,11 +248,17 @@ pub fn extract_odf_text(path: &Path) -> Result<String> {
 }
 
 pub fn extract_docx(path: &Path) -> Result<String> {
+    let f = std::fs::File::open(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+    extract_docx_reader(&path.display().to_string(), f)
+}
+
+fn extract_docx_reader<R: Read + Seek>(tag: &str, reader: R) -> Result<String> {
     // 正文 + **所有**页眉页脚（header4..N 编号不固定）+ 脚注/尾注 + 批注
     // + 图表/SmartArt 文本。此前只收 header1-3/footer1-3，页码靠后的
     // 页眉页脚和脚注尾注都搜不到。
-    let t = collect_zip_xml_text_any(
-        path,
+    let t = collect_zip_xml_text_any_reader(
+        tag,
+        reader,
         &["word/document.xml"],
         &[
             "word/header",
@@ -262,7 +272,7 @@ pub fn extract_docx(path: &Path) -> Result<String> {
     )?;
     if t.trim().is_empty() {
         return Err(Error::Extract(
-            path.display().to_string(),
+            tag.to_string(),
             "docx 无正文文本（图片型/空文档走 M2 OCR）".into(),
         ));
     }
@@ -438,8 +448,12 @@ fn col_letters(mut ci: usize) -> String {
 
 pub fn extract_pptx(path: &Path) -> Result<String> {
     let f = std::fs::File::open(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
-    let mut zip = zip::ZipArchive::new(f)
-        .map_err(|e| Error::Extract(path.display().to_string(), format!("zip 打开失败: {e}")))?;
+    extract_pptx_reader(&path.display().to_string(), f)
+}
+
+fn extract_pptx_reader<R: Read + Seek>(tag: &str, reader: R) -> Result<String> {
+    let mut zip = zip::ZipArchive::new(reader)
+        .map_err(|e| Error::Extract(tag.to_string(), format!("zip 打开失败: {e}")))?;
     let slides: Vec<String> = zip
         .file_names()
         .filter_map(|n| n.ok())
@@ -453,7 +467,7 @@ pub fn extract_pptx(path: &Path) -> Result<String> {
         .collect();
     if slides.is_empty() {
         return Err(Error::Extract(
-            path.display().to_string(),
+            tag.to_string(),
             "pptx 无幻灯片 part".into(),
         ));
     }
@@ -488,11 +502,74 @@ pub fn extract_pptx(path: &Path) -> Result<String> {
     }
     if out.trim().is_empty() {
         return Err(Error::Extract(
-            path.display().to_string(),
+            tag.to_string(),
             "pptx 无文本（图片型幻灯走 M2 OCR）".into(),
         ));
     }
     Ok(out)
+}
+
+/// 工作表（xlsx/xls/xlsb/ods）从已打开/已读入的字节解析（W7 worker 句柄路径，不再按路径打开）。
+fn extract_sheet_reader<R: Read + Seek>(tag: &str, reader: R) -> Result<String> {
+    use calamine::{open_workbook_auto_from_rs, open_workbook_from_rs, Reader, Xlsx};
+    let mut bytes = Vec::new();
+    let mut limited = reader.take(RICH_MAX_XML_BYTES as u64 * 2 + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::Extract(tag.to_string(), format!("表格读取失败: {e}")))?;
+    if bytes.len() as u64 > RICH_MAX_XML_BYTES as u64 * 2 {
+        return Err(Error::Extract(
+            tag.to_string(),
+            "表格文件超过 512MB 上限".into(),
+        ));
+    }
+    let mut out = String::new();
+    let first = match open_workbook_auto_from_rs(Cursor::new(bytes.as_slice())) {
+        Ok(mut b) => {
+            dump_sheet_book(&mut b, &mut out);
+            None
+        }
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(first) = first {
+        let mut xb = open_workbook_from_rs::<Xlsx<_>, _>(Cursor::new(bytes.as_slice())).map_err(|e| {
+            Error::Extract(tag.to_string(), format!("表格打开失败（首错: {first}；zip 回退错: {e}）"))
+        })?;
+        dump_sheet_book(&mut xb, &mut out);
+    }
+    if let Ok(extra) = collect_zip_xml_text_any_reader(
+        tag,
+        Cursor::new(bytes.as_slice()),
+        &[],
+        &["xl/comments", "xl/threadedComments/", "xl/drawings/"],
+    ) {
+        if !extra.trim().is_empty() {
+            out.push('\n');
+            out.push_str(&extra);
+        }
+    }
+    if out.trim().is_empty() {
+        return Err(Error::Extract(
+            tag.to_string(),
+            "表格无文本（纯空表走跳过）".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// W7：按**已打开的文件句柄**（worker 继承/复制句柄）抽取 OOXML/ODF/表格，
+/// worker 内不再按路径二次打开，消除解析期 TOCTOU。
+pub fn extract_by_handle(ext: &str, file: std::fs::File) -> Result<String> {
+    let tag = format!("<handle:{ext}>");
+    match ext {
+        "docx" | "docm" | "dotx" | "dotm" => extract_docx_reader(&tag, file),
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlsb" | "ods" => {
+            extract_sheet_reader(&tag, file)
+        }
+        "odt" | "odp" | "otp" => extract_odf_reader(&tag, file),
+        "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => extract_pptx_reader(&tag, file),
+        _ => Err(Error::Extract(tag, format!("不支持的 office 扩展名: {ext}"))),
+    }
 }
 
 pub fn extract_pdf(path: &Path) -> Result<String> {

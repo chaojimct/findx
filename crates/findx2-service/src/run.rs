@@ -1286,6 +1286,11 @@ fn usn_watch_loop(
                         dirty_count += flush_pending(&mut pending)?;
                     }
                 }
+                findx2_windows::UsnWatchMsg::Close { file_id } => {
+                    // W6：先把同批命名空间事件 apply 完，再通知内容索引 CLOSE 写完成（settle 后 commit）。
+                    dirty_count += flush_pending(&mut pending)?;
+                    crate::content_index::notify_close(volume_letter, file_id);
+                }
                 findx2_windows::UsnWatchMsg::StatRefresh {
                     file_id,
                     file_id_128,

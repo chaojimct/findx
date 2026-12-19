@@ -752,6 +752,8 @@ pub fn run() -> Result<()> {
                             sync_fetch_one(&volume, file_id, file_id_128, &mut store);
                             dirty = true;
                         }
+                        // W6 CLOSE 唤醒仅服务端内容索引消费；CLI 名称索引无需额外动作。
+                        findx2_windows::UsnWatchMsg::Close { .. } => {}
                         findx2_windows::UsnWatchMsg::StatBatch { items } => {
                             for (file_id, file_id_128) in items {
                                 sync_fetch_one(&volume, file_id, file_id_128, &mut store);

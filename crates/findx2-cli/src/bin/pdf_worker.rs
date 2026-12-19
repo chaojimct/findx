@@ -14,6 +14,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 
 fn main() {
+    // W7：worker 主线程自降权（受限令牌 + Low 完整性）；失败不致命，父进程 Job Object 仍兜底。
+    let _hardening = findx2_content::sandbox::harden_current_worker();
     let mut args = std::env::args();
     let _exe = args.next();
     match args.next().as_deref() {
@@ -27,6 +29,13 @@ fn main() {
         Some("--ifilter") => {
             if let Err(e) = ifilter_run() {
                 eprintln!("pdf-worker ifilter fatal: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("--office") => {
+            if let Err(e) = office_run() {
+                eprintln!("pdf-worker office fatal: {e}");
                 std::process::exit(1);
             }
             return;
@@ -61,6 +70,69 @@ fn run() -> Result<(), String> {
         }
         let text = extract_one(&pdfium, &line);
         match text {
+            Some(t) => {
+                let b = t.into_bytes();
+                out.write_all(&(b.len() as u64).to_le_bytes())
+                    .map_err(|e| format!("stdout 写入失败: {e}"))?;
+                out.write_all(&b)
+                    .map_err(|e| format!("stdout 写入失败: {e}"))?;
+            }
+            None => {
+                out.write_all(&u64::MAX.to_le_bytes())
+                    .map_err(|e| format!("stdout 写入失败: {e}"))?;
+            }
+        }
+        out.flush()
+            .map_err(|e| format!("stdout 刷新失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// W7 OOXML/ODF/表格模式：只接受父进程复制进来的只读句柄（`\x01<hex>:<ext>`），不再按路径二次打开。
+fn office_run() -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("stdin 读取失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        while line.last() == Some(&b'\n') || line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        let result: Option<String> = if line.first() == Some(&1) {
+            let spec = String::from_utf8_lossy(&line[1..]).to_string();
+            let (hex, ext) = spec.split_once(':').unwrap_or(("", ""));
+            match u64::from_str_radix(hex, 16) {
+                Ok(h) => {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::io::FromRawHandle;
+                        let file = unsafe {
+                            std::fs::File::from_raw_handle(h as usize as std::os::windows::io::RawHandle)
+                        };
+                        findx2_content::office::extract_by_handle(ext, file).ok()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = (h, ext);
+                        None
+                    }
+                }
+                Err(_) => None,
+            }
+        } else {
+            // 非句柄行（路径）一律拒绝：防止绕过 TOCTOU 防护。
+            None
+        };
+        match result {
             Some(t) => {
                 let b = t.into_bytes();
                 out.write_all(&(b.len() as u64).to_le_bytes())

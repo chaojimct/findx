@@ -18,6 +18,7 @@ pub mod index;
 pub mod ocr;
 pub mod office;
 pub mod office_media;
+pub mod office_pool;
 pub mod pdf_boxes;
 pub mod pdf_pool;
 pub mod pinyin_aux;

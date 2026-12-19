@@ -580,8 +580,11 @@ fn extract_text_inner(path: &Path) -> Result<ExtractedText> {
     // M1 富格式走专用抽取器。
     match ext.as_str() {
         "docx" | "docm" | "dotx" | "dotm" => {
-            let (text, n, c) =
-                with_embedded_ocr(path, &["word/media/"], crate::office::extract_docx(path))?;
+            let (text, n, c) = with_embedded_ocr(
+                path,
+                &["word/media/"],
+                crate::office_pool::extract(path, &ext),
+            )?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (n, c)));
         }
@@ -589,19 +592,19 @@ fn extract_text_inner(path: &Path) -> Result<ExtractedText> {
             let (text, n, c) = with_embedded_ocr(
                 path,
                 &["xl/media/"],
-                crate::office::extract_sheet_book(path),
+                crate::office_pool::extract(path, &ext),
             )?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (n, c)));
         }
         "odt" | "odp" | "otp" => {
-            let text = crate::office::extract_odf_text(path)?;
+            let text = crate::office_pool::extract(path, &ext)?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (0, 0)));
         }
         "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => {
             let (text, n, c) =
-                with_embedded_ocr(path, &["ppt/media/"], crate::office::extract_pptx(path))?;
+                with_embedded_ocr(path, &["ppt/media/"], crate::office_pool::extract(path, &ext))?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (n, c)));
         }
@@ -647,20 +650,14 @@ fn sniff_retry(path: &Path, ext: &str, original: Error) -> Result<ExtractedText>
                 continue;
             }
             let r = match candidate {
-                "docx" => with_embedded_ocr(
-                    path,
-                    &["word/media/"],
-                    crate::office::extract_docx(path),
-                ),
-                "xlsx" => with_embedded_ocr(
-                    path,
-                    &["xl/media/"],
-                    crate::office::extract_sheet_book(path),
-                ),
                 _ => with_embedded_ocr(
                     path,
-                    &["ppt/media/"],
-                    crate::office::extract_pptx(path),
+                    match candidate {
+                        "docx" => &["word/media/"][..],
+                        "xlsx" => &["xl/media/"][..],
+                        _ => &["ppt/media/"][..],
+                    },
+                    crate::office_pool::extract(path, candidate),
                 ),
             };
             if let Ok((text, ocr_n, ocr_c)) = r {

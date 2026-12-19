@@ -8,6 +8,25 @@
 
 # Changelog
 
+## [2.8.2] - 2026-12-19
+
+### 脏文档直读 + CLOSE 唤醒、抽取沙箱补齐（补齐 WinShun 短板计划 B3：W6–W7）
+
+- **W6 脏文档直读 + CLOSE 唤醒**：
+  - `findx2-windows/src/usn.rs`：USN 解析纳入 `USN_REASON_CLOSE`；新增 `UsnWatchMsg::Close { file_id }`（不改变核心 `ChangeEvent` 语义），文件 CLOSE 在 `NamespaceBatch` 之后、`Checkpoint` 之前发布（目录 CLOSE 忽略）；`publish_watch_batch` 保留 Close 消息；新增 usn 单测覆盖 CLOSE 唤醒/目录过滤/批序。
+  - `findx2-service/src/run.rs`：收到 `Close` 先 flush 同批命名空间事件，再通知 `content_index::notify_close(volume_letter, file_id)`。
+  - `findx2-service/src/content_index.rs`：新增脏文档表 `DirtyDoc { last_event_ms, close_ms }`（容量 8192，超限淘汰最旧）：Create/CreatePending/Delete/Rename/DataOrMeta 入脏；`Close` 写完成并立即向 worker 发送 `JobKind::Commit` 唤醒（不等 1 s recv 超时）；worker 在 CLOSE 后按 `CLOSE_SETTLE_MS=1200` 等待（上限 2 s）再 commit，仍保留每批处理完立即 commit 的口径；只有成功 commit 才按 cutoff 清 dirty（失败保留）。
+  - 搜索路径：`DirtyContentSearch` 包裹主/合并倒排源；搜索命中后若存在脏文档，最多 32 篇、250 ms 预算、单文件 32 MB 上限，按索引路径直接读取当前文件文本：命中则保留/补召回，不再命中则剔除旧命中；文件已删除/移动/打开失败/超限按旧索引结果回退不报错；搜索后发送 Commit 唤醒提前提交。
+  - 单测：`w6_dirty_tests` 覆盖 Exact/All/Any 直读匹配、脏文件验证/补召回/None 回退/文件消失回退/旧命中剔除、dirty 标记与 cutoff 清理；共 3 项通过。
+- **W7 抽取沙箱补齐**：
+  - `findx2-content/src/sandbox.rs`：新增 `harden_current_worker()`：worker 启动即 `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` → Low 完整性（`S-1-16-4096`）→ `DuplicateTokenEx(TokenImpersonation)` → `SetThreadToken`，仅作用于 worker 主线程；测试线程实测 `restricted_token=true / low_integrity=true`（2 项 sandbox 单测通过）。`pdf_worker`（PDF/IFilter/Office 全部模式）启动首步调用。
+  - 新增 `findx2-content/src/office_pool.rs`：OOXML/ODF/表格解析迁入 `pdf-worker --office` 沙箱进程池（4 worker、Job Object 2 GiB 内存 / 禁子进程 / 关闭即杀、60 s 单文件超时 kill+补位）；父进程只读打开文件后 `DuplicateHandle` 传入 worker（`sandbox::duplicate_file_to_child`），协议 `\x01<hex16>:<ext>`，worker 只认句柄、拒绝路径行，消除解析期 TOCTOU。
+  - `office.rs` 重构出 `*_reader<R: Read + Seek>` / `extract_by_handle`（docx/pptx/odf/表格），原路径 API 行为不变；`extract.rs` 富格式分支与魔数嗅探分支统一走 `office_pool::extract`（worker 缺失才回退进程内）。
+  - `pdf_pool::worker_exe` 向上最多 6 层查找 `pdf-worker`，使 cargo test 的构建脚本包装目录也能真实拉起 worker。
+  - 测试：`office_pool` 用最小 docx 经句柄协议真实抽取成功、缺失文件显式失败后池仍可用（0.62 s 实跑，非跳过）；`findx2-content --lib` 102 passed / 1 ignored。
+- **2.8.1 CI 修复**：`w4_bulk.rs` 增 `#![cfg(windows)]`（修复 ubuntu/macos 编译）；`snippet::match_spans` 增加小写英文词原文快路径，避免 10 MB 正文整段 `to_ascii_lowercase` 拷贝，修复 CI Windows 10 MB 摘要 112 ms > 100 ms；`deleted_identity_semantics` 对 Win11 26300 的删除语义差异显式跳过对应分支（CI 旧 runner 仍走原断言）。
+- **未在本机实测 / 后续补齐（如实记录）**：W6 尚未接真实 USN 服务端做「另存后 1–2 s 搜索」端到端计时（仅有单测与消息序测试）；W7 尚未用真实畸形 PDF / zip 炸弹 / XML 炸弹 / 1 GB 伪 PDF / 路径 TOCTOU 夹具验证「恶意样本只杀 worker、服务 RSS 稳定」，也未在安装包产物上确认 pdf-worker 自降权日志；Worker `--office` 的 xlsx/pptx/odt 句柄路径尚未逐一单测（docx 已实测，其余共用 reader 实现）。
+
 ## [2.8.1] - 2026-12-19
 
 ### 全文首建 bulk 直读 + 文档文本缓存 / 内容指纹去重（补齐 WinShun 短板计划 B2：W4–W5）

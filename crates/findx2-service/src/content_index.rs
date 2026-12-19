@@ -82,12 +82,121 @@ impl StateKind {
 enum JobKind {
     Upsert,
     Delete,
+    /// W6：CLOSE 唤醒（不重新抽取；把 worker 从 1 s recv 超时里叫醒并按 settle 时间提交）。
+    Commit,
 }
 
 struct Job {
     volume: u8,
     frn: u64,
     kind: JobKind,
+}
+
+/// W6 脏文档集合：USN 事件（Create/Data/Rename/Delete）进入，CLOSE 标记写完成，
+/// worker 成功 commit 后按最后事件时间清除；搜索路径据此直读当前文件做验证 / 补召回。
+#[derive(Clone, Copy, Debug)]
+struct DirtyDoc {
+    last_event_ms: u64,
+    close_ms: Option<u64>,
+}
+
+/// 脏集合容量上限（防极端风暴常驻无限增长；超限丢最旧事件，索引最终仍由正常 worker 收敛）。
+const DIRTY_CAP: usize = 8192;
+/// CLOSE 后等待写句柄完全落稳再 commit（1–2 s settle 口径内）。
+const CLOSE_SETTLE_MS: u64 = 1200;
+/// 单次搜索最多直读的脏文档数 / 总时间预算 / 单文件大小上限（避免慢盘长尾拖死搜索）。
+const DIRTY_DIRECT_MAX_FILES: usize = 32;
+const DIRTY_DIRECT_BUDGET_MS: u64 = 250;
+const DIRTY_DIRECT_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+fn dirty_map() -> &'static Mutex<HashMap<(u8, u64), DirtyDoc>> {
+    static D: OnceLock<Mutex<HashMap<(u8, u64), DirtyDoc>>> = OnceLock::new();
+    D.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mark_dirty(volume: u8, frn: u64, close: bool) {
+    let now = now_unix_ms();
+    let Ok(mut d) = dirty_map().lock() else { return };
+    if !d.contains_key(&(volume, frn)) && d.len() >= DIRTY_CAP {
+        // 淘汰最旧条目：线性找最小 last_event_ms（仅在超限的异常风暴下发生）。
+        if let Some(k) = d.iter().min_by_key(|(_, v)| v.last_event_ms).map(|(k, _)| *k) {
+            d.remove(&k);
+        }
+    }
+    let e = d.entry((volume, frn)).or_insert(DirtyDoc {
+        last_event_ms: now,
+        close_ms: None,
+    });
+    e.last_event_ms = now;
+    if close {
+        e.close_ms = Some(now);
+    }
+}
+
+fn dirty_clear(volume: u8, frn: u64) {
+    if let Ok(mut d) = dirty_map().lock() {
+        d.remove(&(volume, frn));
+    }
+}
+
+/// 清除已提交的脏条目：只删 `last_event_ms <= cutoff` 且已收到 CLOSE（或 cutoff 前无新事件）的。
+fn dirty_clear_before(cutoff_ms: u64, touched: &[(u8, u64)]) {
+    let Ok(mut d) = dirty_map().lock() else { return };
+    for key in touched {
+        if let Some(e) = d.get(key) {
+            if e.last_event_ms <= cutoff_ms {
+                d.remove(key);
+            }
+        }
+    }
+}
+
+fn dirty_snapshot() -> Vec<((u8, u64), DirtyDoc)> {
+    let Ok(d) = dirty_map().lock() else { return Vec::new() };
+    let mut v: Vec<_> = d.iter().map(|(k, e)| (*k, *e)).collect();
+    // 最近写过的优先验证。
+    v.sort_by_key(|(_, e)| std::cmp::Reverse(e.last_event_ms));
+    v
+}
+
+fn dirty_close_deadline(volume: u8, frn: u64) -> Option<u64> {
+    let d = dirty_map().lock().ok()?;
+    d.get(&(volume, frn)).and_then(|e| e.close_ms)
+}
+
+/// W6：USN CLOSE 到达（run.rs 在 flush 同批命名空间事件后调用）。
+pub(crate) fn notify_close(volume: u8, frn: u64) {
+    mark_dirty(volume, frn, true);
+    // 把 worker 从 recv_timeout 立即叫醒；worker 会在 settle 期限后 commit。
+    if let Ok(g) = hub().lock() {
+        if g.state == StateKind::Building {
+            return;
+        }
+        if let Some(tx) = g.tx.as_ref() {
+            let _ = tx.send(vec![Job {
+                volume,
+                frn,
+                kind: JobKind::Commit,
+            }]);
+        }
+    }
+}
+
+fn request_commit_wake() {
+    if dirty_map().lock().map(|d| d.is_empty()).unwrap_or(true) {
+        return;
+    }
+    if let Ok(g) = hub().lock() {
+        if g.tx.is_some() {
+            if let Some(tx) = g.tx.as_ref() {
+                let _ = tx.send(vec![Job {
+                    volume: 0,
+                    frn: 0,
+                    kind: JobKind::Commit,
+                }]);
+            }
+        }
+    }
 }
 
 struct BuildProgress {
@@ -359,6 +468,9 @@ pub(crate) fn init(index_bin: &std::path::Path, engine: Arc<SearchEngine>) -> bo
     m.index_bin = index_bin.to_path_buf();
     m.engine = Some(engine.clone());
     m.stash.clear();
+    if let Ok(mut d) = dirty_map().lock() {
+        d.clear();
+    }
     m.build = None;
     m.aux_ini = None;
     m.aux_full = None;
@@ -433,7 +545,7 @@ pub(crate) fn content_opt_with(
     use_ini: bool,
     use_full: bool,
 ) -> Option<Arc<dyn findx2_core::ContentSearch>> {
-    let (state, index_bin, main, ini, full) = {
+    let (state, index_bin, main, ini, full, engine) = {
         let g = hub().lock().ok()?;
         (
             g.state,
@@ -441,6 +553,7 @@ pub(crate) fn content_opt_with(
             g.index.clone(),
             if use_ini { g.aux_ini.clone() } else { None },
             if use_full { g.aux_full.clone() } else { None },
+            g.engine.clone(),
         )
     };
     if state != StateKind::Ready {
@@ -449,10 +562,129 @@ pub(crate) fn content_opt_with(
         return partial_content(&index_bin);
     }
     let main = main?;
-    if ini.is_none() && full.is_none() {
-        return Some(main as Arc<dyn findx2_core::ContentSearch>);
+    let base: Arc<dyn findx2_core::ContentSearch> = if ini.is_none() && full.is_none() {
+        main as Arc<dyn findx2_core::ContentSearch>
+    } else {
+        Arc::new(MergedContentSearch { main, ini, full })
+    };
+    Some(Arc::new(DirtyContentSearch {
+        inner: base,
+        engine,
+    }) as Arc<dyn findx2_core::ContentSearch>)
+}
+
+/// W6 搜索脏文档直读兜底：先走正常倒排；若还有 USN 已见但未 commit 的脏文档，
+/// 直接读取当前文件文本验证旧命中并补召回（超时/失败/删除按旧索引结果回退，不报错）。
+struct DirtyContentSearch {
+    inner: Arc<dyn findx2_core::ContentSearch>,
+    engine: Option<Arc<SearchEngine>>,
+}
+
+fn direct_text_matches(text: &str, query: &str, mode: findx2_core::ContentMatchMode) -> bool {
+    use findx2_core::ContentMatchMode;
+    let q = query.trim();
+    if q.is_empty() {
+        return false;
     }
-    Some(Arc::new(MergedContentSearch { main, ini, full }) as Arc<dyn findx2_core::ContentSearch>)
+    let hay = text.to_lowercase();
+    let ql = q.to_lowercase();
+    match mode {
+        ContentMatchMode::Exact => hay.contains(&ql),
+        ContentMatchMode::All => ql.split_whitespace().all(|t| hay.contains(t)),
+        ContentMatchMode::Any => ql.split_whitespace().any(|t| hay.contains(t)),
+    }
+}
+
+fn resolve_dirty_target(engine: &SearchEngine, volume: u8, frn: u64) -> Option<(String, String)> {
+    let g = engine.index_store();
+    for (i, v) in g.volumes.iter().enumerate() {
+        if volume != 0 && v.volume_letter != volume {
+            continue;
+        }
+        let idx = g.frn_to_entry.get_scoped(frn, i as u32)? as usize;
+        let e = g.entries.get(idx)?;
+        if e.is_dir_entry() || e.is_deleted() {
+            return None;
+        }
+        let path = g.entry_display_path(idx).ok()?;
+        return Some((volume_key_for(&v.volume_id, i), path));
+    }
+    None
+}
+
+/// 纯函数核：对已解析路径的脏文档做直读验证 / 补召回。`path=None`（删除/移动/解析失败）保留旧命中。
+fn apply_dirty_overlay(
+    hits: &mut Vec<(String, u64)>,
+    dirty: &[((String, u64), Option<PathBuf>)],
+    query: &str,
+    mode: findx2_core::ContentMatchMode,
+    limit: usize,
+) {
+    let start = Instant::now();
+    let mut checked = 0usize;
+    for ((vol_key, frn), path) in dirty {
+        if checked >= DIRTY_DIRECT_MAX_FILES
+            || start.elapsed().as_millis() as u64 > DIRTY_DIRECT_BUDGET_MS
+        {
+            break;
+        }
+        let Some(path) = path else { continue };
+        if findx2_content::should_extract(path).is_none() {
+            continue;
+        }
+        match std::fs::metadata(path) {
+            Ok(md) if !md.is_dir() && md.len() <= DIRTY_DIRECT_MAX_BYTES => {}
+            _ => continue, // 删除/占用/过大：回退旧索引结果
+        }
+        let Ok(t) = findx2_content::extract_text(path) else { continue };
+        checked += 1;
+        if direct_text_matches(&t.text, query, mode) {
+            if !hits.iter().any(|(v, f)| v == vol_key && f == frn) && hits.len() < limit {
+                hits.push((vol_key.clone(), *frn));
+            }
+        } else {
+            // 文件现文本已不含查询词：旧命中失效。
+            hits.retain(|(v, f)| !(v == vol_key && f == frn));
+        }
+    }
+}
+
+impl findx2_core::ContentSearch for DirtyContentSearch {
+    fn search_content(
+        &self,
+        query: &str,
+        limit: usize,
+        mode: findx2_core::ContentMatchMode,
+    ) -> Result<Vec<(String, u64)>, findx2_core::Error> {
+        let mut hits = self.inner.search_content(query, limit, mode)?;
+        if limit == 0 {
+            return Ok(hits);
+        }
+        let dirty = dirty_snapshot();
+        if dirty.is_empty() {
+            return Ok(hits);
+        }
+        let mut candidates = Vec::new();
+        for ((vol, frn), _) in dirty {
+            if candidates.len() >= DIRTY_DIRECT_MAX_FILES {
+                break;
+            }
+            if let Some((vol_key, path)) = self
+                .engine
+                .as_ref()
+                .and_then(|e| resolve_dirty_target(e, vol, frn))
+            {
+                candidates.push(((vol_key, frn), Some(PathBuf::from(path))));
+            }
+            // 解析不到路径（已删除/已移动/索引无条目）不加入候选：旧索引命中原样保留。
+        }
+        if !candidates.is_empty() {
+            apply_dirty_overlay(&mut hits, &candidates, query, mode, limit);
+        }
+        // 搜索结束后触发一次提前 commit（不重抽，只唤醒 worker）。
+        request_commit_wake();
+        Ok(hits)
+    }
 }
 
 /// 主库 + 拼音辅库合并查询：主库精确命中在前，辅库拼音命中补后（按键去重，截断到 limit）。
@@ -712,32 +944,16 @@ pub(crate) fn notify_applied(volume: u8, events: &[ChangeEvent]) {
     let jobs: Vec<Job> = events
         .iter()
         .filter_map(|ev| match ev {
-            ChangeEvent::Create { entry } if !entry.is_dir => Some(Job {
-                volume,
-                frn: entry.file_id,
-                kind: JobKind::Upsert,
-            }),
-            ChangeEvent::CreatePending { file_id, is_dir, .. } if !is_dir => Some(Job {
-                volume,
-                frn: *file_id,
-                kind: JobKind::Upsert,
-            }),
-            ChangeEvent::Delete { file_id } => Some(Job {
-                volume,
-                frn: *file_id,
-                kind: JobKind::Delete,
-            }),
-            ChangeEvent::Rename { file_id, .. } => Some(Job {
-                volume,
-                frn: *file_id,
-                kind: JobKind::Upsert,
-            }),
-            ChangeEvent::DataOrMeta { file_id, .. } => Some(Job {
-                volume,
-                frn: *file_id,
-                kind: JobKind::Upsert,
-            }),
+            ChangeEvent::Create { entry } if !entry.is_dir => Some((entry.file_id, JobKind::Upsert)),
+            ChangeEvent::CreatePending { file_id, is_dir, .. } if !is_dir => Some((*file_id, JobKind::Upsert)),
+            ChangeEvent::Delete { file_id } => Some((*file_id, JobKind::Delete)),
+            ChangeEvent::Rename { file_id, .. } => Some((*file_id, JobKind::Upsert)),
+            ChangeEvent::DataOrMeta { file_id, .. } => Some((*file_id, JobKind::Upsert)),
             _ => None,
+        })
+        .map(|(frn, kind)| {
+            mark_dirty(volume, frn, false);
+            Job { volume, frn, kind }
         })
         .collect();
     if jobs.is_empty() {
@@ -2490,6 +2706,10 @@ fn run_build(
         if let Some(a) = af.as_ref() {
             let _ = a.commit();
         }
+        // 构建窗口的脏事件已经按 FRN 全量应用并提交，清空脏集合。
+        if let Ok(mut d) = dirty_map().lock() {
+            d.clear();
+        }
         tracing::info!("内容索引构建完成，应用构建窗口增量 {n} 条");
     }
     tracing::info!(
@@ -2529,25 +2749,46 @@ fn worker_loop(
                 break;
             }
         }
+        let mut touched: Vec<(u8, u64)> = Vec::new();
+        let mut settle_until = 0u64;
         for (job_i, job) in batch.iter().enumerate() {
             if job_i > 0 && job_i % 8 == 0 {
                 findx2_content::guard::yield_to_search(60);
             }
+            if matches!(job.kind, JobKind::Commit) {
+                // W6：CLOSE 唤醒 → 按本次 CLOSE 时间 + settle 等待后提交（不重抽）。
+                if let Some(close_ms) = dirty_close_deadline(job.volume, job.frn) {
+                    settle_until = settle_until.max(close_ms.saturating_add(CLOSE_SETTLE_MS));
+                } else if job.volume == 0 && job.frn == 0 {
+                    settle_until = settle_until.max(now_unix_ms());
+                }
+                continue;
+            }
             match apply_job(&engine, &index, aux_ini.as_ref(), aux_full.as_ref(), job) {
                 Ok(true) => {
+                    touched.push((job.volume, job.frn));
                     since_commit += 1;
                     match job.kind {
                         JobKind::Upsert => upserts += 1,
                         JobKind::Delete => deletes += 1,
+                        JobKind::Commit => {}
                     }
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    touched.push((job.volume, job.frn));
+                }
                 Err(_) => failed += 1,
             }
+        }
+        // CLOSE 后 settle（最多再等 2 s，正常 ≤1.2 s）：让另存/落盘数据稳定后再 commit。
+        let now_ms = now_unix_ms();
+        if settle_until > now_ms {
+            std::thread::sleep(Duration::from_millis((settle_until - now_ms).min(2000)));
         }
         // S5 保存即搜：不再等「≥500 条或 30 s」——每批增量处理完立即 commit，
         // 另存 Word/PDF 后约 1–2 s 即可按新词搜到（原口径最坏 30 s+）。
         if since_commit > 0 {
+            let cutoff = now_unix_ms();
             if index.commit().is_ok() {
                 if let Some(a) = aux_ini.as_ref() {
                     let _ = a.commit();
@@ -2555,6 +2796,8 @@ fn worker_loop(
                 if let Some(a) = aux_full.as_ref() {
                     let _ = a.commit();
                 }
+                // W6：成功 commit 后才清 dirty（期间搜索仍可直读兜底）。
+                dirty_clear_before(cutoff, &touched);
                 if last_gc.elapsed() >= Duration::from_secs(600) {
                     let _ = index.garbage_collect();
                     if let Some(a) = aux_ini.as_ref() {
@@ -2735,6 +2978,7 @@ fn apply_job(
             }
             Ok(true)
         }
+        JobKind::Commit => Ok(false),
     }
 }
 
@@ -3003,5 +3247,79 @@ fn partial_content(index_bin: &std::path::Path) -> Option<Arc<dyn findx2_core::C
         return None;
     }
     Some(ci.clone() as Arc<dyn findx2_core::ContentSearch>)
+}
+
+#[cfg(test)]
+mod w6_dirty_tests {
+    use super::*;
+    use findx2_core::ContentMatchMode;
+
+    #[test]
+    fn direct_text_matches_exact_all_any() {
+        let text = "Hello 世界 NewWord";
+        assert!(direct_text_matches(text, "newword", ContentMatchMode::Exact));
+        assert!(direct_text_matches(text, "hello newword", ContentMatchMode::All));
+        assert!(direct_text_matches(text, "missing newword", ContentMatchMode::Any));
+        assert!(!direct_text_matches(text, "missing newword", ContentMatchMode::All));
+        assert!(!direct_text_matches(text, "", ContentMatchMode::Any));
+    }
+
+    #[test]
+    fn dirty_overlay_verifies_and_recalls_and_falls_back() {
+        let case = tempfile::tempdir().unwrap();
+        let dirty_file = case.path().join("dirty.txt");
+        let recall_file = case.path().join("recall.txt");
+        std::fs::write(&dirty_file, "alpha newword").unwrap();
+        std::fs::write(&recall_file, "beta newword").unwrap();
+        let mut hits = vec![("v".to_string(), 7u64), ("v".to_string(), 99u64)];
+        let dirty = vec![
+            (("v".to_string(), 7u64), Some(dirty_file.clone())),
+            (("v".to_string(), 8u64), Some(recall_file.clone())),
+            (("v".to_string(), 9u64), None), // 删除/移动/解析失败：保留旧命中
+        ];
+        apply_dirty_overlay(&mut hits, &dirty, "newword", ContentMatchMode::All, 10);
+        assert!(hits.contains(&("v".into(), 7)), "new word in dirty file keeps hit: {hits:?}");
+        assert!(hits.contains(&("v".into(), 8)), "dirty file not in index is recalled: {hits:?}");
+        assert!(hits.contains(&("v".into(), 99)), "dirty None keeps old hit: {hits:?}");
+        // 现文本已不含 query：旧命中被剔除，但不报错。
+        let mut old = vec![("v".to_string(), 7u64)];
+        apply_dirty_overlay(
+            &mut old,
+            &[ (("v".to_string(), 7), Some(dirty_file.clone())) ],
+            "goneword",
+            ContentMatchMode::All,
+            10,
+        );
+        assert!(old.is_empty(), "{old:?}");
+        // 文件已不存在：回退旧命中。
+        let mut missing = vec![("v".to_string(), 7u64)];
+        apply_dirty_overlay(
+            &mut missing,
+            &[ (("v".to_string(), 7), Some(case.path().join("deleted.txt"))) ],
+            "goneword",
+            ContentMatchMode::All,
+            10,
+        );
+        assert_eq!(missing, vec![("v".to_string(), 7)]);
+        let _ = std::fs::remove_file(&dirty_file);
+    }
+
+    #[test]
+    fn dirty_tracker_marks_close_and_clears_only_committed_cutoff() {
+        let key = (b'Z', 424242u64);
+        dirty_clear(key.0, key.1);
+        mark_dirty(key.0, key.1, false);
+        assert!(dirty_close_deadline(key.0, key.1).is_none());
+        let t_before = now_unix_ms();
+        std::thread::sleep(Duration::from_millis(3));
+        mark_dirty(key.0, key.1, true);
+        assert!(dirty_close_deadline(key.0, key.1).is_some());
+        let snap = dirty_snapshot();
+        assert!(snap.iter().any(|((v, f), e)| *v == key.0 && *f == key.1 && e.close_ms.is_some()));
+        dirty_clear_before(t_before, &[key]);
+        assert!(dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1), "events newer than cutoff stay dirty");
+        dirty_clear_before(now_unix_ms() + 1, &[key]);
+        assert!(!dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1));
+    }
 }
 
