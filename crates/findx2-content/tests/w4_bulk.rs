@@ -4,6 +4,7 @@
 //! - bulk on/off 构建结果（extracted/failed/搜索命中）完全一致；
 //! - `w4_bulk_ab_bench`（ignored）跑 10 万文件 A/B 吞吐数字。
 
+#![cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::time::{Duration, SystemTime};
 

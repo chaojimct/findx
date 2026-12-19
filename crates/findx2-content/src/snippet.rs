@@ -228,18 +228,36 @@ pub fn match_spans(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
     if terms.is_empty() || text.is_empty() {
         return Vec::new();
     }
-    let folded = text.to_ascii_lowercase();
+    let folded_terms: Vec<String> = terms
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if folded_terms.is_empty() {
+        return Vec::new();
+    }
+    // 快路径：tokenizer 产出的英文词通常已是小写且原文直接包含。此时省掉对 10MB+
+    // 正文的整段 `to_ascii_lowercase` 复制（debug/慢机上是摘要延迟主因），直接原文查找。
+    let exact_all = folded_terms.iter().all(|n| text.contains(n.as_str()));
     let mut hits: Vec<(usize, usize)> = Vec::new();
-    for t in terms {
-        let needle = t.to_ascii_lowercase();
-        if needle.is_empty() {
-            continue;
+    if exact_all {
+        for needle in &folded_terms {
+            let mut from = 0;
+            while let Some(p) = text[from..].find(needle.as_str()) {
+                let a = from + p;
+                hits.push((a, a + needle.len()));
+                from = a + needle.len().max(1);
+            }
         }
-        let mut from = 0;
-        while let Some(p) = folded[from..].find(needle.as_str()) {
-            let a = from + p;
-            hits.push((a, a + needle.len()));
-            from = a + needle.len().max(1);
+    } else {
+        let folded = text.to_ascii_lowercase();
+        for needle in &folded_terms {
+            let mut from = 0;
+            while let Some(p) = folded[from..].find(needle.as_str()) {
+                let a = from + p;
+                hits.push((a, a + needle.len()));
+                from = a + needle.len().max(1);
+            }
         }
     }
     if hits.is_empty() {
