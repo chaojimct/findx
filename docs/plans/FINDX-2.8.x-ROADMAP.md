@@ -60,11 +60,16 @@
   - SMB/WebDAV：`crates/findx2-windows/src/remote.rs`（`RemoteRoot` / `SmbSource` / `WebDavSource` ureq PROPFIND+GET / 目录签名缓存增量 / `<output>.remote.json` / 深度与条目上限 / 独立线程池 + 限速 / Samba 1→4 并发探测回退）；CLI 新增 `findx2 remote-index --root ... --output ...`；`tests/remote_webdav.rs` 本地 WebDAV fixture 覆盖 PROPFIND/GET、增量仅重列变化目录、索引产物可加载并搜到远程路径。
   - 验证：`findx2-core --lib -- --test-threads=1` 128 passed / 10 ignored；`findx2-windows --lib` 77 passed / 1 ignored；`remote_webdav` 1 passed。
   - **未在本机实测（如实记录）**：真实 SMB 服务器端到端扫描（本机非管理员无法建共享，用本地目录源 + 可控签名源 fixture 覆盖）、HTTPS WebDAV 证书服务端样本；W4 提权 RawVolume / 多卷写锁互斥、W6 真实 USN 端到端计时、W7 真实畸形/炸弹样本仍未实测。
-- **B5 进行中（W9 X1–X6 / W10 X7–X9）**：
+- **B5（2.8.4 已发布 / 2.8.5 进行中：W9 X1–X6 / W10 X7–X9）**：
   - X4（MCP 工具补齐）已落地：`crates/findx2-mcp/src/tools_fs.rs` 新增 `read_file_text`（UTF-8/UTF-16 BOM、分块 `start_byte`+`max_bytes`、默认 256 KB）、`list_folder`（直接子项、目录优先排序、分页）、`list_files`（可递归/深度上限/`pattern`/`ext` 过滤、不跟随符号链接、扫描上限 20 万）、`get_file_info`（类型/大小/时间/只读/隐藏）、`recent_files`（走索引 `sort:modified:desc`，按天与目录前缀过滤）、`open_item`（ShellExecuteW）、`show_in_folder`（explorer `/select`）；`default_registry` 注册（只读查询 5 项 + 计划 2 项）；测试 `tests/tools_fs.rs` 5 项 + 既有 MCP 套件全绿（共 75 passed：lib 41、集成 8/9/12/5）。CLI 新增 `fx do <tool> --args <json>`（`findx2`/`fx` 同二进制，别名 `tool`，与 MCP 共用注册表/后端/审计），真机 `fx do get_file_info` 输出正确；新增 Skill 包 `skills/findx/SKILL.md`。
   - X3（预览硬时限）已落地：`preview_worker::HARD_TIMEOUT = 3s`，`preview.rs` 调用改用硬时限；超时文案「预览超时（3 秒硬时限）…」并保留压缩包只列名单（`findx2_archive::list` 仅名单不预解压）。单测 `hard_timeout_is_three_seconds` + `preview_worker::tests` 7 passed。
-  - X1（全局呼出）、X2（结果稳定性/最匹配权重）、X5（未收录卷提示）、X6（lane 隔离）、X7（两段式启动）、X8（调用者身份校验）、X9（远程共享索引浏览/搜索/预览/打开）待做。
-- 下一批：B5 剩余 X1/X2/X5/X6/X7/X8/X9 → 2.8.4（W9）与 2.8.5（W10），完成后再进 B6（W11 X10–X12）。
+  - X6（搜索 lane 隔离）已落地：新增 `crates/findx2-core/src/lanes.rs`，独立有界 rayon 线程池（线程名 `findx-search-N`，线程数 `FINDX_SEARCH_THREADS` 或 CPU 核数一半，1..=8）；`SearchEngine::search` 与 `search_paged` 统一经 `run_search_lane` 投递；单测 2 项（线程名/嵌套 rayon/panic 后仍可用）。
+  - X9（远程共享浏览/预览/打开）已落地：`remote.rs` 新增 `normalize_remote_rel`（拒绝 `..`/空段）、`remote_display_path`（SMB 反斜杠 / WebDAV 分段百分号编码）、`remote_source_for`、`list_remote_dir(_with)`、`read_remote_file`（UNC 直读 / WebDAV GET，最多 64 MB 截断）、`open_remote_item`（先确认存在，`cmd /C start` 用默认程序）；CLI 新增 `remote-list`（`--json`）、`remote-read`（`--max-bytes`）、`remote-open`；单测 `x9_remote_browse_preview_and_open_validation` 通过。
+  - X1（全局呼出）已落地：新增 `native_hotkey.rs`（`WH_KEYBOARD_LL` 钩子线程 + 纯状态机 `DoubleCtrlDetector`/`ChordDetector`）；默认双击 Ctrl（400 ms、忽略自动重复/注入按键）发 `Event::Show`，`quickSearchHotkey` 可选 `double-ctrl`/`double-alt`/`ctrl-alt-space`/`off`；`Tray::trigger_sender` 复用托盘通道；`Event::Show` 显示置前并切搜索模式、聚焦搜索框；空搜索 Esc 隐藏到托盘；`native_hotkey::` 5 passed。
+  - X2（最匹配权重，核心部分）已落地：`SortField::Relevance` + `sort:relevance`（别名 `best`/`match`，默认高分在前）；`relevance_score` 程序/脚本 +40、文档 +20、临时后缀 -15、低优先目录每级 -40 最多 -120、查询词完全/前缀/包含 +80/+50/+25、短名略加分；测试 `x2_` 2 passed。**GUI 部分（悬停冻结结果+页脚提示、列宽双击适配、路径省略规则）尚未实现**（列宽自动适配 `search_fit_columns` 已有，路径已 `.text_ellipsis()`）。
+  - X5（“文件在哪”，部分）已落地：`search_logic::unindexed_volumes` / `unindexed_volume_hint` + `search_empty_message` 追加提示（无结果且有 `indexed_drive_mask` 时列出未收录卷并指引设置→索引→范围→重建；旧服务不误报）；`x5_` 1 passed。**“一键加入索引”按钮尚未实现**（需新增 IPC/service 动态加卷或重建编排）。
+  - X7（两段式启动可搜）、X8（调用者身份 AccessCheck）待做。
+- 下一批：2.8.5 收尾 X2 GUI 部分 / X5 一键加入 / X7 / X8，完成后再进 B6（W11 X10–X12）。2.8.4 资产/CI 状态见发布记录。
 
 
 

@@ -17,6 +17,8 @@ pub enum SortField {
     Size,
     Modified,
     Created,
+    /// X2：最匹配权重（程序 / 脚本优先、低优先目录降权、贴近查询词加分）。
+    Relevance,
 }
 
 /// 解析后的查询（AND 组合；`!` 为子串排除）
@@ -619,6 +621,11 @@ fn parse_sort(q: &mut ParsedQuery, val: &str) -> std::result::Result<(), Error> 
         "modified" | "mtime" => q.sort_by = SortField::Modified,
         "created" | "ctime" => q.sort_by = SortField::Created,
         "path" => q.sort_by = SortField::Path,
+        "relevance" | "best" | "match" => {
+            q.sort_by = SortField::Relevance;
+            // 最匹配默认高分在前（`sort:relevance:asc` 可反转为低分在前）。
+            q.sort_desc = true;
+        }
         "name" | "" => q.sort_by = SortField::Name,
         _ => {}
     }

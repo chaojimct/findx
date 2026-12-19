@@ -26,6 +26,7 @@ pub mod build_id;
 pub mod checkpoint_fence;
 pub mod error;
 pub mod index;
+pub mod lanes;
 pub mod mem;
 pub mod meta_overlay;
 pub mod parent_wait;

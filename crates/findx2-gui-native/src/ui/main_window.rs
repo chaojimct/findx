@@ -340,6 +340,8 @@ struct BulkRenameDialog {
 pub struct MainWindow {
     #[cfg(windows)]
     tray: Option<crate::native_tray::Tray>,
+    #[cfg(windows)]
+    global_hotkeys: Option<crate::native_hotkey::GlobalHotkeys>,
     exit_requested: bool,
     file_actions: FileActions,
     /// 供菜单项在只拿到 &mut App 时回到 MainWindow。
@@ -877,6 +879,8 @@ impl MainWindow {
         let mut this = Self {
             #[cfg(windows)]
             tray: None,
+            #[cfg(windows)]
+            global_hotkeys: None,
             exit_requested: false,
             table_navigation_focus: Default::default(),
             file_actions: FileActions::default(),
@@ -1232,6 +1236,15 @@ impl MainWindow {
                     );
                 }
             }
+            // X1：全局双击 Ctrl 呼出——复用托盘事件通道，不额外注册系统热键。
+            if let Some(tx) = this.tray.as_ref().map(|t| t.trigger_sender()) {
+                let pref = this.session.read(cx).prefs.quick_search_hotkey.clone();
+                let mode = crate::native_hotkey::HotkeyMode::parse(&pref);
+                this.global_hotkeys = crate::native_hotkey::start(tx, mode);
+                if this.global_hotkeys.is_none() && mode != crate::native_hotkey::HotkeyMode::Off {
+                    eprintln!("[hotkey] 全局呼出快捷键（{pref}）安装失败；托盘与窗口内快捷键仍可用");
+                }
+            }
             if this.tray.is_some() {
                 let handle = window.window_handle();
                 cx.spawn(async move |this,cx| {
@@ -1281,7 +1294,13 @@ impl MainWindow {
                         if let Some(event)=event {
                             let _=handle.update(cx,|_,window,cx|{
                                 let _=this.update(cx,|this,cx|match event {
-                                    crate::native_tray::Event::Show=>{if let Some(t)=&this.tray{t.show();}window.activate_window();},
+                                    crate::native_tray::Event::Show=>{
+                                        if let Some(t)=&this.tray{t.show();}
+                                        window.activate_window();
+                                        // 全局呼出 / 托盘显示后直接落到搜索框；呼出即搜。
+                                        this.request_mode(ViewMode::Search, window, cx);
+                                        window.focus(&this.search.read(cx).focus_handle(cx), cx);
+                                    },
                                     crate::native_tray::Event::Approve=>{
                                         if let Some(t)=&this.tray{t.show();}
                                         window.activate_window();
@@ -1412,12 +1431,24 @@ impl MainWindow {
         if self.service_down(cx) {
             return "索引服务未运行".into();
         }
-        crate::search_logic::empty_result_label(
+        let mut msg = crate::search_logic::empty_result_label(
             !self.current_query(cx).trim().is_empty(),
             self.loading,
             self.search_status.as_ref(),
         )
-        .into()
+        .to_string();
+        // X5：无结果时提示未收录卷（「文件在哪」），避免用户以为文件不存在。
+        if !self.loading && self.hits.is_empty() && !self.current_query(cx).trim().is_empty() {
+            let session = self.session.read(cx);
+            let letters = status_logic::indexed_letters_from_status_json(&session.status_raw);
+            let unindexed =
+                crate::search_logic::unindexed_volumes(&session.available_roots, &letters);
+            if let Some(hint) = crate::search_logic::unindexed_volume_hint(&unindexed) {
+                msg.push(' ');
+                msg.push_str(&hint);
+            }
+        }
+        msg
     }
 
     pub(super) fn service_down(&self, cx: &App) -> bool {
@@ -2545,6 +2576,20 @@ impl Render for MainWindow {
             }))
             .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
                 if this.query_key_allowed(window, cx) { this.search_keyboard.cancel(); }
+                // X1：搜索框为空且无输入法组合时，Esc 隐藏到托盘（有文字则先把 Esc 交给搜索逻辑）。
+                #[cfg(windows)]
+                {
+                    let empty_search = this.workspace.mode == ViewMode::Search
+                        && this.search.read(cx).value().is_empty()
+                        && this.search.update(cx, |i, cx| i.marked_text_range(window, cx).is_none());
+                    if empty_search {
+                        if let Some(t) = this.tray.as_ref().filter(|t| t.ready()) {
+                            t.hide();
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                }
                 // Directory filter: Esc hides the collapsed field only while
                 // it is empty and focused. Text keeps it expanded.
                 if this.workspace.mode == ViewMode::Directory

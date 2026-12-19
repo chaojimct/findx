@@ -8,6 +8,19 @@
 
 # Changelog
 
+## [2.8.4] - 2026-12-19
+
+### 搜索体验 + MCP 工具 + 远程共享（补齐 WinShun 短板计划 B5 第一批：W9 X1/X3/X4/X6 + W10 X9）
+
+- **X4 MCP 工具补齐**：`findx2-mcp/src/tools_fs.rs` 新增 `read_file_text`（UTF-8/UTF-16 BOM、分块 `start_byte`+`max_bytes`，默认 256 KB、上限 8 MB）、`list_folder`（直接子项、目录优先+名称不区分大小写排序、分页）、`list_files`（可选递归 `max_depth≤16`、`pattern`/`ext` 过滤、不跟随符号链接、扫描上限 20 万、分页）、`get_file_info`（类型/大小/时间/只读/隐藏/父目录）、`recent_files`（走索引 `sort:modified:desc`，按天与目录前缀过滤）、`open_item`（`ShellExecuteW("open")`）、`show_in_folder`（`explorer /select`，macOS `open -R` 回退父目录）；`default_registry` 注册（只读 5 项 + 计划 2 项，顺序只读→计划→写）。CLI 新增 `fx do <tool> --args <json>`（别名 `tool`，与 MCP 共用注册表/后端/审计，未知工具报错并列出可用工具）；新增 Skill 包 `skills/findx/SKILL.md`。测试 `tests/tools_fs.rs` 5 项（真实临时目录 fixture）。
+- **X3 预览硬时限**：`preview_worker::HARD_TIMEOUT = 3 s`，`preview.rs` 独立解码进程调用改用该硬时限；超时文案明确「预览超时（3 秒硬时限）…已终止独立解码进程」并保留“超时”关键字；压缩包分支仍只列名单不预解压。单测 `hard_timeout_is_three_seconds` + `preview_worker::tests` 7 passed。
+- **X1 全局呼出**：新增 `findx2-gui-native/src/native_hotkey.rs`（`WH_KEYBOARD_LL` 低级键盘钩子线程，不注册系统热键/不改注册表；纯状态机 `DoubleCtrlDetector`、`ChordDetector`）：默认双击 Ctrl（400 ms 内、中间无其它键、忽略自动重复与注入按键）触发 `Event::Show`；偏好 `quickSearchHotkey` 可改 `double-ctrl` / `double-alt` / `ctrl-alt-space` / `off`（`LocalPrefs` 默认 `double-ctrl`）。`Tray::trigger_sender()` 复用托盘事件通道；`Event::Show` 显示置前并切到搜索模式、聚焦搜索框；搜索框为空且无输入法组合时 Esc 隐藏到托盘。单测 5 项。
+- **X6 搜索 lane 隔离**：新增 `findx2-core/src/lanes.rs`：独立有界 rayon 线程池（线程名 `findx-search-N`，线程数 `FINDX_SEARCH_THREADS` 或 CPU 核数一半，1..=8），`SearchEngine::search` / `search_paged` 统一经 `run_search_lane` 投递，与内容构建/大查询线程池隔离，避免后台构建拖慢交互式名字搜索。单测 2 项（线程名/嵌套 rayon/panic 后仍可用）。
+- **X2 最匹配排序（核心部分）**：`SortField::Relevance` + `sort:relevance`（别名 `best`/`match`；默认高分在前，`:asc` 反转）；`relevance_score` 纯函数：程序/脚本（exe/msi/lnk/bat/cmd/com/ps1/py/js/ts/sh/app）+40、文档 +20、临时后缀 -15、低优先目录（node_modules/target/dist/build/.git/vendor/__pycache__/tmp/temp/cache/WinSxS/Windows/AppData/Local/Temp）每级 -40 最多 -120、查询词词干完全匹配 +80 / 前缀 +50 / 包含 +25、短名略加分；同分按名称升序与 entry_idx 稳定。测试 2 项（权重方向/单测与解析器）。
+- **X9 远程共享浏览/预览/打开**：`findx2-windows/src/remote.rs` 新增 `normalize_remote_rel`（拒绝 `..`/空段穿越）、`remote_display_path`（SMB 反斜杠 / WebDAV 分段百分号编码）、`remote_source_for`、`list_remote_dir(_with)`（目录在前、名称不区分大小写排序）、`read_remote_file`（UNC 直接读 / WebDAV GET，最多 64 MB 截断）、`open_remote_item`（先确认条目存在，Windows `cmd /C start` 用系统默认程序打开）；CLI 新增 `remote-list`（`--json`）、`remote-read`（`--max-bytes`，默认 256 KiB 上限 1 MiB，截断提示）、`remote-open`；既有 `remote-index` + `search --index` 可搜索远程索引。单测 `x9_remote_browse_preview_and_open_validation` 覆盖路径规范化/展示路径、目录列举排序、截断读取、目录/缺失/穿越拒绝与不存在条目打开拒绝。
+- **X5 未收录卷提示（部分）**：新增 `search_logic::unindexed_volumes` / `unindexed_volume_hint`：搜索无结果时对比 `available_roots` 与 `StatusResult.indexed_drive_mask`，提示“未收录的磁盘：D:…请到设置 → 索引 → 范围勾选并到服务页重建”；旧服务无掩码不误报。单测 1 项。**“一键加入索引”按钮尚未实现**（需新增 IPC/service 动态加卷或重建编排，留待 2.8.5）。
+- **验证**：`findx2-core --lib lanes::` 2 passed；`x2_` 2 passed；`findx2-windows --lib x9_` 1 passed；`findx2-gui-native --lib native_hotkey::` 5 passed、`x5_` 1 passed；`cargo check -p findx2-gui-native --all-targets`、`cargo check -p findx2-cli` 通过。
+
 ## [2.8.3] - 2026-12-19
 
 ### 索引边缘场景 + SMB/WebDAV 远程根（补齐 WinShun 短板计划 B4：W8）

@@ -134,6 +134,8 @@ impl Tray {
             }
         }
     }
+    /// X1：克隆事件发送端，供全局呼出快捷键线程向主窗口投递 `Event::Show`。
+    pub fn trigger_sender(&self)->SyncSender<Event>{self.state.tx.clone()}
     pub fn event(&self)->Option<Event>{self.rx.try_recv().ok()}
     pub fn hide(&self){unsafe{let _=ShowWindow(self.hwnd,SW_HIDE);}}
     pub fn show(&self){unsafe{let _=ShowWindow(self.hwnd,if IsIconic(self.hwnd).as_bool(){SW_RESTORE}else{SW_SHOW});let _=SetForegroundWindow(self.hwnd);}}

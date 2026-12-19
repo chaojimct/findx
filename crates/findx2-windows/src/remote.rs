@@ -905,6 +905,182 @@ pub fn build_store_from_snapshot(
         .map_err(|e| format!("构建远程索引失败: {e}"))
 }
 
+/// X9：规范化远程相对路径（`/` 分隔、无前导分隔符、拒绝 `.` / `..` 穿越）。
+pub fn normalize_remote_rel(rel: &str) -> Result<String, String> {
+    let trimmed = rel.trim().replace('\\', "/");
+    let trimmed = trimmed.trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\0') {
+            return Err(format!("非法远程相对路径：{rel}"));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// X9：把远程相对路径拼成可浏览 / 可打开的完整位置（SMB 用反斜杠，WebDAV 保留 URL）。
+pub fn remote_display_path(root: &str, rel: &str) -> Result<String, String> {
+    let parsed = RemoteRoot::parse(root)?;
+    let rel = normalize_remote_rel(rel)?;
+    Ok(match &parsed {
+        RemoteRoot::Unc(base) => {
+            if rel.is_empty() {
+                base.trim_end_matches(['/', '\\']).to_string()
+            } else {
+                format!(
+                    "{}\\{}",
+                    base.trim_end_matches(['/', '\\']),
+                    rel.replace('/', "\\")
+                )
+            }
+        }
+        RemoteRoot::WebDav(base) => {
+            if rel.is_empty() {
+                base.trim_end_matches('/').to_string()
+            } else {
+                let mut out = base.trim_end_matches('/').to_string();
+                for seg in rel.split('/') {
+                    out.push('/');
+                    out.push_str(&x9_percent_encode_segment(seg));
+                }
+                out
+            }
+        }
+    })
+}
+
+fn x9_percent_encode_segment(seg: &str) -> String {
+    let mut out = String::new();
+    for b in seg.bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// X9：按远程根类型构造扫描源（SMB / WebDAV）。
+pub fn remote_source_for(
+    root: &str,
+    timeout: Duration,
+    min_interval: Duration,
+) -> Result<Box<dyn RemoteSource>, String> {
+    let parsed = RemoteRoot::parse(root)?;
+    Ok(match &parsed {
+        RemoteRoot::Unc(path) => Box::new(SmbSource::new(path)),
+        RemoteRoot::WebDav(url) => Box::new(WebDavSource::new(url, timeout, min_interval)?),
+    })
+}
+
+/// X9：直接列举远程目录（浏览共享用，不走完整索引）。
+pub fn list_remote_dir(
+    root: &str,
+    rel: &str,
+    opts: &RemoteSyncOptions,
+) -> Result<Vec<RemoteEntry>, String> {
+    let rel = normalize_remote_rel(rel)?;
+    let src = remote_source_for(root, opts.timeout, opts.min_interval)?;
+    list_remote_dir_with(&*src, &rel)
+}
+
+/// X9：用已有扫描源列举目录（统一排序：目录在前、名称不区分大小写）。
+pub fn list_remote_dir_with(
+    src: &dyn RemoteSource,
+    rel: &str,
+) -> Result<Vec<RemoteEntry>, String> {
+    let rel = normalize_remote_rel(rel)?;
+    let mut items = src.list_dir(&rel)?;
+    items.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(items)
+}
+
+fn read_capped_file(base: &Path, rel: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let mut full = base.to_path_buf();
+    for seg in rel.split('/') {
+        full.push(seg);
+    }
+    let file = std::fs::File::open(&full)
+        .map_err(|e| format!("打开远程文件失败（{}）: {e}", full.display()))?;
+    let meta = file.metadata().map_err(|e| format!("读取远程文件元数据失败: {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("目标是目录，不能预览：{}", full.display()));
+    }
+    let mut buf = Vec::new();
+    file.take(limit as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取远程文件失败: {e}"))?;
+    Ok(buf)
+}
+
+/// X9：读取远程文件字节用于预览（最多 `max_bytes`；UNC 直接 read，WebDAV 走 GET）。
+pub fn read_remote_file(
+    root: &str,
+    rel: &str,
+    max_bytes: usize,
+    opts: &RemoteSyncOptions,
+) -> Result<Vec<u8>, String> {
+    let parsed = RemoteRoot::parse(root)?;
+    let rel = normalize_remote_rel(rel)?;
+    if rel.is_empty() {
+        return Err("不能把远程根目录当文件读取".into());
+    }
+    let limit = max_bytes.min(64 * 1024 * 1024);
+    match &parsed {
+        RemoteRoot::Unc(base) => read_capped_file(Path::new(base), &rel, limit),
+        RemoteRoot::WebDav(url) => {
+            let src = WebDavSource::new(url, opts.timeout, opts.min_interval)?;
+            let mut buf = src.get(&rel)?;
+            buf.truncate(limit);
+            Ok(buf)
+        }
+    }
+}
+
+/// X9：用系统默认程序打开远程共享中的文件（先确认条目存在，避免对不存在路径弹错）。
+pub fn open_remote_item(
+    root: &str,
+    rel: &str,
+    opts: &RemoteSyncOptions,
+) -> Result<String, String> {
+    RemoteRoot::parse(root)?;
+    let rel = normalize_remote_rel(rel)?;
+    if rel.is_empty() {
+        return Err("请指定要打开的文件".into());
+    }
+    let (parent, name) = match rel.rsplit_once('/') {
+        Some((p, n)) => (p, n),
+        None => ("", rel.as_str()),
+    };
+    let items = list_remote_dir(root, parent, opts)?;
+    if !items.iter().any(|e| e.name == name) {
+        return Err(format!("远程条目不存在：{rel}"));
+    }
+    let target = remote_display_path(root, &rel)?;
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &target])
+            .spawn()
+            .map_err(|e| format!("启动系统打开程序失败: {e}"))?;
+        Ok(target)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = opts;
+        Err(format!("远程打开当前仅 Windows 构建提供：{target}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,5 +1224,45 @@ mod tests {
         let store = build_store_from_snapshot(&parsed, &snap).unwrap();
         let hits: Vec<String> = (0..store.entry_count()).filter_map(|i| store.entry_display_path(i).ok()).collect();
         assert!(hits.iter().any(|p| p == "http://h/dav/docs/a.txt"), "{hits:?}");
+    }
+
+    #[test]
+    fn x9_remote_browse_preview_and_open_validation() {
+        // 路径规范化与展示路径
+        assert_eq!(normalize_remote_rel("/docs/a b/报告.txt").unwrap(), "docs/a b/报告.txt");
+        assert!(normalize_remote_rel("docs/../secrets").is_err());
+        assert!(normalize_remote_rel("docs//a").is_err());
+        assert_eq!(
+            remote_display_path("\\\\srv\\share", "docs/a b.txt").unwrap(),
+            "\\\\srv\\share\\docs\\a b.txt"
+        );
+        assert_eq!(
+            remote_display_path("http://h/dav/", "docs/a b/报告.txt").unwrap(),
+            "http://h/dav/docs/a%20b/%E6%8A%A5%E5%91%8A.txt"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/a.txt"), b"hello remote preview").unwrap();
+        std::fs::write(dir.path().join("z.txt"), b"zz").unwrap();
+        let src = SmbSource::from_local_dir(dir.path());
+        let opts = RemoteSyncOptions { max_parallel: 1, ..Default::default() };
+        let items = list_remote_dir_with(&src, "").unwrap();
+        assert_eq!(items[0].name, "docs");
+        assert!(items[0].is_dir);
+        let docs = list_remote_dir_with(&src, "docs").unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].name, "a.txt");
+        assert!(list_remote_dir_with(&src, "../x").is_err());
+        let bytes = read_capped_file(dir.path(), "docs/a.txt", 5).unwrap();
+        assert_eq!(bytes, b"hello");
+        assert!(read_remote_file("C:\\not-a-remote", "docs/a.txt", 5, &opts).is_err());
+        assert!(list_remote_dir("C:\\not-a-remote", "", &opts).is_err());
+        // 打开不存在条目应拒绝，且不会启动任何进程；相对路径穿越也拒绝。
+        assert!(open_remote_item("\\\\127.0.0.1\\no-such-share", "docs/missing.txt", &opts).is_err());
+        assert!(open_remote_item("\\\\127.0.0.1\\no-such-share", "", &opts).is_err());
+        assert!(open_remote_item("\\\\127.0.0.1\\no-such-share", "../x", &opts).is_err());
+        assert!(read_capped_file(dir.path(), "docs", 5).is_err());
+        assert!(read_capped_file(dir.path(), "docs/missing.txt", 5).is_err());
     }
 }

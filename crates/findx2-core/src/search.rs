@@ -35,6 +35,81 @@ fn effective_sort_field(store: &IndexStore, q: &ParsedQuery) -> SortField {
     }
 }
 
+/// X2：最匹配排序的查询词列表（裸词 + 单关键词，统一小写）。
+fn relevance_terms(q: &ParsedQuery) -> Vec<String> {
+    let mut terms: Vec<String> = q
+        .name_terms
+        .iter()
+        .chain(q.substring.iter())
+        .map(|s| s.to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+/// X2：最匹配权重（纯函数，便于单测）。
+///
+/// 权重口径（分数越高越靠前）：
+/// - 名称命中查询词：完全相同词干 +80、前缀命中 +50、包含 +25；
+/// - 程序 / 脚本（exe/msi/lnk/bat/cmd/com/ps1/py/js/ts/sh/app）+40，文档（pdf/doc/docx/xls/xlsx/ppt/pptx/md/txt/rtf）+20；
+/// - 临时 / 备份后缀（tmp/log/bak/old）+? 降权 -15；
+/// - 低优先目录（node_modules/target/dist/build/.git/vendor/__pycache__/tmp/temp/cache/.cache/WinSxS/Windows/AppData/Local/Temp）每级 -40，最多 -120；
+/// - 名字越短略加分（最多 +10），避免长杂名压过短名。
+pub fn relevance_score(name: &str, path: &str, terms: &[String]) -> i64 {
+    let mut score = 0i64;
+    let lname = name.to_lowercase();
+    let stem = lname.rsplit_once('.').map(|(s, _)| s).unwrap_or(&lname);
+    let ext = lname.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match ext {
+        "exe" | "msi" | "lnk" | "bat" | "cmd" | "com" | "ps1" | "py" | "js" | "ts" | "sh"
+        | "app" => score += 40,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "md" | "txt" | "rtf" => {
+            score += 20
+        }
+        "tmp" | "log" | "bak" | "old" => score -= 15,
+        _ => {}
+    }
+    let mut penalty = 0i64;
+    let lpath = path.to_lowercase();
+    for seg in lpath.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        let low = matches!(
+            seg,
+            "node_modules"
+                | "target"
+                | "dist"
+                | "build"
+                | ".git"
+                | "vendor"
+                | "__pycache__"
+                | "tmp"
+                | "temp"
+                | "cache"
+                | ".cache"
+                | "winsxs"
+                | "windows"
+        );
+        let appdata_temp = lpath.contains("appdata\\local\\temp")
+            || lpath.contains("appdata/local/temp");
+        if low || appdata_temp {
+            penalty -= 40;
+        }
+    }
+    score += penalty.max(-120);
+    for t in terms {
+        if stem == t {
+            score += 80;
+        } else if lname.starts_with(t) {
+            score += 50;
+        } else if lname.contains(t) {
+            score += 25;
+        }
+    }
+    score += 10 - (lname.chars().count().min(10) as i64);
+    score
+}
+
 /// 启动历史路径归一化：与 service `launch_hist` 的键口径一致（小写、反斜杠）。
 pub fn normalize_launch_path(path: &str) -> String {
     path.replace('/', "\\").to_lowercase()
@@ -980,6 +1055,11 @@ impl SearchEngine {
     /// - `total` 是「截断与排序前」的全部匹配条目数，用于 GUI 状态栏「匹配 N 条」。
     ///   Everything 左下角显示的就是这个数；查询 `android` 全盘可能 8M+。
     pub fn search(&self, q: &ParsedQuery, opt: &SearchOptions) -> Result<(Vec<SearchHit>, u32)> {
+        // X6：交互式名字搜索固定走独立搜索 lane，不被内容构建/大查询占用全局 rayon 池拖慢。
+        crate::lanes::run_search_lane(|| self.search_impl(q, opt))
+    }
+
+    fn search_impl(&self, q: &ParsedQuery, opt: &SearchOptions) -> Result<(Vec<SearchHit>, u32)> {
         let store = self.store.read();
         let rev = self.revision.load(Ordering::Relaxed);
         // P0-3：`path:` 查询复用缓存表；W2 起 `sort:path` 排序也复用同一张表（零分配路径键）。
@@ -1040,6 +1120,22 @@ impl SearchEngine {
     /// 会话可复用的查询限纯字面 fused 路径（pin/parent:/OR/ext/regex/glob 回退全量）。
     /// 注：门控是解析结构而非文本前缀（修饰符前置语法下文本前缀 ≠ 语义前缀）。
     pub fn search_paged(
+        &self,
+        query_text: &str,
+        q: &ParsedQuery,
+        opt: &SearchOptions,
+        offset: usize,
+        limit: usize,
+        cancel: Option<&AtomicBool>,
+        session: Option<u64>,
+    ) -> Result<(Vec<SearchHit>, u32)> {
+        // X6：分页搜索（含缓存命中）同样走搜索 lane，与内容构建 lane 隔离。
+        crate::lanes::run_search_lane(|| {
+            self.search_paged_impl(query_text, q, opt, offset, limit, cancel, session)
+        })
+    }
+
+    fn search_paged_impl(
         &self,
         query_text: &str,
         q: &ParsedQuery,
@@ -1827,6 +1923,38 @@ impl SearchEngine {
                     };
                     select_top_k_then_sort_par(&mut out, k, cmp);
                     out
+                }
+            }
+            // X2 最匹配排序：程序/脚本优先、低优先目录降权、贴近查询词加分；同分按名字升序、再按 entry_idx 稳定。
+            SortField::Relevance => {
+                let v = hits;
+                if v.is_empty() {
+                    vec![]
+                } else {
+                    let terms = relevance_terms(q);
+                    let desc = q.sort_desc;
+                    let mut keyed: Vec<(u32, i64, String)> = v
+                        .par_iter()
+                        .map(|&idx| {
+                            let e = &store.entries[idx as usize];
+                            let name = String::from_utf8_lossy(store.name_bytes(e)).to_string();
+                            let path = store.entry_display_path(idx as usize).unwrap_or_default();
+                            let score = relevance_score(&name, &path, &terms);
+                            (idx, score, name.to_lowercase())
+                        })
+                        .collect();
+                    let cmp_key = |a: &(u32, i64, String), b: &(u32, i64, String)| {
+                        let primary = if desc {
+                            b.1.cmp(&a.1)
+                        } else {
+                            a.1.cmp(&b.1)
+                        };
+                        primary
+                            .then_with(|| a.2.cmp(&b.2))
+                            .then_with(|| a.0.cmp(&b.0))
+                    };
+                    select_top_k_slice_then_sort_par(&mut keyed, k, cmp_key);
+                    keyed.into_iter().map(|(idx, _, _)| idx).collect()
                 }
             }
             // Name 排序热路径：避免 to_string() 堆分配（之前对每条 hit 都构造 String 塞 BinaryHeap，
@@ -6821,5 +6949,40 @@ mod namebits_tests {
         assert!(hits_after_rb.is_empty(), "回滚后新名字不应命中: {hits_after_rb:?}");
         let hits_ascii_rb = run_literal(&store, &q_ascii, store.entries.len());
         assert!(hits_ascii_rb.is_empty(), "回滚后改名字亦应消失: {hits_ascii_rb:?}");
+    }
+
+    #[test]
+    fn x2_relevance_weights_prefer_programs_and_penalize_low_priority_dirs() {
+        let terms = vec!["report".to_string()];
+        let exe = relevance_score("report.exe", "C:\\Tools\\report.exe", &terms);
+        let doc = relevance_score("report.pdf", "C:\\Docs\\report.pdf", &terms);
+        let nm = relevance_score(
+            "report.exe",
+            "C:\\proj\\node_modules\\pkg\\target\\report.exe",
+            &terms,
+        );
+        let loose = relevance_score("old-report-draft.txt", "C:\\Downloads\\old-report-draft.txt", &terms);
+        assert!(exe > doc, "程序应优先于文档：exe={exe} doc={doc}");
+        assert!(doc > loose, "名称贴近/文档应高于松散命中：doc={doc} loose={loose}");
+        assert!(exe > nm, "低优先目录应降权：exe={exe} nm={nm}");
+        let lower = relevance_score(
+            "report.exe",
+            "C:\\a\\target\\b\\dist\\c\\build\\report.exe",
+            &terms,
+        );
+        assert!(exe - lower <= 120, "目录降权应有上限：exe={exe} lower={lower}");
+        // 无查询词时也按类型 + 名字长度打分，且不 panic。
+        assert!(relevance_score("a.exe", "C:\\a.exe", &[]) > relevance_score("long-temp-file.tmp", "C:\\long-temp-file.tmp", &[]));
+    }
+
+    #[test]
+    fn x2_query_parser_exposes_relevance_sort_and_orders_best_first() {
+        let q = crate::query::QueryParser::parse("report sort:relevance").unwrap();
+        assert_eq!(q.sort_by, SortField::Relevance);
+        assert!(q.sort_explicit);
+        assert!(q.sort_desc, "最匹配默认高分在前");
+        let asc = crate::query::QueryParser::parse("report sort:relevance:asc").unwrap();
+        assert_eq!(asc.sort_by, SortField::Relevance);
+        assert!(!asc.sort_desc);
     }
 }

@@ -74,7 +74,7 @@ fn compare(e: &SearchEngine, text: &str) {
             q.sort_by
         };
         let key = |h: &findx2_core::SearchHit| match effective {
-            SortField::Name => h.name.to_ascii_lowercase(),
+            SortField::Name | SortField::Relevance => h.name.to_ascii_lowercase(),
             SortField::Path => h.path.to_ascii_lowercase(),
             SortField::Size => format!("{:020}", h.size),
             SortField::Modified => format!("{:020}", h.mtime),

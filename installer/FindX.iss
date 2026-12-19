@@ -14,7 +14,7 @@
 #endif
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.8.3"
+  #define MyAppVersion "2.8.4"
 #endif
 
 #define MyAppName      "FindX"

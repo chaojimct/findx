@@ -100,6 +100,44 @@ enum Commands {
         #[arg(long, default_value_t = 200_000)]
         max_entries: usize,
     },
+    /// X9：列举远程共享目录（SMB `\\server\share` 或 WebDAV），不构建索引；目录在前、名称不区分大小写排序。
+    RemoteList {
+        /// 远程根：`\\server\share` 或 `http(s)://host/path`
+        #[arg(long)]
+        root: String,
+        /// 相对根的目录（默认根目录）
+        #[arg(long, default_value = "")]
+        path: String,
+        /// 单次远程请求超时秒数
+        #[arg(long, default_value_t = 20)]
+        timeout_secs: u64,
+        /// 输出 JSON（机器可读）
+        #[arg(long)]
+        json: bool,
+    },
+    /// X9：读取远程文件用于预览（文本直接输出；`--max-bytes` 截断并提示）。
+    RemoteRead {
+        #[arg(long)]
+        root: String,
+        /// 相对根的文件路径
+        #[arg(long)]
+        path: String,
+        /// 最多读取字节数（默认 256 KiB，上限 1 MiB）
+        #[arg(long, default_value_t = 262_144)]
+        max_bytes: usize,
+        /// 单次远程请求超时秒数
+        #[arg(long, default_value_t = 20)]
+        timeout_secs: u64,
+    },
+    /// X9：用系统默认程序打开远程共享中的条目（先确认条目存在）。
+    RemoteOpen {
+        #[arg(long)]
+        root: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value_t = 20)]
+        timeout_secs: u64,
+    },
     /// 首启基准（F1）：空目录 → 首建 → 加载 → 查询延迟 → RSS 逐段打点，输出 JSON
     FirstRunBench(#[command(flatten)] bench::FirstRunBenchArgs),
     /// 名字搜索基准（W0）：逐查询 P50/P95 + RSS，输出 JSON
@@ -406,6 +444,86 @@ pub fn run() -> Result<()> {
                 let _ = (root, output, min_interval_ms, max_parallel, timeout_secs, max_entries);
                 return Err(findx2_core::Error::Platform(
                     "remote-index 当前仅 Windows 构建提供（SMB/WebDAV 客户端在 findx2-windows）".into(),
+                ));
+            }
+        }
+        Commands::RemoteList { root, path, timeout_secs, json } => {
+            #[cfg(windows)]
+            {
+                let opts = findx2_windows::remote::RemoteSyncOptions {
+                    timeout: Duration::from_secs(timeout_secs.max(1)),
+                    ..Default::default()
+                };
+                let items = findx2_windows::remote::list_remote_dir(&root, &path, &opts)
+                    .map_err(findx2_core::Error::Platform)?;
+                if json {
+                    let arr: Vec<serde_json::Value> = items
+                        .iter()
+                        .map(|e| {
+                            serde_json::json!({
+                                "path": e.path, "name": e.name, "is_dir": e.is_dir,
+                                "size": e.size, "mtime": e.mtime
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::Value::Array(arr));
+                } else {
+                    for e in &items {
+                        let kind = if e.is_dir { "DIR " } else { "FILE" };
+                        println!("{kind}\t{:>12}\t{}", e.size, e.path);
+                    }
+                    println!("共 {} 项", items.len());
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (root, path, timeout_secs, json);
+                return Err(findx2_core::Error::Platform(
+                    "remote-list 当前仅 Windows 构建提供（SMB/WebDAV 客户端在 findx2-windows）".into(),
+                ));
+            }
+        }
+        Commands::RemoteRead { root, path, max_bytes, timeout_secs } => {
+            #[cfg(windows)]
+            {
+                let opts = findx2_windows::remote::RemoteSyncOptions {
+                    timeout: Duration::from_secs(timeout_secs.max(1)),
+                    ..Default::default()
+                };
+                let limit = max_bytes.min(1024 * 1024);
+                let bytes = findx2_windows::remote::read_remote_file(&root, &path, limit, &opts)
+                    .map_err(findx2_core::Error::Platform)?;
+                let truncated = bytes.len() >= limit;
+                let text = String::from_utf8_lossy(&bytes);
+                print!("{text}");
+                if truncated {
+                    eprintln!("\n[已截断：仅显示前 {limit} 字节]");
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (root, path, max_bytes, timeout_secs);
+                return Err(findx2_core::Error::Platform(
+                    "remote-read 当前仅 Windows 构建提供（SMB/WebDAV 客户端在 findx2-windows）".into(),
+                ));
+            }
+        }
+        Commands::RemoteOpen { root, path, timeout_secs } => {
+            #[cfg(windows)]
+            {
+                let opts = findx2_windows::remote::RemoteSyncOptions {
+                    timeout: Duration::from_secs(timeout_secs.max(1)),
+                    ..Default::default()
+                };
+                let target = findx2_windows::remote::open_remote_item(&root, &path, &opts)
+                    .map_err(findx2_core::Error::Platform)?;
+                println!("已请求系统打开：{target}");
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (root, path, timeout_secs);
+                return Err(findx2_core::Error::Platform(
+                    "remote-open 当前仅 Windows 构建提供（SMB/WebDAV 客户端在 findx2-windows）".into(),
                 ));
             }
         }
