@@ -337,6 +337,14 @@ struct BulkRenameDialog {
     message: Option<String>,
 }
 
+/// X2 悬停冻结：鼠标停留在结果行上时保留进入悬停瞬间的列表快照，新结果延后刷新。
+#[derive(Clone)]
+pub(crate) struct FrozenResults {
+    pub hits: Vec<SearchHitDto>,
+    pub match_total: u32,
+    pub more: bool,
+}
+
 pub struct MainWindow {
     #[cfg(windows)]
     tray: Option<crate::native_tray::Tray>,
@@ -475,6 +483,10 @@ pub struct MainWindow {
     /// 服务端返回的全部已加载命中（标签过滤前）。
     hits_all: Vec<SearchHitDto>,
     hits: Vec<SearchHitDto>,
+    /// X2：结果行悬停冻结快照与「悬停期间来了新结果」标记。
+    results_hovered: bool,
+    frozen_results: Option<FrozenResults>,
+    results_pending_while_hovered: bool,
     selected: Option<usize>,
     match_total: u32,
     search_status: SharedString,
@@ -970,6 +982,9 @@ impl MainWindow {
             shown_placeholder_mode: initial_placeholder_mode,
             hits_all: Vec::new(),
             hits: Vec::new(),
+            results_hovered: false,
+            frozen_results: None,
+            results_pending_while_hovered: false,
             selected: None,
             match_total: 0,
             search_status: "就绪".into(),
@@ -1512,6 +1527,63 @@ impl MainWindow {
                             .child(if busy { "正在启动服务" } else { "" }),
                     ),
             )
+    }
+
+    /// X5：需要提示/加入索引的未收录卷（仅正式产品、服务在线且状态含 indexed_drive_mask）。
+    pub(super) fn unindexed_volumes_for_prompt(&self, cx: &App) -> Vec<String> {
+        let session = self.session.read(cx);
+        if !session.official_product || !session.connected {
+            return Vec::new();
+        }
+        let letters = status_logic::indexed_letters_from_status_json(&session.status_raw);
+        crate::search_logic::unindexed_volumes(&session.available_roots, &letters)
+    }
+
+    /// X5 一键加入索引：把未收录卷写入扫描范围（设置→索引→范围）并触发服务重建。
+    pub(super) fn one_click_add_index(&mut self, cx: &mut Context<Self>) {
+        if self.service_action_busy {
+            return;
+        }
+        let unindexed = self.unindexed_volumes_for_prompt(cx);
+        if unindexed.is_empty() {
+            return;
+        }
+        let available = self.session.read(cx).available_roots.clone();
+        self.session.update(cx, |session, cx| {
+            // 旧语义「空=全盘」：改为显式勾选当前全部卷，避免以后新增卷继续隐形。
+            session.settings.drives = crate::search_logic::drives_with_added_volumes(
+                &session.settings.drives,
+                &available,
+                &unindexed,
+            );
+            crate::session::persist_settings(session.settings.clone(), cx);
+        });
+        let saved = self.session.read(cx).settings.clone();
+        self.service_action_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let snap = crate::service_control::snapshot()?;
+                    crate::service_control::execute(
+                        crate::service_control::Action::Rebuild,
+                        snap,
+                        saved,
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.service_action_busy = false;
+                let msg = match result {
+                    Ok(detail) => format!("已加入未收录磁盘并开始重建索引：{detail}"),
+                    Err(e) => format!("加入索引失败：{e}"),
+                };
+                this.transient_file_notice(msg, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn start_official_service(&mut self, cx: &mut Context<Self>) {
@@ -3620,7 +3692,7 @@ impl MainWindow {
                 .into_any_element();
         }
         let footer = self.session.read(cx).engine_footer.clone();
-        let left: String = if self.workspace.mode == ViewMode::Search {
+        let mut left: String = if self.workspace.mode == ViewMode::Search {
             if !footer.connected {
                 // The right-hand indicator already shows 服务未运行 / 未连接 / 连接已断开.
                 String::new()
@@ -3632,6 +3704,18 @@ impl MainWindow {
         } else {
             self.workspace_footer_label()
         };
+        if self.workspace.mode == ViewMode::Search && self.frozen_results.is_some() {
+            let hint = if self.results_pending_while_hovered {
+                "结果已冻结 · 有新结果，移开鼠标后刷新"
+            } else {
+                "结果已冻结（悬停中）"
+            };
+            left = if left.is_empty() {
+                hint.to_string()
+            } else {
+                format!("{left}  {hint}")
+            };
+        }
         let left_detail = if self.workspace.mode == ViewMode::Usage {
             self.workspace_scan_status()
         } else {

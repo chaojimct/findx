@@ -349,6 +349,21 @@ pub(crate) fn run_foreground(
     // v5 回退路径保留上游的 load_state 进度上报（千万级库加载要几十秒，Status 不能静默）。
     let v6 = V6Layout::for_index(&index);
     crate::run::note_index_layout_dir(v6.dir.clone());
+    // X7 两段式启动：当前代校验/加载较慢时，先把仍保留在 gen/ 的上一代完整快照挂进
+    // EngineSlot（只读可搜），随后正常加载当前代并在下方用新引擎替换；旧快照加载失败
+    // 或不存在时静默回退到原子加载，不影响启动正确性。
+    match findx2_core::persist_tx::load_previous_generation(&v6) {
+        Ok(Some(prev)) => {
+            let prev_entries = prev.entries.len();
+            *slot.write().expect("EngineSlot 写锁中毒") =
+                Some(Arc::new(SearchEngine::new(prev)));
+            info!("X7 两段式启动：已先挂上一代快照（{prev_entries} 条目），当前代加载中");
+        }
+        Ok(None) => {}
+        Err(e) => {
+            info!("X7 两段式启动：上一代快照不可用，跳过（{e}）");
+        }
+    }
     let mut store = match v6_load(&v6) {
         Ok(s) => {
             load_state::note_entry_count(s.entry_count() as u64);

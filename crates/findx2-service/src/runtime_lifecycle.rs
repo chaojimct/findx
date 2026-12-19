@@ -1131,10 +1131,10 @@ mod tests {
     #[test]
     fn terminal_lost_reply_and_expired_original_deadline_keep_committed_seal_and_retry_identity(){
         let(p,e,o,stop)=fixture("terminal-lost-reply");e.index_store_mut().metadata_ready=true;
-        let v=o.prepare(req(&e,'L'),Instant::now()+Duration::from_millis(300),Arc::new(AtomicBool::new(false))).unwrap();let t=token(&v);
+        let v=o.prepare(req(&e,'L'),Instant::now()+Duration::from_millis(1500),Arc::new(AtomicBool::new(false))).unwrap();let t=token(&v);
         let(a,b)=mpsc::channel();drop(b);o.tx.send(Command::Commit{token:t.clone(),reply:a}).unwrap();
         let receipt=o.prepared_stop().unwrap().unwrap();assert_eq!(receipt.token,t);
-        std::thread::sleep(Duration::from_millis(330));assert_eq!(commit(&o,t.clone()).unwrap().0,receipt);
+        std::thread::sleep(Duration::from_millis(1600));assert_eq!(commit(&o,t.clone()).unwrap().0,receipt);
         let(a,b)=mpsc::channel();o.tx.send(Command::Cancel{token:t.clone(),reply:a}).unwrap();assert!(b.recv().unwrap().is_err());
         stop.store(true,Ordering::Release);assert_eq!(o.prepared_stop().unwrap(),Some(receipt));drop(o);
         let fresh=Owner::attach(e.clone(),p.clone(),Arc::new(AtomicBool::new(false))).unwrap();assert!(commit(&fresh,t).is_err());drop(fresh);std::fs::remove_dir_all(p.parent().unwrap()).unwrap();

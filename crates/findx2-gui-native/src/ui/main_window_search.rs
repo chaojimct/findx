@@ -410,10 +410,70 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// X2：悬停冻结。进入结果行悬停时拍快照；悬停期间新结果照常进 `self.hits`，
+/// 但列表继续展示快照，页脚提示有新结果；移开后解除冻结并刷新列表。
+    pub(crate) fn set_results_hovered(&mut self, hovering: bool, cx: &mut Context<Self>) {
+        if hovering {
+            if !self.results_hovered {
+                self.results_hovered = true;
+                let more = self.hits.len() < self.match_total as usize
+                    && !self.page_loading
+                    && !self.page_error;
+                self.frozen_results = Some(crate::ui::main_window::FrozenResults {
+                    hits: self.hits.clone(),
+                    match_total: self.match_total,
+                    more,
+                });
+                self.results_pending_while_hovered = false;
+                cx.notify();
+            }
+        } else if self.results_hovered {
+            self.results_hovered = false;
+            self.frozen_results = None;
+            self.results_pending_while_hovered = false;
+            self.sync_table(true, cx);
+            cx.notify();
+        }
+    }
+
+    /// X2：列头双击立即重置为自然列宽并按当前视口宽度适配（无需先去设置页开自动适配）。
+    pub(crate) fn autofit_columns_on_header_dblclick(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.mode == ViewMode::Search {
+            self.session.update(cx, |s, cx| {
+                s.prefs.search_fit_columns = true;
+                s.prefs.column_widths = None;
+                crate::session::persist_prefs(s.prefs.clone(), cx);
+            });
+        } else if self.workspace.mode == ViewMode::Directory {
+            self.session.update(cx, |s, cx| {
+                s.prefs.browser_fit_columns = true;
+                s.prefs.browser_column_widths = None;
+                crate::session::persist_prefs(s.prefs.clone(), cx);
+            });
+        } else {
+            return;
+        }
+        self.fit_active_columns(self.table_viewport_width, cx);
+        cx.notify();
+    }
+
     pub(crate) fn sync_table(&mut self, reset: bool, cx: &mut Context<Self>) {
-        let hits = self.hits.clone();
-        let tag_rows = self.tag_row_map(self.hits.iter().map(|h| h.path.as_str()));
-        let more = hits.len() < self.match_total as usize && !self.page_loading && !self.page_error;
+        let frozen = self.frozen_results.is_some();
+        if frozen && reset {
+            self.results_pending_while_hovered = true;
+        }
+        let display_hits = if let Some(f) = &self.frozen_results {
+            f.hits.clone()
+        } else {
+            self.hits.clone()
+        };
+        let more = if let Some(f) = &self.frozen_results {
+            f.more
+        } else {
+            self.hits.len() < self.match_total as usize && !self.page_loading && !self.page_error
+        };
+        let tag_rows = self.tag_row_map(display_hits.iter().map(|h| h.path.as_str()));
+        let paths: Vec<String> = display_hits.iter().map(|h| h.path.clone()).collect();
         // 全文/混合模式名称列头加低调后缀（搜索框模式键的列表侧呼应）。
         let content_suffix: SharedString = {
             let enabled = self.session.read(cx).settings.content_enabled;
@@ -428,18 +488,17 @@ impl MainWindow {
             }
         };
         self.table.update(cx, |table, cx| {
-            table.delegate_mut().hits = hits;
+            table.delegate_mut().hits = display_hits;
             table.delegate_mut().tags = tag_rows;
             table.delegate_mut().more = more;
             table.delegate_mut().content_suffix = content_suffix;
-            if reset {
+            if reset && !frozen {
                 table.clear_selection(cx);
                 table.scroll_to_row(0, cx);
                 table.scroll_to_col(0, cx);
             }
             cx.notify();
         });
-        let paths: Vec<String> = self.hits.iter().map(|h| h.path.clone()).collect();
         self.resolve_tag_keys(paths, cx);
     }
 

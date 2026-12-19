@@ -2,6 +2,7 @@
 
 mod archive_index;
 mod archive_page;
+mod caller_access;
 mod cli;
 mod content_index;
 mod everything_status;

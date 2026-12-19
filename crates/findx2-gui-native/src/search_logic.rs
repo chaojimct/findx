@@ -1084,6 +1084,43 @@ mod tests {
 }
 
 /// X5：当前可用卷中尚未被索引的卷（`roots` 形如 `C:\` / `D:`，按盘符比较）。
+/// X2 路径省略规则：超长路径只省略中间目录，保留盘符/根前缀与文件名结尾（含扩展名）。
+pub fn ellipsize_middle_path(path: &str, max_chars: usize) -> String {
+    let count = path.chars().count();
+    if max_chars < 8 || count <= max_chars {
+        return path.to_string();
+    }
+    let chars: Vec<char> = path.chars().collect();
+    let fname_len = path
+        .rfind(['\\', '/'])
+        .map(|b| path[b..].chars().count().saturating_sub(1))
+        .unwrap_or(count);
+    let tail_len = fname_len.min(max_chars - 4);
+    let prefix_len = max_chars - 1 - tail_len;
+    let prefix: String = chars[..prefix_len].iter().collect();
+    let tail: String = chars[count - tail_len..].iter().collect();
+    format!("{prefix}…{tail}")
+}
+
+/// X5：一键加入索引时计算新的扫描范围（`drives` 空 = 全盘，先转成显式列表再追加未收录卷）。
+pub fn drives_with_added_volumes(
+    drives: &[String],
+    available: &[String],
+    unindexed: &[String],
+) -> Vec<String> {
+    let mut next = if drives.is_empty() {
+        available.to_vec()
+    } else {
+        drives.to_vec()
+    };
+    for root in unindexed {
+        if !next.iter().any(|d| d == root) {
+            next.push(root.clone());
+        }
+    }
+    next
+}
+
 pub fn unindexed_volumes(available_roots: &[String], indexed_letters: &[char]) -> Vec<String> {
     if indexed_letters.is_empty() {
         // 旧服务未上报 indexed_drive_mask：无法判断，不误报。
@@ -1153,5 +1190,21 @@ pub fn empty_result_label(has_query: bool, loading: bool, status: &str) -> &str 
         assert!(super::unindexed_volume_hint(&[]).is_none());
         let all = super::unindexed_volumes(&roots, &['c', 'd', 'e']);
         assert!(all.is_empty());
+        // X5 一键加入：drives 为空（全盘语义）转成显式全部卷 + 未收录卷；已有列表只追加缺的。
+        let added = super::drives_with_added_volumes(&[], &roots, &un);
+        assert_eq!(added, roots);
+        let partial = vec!["C:\\".to_string()];
+        let added = super::drives_with_added_volumes(&partial, &roots, &un);
+        assert_eq!(added, vec!["C:\\", "D:\\", "E:\\"]);
+        let dup = super::drives_with_added_volumes(&roots, &roots, &un);
+        assert_eq!(dup, roots, "不重复追加");
+        // X2 路径省略：短路径原样；长路径保留盘符前缀和完整文件名，中间用 … 省略。
+        assert_eq!(super::ellipsize_middle_path(r"C:\a\b.txt", 64), r"C:\a\b.txt");
+        let long = format!("C:\\very-long-root\\{}report.pdf", "深层次目录\\".repeat(12));
+        let short = super::ellipsize_middle_path(&long, 40);
+        assert_eq!(short.chars().count(), 40, "{short}");
+        assert!(short.starts_with("C:\\"), "{short}");
+        assert!(short.ends_with("report.pdf"), "{short}");
+        assert!(short.contains('…'), "{short}");
     }
 }

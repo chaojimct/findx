@@ -169,6 +169,61 @@ pub fn load_current(layout: &V6Layout) -> Result<IndexStore> {
     crate::persist_v6::load_legacy_flat(layout)
 }
 
+/// X7 两段式启动：返回上一代（仍保留在 `gen/` 中的次新完整代）的编号。
+/// 仅当 published 指针存在且当前代 > 1 时有意义。
+pub fn previous_generation(layout: &V6Layout) -> Option<u64> {
+    let cur = current_generation(layout)?;
+    let mut gens: Vec<u64> = fs::read_dir(layout.dir.join("gen"))
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse::<u64>().ok()))
+        .filter(|n| *n < cur)
+        .collect();
+    gens.sort_unstable();
+    gens.pop()
+}
+
+/// X7：快速加载上一代完整代际（跳过全量 CRC 校验，仅校验 manifest 与段文件可读），
+/// 供服务在加载当前代期间先挂出可搜的旧快照；失败或不存在返回 `Ok(None)`，
+/// 调用方继续走正常 `v6_load`，绝不因为两段式降级启动失败。
+pub fn load_previous_generation(layout: &V6Layout) -> Result<Option<IndexStore>> {
+    let mut gens: Vec<u64> = fs::read_dir(layout.dir.join("gen"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse::<u64>().ok()))
+        .collect();
+    gens.sort_unstable();
+    let cur = current_generation(layout).unwrap_or(0);
+    for g in gens.into_iter().rev().filter(|g| *g < cur) {
+        let dir = generation_dir(layout, g);
+        let Ok(bytes) = fs::read(dir.join(crate::persist_v6::F_MANIFEST)) else { continue };
+        let Ok(m) = serde_json::from_slice::<crate::persist_v6::V6Manifest>(&bytes) else { continue };
+        if m.version < 6 || m.version > V6_VERSION {
+            continue;
+        }
+        if m.version >= 9 {
+            // 分块 zstd 容器同样支持 load_from_dir；缺失文件时由 load_from_dir 报错并尝试更早代。
+        }
+        let tri = dir.join(F_TRIGRAM);
+        let pending = dir.join(F_TRI_PENDING);
+        let has_tri = tri.is_file();
+        let r = crate::persist_v6::load_from_dir(
+            &dir,
+            &layout.index_bin,
+            &m,
+            has_tri.then_some(tri),
+            has_tri.then_some(pending),
+            false,
+        );
+        if let Ok(store) = r {
+            return Ok(Some(store));
+        }
+    }
+    Ok(None)
+}
+
 pub fn load_published_generation(layout: &V6Layout, ptr: &PublishedPointer) -> Result<IndexStore> {
     let dir = generation_dir(layout, ptr.manifest.generation);
     verify_generation(&dir, ptr)?;
@@ -1502,6 +1557,53 @@ allocated: 0,
         let reloaded = crate::persist_v6::v6_load(&layout).unwrap();
         assert_eq!(reloaded.entries.len(), base_entries + 1);
         assert_ne!(reloaded.entries[base_entries].attrs & FileEntry::ATTR_DELETED, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn x7_previous_generation_is_loadable_while_current_stays_published() {
+        let dir = scratch("x7-prev");
+        let layout = V6Layout::for_index(&dir.join("index.bin"));
+        let raw_file = |id: u64, parent: u64, name: &str| crate::RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name: name.into(),
+            size: 10,
+            allocated: 0,
+            mtime: 1,
+            ctime: 1,
+            attrs: 0,
+            is_dir: false,
+        };
+        let raw_dir = |id: u64, parent: u64, name: &str| crate::RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name: name.into(),
+            size: 0,
+            allocated: 0,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0x10,
+            is_dir: true,
+        };
+        let store = crate::IndexBuilder::new(b'F', 1, 7, 10)
+            .build_from_raw(
+                vec![raw_file(2, 1, "kept.bin")],
+                vec![raw_dir(1, 0, "root")],
+                true,
+            )
+            .unwrap();
+        let g1 = save_full_generation(&layout, &store, 0).unwrap();
+        let g2 = save_full_generation(&layout, &store, 0).unwrap();
+        assert!(g2 > g1, "应生成递增代际 g1={g1} g2={g2}");
+        assert_eq!(previous_generation(&layout), Some(g1));
+        let prev = load_previous_generation(&layout).unwrap().expect("上一代应可加载");
+        assert_eq!(prev.entries.len(), store.entries.len());
+        // 当前代仍正常加载（两段式不影响正常路径）。
+        let cur = crate::persist_v6::v6_load(&layout).unwrap();
+        assert_eq!(cur.entries.len(), store.entries.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

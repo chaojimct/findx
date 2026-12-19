@@ -8,6 +8,17 @@
 
 # Changelog
 
+## [2.8.5] - 2026-12-19
+
+### B5 收尾：X2 GUI / X5 一键加入 / X7 两段式启动 / X8 调用者身份校验
+
+- **X7 两段式启动可搜**：`persist_tx.rs` 新增 `previous_generation(layout)` / `load_previous_generation(layout)`：读取 `published` 当前代数并扫描 `gen/` 下更早数字代目录，按新到旧读取 `manifest.json` 交给 `persist_v6::load_from_dir` 恢复上一代只读快照（校验版本 6..=V6_VERSION、含 trigram 段时传入对应路径）。service `run.rs` 在加载当前代之前先挂上一代 `SearchEngine` 到共享槽位并记日志「两段式启动：已先挂上一代快照（N 条目），当前代加载中」，当前代加载完成后照常覆盖；无上一代/加载失败静默回落到原单段启动。测试 `x7_previous_generation_is_loadable_while_current_stays_published`。
+- **X8 调用者身份 AccessCheck**：新增 `findx2-service/src/caller_access.rs`：`capture_from_pipe` 在独立线程 `ImpersonateNamedPipeClient` → `OpenThreadToken` → `DuplicateTokenEx(TokenImpersonation)` 复制调用者模拟令牌后立即 `RevertToSelf`；`allows_path` 用 `GetNamedSecurityInfoW(DACL)` + `AccessCheck(FILE_READ_MASK)` 判定读权限（失败/缺失/空路径一律拒绝；无法捕获身份时使用 `deny_all` 占位令牌）。`ipc_dispatch::process_request_with_caller` 对 `ContentSnippets` / `ContentSnippetsAll` / `ContentFullText` / `ContentPdfBoxes` / `ContentImageBoxes` / `ContentPdfHitPages` 逐条校验命中文件可读，无权限不回显摘要/正文/框页内容；`pipe_server::handle_client` 仅对需要内容回显的请求捕获调用者令牌。非 Windows 平台以进程账号权限为准（`deny_all` 仍拒绝）。测试 2 项（当前进程 token 放行可读文件、拒绝缺失/空路径；仅内容类请求要求校验）。
+- **X5 一键加入索引**：无结果空态在存在未收录磁盘时新增「加入索引并重建」按钮：`search_logic::drives_with_added_volumes` 把原 `drives`（空=全盘语义先展开为当前全部可用卷）与未收录卷合并去重写入偏好并持久化，随后经 `service_control::execute(Action::Rebuild, ...)` 触发服务重建；处理中禁用重复点击并在底部给出成功/失败提示。`x5_` 测试补充扫描范围合并/不重复追加断言。
+- **X2 GUI 部分**：结果行 `on_hover` 触发悬停冻结——进入悬停时快照当前结果，悬停期间新到达的结果仍写入模型但列表保持快照并在页脚提示「结果已冻结 · 有新结果，移开鼠标后刷新」，移开后解除冻结并刷新；列头双击立即重置列宽为自然宽度并按视口适配（搜索/目录表各自持久化自动适配开关）；路径列按「省略中间目录、保留盘符/根前缀与完整文件名（含扩展名）」规则截断（`search_logic::ellipsize_middle_path`），再叠加既有单元格省略。GUI 交互未做鼠标真机手测，见下。
+- **验证**：`cargo check --workspace --all-targets` 通过；`findx2-core --lib x7_` 1 passed；`findx2-service --bin findx2-service x8_` 2 passed；`findx2-gui-native --lib x5_`（含路径省略与驱动合并断言）与既有 `native_hotkey::` 5 passed；`cargo test -p findx2-core --lib --features pinyin` 140 passed；`scripts/test-scope.ps1 -Execute` 全绿（`findx2-service --bins` 127 passed / 0 failed，含把慢盘下偶发超时的 `terminal_lost_reply_and_expired_original_deadline_keep_committed_seal_and_retry_identity` prepare 截止时间从 300 ms 放宽到 1500 ms、等待 1600 ms，语义不变）；`scripts/check_repo.ps1` 全部通过；`python scripts/check_release.py --expected-version 2.8.5 --require-ready` ok=true。X8 单测改用当前测试可执行文件作正例（C 盘受限沙箱目录的继承 ACE 会让系统 `AccessCheck` 报 1338，不能作稳定夹具）。
+- **未实测项（如实记录）**：X2 悬停冻结 / 列头双击适配 / 路径截断未在真实窗口用鼠标逐项手测；X7 两段式启动仅以 persist 单元测试验证上一代可加载，未在本机真实大索引上计时 UI 首屏可搜延迟；X8 以当前进程令牌验证 AccessCheck 通路，未用受限低权限账号经命名管道做端到端拒绝实测。
+
 ## [2.8.4] - 2026-12-19
 
 ### 搜索体验 + MCP 工具 + 远程共享（补齐 WinShun 短板计划 B5 第一批：W9 X1/X3/X4/X6 + W10 X9）
