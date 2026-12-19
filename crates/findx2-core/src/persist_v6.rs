@@ -474,8 +474,11 @@ fn assemble_v6_store(
         }
         bm
     };
+    let (name_starts, name_traits) = crate::index::scan_name_tables(&names_buf);
     let mut store = IndexStore {
         names_buf,
+        name_starts,
+        name_traits,
         entries,
         allocated,
         dirs,

@@ -741,8 +741,11 @@ pub fn load_index_bin_with_progress(
         }
         bm
     };
+    let (name_starts, name_traits) = crate::index::scan_name_tables(&names_buf);
     let mut store = IndexStore {
         names_buf,
+        name_starts,
+        name_traits,
         entries,
         allocated: crate::AllocCol::from_vec(allocations),
         dirs,

@@ -2674,7 +2674,7 @@ fn fused_scan(
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u32>> {
     let n = store.entries.len() as u32;
-    fused_scan_par(store, overlay, q, (0..n).into_par_iter(), cancel)
+    fused_scan_par(store, overlay, q, (0..n).into_par_iter(), n as usize, cancel)
 }
 
 /// 候选集版本：trigram 剪枝后只在候选 idx 上跑同一套融合过滤。
@@ -2686,7 +2686,14 @@ fn fused_scan_cand(
     ids: &[u32],
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u32>> {
-    fused_scan_par(store, overlay, q, ids.into_par_iter().copied(), cancel)
+    fused_scan_par(
+        store,
+        overlay,
+        q,
+        ids.into_par_iter().copied(),
+        ids.len(),
+        cancel,
+    )
 }
 
 /// trigram 剪枝候选（含 pending 并入）。返回 `None` 表示不适合剪枝，应回退全表扫描。
@@ -2833,11 +2840,153 @@ fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+/// 查询级「唯一名字匹配位图」（W2 NameBits）：按 `names_buf` 字节偏移索引，1 bit / 字节
+/// （4.79M 条目 names_buf ~30 MB → 位图 ~3.8 MB，查询结束即释放）。
+///
+/// 用法：候选规模足够大时，对 `IndexStore::name_starts` 里的每个唯一名字**并行**跑一次
+/// matcher 置位；条目遍只做 O(1) 位测试，重复名字（index.js / README.md…）不再反复跑 matcher，
+/// 也不再在每个线程维护 4096 条就清空的 HashMap。候选很窄（trigram 已剪到远小于唯一名字数）
+/// 时仍走旧的每线程小缓存路径，由 [`should_use_name_bits`] 决定。
+struct NameBits {
+    words: Vec<u64>,
+}
+
+impl NameBits {
+    fn new(names_len: usize) -> Self {
+        NameBits {
+            words: vec![0u64; (names_len + 63) / 64],
+        }
+    }
+    #[inline]
+    fn set(&mut self, off: u32) {
+        let o = off as usize;
+        if let Some(w) = self.words.get_mut(o >> 6) {
+            *w |= 1u64 << (o & 63);
+        }
+    }
+    #[inline]
+    fn get(&self, off: u32) -> bool {
+        let o = off as usize;
+        self.words
+            .get(o >> 6)
+            .map_or(false, |&w| (w >> (o & 63)) & 1 != 0)
+    }
+}
+
+/// NameBits 是否划算：位图法对全部唯一名字跑一遍 matcher（并行），缓存法只对候选条目跑。
+/// 候选条目数 ≥ 唯一名字数（有 size/time/attr 前置过滤时要求 ≥2×，因为缓存法只对通过前置
+/// 过滤的条目才算 matcher）才切换到 NameBits。
+fn should_use_name_bits(store: &IndexStore, cand_len: usize, has_prefilter: bool) -> bool {
+    let uniq = store.name_starts.len();
+    if uniq == 0 || store.names_buf.is_empty() || store.name_traits.len() != uniq {
+        return false;
+    }
+    let need = uniq.saturating_mul(if has_prefilter { 2 } else { 1 });
+    cand_len >= need
+}
+
+/// 取 names_buf 中偏移 `off` 处的名字字节（到 NUL 或缓冲末尾）。
+#[inline]
+fn name_bytes_at(names: &[u8], off: u32) -> &[u8] {
+    let o = off as usize;
+    let Some(rest) = names.get(o..) else {
+        return &[];
+    };
+    match rest.iter().position(|&b| b == 0) {
+        Some(r) => &rest[..r],
+        None => rest,
+    }
+}
+
+/// 字面路径的 NameBits：对每个唯一名字跑与 `fused_scan_par` 完全相同的字面 matcher
+/// （AND-needles；纯 ASCII + CI 走 `contains_ascii_ci`；其余走 lower + memmem）。
+fn build_literal_name_bits(
+    store: &IndexStore,
+    finders: &[memmem::Finder<'static>],
+    needles: &[Vec<u8>],
+    ascii_ci: bool,
+    case_sensitive: bool,
+) -> NameBits {
+    let starts = &store.name_starts;
+    let names = &store.names_buf;
+    let threads = rayon::current_num_threads().max(1);
+    let chunk = (starts.len() / (threads * 4)).max(4096);
+    let hits: Vec<Vec<u32>> = starts
+        .par_chunks(chunk)
+        .map(|chunk| {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 256];
+            for &off in chunk {
+                let nb = name_bytes_at(names, off);
+                let m = if ascii_ci {
+                    needles.iter().all(|n| contains_ascii_ci(nb, n))
+                } else if case_sensitive {
+                    finders.iter().all(|f| f.find(nb).is_some())
+                } else if nb.len() <= buf.len() {
+                    for (d, &b) in buf[..nb.len()].iter_mut().zip(nb.iter()) {
+                        *d = b.to_ascii_lowercase();
+                    }
+                    let lb = &buf[..nb.len()];
+                    finders.iter().all(|f| f.find(lb).is_some())
+                } else {
+                    let lb: Vec<u8> = nb.iter().map(|b| b.to_ascii_lowercase()).collect();
+                    finders.iter().all(|f| f.find(&lb).is_some())
+                };
+                if m {
+                    out.push(off);
+                }
+            }
+            out
+        })
+        .collect();
+    let mut bits = NameBits::new(names.len());
+    for chunk_hits in hits {
+        for off in chunk_hits {
+            bits.set(off);
+        }
+    }
+    bits
+}
+
+/// 拼音路径的 NameBits：每个 rayon 分块持有一份 `IbRegex` clone（与 `fused_scan_pinyin_par`
+/// 相同的 per-thread clone 约定），对每个唯一名字跑一次 AND 匹配。
+#[cfg(feature = "pinyin")]
+fn build_pinyin_name_bits(store: &IndexStore, pin_res: &[IbRegex<'_>]) -> NameBits {
+    let starts = &store.name_starts;
+    let names = &store.names_buf;
+    let threads = rayon::current_num_threads().max(1);
+    let chunk = (starts.len() / (threads * 4)).max(4096);
+    let hits: Vec<Vec<u32>> = starts
+        .par_chunks(chunk)
+        .map(|chunk| {
+            let pin_local = pin_res.to_vec();
+            let mut out = Vec::new();
+            for &off in chunk {
+                let nb = name_bytes_at(names, off);
+                // SAFETY：建索引阶段已保证 name 是合法 UTF-8（与 fused_scan_pinyin_par 同约定）。
+                let s = unsafe { std::str::from_utf8_unchecked(nb) };
+                if pin_local.iter().all(|re| re.find(s).is_some()) {
+                    out.push(off);
+                }
+            }
+            out
+        })
+        .collect();
+    let mut bits = NameBits::new(names.len());
+    for chunk_hits in hits {
+        for off in chunk_hits {
+            bits.set(off);
+        }
+    }
+    bits
+}
+
 fn fused_scan_par<PI>(
     store: &IndexStore,
     overlay: &MetaOverlay,
     q: &ParsedQuery,
     ids: PI,
+    cand_len: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u32>>
 where
@@ -2898,6 +3047,26 @@ where
     let any_size_filter = metadata_ready && (size_min.is_some() || size_max.is_some());
     let any_time_filter =
         mtime_min.is_some() || mtime_max.is_some() || ctime_min.is_some() || ctime_max.is_some();
+
+    // W2 NameBits：候选足够宽时，对全部唯一名字并行算一次匹配位图，条目遍只查位。
+    let name_bits = if !finders.is_empty()
+        && should_use_name_bits(
+            store,
+            cand_len,
+            any_size_filter || any_time_filter || attrib_must != 0,
+        )
+    {
+        Some(build_literal_name_bits(
+            store,
+            &finders,
+            &needles_owned,
+            ascii_ci,
+            case_sensitive,
+        ))
+    } else {
+        None
+    };
+    let name_bits_ref = name_bits.as_ref();
 
     // par_iter().fold + reduce：每个线程 chunk 内 push 进一个 Vec，最后一次性 extend 到主 Vec。
     // 这比 .collect::<Vec<_>>() 在大候选 + 大命中时更稳，避免 rayon 默认中间结构反复分配。
@@ -2982,28 +3151,33 @@ where
             // 与拼音路径相同：同一 name_offset 的字面匹配结果缓存在每线程小表里，
             // 重复名字只做一次（上限 4096，超限清空，内存有界）。
             if !finders.is_empty() {
-                let matched = match name_cache.get(&e.name_offset) {
-                    Some(&m) => m,
-                    None => {
-                        let m = if ascii_ci {
-                            let nb = store.name_bytes(e);
-                            needles_owned.iter().all(|n| contains_ascii_ci(nb, n))
-                        } else {
-                            let mut buf = [0u8; 256];
-                            let lower_cow;
-                            let nb: &[u8] = if case_sensitive {
-                                store.name_bytes(e)
+                let matched = if let Some(bits) = name_bits_ref {
+                    // 唯一名字位图路径：O(1) 位测试，matcher 已对每个唯一名字算过。
+                    bits.get(e.name_offset)
+                } else {
+                    match name_cache.get(&e.name_offset) {
+                        Some(&m) => m,
+                        None => {
+                            let m = if ascii_ci {
+                                let nb = store.name_bytes(e);
+                                needles_owned.iter().all(|n| contains_ascii_ci(nb, n))
                             } else {
-                                lower_cow = store.name_lower_into(e, &mut buf);
-                                &*lower_cow
+                                let mut buf = [0u8; 256];
+                                let lower_cow;
+                                let nb: &[u8] = if case_sensitive {
+                                    store.name_bytes(e)
+                                } else {
+                                    lower_cow = store.name_lower_into(e, &mut buf);
+                                    &*lower_cow
+                                };
+                                finders.iter().all(|f| f.find(nb).is_some())
                             };
-                            finders.iter().all(|f| f.find(nb).is_some())
-                        };
-                        if name_cache.len() >= 4096 {
-                            name_cache.clear();
+                            if name_cache.len() >= 4096 {
+                                name_cache.clear();
+                            }
+                            name_cache.insert(e.name_offset, m);
+                            m
                         }
-                        name_cache.insert(e.name_offset, m);
-                        m
                     }
                 };
                 if !matched {
@@ -3063,10 +3237,21 @@ fn fused_scan_pinyin(
         "fused_scan_pinyin 调用方必须保证 pin_res 非空"
     );
     match cands {
-        Some(ids) => fused_scan_pinyin_par(store, overlay, q, pin_res, ids.into_par_iter(), cancel),
+        Some(ids) => {
+            let len = ids.len();
+            fused_scan_pinyin_par(store, overlay, q, pin_res, ids.into_par_iter(), len, cancel)
+        }
         None => {
             let n = store.entries.len() as u32;
-            fused_scan_pinyin_par(store, overlay, q, pin_res, (0..n).into_par_iter(), cancel)
+            fused_scan_pinyin_par(
+                store,
+                overlay,
+                q,
+                pin_res,
+                (0..n).into_par_iter(),
+                n as usize,
+                cancel,
+            )
         }
     }
 }
@@ -3078,6 +3263,7 @@ fn fused_scan_pinyin_par<PI>(
     q: &ParsedQuery,
     pin_res: &[IbRegex<'_>],
     ids: PI,
+    cand_len: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u32>>
 where
@@ -3098,6 +3284,18 @@ where
     let any_size_filter = metadata_ready && (size_min.is_some() || size_max.is_some());
     let any_time_filter =
         mtime_min.is_some() || mtime_max.is_some() || ctime_min.is_some() || ctime_max.is_some();
+
+    // W2 NameBits（拼音）：对全部唯一名字并行跑 lita matcher 得位图，条目遍只查位。
+    let name_bits = if should_use_name_bits(
+        store,
+        cand_len,
+        any_size_filter || any_time_filter || attrib_must != 0,
+    ) {
+        Some(build_pinyin_name_bits(store, pin_res))
+    } else {
+        None
+    };
+    let name_bits_ref = name_bits.as_ref();
 
     let _dbg = std::env::var("FINDX2_DEBUG_SEARCH").is_ok();
     let _t_par = std::time::Instant::now();
@@ -3179,18 +3377,22 @@ where
                 // 我们的索引 name 必为合法 UTF-8（建索引时强制），unsafe 走原始字节避免重复校验。
                 // 名字按 name_offset 去重：同一名字（如大量 index.js / README.md）只跑一次
                 // 拼音 matcher，结果缓存在每线程小表内；超过上限直接清空，内存有界。
-                let matched = match name_cache.get(&e.name_offset) {
-                    Some(&m) => m,
-                    None => {
-                        let name_bytes = store.name_bytes(e);
-                        // SAFETY：建索引阶段已保证 entry.name 是合法 UTF-8。
-                        let name_str = unsafe { std::str::from_utf8_unchecked(name_bytes) };
-                        let m = pin_local.iter().all(|re| re.find(name_str).is_some());
-                        if name_cache.len() >= 4096 {
-                            name_cache.clear();
+                let matched = if let Some(bits) = name_bits_ref {
+                    bits.get(e.name_offset)
+                } else {
+                    match name_cache.get(&e.name_offset) {
+                        Some(&m) => m,
+                        None => {
+                            let name_bytes = store.name_bytes(e);
+                            // SAFETY：建索引阶段已保证 entry.name 是合法 UTF-8。
+                            let name_str = unsafe { std::str::from_utf8_unchecked(name_bytes) };
+                            let m = pin_local.iter().all(|re| re.find(name_str).is_some());
+                            if name_cache.len() >= 4096 {
+                                name_cache.clear();
+                            }
+                            name_cache.insert(e.name_offset, m);
+                            m
                         }
-                        name_cache.insert(e.name_offset, m);
-                        m
                     }
                 };
                 if !matched {
@@ -3227,6 +3429,13 @@ where
 /// 文件名最后一段后缀（小写 ASCII）；无 `.` 或空后缀则 `None`。
 fn entry_ext_lower_ascii(store: &IndexStore, idx: u32) -> Option<String> {
     let e = store.entries.get(idx as usize)?;
+    // 名字特征字节：扩展名长度为 0（无 `.` 或 `.` 在末尾）直接剪掉，不读名字字节。
+    if let Some(t) = store.name_trait_at_offset(e.name_offset) {
+        if (t >> crate::index::NAME_TRAIT_EXT_LEN_SHIFT) & crate::index::NAME_TRAIT_EXT_LEN_MASK == 0
+        {
+            return None;
+        }
+    }
     let name = store.name_str(e).ok()?;
     let (_, ext) = name.rsplit_once('.')?;
     if ext.is_empty() {
@@ -6091,5 +6300,526 @@ mod path_sort_tests {
                 assert_eq!(got, want, "desc={desc} k={k}");
             }
         }
+    }
+}
+
+/// 合成语料 A/B（默认 ignored；`cargo test --release -p findx2-core --lib namebits_tests::namebits_ab_bench -- --ignored --nocapture`）：
+/// 80 万条目 / 10 万唯一名字（每名 8 份副本），对比「每线程 4096 小缓存」与「NameBits 唯一名字位图」
+/// 两条全表字面扫描路径的 P50 耗时。
+#[cfg(test)]
+mod namebits_ab_bench_tests {
+    use super::*;
+    use crate::index::IndexBuilder;
+    use crate::platform::RawEntry;
+
+    #[test]
+    #[ignore]
+    fn namebits_ab_bench() {
+        let dirs = vec![RawEntry {
+            file_id: 1,
+            file_id_128: None,
+            parent_id: 0,
+            name: "root".into(),
+            size: 0,
+            allocated: 0,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0x10,
+            is_dir: true,
+        }];
+        let mut files = Vec::with_capacity(800_000);
+        let mut id = 1000u64;
+        for c in 0..8u64 {
+            for u in 0..100_000u64 {
+                files.push(RawEntry {
+                    file_id: id,
+                    file_id_128: None,
+                    parent_id: 1,
+                    name: format!("item{u:06}.txt"),
+                    size: 1,
+                    allocated: 0,
+                    mtime: 1,
+                    ctime: 1,
+                    attrs: 0,
+                    is_dir: false,
+                });
+                id += 1;
+            }
+            let _ = c;
+        }
+        let store = IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files, dirs, true)
+            .unwrap();
+        let overlay = MetaOverlay::new(store.entries.len());
+        let n = store.entries.len() as u32;
+        let q = crate::QueryParser::parse("item00500").unwrap();
+        let mut cache_ms = Vec::new();
+        let mut bits_ms = Vec::new();
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            let a = fused_scan_par(&store, &overlay, &q, (0..n).into_par_iter(), 0, None).unwrap();
+            cache_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = fused_scan_par(&store, &overlay, &q, (0..n).into_par_iter(), n as usize, None)
+                .unwrap();
+            bits_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(a.len(), b.len());
+            assert_eq!(a.len(), 8 * 10);
+        }
+        cache_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        bits_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p50 = |v: &[f64]| v[v.len() / 2];
+        println!(
+            "entries={} uniq={} cache_p50={:.2}ms bits_p50={:.2}ms speedup={:.2}x",
+            n,
+            store.name_starts.len(),
+            p50(&cache_ms),
+            p50(&bits_ms),
+            p50(&cache_ms) / p50(&bits_ms)
+        );
+    }
+}
+
+#[cfg(test)]
+mod namebits_tests {
+    use super::*;
+    use crate::index::{
+        FileEntry, IndexBuilder, Mutation, NAME_TRAIT_EXT_LEN_MASK, NAME_TRAIT_EXT_LEN_SHIFT,
+        NAME_TRAIT_HAS_NON_ASCII, NAME_TRAIT_HAS_PINYIN_CAPABLE,
+    };
+    use crate::platform::RawEntry;
+
+    fn raw(id: u64, parent: u64, name: &str, dir: bool) -> RawEntry {
+        RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name: name.into(),
+            size: 1,
+            allocated: 0,
+            mtime: 1,
+            ctime: 1,
+            attrs: if dir { 0x10 } else { 0 },
+            is_dir: dir,
+        }
+    }
+
+    const NB_NAMES: [&str; 12] = [
+        "index.js",
+        "README.md",
+        "报告.docx",
+        "我的文档.txt",
+        "IMG_0001.JPG",
+        "main.rs",
+        "测试文件-中文.txt",
+        "a b c.md",
+        "archive.tar.gz",
+        "noext",
+        "Doc.TXT",
+        "doc.txt",
+    ];
+
+    /// 大量重名副本（`n_copies` × 12 个名字），唯一名字数远小于条目数 → 走 NameBits。
+    fn nb_store(n_copies: usize) -> IndexStore {
+        let dirs = vec![
+            raw(500, 0, "root", true),
+            raw(501, 500, "中文目录", true),
+            raw(502, 500, "docs", true),
+            raw(503, 500, "src", true),
+        ];
+        let mut files = Vec::new();
+        for c in 0..n_copies {
+            for (i, n) in NB_NAMES.iter().enumerate() {
+                let parent = 501 + ((c + i) % 3) as u64;
+                files.push(raw(10_000 + (c * NB_NAMES.len() + i) as u64, parent, n, false));
+            }
+        }
+        IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files, dirs, true)
+            .unwrap()
+    }
+
+    fn needles_of(q: &ParsedQuery) -> Vec<Vec<u8>> {
+        let raw_needles: Vec<&str> = if !q.name_terms.is_empty() {
+            q.name_terms.iter().map(|s| s.as_str()).collect()
+        } else if let Some(ref s) = q.substring {
+            vec![s.as_str()]
+        } else {
+            Vec::new()
+        };
+        raw_needles
+            .into_iter()
+            .map(|s| {
+                if q.case_sensitive {
+                    s.as_bytes().to_vec()
+                } else {
+                    s.to_ascii_lowercase().into_bytes()
+                }
+            })
+            .filter(|v| !v.is_empty())
+            .collect()
+    }
+
+    /// 与 fused_scan 字面规则一致的暴力参考实现。
+    fn brute_literal(store: &IndexStore, q: &ParsedQuery) -> Vec<u32> {
+        let needles = needles_of(q);
+        let mut out = Vec::new();
+        for (i, e) in store.entries.iter().enumerate() {
+            if e.is_deleted() {
+                continue;
+            }
+            let nb = store.name_bytes(e);
+            let hay: Vec<u8> = if q.case_sensitive {
+                nb.to_vec()
+            } else {
+                nb.iter().map(|b| b.to_ascii_lowercase()).collect()
+            };
+            if needles.iter().all(|n| memchr::memmem::find(&hay, n).is_some()) {
+                out.push(i as u32);
+            }
+        }
+        out
+    }
+
+    fn run_literal(store: &IndexStore, q: &ParsedQuery, cand_len: usize) -> Vec<u32> {
+        let overlay = MetaOverlay::new(store.entries.len());
+        let n = store.entries.len() as u32;
+        let mut v = fused_scan_par(
+            store,
+            &overlay,
+            q,
+            (0..n).into_par_iter(),
+            cand_len,
+            None,
+        )
+        .unwrap();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn namebits_equivalent_to_full_scan() {
+        let store = nb_store(120);
+        let n = store.entries.len();
+        assert!(n >= 12 * 120);
+        assert!(store.name_starts.len() <= 32, "唯一名字应远少于条目: {}", store.name_starts.len());
+        assert!(
+            should_use_name_bits(&store, n, false),
+            "全表候选应切换 NameBits 路径"
+        );
+        assert!(
+            !should_use_name_bits(&store, 1, false),
+            "极窄候选应保留每线程缓存路径"
+        );
+
+        // ---- 字面：单子串 / 大小写 / 非 ASCII / 多点后缀 ----
+        let mut cases: Vec<ParsedQuery> = Vec::new();
+        for s in [
+            "index", "INDEX.JS", "readme", "报告", "中文", "tar.gz", "doc.txt", "noext", "a b c",
+            "IMG_0001",
+        ] {
+            let mut q = crate::QueryParser::parse(s).unwrap();
+            q.limit = 100_000;
+            cases.push(q);
+        }
+        // 多 term AND
+        {
+            let mut q = crate::QueryParser::parse("index").unwrap();
+            q.substring = None;
+            q.name_terms = vec!["index".into(), "J".into()];
+            cases.push(q);
+        }
+        // 区分大小写
+        {
+            let mut q = crate::QueryParser::parse("Doc.TXT").unwrap();
+            q.case_sensitive = true;
+            cases.push(q);
+        }
+        for q in &cases {
+            let cache_path = run_literal(&store, q, 0);
+            let bits_path = run_literal(&store, q, n);
+            let brute = brute_literal(&store, q);
+            assert!(!bits_path.is_empty(), "query {q:?} 不应为空集");
+            assert_eq!(cache_path, brute, "cache path vs brute: {q:?}");
+            assert_eq!(bits_path, cache_path, "NameBits vs cache: {q:?}");
+        }
+
+        // ---- startwith / endwith：走 SearchEngine 完整链路（慢路径，不经 NameBits），
+        // 结果仍应与暴力参考一致（说明特征字节剪枝等改动未改变语义）。
+        let engine = SearchEngine::new(store.clone());
+        for (syntax, want_pred) in [
+            (
+                "startwith:index",
+                Box::new(|nm: &str| nm.to_ascii_lowercase().starts_with("index"))
+                    as Box<dyn Fn(&str) -> bool>,
+            ),
+            (
+                "startwith:报告",
+                Box::new(|nm: &str| nm.starts_with("报告")) as Box<dyn Fn(&str) -> bool>,
+            ),
+            (
+                "endwith:.docx",
+                Box::new(|nm: &str| nm.to_ascii_lowercase().ends_with(".docx"))
+                    as Box<dyn Fn(&str) -> bool>,
+            ),
+            (
+                "endwith:中文.txt",
+                Box::new(|nm: &str| nm.ends_with("中文.txt")) as Box<dyn Fn(&str) -> bool>,
+            ),
+        ] {
+            let mut q = crate::QueryParser::parse(syntax).unwrap();
+            q.limit = 100_000;
+            let (hits, _total) = engine.search(&q, &SearchOptions::default()).unwrap();
+            let mut got: Vec<u32> = hits.iter().map(|h| h.entry_idx).collect();
+            got.sort_unstable();
+            let mut want: Vec<u32> = Vec::new();
+            for (i, e) in store.entries.iter().enumerate() {
+                if e.is_deleted() {
+                    continue;
+                }
+                if let Ok(nm) = store.name_str(e) {
+                    if want_pred(nm) {
+                        want.push(i as u32);
+                    }
+                }
+            }
+            assert!(!want.is_empty(), "{syntax} 参考集不应为空");
+            assert_eq!(got, want, "{syntax} 引擎结果应等于暴力参考");
+        }
+    }
+
+    #[cfg(feature = "pinyin")]
+    #[test]
+    fn namebits_pinyin_equivalent_to_full_scan() {
+        let store = nb_store(60);
+        let overlay = MetaOverlay::new(store.entries.len());
+        let n = store.entries.len() as u32;
+        let opt = SearchOptions {
+            allow_pinyin: true,
+            pinyin_match_mode: PinyinMatchMode::Auto,
+            ..SearchOptions::default()
+        };
+        assert!(should_use_name_bits(&store, n as usize, false));
+        let mut case_strs: Vec<Vec<String>> = Vec::new();
+        for s in ["baogao", "wendang", "ceshi", "zhongwen"] {
+            let q = crate::QueryParser::parse(s).unwrap();
+            let needles = collect_pinyin_needles(&q, &opt);
+            if !needles.is_empty() {
+                case_strs.push(needles);
+            }
+        }
+        // 多 needle AND：同时匹配两个拼音串。
+        {
+            let mut q = crate::QueryParser::parse("baogao").unwrap();
+            q.substring = None;
+            q.name_terms = vec!["baogao".into(), "doc".into()];
+            let needles = collect_pinyin_needles(&q, &opt);
+            if needles.len() >= 2 {
+                case_strs.push(needles);
+            }
+        }
+        assert!(!case_strs.is_empty(), "应至少构造出拼音 needle 用例");
+        for needles in &case_strs {
+            let pin_res: Vec<IbRegex<'_>> = needles
+                .iter()
+                .map(|s| build_pinyin_matcher(s.as_str()).unwrap())
+                .collect();
+            let q = crate::QueryParser::parse("baogao").unwrap();
+            let mut cache_v = fused_scan_pinyin_par(
+                &store,
+                &overlay,
+                &q,
+                &pin_res,
+                (0..n).into_par_iter(),
+                0,
+                None,
+            )
+            .unwrap();
+            let mut bits_v = fused_scan_pinyin_par(
+                &store,
+                &overlay,
+                &q,
+                &pin_res,
+                (0..n).into_par_iter(),
+                n as usize,
+                None,
+            )
+            .unwrap();
+            cache_v.sort_unstable();
+            bits_v.sort_unstable();
+            // 暴力参考：按同一批 IbRegex 逐条匹配。
+            let mut brute = Vec::new();
+            for (i, e) in store.entries.iter().enumerate() {
+                if e.is_deleted() {
+                    continue;
+                }
+                let nm = std::str::from_utf8(store.name_bytes(e)).unwrap();
+                if pin_res.iter().all(|re| re.find(nm).is_some()) {
+                    brute.push(i as u32);
+                }
+            }
+            assert!(!brute.is_empty(), "needles={needles:?} 不应为空集");
+            assert_eq!(cache_v, brute, "cache path vs brute: {needles:?}");
+            assert_eq!(bits_v, cache_v, "NameBits(pinyin) vs cache: {needles:?}");
+        }
+    }
+
+    #[test]
+    fn name_trait_rebuild() {
+        let mut store = nb_store(5);
+        assert_eq!(store.name_starts.len(), store.name_traits.len());
+        let uniq = store.name_starts.len();
+        assert!(uniq >= NB_NAMES.len());
+        // 起点升序、每段以 NUL 收尾、特征与直接重算一致。
+        let mut prev: Option<u32> = None;
+        for (&off, &tr) in store.name_starts.iter().zip(store.name_traits.iter()) {
+            if let Some(p) = prev {
+                assert!(off > p, "name_starts 必须严格升序");
+            }
+            prev = Some(off);
+            let nb = super::name_bytes_at(&store.names_buf, off);
+            assert_eq!(tr, crate::index::name_trait_byte(nb), "off={off}");
+        }
+        let trait_of = |store: &IndexStore, name: &str| -> u8 {
+            let idx = store
+                .entries
+                .iter()
+                .position(|e| store.name_bytes(e) == name.as_bytes())
+                .unwrap_or_else(|| panic!("找不到名字 {name}"));
+            store
+                .name_trait_at_offset(store.entries[idx].name_offset)
+                .unwrap()
+        };
+        let t = trait_of(&store, "index.js");
+        assert_eq!(t & NAME_TRAIT_HAS_NON_ASCII, 0);
+        assert_eq!((t >> NAME_TRAIT_EXT_LEN_SHIFT) & NAME_TRAIT_EXT_LEN_MASK, 2);
+        let t = trait_of(&store, "报告.docx");
+        assert_eq!(t & NAME_TRAIT_HAS_NON_ASCII, NAME_TRAIT_HAS_NON_ASCII);
+        assert_eq!(t & NAME_TRAIT_HAS_PINYIN_CAPABLE, NAME_TRAIT_HAS_PINYIN_CAPABLE);
+        assert_eq!((t >> NAME_TRAIT_EXT_LEN_SHIFT) & NAME_TRAIT_EXT_LEN_MASK, 4);
+        let t = trait_of(&store, "noext");
+        assert_eq!((t >> NAME_TRAIT_EXT_LEN_SHIFT) & NAME_TRAIT_EXT_LEN_MASK, 0);
+        assert_eq!(t & (NAME_TRAIT_HAS_NON_ASCII | NAME_TRAIT_HAS_PINYIN_CAPABLE), 0);
+        let t = trait_of(&store, "Doc.TXT");
+        assert_eq!((t >> NAME_TRAIT_EXT_LEN_SHIFT) & NAME_TRAIT_EXT_LEN_MASK, 3);
+        assert_eq!(t & NAME_TRAIT_HAS_NON_ASCII, 0);
+
+        // cjk_names 用特征位图重建，与旧的逐条扫名字字节结果一致。
+        let old_cjk = store.cjk_names.clone();
+        store.rebuild_cjk_bitmap();
+        assert_eq!(store.cjk_names, old_cjk, "特征位图重建的 cjk_names 应逐位一致");
+
+        // 整表重建幂等。
+        let starts_before = store.name_starts.clone();
+        let traits_before = store.name_traits.clone();
+        store.rebuild_name_tables();
+        assert_eq!(store.name_starts, starts_before);
+        assert_eq!(store.name_traits, traits_before);
+
+        // ext 剪枝：name_trait 判定「无扩展名」与真实 rsplit 语义一致（含 `.` 结尾的怪名）。
+        let mut files = vec![raw(1, 500, "trailing.dot.", false)];
+        files.push(raw(2, 500, ".bashrc", false));
+        let s2 = IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files, vec![raw(500, 0, "root", true)], true)
+            .unwrap();
+        for i in 0..s2.entries.len() {
+            let e = &s2.entries[i];
+            let nm = s2.name_str(e).unwrap();
+            let rsplit_ext = nm.rsplit_once('.').and_then(|(_, x)| if x.is_empty() { None } else { Some(x) });
+            let got = super::entry_ext_lower_ascii(&s2, i as u32);
+            assert_eq!(
+                got.as_deref(),
+                rsplit_ext.map(|x| x.to_ascii_lowercase()).as_deref(),
+                "name={nm}"
+            );
+        }
+    }
+
+    #[test]
+    fn namebits_invalidation_on_mutations() {
+        let mut store = nb_store(80);
+        let starts0 = store.name_starts.len();
+        let buf0 = store.names_buf.len();
+        assert_eq!(starts0, store.name_traits.len());
+
+        // 1) PushFile：names 追加 + 名字表尾部增量追加（旧项不重算）。
+        let new_name = "新增报告-中文名称.txt".as_bytes();
+        let off = store.names_buf.len() as u32;
+        let entry = FileEntry {
+            size: 7,
+            mtime: 10,
+            ctime: 10,
+            name_offset: off,
+            dir_idx: 0,
+            attrs: 0,
+            n_len: new_name.len() as u16,
+            _pad: 0,
+        };
+        let ck = store.namespace_checkpoint();
+        store
+            .replay_mutation(&Mutation::PushFile {
+                entry,
+                frn: 999_001,
+                name: new_name.to_vec(),
+            })
+            .unwrap();
+        assert_eq!(store.name_starts.len(), starts0 + 1);
+        assert_eq!(store.name_traits.len(), starts0 + 1);
+        assert_eq!(*store.name_starts.last().unwrap(), off);
+        assert_eq!(store.name_id_of_offset(off), Some(starts0 as u32));
+        let tr = *store.name_traits.last().unwrap();
+        assert_ne!(tr & NAME_TRAIT_HAS_NON_ASCII, 0);
+        assert_ne!(tr & NAME_TRAIT_HAS_PINYIN_CAPABLE, 0);
+        assert_eq!((tr >> NAME_TRAIT_EXT_LEN_SHIFT) & NAME_TRAIT_EXT_LEN_MASK, 3);
+        assert_eq!(
+            store.name_starts[..starts0],
+            nb_store(80).name_starts[..],
+            "旧名字表项不应被改动"
+        );
+
+        // 新名字立刻进入 NameBits 位图（含中文拼音可命中字节 → cjk_names 同步）。
+        let new_idx = store.entries.len() as u32 - 1;
+        assert!(store.cjk_names.contains(new_idx));
+        let mut q = crate::QueryParser::parse("新增报告").unwrap();
+        q.limit = 100_000;
+        let hits = run_literal(&store, &q, store.entries.len());
+        assert_eq!(hits, vec![new_idx], "NameBits 路径应命中新追加名字的条目");
+
+        // 2) RepathFile：改名后追加新名字段，旧名字匹配立即失效。
+        let rn = b"renamed_only_ascii.bin";
+        let off2 = store.names_buf.len() as u32;
+        let mut e2 = store.entries[new_idx as usize];
+        e2.name_offset = off2;
+        e2.n_len = rn.len() as u16;
+        store
+            .replay_mutation(&Mutation::RepathFile {
+                idx: new_idx,
+                entry: e2,
+                name: rn.to_vec(),
+            })
+            .unwrap();
+        assert_eq!(store.name_starts.len(), starts0 + 2);
+        assert_eq!(store.name_id_of_offset(off2), Some((starts0 + 1) as u32));
+        let tr2 = *store.name_traits.last().unwrap();
+        assert_eq!(tr2 & (NAME_TRAIT_HAS_NON_ASCII | NAME_TRAIT_HAS_PINYIN_CAPABLE), 0);
+        assert_eq!((tr2 >> NAME_TRAIT_EXT_LEN_SHIFT) & NAME_TRAIT_EXT_LEN_MASK, 3);
+        let hits_old = run_literal(&store, &q, store.entries.len());
+        assert!(hits_old.is_empty(), "改名后旧名字不应再命中: {hits_old:?}");
+        assert!(!store.cjk_names.contains(new_idx), "改成纯 ASCII 名后应退出 cjk_names");
+        let q_ascii = crate::QueryParser::parse("renamed_only").unwrap();
+        let hits_ascii = run_literal(&store, &q_ascii, store.entries.len());
+        assert_eq!(hits_ascii, vec![new_idx]);
+
+        // 3) 回滚：names_buf 与名字表同步截回 checkpoint（表长度/偏移完全复原）。
+        store.rollback_namespace(ck);
+        assert_eq!(store.names_buf.len(), buf0);
+        assert_eq!(store.name_starts.len(), starts0);
+        assert_eq!(store.name_traits.len(), starts0);
+        assert!(store.name_id_of_offset(off).is_none());
+        assert!(store.name_id_of_offset(off2).is_none());
+        let hits_after_rb = run_literal(&store, &q, store.entries.len());
+        assert!(hits_after_rb.is_empty(), "回滚后新名字不应命中: {hits_after_rb:?}");
+        let hits_ascii_rb = run_literal(&store, &q_ascii, store.entries.len());
+        assert!(hits_ascii_rb.is_empty(), "回滚后改名字亦应消失: {hits_ascii_rb:?}");
     }
 }

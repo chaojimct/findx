@@ -497,6 +497,12 @@ struct SlotSnap {
 #[derive(Clone)]
 pub struct IndexStore {
     pub names_buf: Vec<u8>,
+    /// W2 唯一名字表：`names_buf` 中每个 NUL 结尾名字段的起始字节偏移（升序），下标 = name_id。
+    /// 构建 / 加载 / 多卷 merge 后由 [`scan_name_tables`] 整表生成；`append_name` 追加、
+    /// checkpoint 回滚 `truncate_name_tables` 同步维护，始终与 `names_buf` 对齐。
+    pub name_starts: Vec<u32>,
+    /// 与 `name_starts` 一一对齐的名字特征字节，见 [`name_trait_byte`]。
+    pub name_traits: Vec<u8>,
     pub entries: Vec<FileEntry>,
     /// v8：与 `entries` 对齐的物理占用列（簇对齐磁盘成本，0 = 未知）。
     /// 名字搜索扫描热路径不读它；占用页 / 磁盘清理 / 排序才 `get(idx)`。
@@ -659,6 +665,57 @@ pub fn name_has_pinyin_capable_byte(name: &[u8]) -> bool {
     name.iter().any(|&b| b >= 0xE2)
 }
 
+/// 名字特征字节（与 [`IndexStore::name_starts`] 一一对齐，每唯一名字 1 B）。
+///
+/// bit0：含非 ASCII 字节（≥ 0x80）—— 纯 ASCII needle 的大小写不敏感匹配可据此直接剪枝；
+/// bit1：含拼音可命中字节（≥ 0xE2，与 [`name_has_pinyin_capable_byte`] / `cjk_names` 判定一致）；
+/// 高 4 位：扩展名长度（最后一个 `.` 之后的字节数，0 = 无扩展名，>15 封顶为 15）。
+pub const NAME_TRAIT_HAS_NON_ASCII: u8 = 1 << 0;
+pub const NAME_TRAIT_HAS_PINYIN_CAPABLE: u8 = 1 << 1;
+pub const NAME_TRAIT_EXT_LEN_SHIFT: u8 = 4;
+pub const NAME_TRAIT_EXT_LEN_MASK: u8 = 0x0F;
+
+/// 计算单个名字的特征字节（构建 / 加载 / 增量追加共用）。
+#[inline]
+pub fn name_trait_byte(name: &[u8]) -> u8 {
+    let mut t = 0u8;
+    if name.iter().any(|&b| b >= 0x80) {
+        t |= NAME_TRAIT_HAS_NON_ASCII;
+    }
+    if name.iter().any(|&b| b >= 0xE2) {
+        t |= NAME_TRAIT_HAS_PINYIN_CAPABLE;
+    }
+    let ext_len = match name.iter().rposition(|&b| b == b'.') {
+        Some(dot) if dot + 1 < name.len() => (name.len() - dot - 1).min(15) as u8,
+        _ => 0,
+    };
+    t |= ext_len << NAME_TRAIT_EXT_LEN_SHIFT;
+    t
+}
+
+/// 从 `names_buf` 扫描出唯一名字起点表与对齐的特征字节表。
+/// 布局约定：每个名字段以 NUL 结尾；末尾无 NUL 的残段也按一个名字收尾（容错）。
+pub fn scan_name_tables(names: &[u8]) -> (Vec<u32>, Vec<u8>) {
+    let mut starts: Vec<u32> = Vec::new();
+    let mut traits: Vec<u8> = Vec::new();
+    let n = names.len();
+    let mut i = 0usize;
+    while i < n {
+        let rel = names[i..].iter().position(|&b| b == 0);
+        let end = match rel {
+            Some(r) => i + r,
+            None => n,
+        };
+        starts.push(i as u32);
+        traits.push(name_trait_byte(&names[i..end]));
+        if rel.is_none() {
+            break;
+        }
+        i = end + 1;
+    }
+    (starts, traits)
+}
+
 /// 把用户输入的目录路径规范化为「**小写 + 反斜杠 + 末尾不带 `\`**」的前缀串，
 /// 以便在 USN 路径与已物化 dir_path 上做 `starts_with` 比较。
 /// 空串、纯 `\` 与纯盘符都视为无效（避免误把整盘排除掉）。
@@ -712,12 +769,16 @@ impl IndexStore {
         self.tri_pending.insert(idx);
         // cjk 位图同步：调用点在 entry 名字已更新之后，按当前名字重算。
         // 墓碑条目的残留位无害（扫描前有 is_deleted 过滤），不必清。
-        if self
+        // 优先读名字特征字节（O(log 唯一名字)），偏移不在名字表（极端损坏）时回退扫字节。
+        let has_py = self
             .entries
             .get(idx as usize)
-            .map(|e| name_has_pinyin_capable_byte(self.name_bytes(e)))
-            .unwrap_or(false)
-        {
+            .map(|e| match self.name_trait_at_offset(e.name_offset) {
+                Some(t) => t & NAME_TRAIT_HAS_PINYIN_CAPABLE != 0,
+                None => name_has_pinyin_capable_byte(self.name_bytes(e)),
+            })
+            .unwrap_or(false);
+        if has_py {
             self.cjk_names.insert(idx);
         } else {
             self.cjk_names.remove(idx);
@@ -726,21 +787,34 @@ impl IndexStore {
 
     /// 全量重建 cjk_names（加载 / 建库收尾调用一次；之后由 [`Self::note_name_change`] 增量维护）。
     pub fn rebuild_cjk_bitmap(&mut self) {
+        // 先用名字特征字节生成「拼音可命中名字」的偏移位图（O(唯一名字)），
+        // 条目遍只做 O(1) 位测试，不再对每条扫名字字节。
+        let words = self.name_offset_bits_with_trait(NAME_TRAIT_HAS_PINYIN_CAPABLE);
         let chunks: Vec<Vec<u32>> = {
             let n = self.entries.len();
             let chunk = (n / rayon::current_num_threads().max(1)).max(1);
             let starts: Vec<usize> = (0..n).step_by(chunk).collect();
+            let names_buf_len = self.names_buf.len();
+            let entries = &self.entries;
             starts
                 .into_par_iter()
                 .map(|start| {
                     let end = (start + chunk).min(n);
                     let mut local = Vec::new();
                     for idx in start..end {
-                        let e = &self.entries[idx];
+                        let e = &entries[idx];
                         if e.is_deleted() {
                             continue;
                         }
-                        if name_has_pinyin_capable_byte(self.name_bytes(e)) {
+                        let o = e.name_offset as usize;
+                        let hit = if o < names_buf_len {
+                            let w = words.get(o >> 6).copied().unwrap_or(0);
+                            (w >> (o & 63)) & 1 != 0
+                        } else {
+                            false
+                        };
+                        // 偏移不在名字表（撕裂读 / 损坏条目）时与 name_bytes 空串语义一致：不含拼音。
+                        if hit {
                             local.push(idx as u32);
                         }
                     }
@@ -998,6 +1072,47 @@ impl IndexStore {
         Ok(std::str::from_utf8(self.name_bytes(e))?)
     }
 
+    /// 按字节偏移查唯一名字 id（`name_starts` 升序二分）。
+    #[inline]
+    pub fn name_id_of_offset(&self, off: u32) -> Option<u32> {
+        self.name_starts.binary_search(&off).ok().map(|i| i as u32)
+    }
+
+    /// 名字特征字节（找不到偏移时返回 `None`，调用方应回退直接扫字节）。
+    #[inline]
+    pub fn name_trait_at_offset(&self, off: u32) -> Option<u8> {
+        let id = self.name_id_of_offset(off)? as usize;
+        self.name_traits.get(id).copied()
+    }
+
+    /// 全量重建唯一名字表与特征字节表（加载 / 建库 / merge 收尾）。
+    pub fn rebuild_name_tables(&mut self) {
+        let (starts, traits) = scan_name_tables(&self.names_buf);
+        self.name_starts = starts;
+        self.name_traits = traits;
+    }
+
+    /// checkpoint 回滚：删掉起点 ≥ `names_len` 的名字表项（与 `names_buf.truncate` 配套）。
+    fn truncate_name_tables(&mut self, names_len: usize) {
+        let keep = self.name_starts.partition_point(|&o| (o as usize) < names_len);
+        self.name_starts.truncate(keep);
+        self.name_traits.truncate(keep);
+    }
+
+    /// 以特征字节构建「拼音可命中名字」的偏移位图，供 `cjk_names` 重建 / 单条更新复用。
+    pub(crate) fn name_offset_bits_with_trait(&self, mask: u8) -> Vec<u64> {
+        let mut words = vec![0u64; (self.names_buf.len() + 63) / 64];
+        for (&off, &tr) in self.name_starts.iter().zip(self.name_traits.iter()) {
+            if tr & mask == mask {
+                let o = off as usize;
+                if let Some(w) = words.get_mut(o >> 6) {
+                    *w |= 1u64 << (o & 63);
+                }
+            }
+        }
+        words
+    }
+
     /// 同步 push 一段文件名 / 目录名进 `names_buf`。
     /// 增量路径（USN）专用：不携带去重表，纯追加；`tail_null` 统一传 true，
     /// 与构建期 interner 的「所有名字 null 终止」布局保持一致。
@@ -1007,6 +1122,9 @@ impl IndexStore {
         if tail_null {
             self.names_buf.push(0);
         }
+        // 名字表增量维护：只追加新段，旧名字的位图/特征不重算。
+        self.name_starts.push(off);
+        self.name_traits.push(name_trait_byte(bytes));
         off
     }
 
@@ -2296,7 +2414,10 @@ allocated: 0,
         if self.frns.len() > ck.frns_len { self.frns.truncate(ck.frns_len); }
         if self.dirs.len() > ck.dirs_len { self.dirs.truncate(ck.dirs_len); }
         if self.dir_path_ranges.len() > ck.ranges_len { self.dir_path_ranges.truncate(ck.ranges_len); }
-        if self.names_buf.len() > ck.names_len { self.names_buf.truncate(ck.names_len); }
+        if self.names_buf.len() > ck.names_len {
+            self.names_buf.truncate(ck.names_len);
+            self.truncate_name_tables(ck.names_len);
+        }
         if self.dir_paths_buf.len() > ck.paths_len { self.dir_paths_buf.truncate(ck.paths_len); }
         if let (Some(log), Some(len)) = (self.mutation_log.as_mut(), ck.log_len) {
             log.truncate(len);
@@ -3423,8 +3544,11 @@ impl IndexBuilder {
         dir_index.finalize_build();
         drop(dir_index_build);
 
+        let (name_starts, name_traits) = scan_name_tables(&names_buf);
         let mut store = IndexStore {
             names_buf,
+            name_starts,
+            name_traits,
             entries,
             allocated: crate::AllocCol::from_vec(allocations),
             dirs: dir_entries,
@@ -3471,6 +3595,8 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
     let allocated_ready = stores.iter().all(|s| s.allocated_ready);
 
     let mut merged_names: Vec<u8> = Vec::new();
+    let mut merged_name_starts: Vec<u32> = Vec::new();
+    let mut merged_name_traits: Vec<u8> = Vec::new();
     let mut merged_dirs: Vec<DirEntry> = Vec::new();
     let mut merged_entries: Vec<FileEntry> = Vec::new();
     let mut merged_allocations: Vec<u64> = Vec::new();
@@ -3493,7 +3619,17 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
 
         let dp_shift = merged_dir_paths_buf.len() as u32;
         merged_dir_paths_buf.extend(store.dir_paths_buf.drain(..));
+        // 名字表对齐性兜底：万一某卷表缺失 / 长度不符，先按其 names_buf 整表重建（此时 names_buf 尚未 drain）。
+        if store.name_starts.len() != store.name_traits.len()
+            || (store.name_starts.is_empty() && !store.names_buf.is_empty())
+        {
+            store.rebuild_name_tables();
+        }
         merged_names.extend(store.names_buf.drain(..));
+        merged_name_starts.extend(
+            store.name_starts.drain(..).map(|o| o.saturating_add(names_shift)),
+        );
+        merged_name_traits.extend(store.name_traits.drain(..));
 
         if store.dir_path_ranges.len() != store.dirs.len() {
             return Err(crate::Error::Platform(
@@ -3600,6 +3736,8 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
 
     let mut store = IndexStore {
         names_buf: merged_names,
+        name_starts: merged_name_starts,
+        name_traits: merged_name_traits,
         entries: merged_entries,
         allocated: crate::AllocCol::from_vec(merged_allocations),
         dirs: merged_dirs,
