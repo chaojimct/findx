@@ -26,12 +26,12 @@ foreach ($f in $Files) {
   if (-not $f) { continue }
   $f = $f -replace '\\', '/'
   switch -Regex ($f) {
-    '^crates/findx2-core/'      { Add 'cargo test -p findx2-core --lib --features pinyin'; break }
-    '^crates/findx2-policy/'    { Add 'cargo test -p findx2-policy --lib'; break }
-    '^crates/findx2-pinyin/'    { Add 'cargo test -p findx2-pinyin --lib'; break }
-    '^crates/findx2-content/'   { Add 'cargo test -p findx2-content --lib'; break }
-    '^crates/findx2-service/'   { Add 'cargo test -p findx2-service --bins'; break }
-    '^crates/findx2-windows/'   { Add 'cargo test -p findx2-windows'; break }
+    '^crates/findx2-core/'      { Add 'cargo test -p findx2-core --lib --features pinyin -- --test-threads=1'; break }
+    '^crates/findx2-policy/'    { Add 'cargo test -p findx2-policy --lib -- --test-threads=1'; break }
+    '^crates/findx2-pinyin/'    { Add 'cargo test -p findx2-pinyin --lib -- --test-threads=1'; break }
+    '^crates/findx2-content/'   { Add 'cargo test -p findx2-content --lib -- --test-threads=1'; break }
+    '^crates/findx2-service/'   { Add 'cargo test -p findx2-service --bins -- --test-threads=1'; break }
+    '^crates/findx2-windows/'   { Add 'cargo test -p findx2-windows -- --test-threads=1'; break }
     '^crates/findx2-cli/'       { Add 'cargo check -p findx2-cli --bins'; break }
     '^crates/findx2-gui'        { Add 'cargo check -p findx2-gui-native'; break }
     '^Cargo\.(toml|lock)$'      { Add 'cargo check --workspace'; break }

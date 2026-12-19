@@ -480,3 +480,56 @@ fn v9_cold_load_bench() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+/// 真实语料 v9 基准：`FINDX_W3_REAL_INDEX=<index.bin> FINDX_W3_REAL_OUT=<目录>`
+/// `cargo test --release -p findx2-core --test v9_compressed_snapshot v9_real_corpus_bench -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn v9_real_corpus_bench() {
+    let src = std::env::var("FINDX_W3_REAL_INDEX").expect("FINDX_W3_REAL_INDEX");
+    let out = PathBuf::from(std::env::var("FINDX_W3_REAL_OUT").expect("FINDX_W3_REAL_OUT"));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let layout = V6Layout::for_index(&out.join("index.bin"));
+    let t_load = std::time::Instant::now();
+    let store = findx2_core::load_store_auto(Path::new(&src)).unwrap();
+    let src_load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let n = store.entries.len();
+    let raw_bytes: u64 = (store.entries.len() * 32
+        + store.frns.len() * 8
+        + store.dirs.len() * 24
+        + store.dir_path_ranges.len() * 8
+        + store.names_buf.len()
+        + store.dir_paths_buf.len()
+        + store.entries.len() * 8) as u64;
+    let t_save = std::time::Instant::now();
+    v6_save_full(&layout, &store).unwrap();
+    let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
+    let ptr = read_published(&layout).unwrap().unwrap();
+    let gen = generation_dir(&layout, ptr.manifest.generation);
+    let disk = dir_disk_bytes(&gen);
+    drop(store);
+    let mut times = Vec::new();
+    for _ in 0..3 {
+        let t = std::time::Instant::now();
+        let s = v6_load(&layout).unwrap();
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        std::hint::black_box(&s);
+        drop(s);
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "v9_real_bench entries={} dirs={} raw_mb={:.1} disk_mb={:.1} ratio={:.3} src_v7_load_ms={:.0} save_ms={:.0} cold_load_ms=[{:.1},{:.1},{:.1}] median_ms={:.1}",
+        n,
+        ptr.manifest.dir_count,
+        raw_bytes as f64 / (1024.0 * 1024.0),
+        disk as f64 / (1024.0 * 1024.0),
+        disk as f64 / raw_bytes as f64,
+        src_load_ms,
+        save_ms,
+        times[0],
+        times[1],
+        times[2],
+        times[1],
+    );
+    let _ = std::fs::remove_dir_all(&out);
+}

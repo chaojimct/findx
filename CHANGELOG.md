@@ -8,6 +8,19 @@
 
 # Changelog
 
+## [2.8.0] - 2026-12-19
+
+### 名字索引：内存布局、搜索热路径、压缩快照（补齐 WinShun 短板计划 B1：W1–W3）
+
+- **W1 v8 布局（`allocated` 外移 + 32B 热表）**：新增 `alloc_col.rs` 的 `AllocCol`（内存列 / v8 代际 `mmap allocated.dat` + 增量覆盖层）；`FileEntry` 改为 32B `#[repr(C)]`，`allocated` 独立成 `allocated.dat`（8 B/条，按需缺页）。v8 代际目录为 `entries.dat` 32B + `allocated.dat` 8B；继续兼容读取 v6（32B 无列）与 v7（40B 内联），老代际首次增量提交返回 `NeedFull` 自动升级；WAL / `Mutation` 帧格式不变。
+- **W2 搜索热路径**：
+  - 分片有界局部 Top-K（`select_top_k_then_sort_par` / `select_top_k_slice_then_sort_par`）：命中数 > 32K 且 `4k < hit_count` 的 Size/Modified/Created/Name/Path 排序按 rayon 分片各取局部 Top-K 再全局合并，峰值内存 O(chunk×k)，与旧排序逐条等价（含大量主键 tie）。
+  - `PathKey` 分段路径排序：复用 `DirPathTable` 按「卷前缀 + 目录路径段 + 分隔符 + 文件名」流式比较，零堆分配；不采用整数目录 rank（分隔符 `\`=0x5C 参与字节比较，整串序 ≠ 元组序），130 条 fixture 逐条等价。
+  - `NameBits` 唯一名字位图 + 名字特征字节：`name_starts`/`name_traits` 同步维护；全表字面/拼音扫描对每个唯一名字并行匹配一次再 O(1) 位测试；特征字节同时用于 `rebuild_cjk_bitmap`、改名失效与扩展名剪枝。合成 80 万条目 A/B：6.08 ms → 2.83 ms（2.15×）。
+- **W3 v9 分块 zstd 压缩快照**：`persist_zst.rs` 新增 `FXZ1` 容器（512 KB/块、zstd level 3、块索引 + 每块 crc32 + 整段 crc + 块数）；manifest version 9 记录 `segments`，`entries/frns/dirs/ranges/names/dirpaths` 写 `.zst`，`allocated.dat` 仍独立 mmap。加载时六段并发读取 + 段内并行解压；v9 基上的增量提交先解压重基为原始 v8 代际再原位补丁（新代际 v8，下次全量重新压缩）；v6/v7 基首次增量触发一次全量 v9 迁移并保留 allocated。任何截断/位翻转/块数不符/整段 crc 不符均报「压缩段损坏」，`load_store_auto` 回退 v5 副本。
+- **真实语料验收（14,577,579 条目 / 2,004,869 目录，只读副本，MACT-HOME 32 GB / 20 线程）**：`bench-search` 默认查询 P50：`weixin` 11.7 ms（6068 命中）、`jisuanqi` 6.9 ms（6）、`startwith:config` 24.9 ms（15754）、`w` 95.9 ms（800,754 命中）；`bench-load` v7 中位 2343 ms；v9 落盘 320.4 MB（原始段 964.4 MB，ratio 0.332），全量压缩保存 3.1 s，冷加载中位 1999 ms（同语料 v7 2343 ms）。合成语料 4.79M：71.7 MB / 575.9 ms；8.5M：127.2 MB / 1217.3 ms（均达标）。
+- **测试**：新增 `v9_compressed_snapshot.rs`（多块 roundtrip 全字段等价、压缩率、v9 增量→v8→再增量→重压缩、损坏检测与 v5 回退、v7 遗留库迁移）及真实语料/合成语料冷加载基准；`findx2-core` 全量测试、`cargo check --workspace --all-targets`、`scripts/check_repo.ps1` 通过。
+
 ## [2.8.0-alpha.0] - 2026-12-18
 
 ### W0 基准与零漏检工具（补齐 WinShun 短板计划 B0）

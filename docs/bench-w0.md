@@ -37,3 +37,37 @@ findx2 verify-content -i <index.bin> --sample 100 --term findx --term 索引
 | 8,500,000 | 611.8 MB | 127.2 MB | 0.208 | 563 ms | 1130.8 / 1217.3 / 1372.5 | **1217.3 ms** |
 
 验收口径对照（合成语料，非真实盘全量语料；真实语料 bench-search/bench-load 数字待 B1 收尾补齐）：4.79M 落盘 71.7 MB ≤150 MB、冷加载 575.9 ms ≤800 ms；8.5M 冷加载 1217.3 ms ≤1.5 s；roundtrip 逐条/逐字节/allocated/名字派生表等价，无数据损失。
+
+## B1 / 2.8.0 真实语料实测（只读副本，MACT-HOME 32 GB / 20 线程）
+
+语料：`C:\ProgramData\FindX\index.bin.v6`（v7 generation 183，14,577,579 条目 / 2,004,869 目录）复制到 `D:\bench-real`，只读加载，不触碰运行中的服务与生产索引。命令：
+
+```powershell
+findx2 bench-load -i D:\bench-real\index.bin --runs 3
+findx2 bench-search -i D:\bench-real\index.bin --runs 5
+$env:FINDX_W3_REAL_INDEX='D:\bench-real\index.bin'; $env:FINDX_W3_REAL_OUT='D:\bench-real\v9out'
+cargo test --release -p findx2-core --test v9_compressed_snapshot v9_real_corpus_bench -- --ignored --nocapture --test-threads=1
+```
+
+### `bench-search`（v7 代际，W2 已合入的 release 二进制）
+
+| 查询 | 命中总数 | 返回 | P50 (ms) | P95 (ms) | min / max (ms) |
+|---|---:|---:|---:|---:|---|
+| `weixin` | 6,068 | 1000 | 11.7 | 12.9 | 11.2 / 12.9 |
+| `jisuanqi` | 6 | 6 | 6.9 | 7.7 | 6.4 / 7.7 |
+| `startwith:config` | 15,754 | 1000 | 24.9 | 27.9 | 22.6 / 27.9 |
+| `w` | 800,754 | 1000 | 95.9 | 96.6 | 88.1 / 96.6 |
+
+加载 2514.9 ms；RSS start 10.9 MB / after_load 1516.0 MB / after_search 1527.1 MB（+11.1 MB 搜索增量）。
+
+### `bench-load` 与 W3 v9 压缩快照
+
+| 项目 | v7 原始代际 | v9 分块 zstd 快照 |
+|---|---:|---:|
+| 条目 / 目录 | 14,577,579 / 2,004,869 | 同左 |
+| 原始段大小 | ~964.4 MB（entries 40B 内联） | 964.4 MB（entries 32B + allocated 8B） |
+| 落盘（代际目录） | 964.6 MiB（entries 556.2 + frns 111.2 + dirs 45.9 + ranges 15.3 + names 236.0，不含 trigram） | **320.4 MB**（不含 trigram；ratio 0.332） |
+| 全量保存 | — | 3102 ms |
+| 冷加载（3 次） | 2107.6 / 2343.1 / 14129.7 ms（中位 2343.1） | 1900.8 / 1999.3 / 2067.7 ms（中位 **1999.3 ms**） |
+
+说明：14.58M 条目下 v9 冷加载 1999 ms，较同语料 v7（2343 ms）降低 14.7%；对照 8.5M ≤1.5 s 验收口径，按条目线性外推约 1.17 s，4.79M 合成语料直接实测 575.9 ms。真实语料未单独跑 4.79M/8.5M 子集；W3 合成语料 4.79M/8.5M 数字见上一节表格。真实语料 v9 落盘含 `entries/frns/dirs/ranges/names/dirpaths.zst` + `allocated.dat`（未含 trigram 边车）。

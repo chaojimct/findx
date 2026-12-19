@@ -37,7 +37,12 @@
     - 4.79M 条目：原始 344.8 MB → 落盘 **71.7 MB**（ratio 0.208）≤150 MB；冷加载 **[574.7, 575.9, 648.6] ms，中位 575.9 ms** ≤800 ms；全量压缩保存 336 ms。
     - 8.5M 条目：原始 611.8 MB → 落盘 **127.2 MB**；冷加载中位 **1217.3 ms** ≤1.5 s；保存 563 ms。
     - 200k 条目：raw 14.4 MB → 2.9 MB（ratio 0.198），冷加载中位 27.8 ms。
-- 剩余（B1 收尾）：用真实语料运行 `bench-search`/`bench-load` 把 W2 全表 P50 与 W3 冷加载数字归档进 `docs/bench-w0.md`；随后执行 2.8.0 版本文件更新（CHANGELOG / release/2.8.0.md / installer / Cargo.toml + Cargo.lock）、`scripts/check_repo.ps1`、`scripts/test-scope.ps1 -Execute`、`python scripts/check_release.py --expected-version 2.8.0 --require-ready`、commit/tag/push 与 CI/Release 全绿。
+- **B1 / 2.8.0 已完成准备（待发版）**：真实语料只读副本（14,577,579 条目 / 2,004,869 目录，v7 generation 183，MACT-HOME 32 GB / 20 线程）实测并归档 `docs/bench-w0.md`：
+  - `bench-search` 默认查询 P50：`weixin` 11.7 ms（6068 命中）、`jisuanqi` 6.9 ms（6）、`startwith:config` 24.9 ms（15754）、`w` 95.9 ms（800,754 命中、返回 1000）；加载 2514.9 ms；搜索后 RSS 1516 MB（含完整 14.58M 条目热表）。
+  - `bench-load` v7 中位 2343.1 ms（min 2107.6 / max 14129.7 首次冷盘）。
+  - W3 `v9_real_corpus_bench`：原始段 964.4 MB → 落盘 **320.4 MB**（ratio 0.332），全量压缩保存 3102 ms，冷加载 **[1900.8, 1999.3, 2067.7] ms 中位 1999.3 ms**（同语料 v7 2343 ms；对比 8.5M 验收口径 1.5 s 按条目线性外推约 1.17 s）。
+  - 2.8.0 版本文件（Cargo.toml/Cargo.lock/installer/CHANGELOG/release/2.8.0.md）已更新，发布闸门与 tag/CI 在发版流程中执行。
+- 下一批：B2 / 2.8.1（W4 bulk 直读、W5 DocText 缓存 + 指纹去重）。
 
 
 
