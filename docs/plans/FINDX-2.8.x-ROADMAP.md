@@ -69,7 +69,8 @@
   - X2（最匹配权重，核心部分）已落地：`SortField::Relevance` + `sort:relevance`（别名 `best`/`match`，默认高分在前）；`relevance_score` 程序/脚本 +40、文档 +20、临时后缀 -15、低优先目录每级 -40 最多 -120、查询词完全/前缀/包含 +80/+50/+25、短名略加分；测试 `x2_` 2 passed。**GUI 部分（悬停冻结结果+页脚提示、列宽双击适配、路径省略规则）尚未实现**（列宽自动适配 `search_fit_columns` 已有，路径已 `.text_ellipsis()`）。
   - X5（“文件在哪”，部分）已落地：`search_logic::unindexed_volumes` / `unindexed_volume_hint` + `search_empty_message` 追加提示（无结果且有 `indexed_drive_mask` 时列出未收录卷并指引设置→索引→范围→重建；旧服务不误报）；`x5_` 1 passed。**“一键加入索引”按钮尚未实现**（需新增 IPC/service 动态加卷或重建编排）。
   - X7（两段式启动可搜）、X8（调用者身份 AccessCheck）待做。
-- 下一批：2.8.5 收尾 X2 GUI 部分 / X5 一键加入 / X7 / X8，完成后再进 B6（W11 X10–X12）。2.8.4 资产/CI 状态见发布记录。
+- 下一批：2.8.5 收尾 X2 GUI 部分 / X5 一键加入 / X7 / X8，完成后再进 B6（W11 X10–X12）。
+  - **2.8.4 已发布并全绿**：tag `v2.8.4` = `b4db54d`；CI `50468803730` 三平台 success（Windows 首跑慢盘时序抖动 `runtime_lifecycle::tests::terminal_lost_reply_and_expired_original_deadline_keep_committed_seal_and_retry_identity` 报 checkpoint 超时，`gh run rerun --failed` 后通过）；Build & Release `50468808482` meta/build-windows/publish 全 success；GitHub Pages `50468803752` success；Release 资产 `FindX-2.8.4-setup.exe`、`SHA256SUMS.txt` 已上架。未实测项见 `release/2.8.4.md`（X4 打开弹窗未实际调用、X9 真实 SMB/WebDAV 未测、X2 GUI 冻结/列宽双击/路径省略与 X5 一键加入未实现）。
 
 
 

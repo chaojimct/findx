@@ -72,3 +72,12 @@
 - **Windows/SMB 目录 mtime 懒刷新**：刚创建/删除子文件后立即读目录 mtime 可能仍是旧值（句柄关闭/缓存清理后才更新），单测若用本地目录模拟增量刷新会偶发失败；确定性测试用可控签名 `ManualSource`，真实 SMB 轮询靠秒级间隔与最终一致。
 - **同物理盘分组**：`IOCTL_STORAGE_GET_DEVICE_NUMBER` 需要卷句柄 `\\.\C:` 且共享读写删；拿不到盘号时各卷独立成组（不阻塞）。`build_full_disk_index` 不再按 SSD/HDD 两档，而是按盘号分组：同盘组内串行、跨盘并行。
 - **远程索引根**：`IndexBuilder::with_unix_volume(root, root)` 把 URL 当 root_prefix 拼接（`is_unix()` 因含 `/` 成立用 `/`；UNC 不含 `/` 用 `\` 拼接），这样搜索展示原 URL/UNC 路径；缓存 `<output>.remote.json` 与索引同目录原子替换。
+
+## W9/W10 第一批（2.8.4）
+- **`FINDX_*` 线程池重入会自锁**：`lanes::run_search_lane` 把搜索投递到独立有界 rayon 池；闭包内不能再调用 `run_search_lane`（同一池排队等自己）。查询内部用 rayon 并行迭代器会继承当前 lane；单测验证线程名 `findx-search-N` 与 panic 后仍可用。
+- **搜索 lane 线程数**：`FINDX_SEARCH_THREADS` 优先（1..=32），缺省 CPU 核数一半（1..=8）；不要在 `SEARCH_POOL` 外另建全局 rayon 池，否则隔离失效。
+- **新增 `SortField` 变体要扫全部穷举 match**：集成测试 `tests/parent_direct.rs` 的排序 key 也匹配 `SortField`；漏 arm 整个 workspace `cargo check --all-targets` 失败。`sort:relevance` 需在 `parse_sort` 里单独把默认 `sort_desc=true`（否则默认升序会把最差分排前）；`effective_sort_field` 的元数据未就绪退化分支不应把 Relevance 换成 Name。
+- **预览超时文案必须保留“超时”**：已有测试断言 `err.contains("超时")`，改成硬时限 3 s 文案时保留该词。`preview_worker::HARD_TIMEOUT` 同时供 `preview.rs` 调用，避免两处常量漂移。
+- **CMake 式 `check_repo.ps1` 需 pwsh 7**：Windows PowerShell 5.1 解析该脚本会报 `Missing closing '}'`，用 `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/check_repo.ps1`。
+- **慢盘/CI 偶发 checkpoint 超时**：本机 D 盘和 GitHub Windows runner 上 `runtime_lifecycle::tests::terminal_lost_reply_and_expired_original_deadline_keep_committed_seal_and_retry_identity` 与 `core checkpoint_fence_true_writer_fault_stages_keep_ram_and_retry` 均出现过 `checkpoint cancelled/timed out after IO`；本机换 C 盘 `target\tmp-tests` 单跑 0.61–1.30 s 稳定通过，CI 用 `gh run rerun --failed` 重跑通过。不是 2.8.4 引入的功能回归，但 CI 重跑前先核对日志行号与错误文案。
+- **C 盘再次被日志写满（system_error=28）**：`C:\Users\Mact\AppData\Local\Doubao\User Data\sdk_storage\log\saman_frontend_2026.1219.2.log` 涨到 21 万行后导致 PowerShell 工具无法写临时脚本；用 Read 打开后 Write 空内容截断该日志即可恢复（0/1 号日志为空，2 号是当前活跃日志）。
