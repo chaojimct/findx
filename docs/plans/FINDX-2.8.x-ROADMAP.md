@@ -48,11 +48,19 @@
   - W5：`doctext.rs` 单 `pack.dat` 追加（`FXD1` + raw_len + crc32 + zstd level 1 + 行/页表）+ `refs.json` 每 256 变更原子落盘、128-bit SHA-256 指纹共享、64 MB LRU、死文本 >32 MB 或 >活文本 GC；`snippet.rs` 优先命中 + 缺失异步回填；PPTX `\x0c` 分页；`DocMeta.fingerprint`；`FINDX_DEDUPE` 开关。测试：1000 副本 dedup_hits=999 / record_count=2、pack 近常数、删源后摘要命中、共享删除安全、缓存缺失异步回填、10 MB 文本摘要 48–50 ms（≤100 ms）；`w4_bulk.rs` 2 功能 + 1 ignored 10 万基准、`w5_doctext_fingerprint.rs` 3 测试、`doctext` 5 单测全过。
   - 踩坑/容错：DocText refs 写盘失败清零 pending 计数（否则每篇重试刷盘刷日志）+ 失败日志首条/每 1000 条限流；10 万语料放 C 盘曾触发 `os error 112` 污染 A/B，大基准用 `FINDX_W4_INDEX_DIR` 分离索引输出；记录于 `docs/pitfalls/index.md`。
   - **未在本机实测 / 后续补齐（不宣称完成）**：当前会话非管理员 → `RawVolume`（整卷 SYSTEM 直读）未实测、E: 类盘 ≥800 MB/s 未测（本机 D:/E: 为 SATA HDD，C: NVMe 仅剩 ~0.2 GB 且生产服务持续写代际）；同物理盘多卷串行、bulk 与文件索引写锁互斥 / SearchGuard 空闲与电池档位联动、USN 水位前后比对未接入实测；10 MB PDF 摘要目前以 10 MB 文本 fixture 覆盖，PDF 样本待补。
-- **B3 / 2.8.2 已发布**（tag `v2.8.2`，见 `release/2.8.2.md`）：W6 脏文档直读 + CLOSE 唤醒、W7 抽取沙箱补齐核心落地。
+- **B3 / 2.8.2 已发布**（tag `v2.8.2` = `9c14ecc`，见 `release/2.8.2.md`，CI run 50458041736 三平台 success / Release run 50458046553 success）：W6 脏文档直读 + CLOSE 唤醒、W7 抽取沙箱补齐核心落地。
   - W6：`usn.rs` 识别 `USN_REASON_CLOSE` → `UsnWatchMsg::Close`（NamespaceBatch 后/Checkpoint 前，目录忽略）；`run.rs` 先 flush 再 `content_index::notify_close`；`content_index.rs` 脏集合（`DirtyDoc{last_event_ms,close_ms}`，cap 8192）、`JobKind::Commit` 唤醒 + `CLOSE_SETTLE_MS=1200` settle 后 commit、成功 commit 按 cutoff 清 dirty；`DirtyContentSearch` 搜索时直读脏文件（≤32 篇/250 ms/单文件 32 MB）验证命中+补召回，删除/移动/占用失败回退旧结果。单测：`w6_dirty_tests` 3 项、`usn` 12 项通过。
   - W7：`sandbox::harden_current_worker`（CreateRestrictedToken DISABLE_MAX_PRIVILEGE + Low 完整性 S-1-16-4096 + DuplicateTokenEx + SetThreadToken，worker 主线程自降权）实测 `restricted_token=true, low_integrity=true`；`office_pool.rs` 将 OOXML/ODF/表格迁入 `pdf-worker --office` 4-worker Job Object 池（2 GiB 内存/禁子进程/关闭即杀/60 s 超时 kill 补位），父进程 `DuplicateHandle` 传只读句柄，worker 只认 `\x01<hex>:<ext>` 拒绝路径；`office.rs` 重构 `*_reader`/`extract_by_handle`，`extract.rs` 富格式与嗅探分支统一走池；`office_pool` 单测用最小 docx 真实起 worker 成功（0.62 s，非跳过）；`findx2-content --lib` 102 passed / 1 ignored。
   - **未在本机实测 / 后续补齐（不宣称完成）**：W6 未接真实 USN 服务端做另存→1–2 s 搜索端到端计时；W7 未用真实畸形 PDF / zip 炸弹 / XML 炸弹 / 1 GB 伪 PDF / 路径 TOCTOU 夹具验证「恶意外样本只杀 worker、RSS 稳定」，未在安装包产物确认自降权；`--office` 句柄单测仅覆盖 docx（pptx/odt/xlsx 共用 reader 未逐一测）。
-- 下一批：B4 / 2.8.3（W8 边缘场景 + SMB/WebDAV；同时补 W4 提权/多卷、W6 真实 USN 端到端、W7 恶意样本夹具）。
+- **B4 / 2.8.3 已实现并提交发布批次**（tag `v2.8.3`，见 `release/2.8.3.md` / `CHANGELOG.md`）：W8 边缘场景 + SMB/WebDAV 远程根。
+  - 父目录晚到等候表：`crates/findx2-core/src/parent_wait.rs`（乱序重链 / 孤儿挂根 / 环与自父断环 / 重复 FRN 去重），`IndexBuilder::build_from_raw` 接入；4 单测通过。
+  - 同物理盘多卷串行：`volumes::physical_disk_number`（IOCTL_STORAGE_GET_DEVICE_NUMBER）+ `edge::group_volumes_by_disk`，`build_full_disk_index` 按盘分组、组内串行/跨盘并行。
+  - 链接三态：`edge::classify_link` / `normalize_scan_links` 接入 `index_one_volume`（硬链接同 FRN 字典序规范路径去重；junction/symlink 目标存在镜像 USN、缺失降级）；2 单测通过。
+  - 未就绪卷退避：`edge::VolumeBackoff` 3→48 s，service watch 重启接入并记 `volume/delay_ms/failures` 日志；1 单测通过。
+  - SMB/WebDAV：`crates/findx2-windows/src/remote.rs`（`RemoteRoot` / `SmbSource` / `WebDavSource` ureq PROPFIND+GET / 目录签名缓存增量 / `<output>.remote.json` / 深度与条目上限 / 独立线程池 + 限速 / Samba 1→4 并发探测回退）；CLI 新增 `findx2 remote-index --root ... --output ...`；`tests/remote_webdav.rs` 本地 WebDAV fixture 覆盖 PROPFIND/GET、增量仅重列变化目录、索引产物可加载并搜到远程路径。
+  - 验证：`findx2-core --lib -- --test-threads=1` 128 passed / 10 ignored；`findx2-windows --lib` 77 passed / 1 ignored；`remote_webdav` 1 passed。
+  - **未在本机实测（如实记录）**：真实 SMB 服务器端到端扫描（本机非管理员无法建共享，用本地目录源 + 可控签名源 fixture 覆盖）、HTTPS WebDAV 证书服务端样本；W4 提权 RawVolume / 多卷写锁互斥、W6 真实 USN 端到端计时、W7 真实畸形/炸弹样本仍未实测。
+- 下一批：B5 / 2.8.4–2.8.5（W9 搜索体验 X1–X6 + W10 启动/安全/远程 X7–X9，X9 远程共享索引复用 W8 的远程根并支持浏览/搜索/预览/打开）。
 
 
 

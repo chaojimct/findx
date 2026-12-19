@@ -3298,8 +3298,8 @@ impl IndexBuilder {
         let mut dir_index_build: FxHashMap<u64, u32> = FxHashMap::default();
         dir_index_build.reserve(dir_count.saturating_mul(2).max(16));
 
-        // 目录：BFS 拓扑（O(n)）。旧版「轮询 pending」在 USN 乱序时最坏可达 O(n²)，会在 50 万目录量级卡死。
-        let frn_set: HashSet<u64> = dirs.iter().map(|d| d.file_id).collect();
+        // 目录：父目录晚到等候表（W8）。乱序 MFT 中父 FRN 晚到时先挂起，父到达后
+        // 重链；末尾缺失父 / 环按最小 FRN 断环挂根，绝不因个别坏条目让整卷失败。
         // 重解析点集合：DirEntry 本身不存属性（固定布局要落盘），这里先摘出来，
         // 组装目录条目时给 FileEntry 打 ATTR_REPARSE。junction 数量很少。
         // 只有「没有子目录的 reparse 目录」才当 junction：MFT 枚举不会跨 junction，
@@ -3323,55 +3323,58 @@ impl IndexBuilder {
                 .filter(|frn| !parents.contains(frn))
                 .collect()
         };
-        let mut children: HashMap<u64, Vec<RawEntry>> = HashMap::new();
-        let mut roots: Vec<RawEntry> = Vec::new();
-        for d in dirs {
-            if d.parent_id == 0 || !frn_set.contains(&d.parent_id) {
-                roots.push(d);
-            } else {
-                children.entry(d.parent_id).or_default().push(d);
-            }
+        let mut wait = crate::parent_wait::ParentWaitTable::with_capacity(dirs.len());
+        for d in &dirs {
+            wait.insert(d.file_id, d.parent_id);
         }
-        // Enumeration order is not identity: detached metadata may precede the volume root.
-        roots.sort_by_key(|d| !d.name.is_empty());
-        let mut queue: VecDeque<RawEntry> = VecDeque::from_iter(roots);
+        let topo = wait.resolve();
+        if topo.stats.orphans > 0 || topo.stats.cycle_breaks > 0 || topo.stats.reattached > 0 {
+            crate::progress!(
+                "索引：父链等候表重链 {} 条 / 孤儿挂根 {} 条 / 断环 {} 条 / 重复 FRN {} 条",
+                topo.stats.reattached,
+                topo.stats.orphans,
+                topo.stats.cycle_breaks,
+                topo.stats.duplicates
+            );
+        }
+        let mut dirs_by_idx: Vec<Option<RawEntry>> = dirs.into_iter().map(Some).collect();
+        let mut orig_to_pos: Vec<u32> = vec![u32::MAX; dirs_by_idx.len()];
         let mut topo_done: u64 = 0;
-        while let Some(d) = queue.pop_front() {
+        for (pos, &orig) in topo.order.iter().enumerate() {
             topo_done += 1;
             if topo_done % 100_000 == 0 {
                 crate::progress!("索引：目录拓扑 {}/{} …", topo_done, dir_count);
                 let _ = std::io::stderr().flush();
             }
-            let parent_idx = if d.parent_id == 0 || !frn_set.contains(&d.parent_id) {
-                0u32
-            } else {
-                match dir_index_build.get(&d.parent_id) {
-                    Some(&p) => p,
-                    None => {
+            let Some(d) = dirs_by_idx[orig].take() else {
+                continue;
+            };
+            let parent_idx = match topo.parent[pos] {
+                Some(parent_orig) => {
+                    let p = orig_to_pos[parent_orig];
+                    if p == u32::MAX {
                         return Err(crate::Error::Platform(
                             "目录拓扑：父目录应在子目录之前（内部错误）".into(),
                         ));
                     }
+                    p
                 }
+                None => 0u32,
             };
             let name_off = interner.intern(&mut names_buf, d.name.as_bytes());
             let idx = dir_entries.len() as u32;
+            orig_to_pos[orig] = idx;
+            dir_index_build.insert(d.file_id, idx);
             dir_entries.push(DirEntry {
                 frn: d.file_id,
                 parent_idx,
                 name_offset: name_off,
                 name_len: d.name.len() as u16,
             });
-            dir_index_build.insert(d.file_id, idx);
-            if let Some(kids) = children.remove(&d.file_id) {
-                for c in kids {
-                    queue.push_back(c);
-                }
-            }
         }
-        if dir_entries.len() != dir_count || !children.is_empty() {
+        if dir_entries.len() != dir_count {
             return Err(crate::Error::Platform(
-                "无法为所有目录解析父链（环或缺失父目录 FRN），检查 RawEntry.parent_id".into(),
+                "目录拓扑未覆盖全部条目（内部错误）".into(),
             ));
         }
 

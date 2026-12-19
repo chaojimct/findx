@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod full_index_build;
 mod bulk_read;
+pub mod edge;
+pub mod remote;
 mod metadata_fill;
 mod mft;
 mod mft_extents;
@@ -29,7 +31,7 @@ pub use usn::{
     volume_incurs_seek_penalty, UsnJournalWatcher, UsnResume, UsnState, UsnWatchMsg,
 };
 #[cfg(windows)]
-pub use volumes::{enumerate_local_drive_letters, free_bytes, is_ssd};
+pub use volumes::{enumerate_local_drive_letters, free_bytes, is_ssd, physical_disk_number};
 
 #[cfg(windows)]
 pub use nt_dir_query::DirMetadataReader;

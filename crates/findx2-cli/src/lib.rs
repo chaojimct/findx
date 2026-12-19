@@ -78,6 +78,28 @@ enum Commands {
         #[arg(long, value_name = "JSON")]
         policy: Option<std::path::PathBuf>,
     },
+    /// W8：为 SMB（`\\server\share`）或 WebDAV（`http(s)://...`）远程根构建/增量刷新独立索引。
+    /// 后续用 `findx2 search --index <output>` 搜索远程路径；缓存写在 `<output>.remote.json`。
+    RemoteIndex {
+        /// 远程根：`\\server\share` 或 `http(s)://host/path`
+        #[arg(long)]
+        root: String,
+        /// 输出 index.bin 路径
+        #[arg(short, long, default_value = "remote-index.bin")]
+        output: std::path::PathBuf,
+        /// 每次远程请求最小间隔毫秒（限速；0 = 不限速）
+        #[arg(long, default_value_t = 0)]
+        min_interval_ms: u64,
+        /// 远程目录扫描并发
+        #[arg(long, default_value_t = 4)]
+        max_parallel: usize,
+        /// 单次远程请求超时秒数
+        #[arg(long, default_value_t = 20)]
+        timeout_secs: u64,
+        /// 最多收录条目数
+        #[arg(long, default_value_t = 200_000)]
+        max_entries: usize,
+    },
     /// 首启基准（F1）：空目录 → 首建 → 加载 → 查询延迟 → RSS 逐段打点，输出 JSON
     FirstRunBench(#[command(flatten)] bench::FirstRunBenchArgs),
     /// 名字搜索基准（W0）：逐查询 P50/P95 + RSS，输出 JSON
@@ -328,6 +350,45 @@ pub fn run() -> Result<()> {
                     full_stat,
                     max_scan_threads,
                 )?;
+            }
+        }
+        Commands::RemoteIndex {
+            root,
+            output,
+            min_interval_ms,
+            max_parallel,
+            timeout_secs,
+            max_entries,
+        } => {
+            #[cfg(windows)]
+            {
+                let opts = findx2_windows::remote::RemoteSyncOptions {
+                    timeout: Duration::from_secs(timeout_secs.max(1)),
+                    min_interval: Duration::from_millis(min_interval_ms),
+                    max_parallel: max_parallel.max(1),
+                    max_entries: max_entries.max(1),
+                    ..Default::default()
+                };
+                let t0 = Instant::now();
+                let (_snap, stats) = findx2_windows::remote::build_remote_index(
+                    &root, &output, &opts,
+                )
+                .map_err(findx2_core::Error::Platform)?;
+                println!(
+                    "远程索引已写入 {}：条目 {}（列目录 {}，缓存复用 {}，耗时 {} ms）",
+                    output.display(),
+                    stats.entries,
+                    stats.listed_dirs,
+                    stats.reused_dirs,
+                    t0.elapsed().as_millis()
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (root, output, min_interval_ms, max_parallel, timeout_secs, max_entries);
+                return Err(findx2_core::Error::Platform(
+                    "remote-index 当前仅 Windows 构建提供（SMB/WebDAV 客户端在 findx2-windows）".into(),
+                ));
             }
         }
         Commands::Search {

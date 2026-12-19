@@ -8,6 +8,26 @@
 
 # Changelog
 
+## [2.8.3] - 2026-12-19
+
+### 索引边缘场景 + SMB/WebDAV 远程根（补齐 WinShun 短板计划 B4：W8）
+
+- **父目录晚到等候表**：新增 `findx2-core/src/parent_wait.rs`（`ParentWaitTable` / `WaitTopology` / `WaitStats`）。MFT / 远程枚举乱序到达时，子目录先挂起，父 FRN 到达后按原顺序重链；末尾仍未等到父的孤儿挂到卷根（降级仍可搜，不丢失条目）；自父/环按最小 FRN 断环挂根，绝不无限循环；重复 FRN 保留第一条。`IndexBuilder::build_from_raw` 改为使用等候表生成拓扑（不再因个别坏条目让整卷失败）。单测 4 项：乱序四层重链、孤儿挂根、环/自父确定性断环、重复 FRN 去重。
+- **同物理盘多卷串行**：`findx2-windows/src/volumes.rs` 新增 `physical_disk_number`（`IOCTL_STORAGE_GET_DEVICE_NUMBER`）；`build_full_disk_index` 按底层物理盘分组（`edge::group_volumes_by_disk`），同盘卷组内串行、跨盘并行，`max_scan_threads` 可配；盘号未知卷独立成组。单测覆盖 C:/D: 同盘合并与未知盘独立分组。
+- **链接三态判定**：`findx2-windows/src/edge.rs` 新增 `classify_link`（硬链接 / junction / symlink；目标卷在索引内 → `MirrorUsn`，目标缺失 → `DegradedNormal`）与 `normalize_scan_links`：同 FRN 多路径硬链接按 `(parent_id, name)` 字典序保留规范路径去重；junction/symlink 按目标存在性镜像或降级。`index_one_volume` 扫描后统一调用并输出归一化统计。单测 2 项覆盖三态/跨卷降级/硬链接去重。
+- **未就绪卷退避**：`edge::VolumeBackoff` 实现 3 s 起指数退避到 48 s、上线/心跳成功立即清零；`findx2-service/src/run.rs` watch 重启用它替代旧 1→60 s 退避，并输出 `volume/delay_ms/failures` 可观测告警日志。单测覆盖 3/6/12/24/48→48 与复位。
+- **SMB / WebDAV 远程根**：新增 `findx2-windows/src/remote.rs`：
+  - `RemoteRoot` 解析 `\\server\share`（SMB/UNC）与 `http(s)://host/path`（WebDAV）；`SmbSource` 走目录轮询；`WebDavSource` 纯 Rust `ureq` 实现 `PROPFIND Depth:1` + `GET`（只读，含超时/限速 `min_interval`）。
+  - 增量刷新：`<output>.remote.json` 持久化目录签名（etag / lastmodified / 目录 mtime）；父目录给出的子目录签名未变则复用缓存子树，只重列变化目录；新增/删除/修改可见；深度 32、条目上限 200000 防失控；不可达返回错误由调用方退避，绝不阻塞本地卷。
+  - Samba 并发自适应：`edge::adapt_remote_concurrency` + `remote::probe_smb_concurrency`（1 路基线 + 4 路并发探测；正常取 4、退化取 2/1、失败回退串行）；远程扫描使用独立线程池（`max_parallel`）与请求间隔限速。
+  - 远程索引构建：`build_remote_index` 把快照构造成 `IndexStore`（`with_unix_volume`，展示原 URL/UNC 路径），启动 `findx2 remote-index --root <root> --output <index>` 建索引/增量刷新，`findx2 search --index <index>` 直接搜索。
+  - 测试：`remote::tests`（根解析、SMB 本地 fixture 列目录与二次刷新复用、可控签名源验证新增/删除/子树复用与请求次数、multistatus/HTTP 日期解析、快照 JSON 往返与 URL 路径、SMB 并发探测）；`tests/remote_webdav.rs` 起本地 WebDAV fixture：真实 PROPFIND/GET、增量刷新仅重列变化目录、`build_remote_index` 产物可加载并搜索到远程路径（0.84 s）。
+- **验证**：`findx2-core --lib` 128 passed / 0 failed / 10 ignored；`findx2-windows --lib` 77 passed / 0 failed / 1 ignored（含 edge 6、remote 5）；`remote_webdav` 集成 1 passed；`findx2-service` W8 退避改动通过 `cargo check` 与相关测试（见发布记录）。
+- **未在本机实测 / 后续补齐（如实记录）**：
+  - 真实 SMB 服务器（`\\server\share`）端到端扫描未测：本机非管理员无法创建 SMB 共享/映射，只有本地目录 fixture 模拟 SMB 源与并发探测；真实 SMB 目录 mtime 懒刷新按轮询秒级接受。
+  - HTTPS WebDAV 实测仅覆盖本机明文 HTTP fixture（ureq 已启用 rustls 依赖，但未有证书服务器样本）。
+  - W4 提权 RawVolume / 同物理盘多卷实测写锁、W6 真实 USN 服务端另存计时、W7 真实畸形/炸弹样本仍未实测（见 2.8.1/2.8.2 未实测清单）。
+
 ## [2.8.2] - 2026-12-19
 
 ### 脏文档直读 + CLOSE 唤醒、抽取沙箱补齐（补齐 WinShun 短板计划 B3：W6–W7）

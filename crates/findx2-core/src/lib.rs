@@ -28,6 +28,7 @@ pub mod error;
 pub mod index;
 pub mod mem;
 pub mod meta_overlay;
+pub mod parent_wait;
 pub mod persist;
 pub mod persist_v6;
 pub mod persist_tx;

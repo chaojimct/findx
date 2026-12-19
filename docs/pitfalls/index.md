@@ -65,3 +65,10 @@
 - **worker 自降权需转 impersonation token**：`CreateRestrictedToken` 产出主令牌，`SetThreadToken` 会失败；必须 `DuplicateTokenEx(..., SecurityImpersonation, TokenImpersonation)` 后再设置。低完整性令牌下 worker 只能读常规 ACL 可读文件，父进程仍需先按原权限打开句柄 `DuplicateHandle` 进子进程（std `Command` 无法携带 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 限制，重复句柄协议绕开该限制）。
 - **cargo test 找不到 pdf-worker**：测试 exe 被 build.rs 包装在 `target/debug/build/<crate>/<hash>/out/`，`worker_exe()` 需向上多层查找（现 6 层），否则相关测试静默 SKIP。
 - **10 MB 摘要耗时在 debug CI 上**：主要开销是 `to_ascii_lowercase` 整段复制；小写英文词快路径可直接在原文查找。
+
+## W8（2.8.3）
+- **父链等候表必须等父真正出队**：插入时若仅凭「父 FRN 已出现」就把子项当根，父自身还在等待时子项会先成为根（破坏父子顺序）；只有 `parent==0` 或自父才是根，其余全部入 `waiting[parent]`，父展开后按序带出。断环种子必须强制 `parent=None`（否则仍指回环内父 FRN）。`topo.parent` 存的是**原输入下标**，`build_from_raw` 用 `orig_to_pos` 映射到目录下标；`dir_index_build` 仍必须同步写入（否则所有文件 parent 落到 0 号根目录，远程路径丢失中间目录）。
+- **WebDAV PROPFIND 响应含当前目录自身**：`multistatus` 的 Depth:1 会返回请求目录的 href，必须按相对路径过滤 `e.path == rel`，否则递归会把目录当自己的子目录直到深度上限（32 层报错）。`resourcetype` 的 `is_dir` 要看其原始 inner XML 是否含 `collection`（`element_text` 会剥掉 `<d:collection/>` 得到空串）。
+- **Windows/SMB 目录 mtime 懒刷新**：刚创建/删除子文件后立即读目录 mtime 可能仍是旧值（句柄关闭/缓存清理后才更新），单测若用本地目录模拟增量刷新会偶发失败；确定性测试用可控签名 `ManualSource`，真实 SMB 轮询靠秒级间隔与最终一致。
+- **同物理盘分组**：`IOCTL_STORAGE_GET_DEVICE_NUMBER` 需要卷句柄 `\\.\C:` 且共享读写删；拿不到盘号时各卷独立成组（不阻塞）。`build_full_disk_index` 不再按 SSD/HDD 两档，而是按盘号分组：同盘组内串行、跨盘并行。
+- **远程索引根**：`IndexBuilder::with_unix_volume(root, root)` 把 URL 当 root_prefix 拼接（`is_unix()` 因含 `/` 成立用 `/`；UNC 不含 `/` 用 `\` 拼接），这样搜索展示原 URL/UNC 路径；缓存 `<output>.remote.json` 与索引同目录原子替换。

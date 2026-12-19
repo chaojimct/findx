@@ -1093,7 +1093,7 @@ fn usn_watch_loop(
     // - JournalGap（ID 变化/游标被覆写）→ 全卷重建后用新游标续跑（≤3 次，防疯狂 wrap 死循环）；
     // - 其它错误/panic → 指数退避重启；
     // - 健康状态实时进 watch_health → IPC Status → GUI 状态栏。
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = findx2_windows::edge::VolumeBackoff::default();
     let mut gap_rebuilds: u32 = 0;
     // journal 覆写预警（P2）：每次 checkpoint 查 FirstUsn（QUERY 一次 ioctl，很轻）。
 
@@ -1345,7 +1345,7 @@ fn usn_watch_loop(
                     }
                     // 存活确认：收到 journal 心跳即视为健康，复位退避/重建计数。
                     // P1-3：自愈计数器同步清零（增量链跑通的证明）。
-                    backoff = Duration::from_secs(1);
+                    backoff.record_online();
                     gap_rebuilds = 0;
                     crate::rebuild_health::record_success(&index_path, letter);
                     if let Some(w) = probe_journal_wrap_warning(&volume_path, letter, next_usn) {
@@ -1437,8 +1437,15 @@ fn usn_watch_loop(
                         return Err(anyhow::anyhow!("卷 {letter} 重启监听时索引中无卷元数据"));
                     }
                 }
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(Duration::from_secs(60));
+                // W8：未就绪卷 3 s 起指数退避到 48 s，卷上线/心跳成功后 record_online 立即恢复。
+                let delay = backoff.record_unready();
+                tracing::warn!(
+                    volume = %letter,
+                    delay_ms = delay.as_millis() as u64,
+                    failures = backoff.failures(),
+                    "卷未就绪/监听退出，指数退避后重启（上线自动恢复）"
+                );
+                std::thread::sleep(delay);
                 continue;
             }
         }
