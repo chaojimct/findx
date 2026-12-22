@@ -1,7 +1,7 @@
 # 可复用库发版手册（xdoc-model / xdoc-gpui / findx2-pinyin）
 
 > **给 AI / 维护者的执行手册**。照着做即可，不需要另外问人。
-> 状态基线（2026-12）：App `2.7.3`，库 `0.1.0`，`gpui-kit = 0.9.1`。
+> 状态基线（2026-12）：App `2.8.7`，库 `0.2.0`，`gpui-kit = 0.9.1`。
 > 相关代码：`crates/findx2-pinyin`、`crates/xdoc-model`、`crates/xdoc-gpui`。
 
 ---
@@ -33,7 +33,7 @@ git tag -a xdoc-vX.Y.Z -m "xdoc X.Y.Z"; git push origin xdoc-vX.Y.Z
 | 对象 | 当前版本 | 谁决定 | bump 时机 |
 |---|---|---|---|
 | FindX App（安装包/服务） | `2.7.3` | `Cargo.toml` 的 `[workspace.package].version` + `installer/FindX.iss` | 每次 App 发版 |
-| 三个可复用库 | `0.1.0` | 各自 `Cargo.toml` 的**显式** `version` | 库的公共 API / 行为变化时 |
+| 三个可复用库 | `0.2.0` | 各自 `Cargo.toml` 的**显式** `version` | 库的公共 API / 行为变化时 |
 
 **为什么分开**：App 每版都 bump，但库 API 可能没变；绑在一起会让下游无意义升级、也无法判断"库是否兼容"。
 
@@ -153,7 +153,7 @@ foreach($n in 'findx2-pinyin','xdoc-model','xdoc-gpui'){
 }
 
 # ② registry 解析验证（不编译，秒级）
-#    在新目录建 Cargo.toml： [dependencies] xdoc-gpui = "0.1"
+#    在新目录建 Cargo.toml： [dependencies] xdoc-gpui = "0.2"
 cargo generate-lockfile
 #    Cargo.lock 中三个库的 source 必须是 registry+https://github.com/rust-lang/crates.io-index
 
@@ -173,7 +173,7 @@ tag 已推送；README 兼容矩阵已更新。
 | `cannot update the lock file ... --locked` | 改了 manifest 没更新 `Cargo.lock` | `cargo update -p …` 后提交锁文件 |
 | `no matching package named 'xdoc-model' found` | 依赖还没发出来 / 索引延迟 | 等待 30–90 秒重跑；真发模式脚本已内置等待 |
 | `403 Forbidden` / `does not have permission` | token 缺 `publish-new`（首次）/ `publish-update`，或 scope 不含该 crate | 重新签发 token |
-| `crate version 0.1.0 is already uploaded` | 该版本已存在 | 不能覆盖；bump 版本重发 |
+| `crate version 0.2.0 is already uploaded` | 该版本已存在 | 不能覆盖；bump 版本重发 |
 | `failed to verify package tarball` | 打包内容缺文件 / 构建失败 | 看 verify 阶段日志，修好再发 |
 | 工作区不干净 | 有未提交改动 | 提交或用 `-AllowDirty`（不建议） |
 | 发布的版本号比线上低（如又发 2.7.3） | 版本策略用错 | `cargo yank --version <v> <crate>` 撤掉（可 `--undo`） |

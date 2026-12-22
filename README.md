@@ -196,16 +196,16 @@ frns、dirs、ranges、names、dirpaths 与 trigram）。服务启动 `v6_load` 
 
 | crate | 版本 | 内容 | 依赖 |
 |---|---|---|---|
-| [`findx2-pinyin`](crates/findx2-pinyin) | `0.1.0` | 拼音字母表唯一实现（ü→v 归一化、音节切分） | `pinyin` |
-| [`xdoc-model`](crates/xdoc-model) | `0.1.0` | 文档解析与版式模型（docx/doc/xlsx/xls/pptx/ppt/md/csv/odf/msg/rtf/pdf） | 各格式解析库 |
-| [`xdoc-gpui`](crates/xdoc-gpui) | `0.1.0` | GPUI 文档渲染组件（配色与图片解码由宿主注入） | `gpui-kit =0.9.1` |
+| [`findx2-pinyin`](crates/findx2-pinyin) | `0.2.0` | 拼音字母表唯一实现（ü→v 归一化、音节切分） | `pinyin` |
+| [`xdoc-model`](crates/xdoc-model) | `0.2.0` | 文档解析与版式模型（docx/doc/xlsx/xls/pptx/ppt/md/csv/odf/msg/rtf/pdf） | 各格式解析库 |
+| [`xdoc-gpui`](crates/xdoc-gpui) | `0.2.0` | GPUI 文档渲染组件（配色与图片解码由宿主注入） | `gpui-kit =0.9.1` |
 
 ```toml
 # crates.io
-xdoc-gpui = "0.1"
+xdoc-gpui = "0.2"
 
 # 或 git（按 tag 固定）
-xdoc-gpui = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.1.0", package = "xdoc-gpui" }
+xdoc-gpui = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.2.0", package = "xdoc-gpui" }
 
 # 或同仓 path
 xdoc-gpui = { path = "../findx/crates/xdoc-gpui" }
@@ -213,7 +213,7 @@ xdoc-gpui = { path = "../findx/crates/xdoc-gpui" }
 
 - 用法与 API：[`crates/xdoc-gpui/README.md`](crates/xdoc-gpui/README.md)
 - **发版 / 升级 gpui-kit / 版本策略 / 失败处置**：[`docs/XDOC-RELEASE-RUNBOOK.md`](docs/XDOC-RELEASE-RUNBOOK.md)
-- 库版本独立于 App 版本（库 `0.1.x`，App `2.7.x`）
+- 库版本独立于 App 版本（库 `0.2.x`，App `2.8.x`）
 ## 全文检索 / AI 接口 / WSL（2.5–2.7 新增能力）
 
 **全文索引**（`findx2-content`，tantivy schema v6）覆盖 Office、PDF（pdfium 光栅）、markdown/CSV/代码与纯文本，可另装 OCR 组件；schema 字段含 `title` / `author` / `company` / `tags` / `partial_reasons` / `has_macros` / `has_external_links`，并配拼音辅库让中文名按拼音命中。构建是**文档优先两阶段**：文档建完即可搜、代码后台补齐，断点带阶段字段可续建。

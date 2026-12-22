@@ -35,7 +35,7 @@ xdoc-gpui = { path = "../xdoc-gpui" }
 xdoc-gpui = { git = "https://github.com/chaojimct/findx", rev = "<commit>" }
 
 # 3) crates.io（需要 xdoc-model 与 xdoc-gpui 同时发布）
-xdoc-gpui = "0.1"
+xdoc-gpui = "0.2"
 ```
 
 > 版本约束与升级流程见下方 **兼容矩阵与升级流程**。
@@ -47,8 +47,8 @@ xdoc-gpui = "0.1"
 ```toml
 [dependencies]
 # 按 tag 固定（推荐）：可复现，不受 main 后续改动影响
-xdoc-model = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.1.0", package = "xdoc-model" }
-xdoc-gpui  = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.1.0", package = "xdoc-gpui" }
+xdoc-model = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.2.0", package = "xdoc-model" }
+xdoc-gpui  = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.2.0", package = "xdoc-gpui" }
 ```
 
 ```toml
@@ -66,7 +66,8 @@ Cargo 会在该仓库的 workspace 里按名字找到这两个成员；`xdoc-gpu
 
 | xdoc-gpui | gpui-kit | xdoc-model | 使用方 |
 |---|---|---|---|
-| `0.1.0` | **`=0.9.1`** | `0.1.0` | FindX 2.7.3（App 与库版本**独立**）；GitHub tag `xdoc-v0.1.0` |
+| `0.2.0` | **`=0.9.1`** | `0.2.0` | FindX 2.8.7（App 与库版本**独立**）；新增 PPTX 版式渲染/渐进预览、xlsx 渐进预览与单元格浮层选区、hayro PDF 与文档选区；crates.io + GitHub tag `xdoc-v0.2.0` |
+| `0.1.0` | **`=0.9.1`** | `0.1.0` | 早期版本；GitHub tag `xdoc-v0.1.0` |
 
 ### 版本策略：库版本独立于 App 版本
 
@@ -74,8 +75,8 @@ Cargo 会在该仓库的 workspace 里按名字找到这两个成员；`xdoc-gpu
 
 | | 版本 | 说明 |
 |---|---|---|
-| FindX App | `2.7.3` | 安装包/服务版本，bump 频率高 |
-| `xdoc-*` / `findx2-pinyin` | `0.1.0` | 库的公共 API 版本；`0.x` 期间 minor 变更可能有破坏性 |
+| FindX App | `2.8.7` | 安装包/服务版本，bump 频率高 |
+| `xdoc-*` / `findx2-pinyin` | `0.2.0` | 库的公共 API 版本；`0.x` 期间 minor 变更可能有破坏性 |
 
 为什么要分开：App 每次发版都会 bump 版本，但库的公共 API 没变；
 混在一起会让下游每次无意义地升级依赖，也让"库是否兼容"无从判断。
@@ -123,8 +124,11 @@ assert_eq!(xdoc_gpui::GPUI_KIT_VERSION, "0.9.1");   // 启动时可自检/打日
 |---|---|
 | `render_docx(doc, hits, focus, theme, images) -> Vec<AnyElement>` | 整篇 docx（长文建议按块） |
 | `render_docx_block(doc, index, hits, theme, images) -> AnyElement` | 单块（配合虚拟滚动） |
-| `render_pptx(deck, hits, theme) -> Vec<AnyElement>` | 幻灯片：每页标题条 + 段落流 |
-| `render_sheet(book, theme, selected, vscroll, hscroll, hit_words, popup_close, popup_max_h, on_select_cell) -> AnyElement` | 表格：虚拟滚动 + 选中格 + 命中格子 + 列头菜单；`on_select_cell: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut App)>>` 在单击非拖选时回调（可配合 `TextSelection::has_selection(window, cx)` 避免拖选/已有选区时弹格浮层）；格浮层已 `.occlude()` 不穿透；单元格渲染前按估算宽度预截断（`fit_sheet_cell_text`）以对齐文本选区索引与可见文本 |
+| `render_pptx_deck(deck, hits, theme, width, images) -> Vec<AnyElement>` | 幻灯片版式预览：按预览宽 `width` 等比缩放每页卡片，渲染背景/母版装饰/绝对定位形状/图片（裁切/90°旋转/翻转）/表格/组合/文本占位符；文本可选中；备注显示在卡片下方独立块；无 layout 的旧 `.ppt` 页自动回退文字流 |
+| `render_pptx_slide(deck, visible_idx, hits, theme, width, images) -> Option<AnyElement>` | 单张可见幻灯片渲染（虚拟滚动用）：`visible_idx` 是 `xdoc_model::pptx::pptx_visible_slide_indices` 下标；`para_idx`/阅读序按页计算，文本 id 以页号高位移，滚动回收后选区顺序稳定；未解析页由宿主用 `pptx_visible_slide_count`/`pptx_total_slide_count` 画占位 |
+| `render_pptx(deck, hits, theme) -> Vec<AnyElement>` | 兼容入口：幻灯片按页标题条 + 段落流（无版式回退） |
+| `render_sheet(book, theme, selected, vscroll, hscroll, hit_words, popup_close, popup_max_h, on_select_cell) -> AnyElement` | 表格：虚拟滚动 + 选中格 + 命中格子 + 列头菜单；`on_select_cell: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut App)>>` 在单击非拖选时回调（可配合 `TextSelection::has_selection(window, cx)` 避免拖选/已有选区时弹格浮层）；格浮层已 `.occlude()` 不穿透，正文使用 `SelectableStyledText` 独立文档序，可拖选复制并保留命中高亮；单元格渲染前按估算宽度预截断（`fit_sheet_cell_text`）以对齐文本选区索引与可见文本；滚动范围只覆盖 `sheet.rows` 已加载行 |
+| `render_sheet_progressive(...)` | 参数同 `render_sheet`；渐进式预览用，滚动范围按 `sheet.total_rows` 展开，首屏未加载行显示「…（未加载行）」占位，后台整表补全并替换 Workbook 后同一滚动位置直接显示真实数据（CSV/TSV 带 `header` 时仍按 `rows.len()` 计算） |
 | `render_md(doc, hits, theme) -> Vec<AnyElement>` | 整篇 markdown |
 | `render_md_block(doc, ix, hits, theme) -> AnyElement` | 单个 markdown 块 |
 | `pdf_page_image(&PdfPage) -> Option<Arc<RenderImage>>` | RGBA 光栅页 → GPUI `RenderImage`（BGRA 转换；宿主缓存它可避免逐帧重编码） |
@@ -164,6 +168,21 @@ pub enum ImageState {
 }
 pub trait ImageProvider {
     fn image(&self, key: u64, bytes: &[u8]) -> ImageState;
+
+    /// 可选：带裁切/旋转/翻转的图片请求（PPT 图片支持 crop/flipH/flipV/rot）。
+    /// 默认忽略变换直接回退 `image`，宿主可覆写以接入真变换。
+    fn image_box(
+        &self,
+        key: u64,
+        bytes: &[u8],
+        crop: [f32; 4],
+        rot_deg: f32,
+        flip_h: bool,
+        flip_v: bool,
+    ) -> ImageState {
+        let _ = (crop, rot_deg, flip_h, flip_v);
+        self.image(key, bytes)
+    }
 }
 ```
 
@@ -184,7 +203,7 @@ pub trait ImageProvider {
 
 - **docx**：标题/粗斜体/下划线/字号颜色/对齐缩进/段前后距/表格/列表/内嵌图片 ✓；分页、文本绕排 ✗
 - **markdown**：标题/段落/列表/引用/代码块/表格 ✓
-- **pptx**：每页标题条 + 段落流 + 命中 ✓；绝对坐标版式模型在 `xdoc-model` 里，本库暂按流式渲染
+- **pptx**：绝对坐标版式渲染（背景/母版装饰/形状/图片裁切旋转翻转/表格/组合/文本占位符/备注）✓；单页渲染 `render_pptx_slide` 供 `gpui_kit::list` 虚拟滚动（首屏未解析页显示占位卡片）✓；文本可选中 ✓；图表/SmartArt/动画 ✗；无版式的旧 `.ppt` 回退按页文字流
 - **xlsx**：虚拟滚动表格 + 命中格 + 合并区 ✓（列头/行号固定）
 - **pdf**：按页光栅图（白底纸张 + 细边框，`max_w` 等比缩放，保真还原字体/表格/底色/图片）✓；翻页、缩放与文本层选词/框选高亮由宿主控制（`xdoc_model::pdf::extract_text_lines` 提供归一化文本行/词框）
 
@@ -214,5 +233,5 @@ powershell -File scripts/publish-xdoc.ps1           # 真发（按序 + 自动�
 [`docs/XDOC-RELEASE-RUNBOOK.md`](../../docs/XDOC-RELEASE-RUNBOOK.md)。**
 那是对 AI 与维护者都适用的唯一权威流程，本 README 只保留摘要。
 
-要点：库版本独立于 App（当前库 `0.1.0`、App `2.7.3`）；bump 时三个 manifest
+要点：库版本独立于 App（当前库 `0.2.0`、App `2.8.7`）；bump 时三个 manifest
 的 `version` 与内部依赖 `version` 必须同步；发完打 tag `xdoc-v<libversion>`。
