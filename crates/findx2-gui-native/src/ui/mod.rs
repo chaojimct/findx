@@ -8,7 +8,6 @@ pub(crate) mod os_drag;
 pub(crate) mod shell_thumb;
 pub mod main_window;
 pub mod quicklook_window;
-pub mod pptx_layout;
 pub mod welcome_window;
 mod native_focus;
 mod result_table;

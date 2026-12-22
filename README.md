@@ -214,6 +214,7 @@ xdoc-gpui = { path = "../findx/crates/xdoc-gpui" }
 - 用法与 API：[`crates/xdoc-gpui/README.md`](crates/xdoc-gpui/README.md)
 - **发版 / 升级 gpui-kit / 版本策略 / 失败处置**：[`docs/XDOC-RELEASE-RUNBOOK.md`](docs/XDOC-RELEASE-RUNBOOK.md)
 - 库版本独立于 App 版本（库 `0.2.x`，App `2.8.x`）
+- FindX 原生 GUI 预览已接入 `xdoc-gpui` 的 `render_sheet_progressive` / `render_pptx_deck` / `render_pptx_slide`，并移除应用内重复的 `pptx_layout.rs`
 ## 全文检索 / AI 接口 / WSL（2.5–2.7 新增能力）
 
 **全文索引**（`findx2-content`，tantivy schema v6）覆盖 Office、PDF（pdfium 光栅）、markdown/CSV/代码与纯文本，可另装 OCR 组件；schema 字段含 `title` / `author` / `company` / `tags` / `partial_reasons` / `has_macros` / `has_external_links`，并配拼音辅库让中文名按拼音命中。构建是**文档优先两阶段**：文档建完即可搜、代码后台补齐，断点带阶段字段可续建。

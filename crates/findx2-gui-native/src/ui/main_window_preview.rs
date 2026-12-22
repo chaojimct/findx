@@ -740,7 +740,7 @@ impl MainWindow {
             .collect()
     }
 
-    /// pptx：命中偏移 → render_pptx 输出里的块序号（每页 1 个标题块 + N 段落块）。
+    /// pptx：命中偏移 → 幻灯片下标（再按可见页序号定位虚拟列表）。
     pub(crate) fn deck_slide_of_offset(deck: &crate::pptx_blocks::Deck, off: usize) -> Option<usize> {
         let para = match deck.para_starts.binary_search(&off) {
             Ok(i) => i,
@@ -785,12 +785,16 @@ impl MainWindow {
         if let Some(deck) = self.deck.as_ref() {
             if let Some(off) = self.deck_hits.get(n).map(|r| r.start) {
                 if let Some(slide) = Self::deck_slide_of_offset(deck, off) {
-                    let pos = deck.slides[..slide]
-                        .iter()
-                        .filter(|s| s.notes_of.is_none())
-                        .count();
-                    self.deck_scroll
-                        .scroll_to_item(pos, gpui_kit::ScrollStrategy::Top);
+                    let visible = xdoc_model::pptx::pptx_visible_slide_indices(deck);
+                    if !visible.is_empty() {
+                        let pos = visible.iter().position(|&i| i == slide).unwrap_or_else(|| {
+                            visible
+                                .partition_point(|&i| i < slide)
+                                .min(visible.len() - 1)
+                        });
+                        self.deck_scroll
+                            .scroll_to_item(pos, gpui_kit::ScrollStrategy::Top);
+                    }
                 }
             }
             return;

@@ -1940,8 +1940,7 @@ impl MainWindow {
                     .into_any_element()
             }
             L::Deck { deck, scroll } => {
-                let visible = std::rc::Rc::new(crate::ui::pptx_layout::visible_slides(deck));
-                let count = visible.len();
+                let count = xdoc_model::pptx::pptx_visible_slide_count(deck);
                 if count == 0 {
                     return div()
                         .p_3()
@@ -1959,15 +1958,14 @@ impl MainWindow {
                     move |range, _w, _cx| {
                         range
                             .map(|pos| {
-                                let idx = visible.get(pos).copied().unwrap_or(0);
-                                crate::ui::pptx_layout::render_slide(
+                                crate::ui::rich_view::render_pptx_slide(
                                     &deck,
-                                    idx,
+                                    pos,
                                     &[],
-                                    &slide_tokens,
                                     slide_w,
-                                    crate::ui::pptx_layout::RenderQuality::Full,
+                                    &slide_tokens,
                                 )
+                                .unwrap_or_else(|| div().into_any_element())
                             })
                             .collect::<Vec<_>>()
                     },
@@ -2475,12 +2473,12 @@ impl MainWindow {
                                 // md：pulldown-cmark 块模型自绘（标题/段落/列表/表格/代码）。
                                 crate::ui::rich_view::render_md(doc, &self.md_hits, &tokens)
                             } else if let Some(deck) = self.deck.as_ref() {
-                                // pptx：按页分组 + 段落 + 命中高亮。
-                                crate::ui::pptx_layout::render_deck(
+                                // pptx：与空格/剪贴板/资源管理器预览共用 xdoc-gpui 版式渲染。
+                                crate::ui::rich_view::render_pptx_deck(
                                     deck,
                                     &self.deck_hits,
-                                    &tokens,
                                     (self.actual_preview_width - 24.).max(120.),
+                                    &tokens,
                                 )
                             } else {
                                 // 未解析完成或解析失败：回退纯文本列（渐进态）。

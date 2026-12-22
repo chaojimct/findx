@@ -6,8 +6,8 @@
 //! 2. `async_image` → [`ImageProvider`]：图片解码/缓存/图元栅格化是宿主资产
 //!    （FindX 有异步解码器和 Windows EMF 光栅化），所以由宿主实现。
 //!
-//! 对外保留**原来的函数签名**（`tokens: &FindxTokens`），调用点零改动。
-//! 后续可以逐步删掉这层包装、直接 `use xdoc_gpui::*`。
+//! 对外保留简单包装（`tokens: &FindxTokens` 入参），调用点统一走这里；
+//! pptx / xlsx 直接复用 `xdoc-gpui` 的版式渲染与渐进虚拟滚动实现。
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -47,6 +47,29 @@ impl ImageProvider for FindxImages {
             Decoded::Failed => ImageState::Failed,
         }
     }
+
+    fn image_box(
+        &self,
+        key: u64,
+        bytes: &[u8],
+        crop: [f32; 4],
+        rot_deg: f32,
+        flip_h: bool,
+        flip_v: bool,
+    ) -> ImageState {
+        use crate::ui::async_image::{self, Decoded, ImageXform};
+        let xform = ImageXform {
+            crop,
+            rot_deg,
+            flip_h,
+            flip_v,
+        };
+        match async_image::image_with_xform(key, bytes, xform) {
+            Decoded::Ready(img) => ImageState::Ready(img),
+            Decoded::Pending => ImageState::Pending,
+            Decoded::Failed => ImageState::Failed,
+        }
+    }
 }
 
 /// 渲染单个 docx 块（虚拟滚动用）。
@@ -71,17 +94,30 @@ pub fn render_docx(
     xdoc_gpui::render_docx(doc, hit_ranges, focus_block, &theme, &FindxImages)
 }
 
-/// 渲染 pptx 幻灯片。
-pub fn render_pptx(
+/// 渲染整篇 pptx（按预览宽度缩放，含母版/图片裁切旋转/备注块）。
+pub fn render_pptx_deck(
     deck: &xdoc_model::pptx::Deck,
     hits: &[Range<usize>],
+    width: f32,
     tokens: &FindxTokens,
 ) -> Vec<AnyElement> {
     let theme = doc_theme(tokens);
-    xdoc_gpui::render_pptx(deck, hits, &theme)
+    xdoc_gpui::render_pptx_deck(deck, hits, &theme, width, &FindxImages)
 }
 
-/// 渲染表格（虚拟滚动 + 选中格 + 命中词）。
+/// 渲染单张可见幻灯片（虚拟滚动用；`visible_idx` 是可见页序号，不是 slides 下标）。
+pub fn render_pptx_slide(
+    deck: &xdoc_model::pptx::Deck,
+    visible_idx: usize,
+    hits: &[Range<usize>],
+    width: f32,
+    tokens: &FindxTokens,
+) -> Option<AnyElement> {
+    let theme = doc_theme(tokens);
+    xdoc_gpui::render_pptx_slide(deck, visible_idx, hits, &theme, width, &FindxImages)
+}
+
+/// 渲染表格（渐进虚拟滚动 + 选中格 + 命中词）。
 #[allow(clippy::too_many_arguments)]
 pub fn render_sheet(
     book: &xdoc_model::xlsx::Workbook,
@@ -95,7 +131,7 @@ pub fn render_sheet(
     on_select_cell: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut App)>>,
 ) -> AnyElement {
     let theme = doc_theme(tokens);
-    xdoc_gpui::render_sheet(
+    xdoc_gpui::render_sheet_progressive(
         book,
         &theme,
         selected,

@@ -2003,8 +2003,7 @@ impl MainWindow {
         let Some(deck) = self.deck.clone() else {
             return div().into_any_element();
         };
-        let visible = std::rc::Rc::new(crate::ui::pptx_layout::visible_slides(&deck));
-        let count = visible.len();
+        let count = xdoc_model::pptx::pptx_visible_slide_count(&deck);
         if count == 0 {
             return div().into_any_element();
         }
@@ -2014,15 +2013,14 @@ impl MainWindow {
         let list = gpui_kit::uniform_list("pptx-slides", count, move |range, _w, _cx| {
             range
                 .map(|pos| {
-                    let idx = visible.get(pos).copied().unwrap_or(0);
-                    crate::ui::pptx_layout::render_slide(
+                    crate::ui::rich_view::render_pptx_slide(
                         &deck,
-                        idx,
-                        &hits,
-                        &list_tokens,
+                        pos,
+                        hits.as_slice(),
                         width,
-                        crate::ui::pptx_layout::RenderQuality::Full,
+                        &list_tokens,
                     )
+                    .unwrap_or_else(|| div().into_any_element())
                 })
                 .collect::<Vec<_>>()
         })
