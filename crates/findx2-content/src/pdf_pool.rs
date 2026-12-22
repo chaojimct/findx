@@ -51,6 +51,8 @@ struct Worker {
     /// Pool generation at spawn time; reset() invalidates stale workers so a
     /// worker started before OCR was enabled cannot be reused afterwards.
     generation: u64,
+    /// C3 沙箱：Job Object（内存上限 2 GiB / 禁子进程 / 关闭即杀）。Drop 顺序在 child 之后。
+    _job: Option<crate::sandbox::JobHandle>,
 }
 
 pub struct PdfPool {
@@ -82,13 +84,17 @@ pub(crate) fn worker_exe() -> Option<PathBuf> {
     const WORKER: &str = "pdf-worker.exe";
     #[cfg(not(windows))]
     const WORKER: &str = "pdf-worker";
-    // exe 同目录（service/GUI/CLI 正式布局），或上一级（cargo test 的 deps/ 下）。
-    let cand = dir.join(WORKER);
-    if cand.is_file() {
-        return Some(cand);
+    // exe 同目录（service/GUI/CLI 正式布局），或向上查找（cargo test 的 deps/ 与 build-script 包装目录）。
+    let mut cur = Some(dir);
+    for _ in 0..6 {
+        let d = cur?;
+        let cand = d.join(WORKER);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        cur = d.parent();
     }
-    let up = dir.parent()?.join(WORKER);
-    up.is_file().then_some(up)
+    None
 }
 
 impl PdfPool {
@@ -123,6 +129,8 @@ impl PdfPool {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| Error::Extract("pdf-worker".into(), format!("启动失败: {e}")))?;
+        // C3：worker 套 Job Object（2 GiB 内存硬上限、禁子进程、主进程句柄关闭即杀）。
+        let job = crate::sandbox::attach_job(&child, 2048);
         let stdin = child.stdin.take().ok_or_else(|| {
             Error::Extract("pdf-worker".into(), "stdin 接管失败".into())
         })?;
@@ -134,6 +142,7 @@ impl PdfPool {
             stdin,
             stdout: BufReader::new(stdout),
             generation: st.generation,
+            _job: job,
         });
         st.spawned += 1;
         Ok(())

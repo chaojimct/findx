@@ -1,0 +1,59 @@
+{
+  "build_ms": 100666,
+  "dirs": 613053,
+  "entries": 4788921,
+  "load_ms": 1594,
+  "output": "C:\\Users\\chaoj\\findx-firstrun-uac2\\index.bin",
+  "queries": [
+    {
+      "hits": 196,
+      "max_ms": 215.5482,
+      "min_ms": 8.2899,
+      "p50_ms": 34.7508,
+      "p95_ms": 215.5482,
+      "query": "kernel32",
+      "runs": 7,
+      "total": 196
+    },
+    {
+      "hits": 896,
+      "max_ms": 206.14,
+      "min_ms": 18.5122,
+      "p50_ms": 94.5283,
+      "p95_ms": 206.14,
+      "query": "weixin",
+      "runs": 7,
+      "total": 896
+    },
+    {
+      "hits": 0,
+      "max_ms": 170.37740000000002,
+      "min_ms": 15.3691,
+      "p50_ms": 49.912,
+      "p95_ms": 170.37740000000002,
+      "query": "jisuanqi",
+      "runs": 7,
+      "total": 0
+    },
+    {
+      "hits": 1000,
+      "max_ms": 336.1382,
+      "min_ms": 64.9207,
+      "p50_ms": 159.2345,
+      "p95_ms": 336.1382,
+      "query": "startwith:config",
+      "runs": 7,
+      "total": 6779
+    }
+  ],
+  "rss_after_build_mb": 22.3671875,
+  "rss_after_load_mb": 412.421875,
+  "rss_after_search_mb": 489.41796875,
+  "rss_start_mb": 10.87109375,
+  "timestamp": "2026-12-17T17:06:58.964762200+08:00",
+  "tri_pending": 0,
+  "trigram_ready": true,
+  "v5_index_bytes": 0,
+  "v7_dir_bytes": 500227183,
+  "v7_manifest": true
+}

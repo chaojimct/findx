@@ -267,6 +267,7 @@ fn walk_shard(
                 size: doc.get_first(fields.size).and_then(|v| v.as_u64()).unwrap_or(0),
                 meta: Default::default(),
                 tags: Vec::new(),
+                fingerprint: None,
             };
             // 空路径的脏 doc 跳过（不污染辅库）。
             if meta.path.is_empty() {

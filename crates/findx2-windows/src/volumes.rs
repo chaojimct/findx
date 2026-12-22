@@ -94,6 +94,69 @@ pub fn is_ssd(volume: &str) -> bool {
     }
 }
 
+/// W8：返回卷所在的物理磁盘号（`IOCTL_STORAGE_GET_DEVICE_NUMBER`），
+/// 用于同物理盘多卷串行调度。非 Windows / 打开失败返回 `None`。
+#[cfg(windows)]
+pub fn physical_disk_number(volume: &str) -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Ioctl::{
+        STORAGE_DEVICE_NUMBER, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    let vol = volume.trim().trim_end_matches('\\');
+    let drive_char = vol
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('?');
+    if !drive_char.is_ascii_alphabetic() {
+        return None;
+    }
+    let dev_path = format!(r"\\.\{}:", drive_char);
+    let wide: Vec<u16> = dev_path.encode_utf16().chain(Some(0)).collect();
+    let h = unsafe {
+        CreateFileW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .ok()?;
+    if h.is_invalid() {
+        return None;
+    }
+    let mut number = STORAGE_DEVICE_NUMBER::default();
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            None,
+            0,
+            Some((&mut number as *mut STORAGE_DEVICE_NUMBER) as *mut _),
+            std::mem::size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+            Some(&mut returned),
+            None,
+        )
+    };
+    let _ = unsafe { CloseHandle(h) };
+    ok.ok().map(|_| number.DeviceNumber)
+}
+
+#[cfg(not(windows))]
+pub fn physical_disk_number(_volume: &str) -> Option<u32> {
+    None
+}
+
 #[cfg(not(windows))]
 pub fn enumerate_local_drive_letters() -> Vec<String> {
     Vec::new()

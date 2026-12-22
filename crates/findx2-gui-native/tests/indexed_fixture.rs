@@ -35,7 +35,7 @@ fn compact_service_native_client_render_model_and_delayed_metadata() {
  let start=Instant::now();
  loop {
   let response=client.request(endpoint.clone(),IpcRequest::UsageCapabilities).blocking_recv();
-  if matches!(response,Ok(Ok(IpcResponse::UsageCapabilitiesResult{logical_tree:1,allocated:false}))) {break;}
+  if matches!(response,Ok(Ok(IpcResponse::UsageCapabilitiesResult{logical_tree:1,allocated:false,..}))) {break;}
   assert!(start.elapsed()<Duration::from_secs(15),"isolated fixture startup timed out");std::thread::sleep(Duration::from_millis(50));
  }
  let initial=page(&client,&endpoint,&indexed_path);assert_eq!(initial.root.logical,33);assert_eq!(initial.root.files,2);assert_eq!(initial.root.unknown,0);

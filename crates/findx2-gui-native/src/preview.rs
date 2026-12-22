@@ -716,7 +716,7 @@ pub async fn load_preview_with_options(
                 ext: ext.clone(),
             }
         };
-        match crate::preview_worker::run(request, cancel, std::time::Duration::from_secs(10)).await {
+        match crate::preview_worker::run(request, cancel, crate::preview_worker::HARD_TIMEOUT).await {
             Ok(crate::preview_worker::Output::Pdf {
                 png,
                 count,

@@ -451,7 +451,8 @@ impl UsageRuntime {
             if !e.is_deleted() {
                 // `allocated == 0` 是「未知」而非「零字节」——v5/v6 老库、USN 增量新建
                 // 但还没被元数据回填覆盖的条目都会落 0。建树时如实标成 None。
-                let w = Totals::file_alloc(e.size, (e.allocated != 0).then_some(e.allocated), unknown);
+                let al = g.allocated.get(idx as usize);
+                let w = Totals::file_alloc(e.size, (al != 0).then_some(al), unknown);
                 let mut tot = t.dirs[p as usize].totals();
                 tot.add(w);
                 t.dirs[p as usize].set_totals(tot)?;
@@ -624,7 +625,7 @@ impl UsageRuntime {
             directories: 0,
             unknown: u64::from(self.freshness.get(idx as usize) != 1),
             // `0` 是「未知」而非「零字节」，所以要区分成 None。
-            allocated: (e.allocated != 0).then_some(e.allocated),
+            allocated: { let al = g.allocated.get(idx as usize); (al != 0).then_some(al) },
         })
     }
     fn resolve(&self, g: &IndexStore, path: &str, size_of_file: &impl Fn(usize) -> u64) -> Result<u32, String> {
@@ -807,7 +808,7 @@ impl SearchEngine {
         if let Some(t) = self.metadata_overlay.get(idx) {
             return t.0;
         }
-        g.entries.get(idx).map(|e| e.allocated).unwrap_or(0)
+        g.allocated.get(idx)
     }
     pub fn usage_page(&self, path: &str, expected: Option<(u64, u64)>, after: Option<u32>, max_bytes: usize) -> Result<UsagePage, String> {
         let g = self.store.read();
@@ -902,7 +903,8 @@ impl SearchEngine {
         let e = g.entries.get(t.entry).ok_or("usage entry unavailable")?;
         if e.is_deleted() || e.is_dir_entry() { return Ok(false); }
         let parent = e.dir_idx;
-        let alloc_opt = (e.allocated != 0).then_some(e.allocated);
+        let al_t = g.allocated.get(t.entry);
+        let alloc_opt = (al_t != 0).then_some(al_t);
         let old = Totals::file_alloc(self.effective_size(&g, t.entry), alloc_opt, r.freshness.get(t.entry) != 1);
         // Ticket validation, store mutation and overlay publication share one lock.
         // Do not confuse incomplete metadata coverage with an inconsistent snapshot.
@@ -932,7 +934,8 @@ impl SearchEngine {
         if r.epoch != 0 && r.error.is_none() {
             let parent = g.entries[idx].dir_idx;
             let size = self.effective_size(&g, idx);
-            let alloc_opt = (g.entries[idx].allocated != 0).then_some(g.entries[idx].allocated);
+            let al_i = g.allocated.get(idx);
+            let alloc_opt = (al_i != 0).then_some(al_i);
             let old = Totals::file_alloc(size, alloc_opt, r.freshness.get(idx) != 1);
             r.freshness.set(idx, 2);
             r.apply_file_delta(parent, old, Totals::file_alloc(size, alloc_opt, true), true, true);
@@ -1817,7 +1820,7 @@ mod tests {
         let g = e.index_store();
         let idx = g.entry_on_volume(b'C', 10).unwrap() as usize;
         assert_eq!(g.entries[idx].size, 888);
-        assert_eq!(g.entries[idx].allocated, 4096);
+        assert_eq!(g.allocated.get(idx), 4096);
     }
 
     #[test]
@@ -2496,8 +2499,8 @@ impl SearchEngine {
             if e.is_deleted()||e.is_dir_entry()||r.freshness.get(idx)==1 {continue;}
             let parent=e.dir_idx;let old=Totals::file(self.effective_size(&g,idx),true);
             g.entries[idx].set_metadata_unverified(false);
-            // `allocated` 落进索引：磁盘清理建议此后不必再逐文件现算物理占用。
-            g.entries[idx].allocated=allocated;
+            // `allocated` 落进独立列：磁盘清理建议此后不必再逐文件现算物理占用。
+            g.allocated.set(idx, allocated);
             self.mirror_metadata_for_persistence(&mut g,idx,size,mtime,ctime).map_err(|e|e.to_string())?;
             self.metadata_overlay.put(idx,size,crate::index::filetime_to_unix_secs(mtime),crate::index::filetime_to_unix_secs(ctime));
             r.freshness.set(idx,1);r.invalidate_ticket(idx);
@@ -2518,7 +2521,7 @@ impl SearchEngine {
         for idx in 0..g.entries.len() {
             let (deleted,is_dir,dir_idx,size,allocated,unverified)={
                 let e=&g.entries[idx];
-                (e.is_deleted(),e.is_dir_entry(),e.dir_idx,e.size,e.allocated,e.metadata_unverified())
+                (e.is_deleted(),e.is_dir_entry(),e.dir_idx,e.size,g.allocated.get(idx),e.metadata_unverified())
             };
             if deleted||is_dir{continue;}
             if g.volume_letter_u8_for_dir(dir_idx)!=Some(volume){continue;}

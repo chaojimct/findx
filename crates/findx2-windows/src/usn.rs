@@ -16,7 +16,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Ioctl::{
     FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
-    USN_REASON_BASIC_INFO_CHANGE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE,
+    USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE,
     USN_REASON_DATA_TRUNCATION, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
     USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
 };
@@ -46,6 +46,11 @@ pub enum UsnWatchMsg {
     StatRefresh {
         file_id: u64,
         file_id_128: Option<[u8; 16]>,
+    },
+    /// W6 CLOSE 唤醒：文件最后一个写句柄关闭，内容索引据此 settle 后提前 commit；
+    /// 不进入核心 ChangeEvent（不改变命名空间索引语义），由 service run.rs 转发 content_index。
+    Close {
+        file_id: u64,
     },
     /// Every metadata hint from one journal read. One message, so the reader is
     /// not woken once per record before it can fetch the next block.
@@ -267,7 +272,8 @@ pub fn usn_watch_forever(
                 | USN_REASON_DATA_OVERWRITE
                 | USN_REASON_DATA_EXTEND
                 | USN_REASON_DATA_TRUNCATION
-                | USN_REASON_BASIC_INFO_CHANGE,
+                | USN_REASON_BASIC_INFO_CHANGE
+                | USN_REASON_CLOSE,
             // A synchronous nonzero BytesToWaitFor REPEATS Timeout forever when
             // idle; it is NOT a bounded two-second wait (MS READ_USN_JOURNAL_DATA).
             // Nonwaiting reads return the actual consumed cursor, including EOF.
@@ -444,11 +450,15 @@ fn coalesce_watch_batch(recs: Vec<ParsedWatchRec>) -> Vec<ParsedWatchRec> {
 fn emit_coalesced_watch_rec(rec: &ParsedWatchRec, tx: &mut Vec<UsnWatchMsg>) {
     if rec.reason & USN_REASON_FILE_DELETE != 0 {
         tx.push(UsnWatchMsg::Event(ChangeEvent::Delete { file_id: rec.file_ref }));
+        if rec.reason & USN_REASON_CLOSE != 0 && !rec.is_dir {
+            tx.push(UsnWatchMsg::Close { file_id: rec.file_ref });
+        }
         return;
     }
     let has_old = rec.reason & USN_REASON_RENAME_OLD_NAME != 0;
     let has_new = rec.reason & USN_REASON_RENAME_NEW_NAME != 0;
     let has_create = rec.reason & USN_REASON_FILE_CREATE != 0;
+    let has_close = rec.reason & USN_REASON_CLOSE != 0 && !rec.is_dir;
     if has_create || has_new {
         tx.push(UsnWatchMsg::Event(ChangeEvent::CreatePending {
             file_id: rec.file_ref, file_id_128: rec.file_id_128,
@@ -458,12 +468,18 @@ fn emit_coalesced_watch_rec(rec: &ParsedWatchRec, tx: &mut Vec<UsnWatchMsg>) {
         if !rec.is_dir {
             tx.push(UsnWatchMsg::StatRefresh { file_id: rec.file_ref, file_id_128: rec.file_id_128 });
         }
+        if has_close {
+            tx.push(UsnWatchMsg::Close { file_id: rec.file_ref });
+        }
         return;
     }
     if has_old { return; }
     if rec.reason & (USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND
         | USN_REASON_DATA_TRUNCATION | USN_REASON_BASIC_INFO_CHANGE) != 0 && !rec.is_dir {
         tx.push(UsnWatchMsg::StatRefresh { file_id: rec.file_ref, file_id_128: rec.file_id_128 });
+    }
+    if has_close {
+        tx.push(UsnWatchMsg::Close { file_id: rec.file_ref });
     }
 }
 
@@ -754,7 +770,7 @@ pub fn mft_extent_count(volume_path: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
-    fn rec(fr: u64, reason: u32, name: &str) -> ParsedWatchRec {
+    pub(super) fn rec(fr: u64, reason: u32, name: &str) -> ParsedWatchRec {
         ParsedWatchRec {
             file_ref: fr,
             parent_ref: 100,
@@ -907,10 +923,12 @@ fn publish_watch_batch(
 ) -> Result<()> {
     let mut events = Vec::new();
     let mut stats = Vec::new();
+    let mut closes = Vec::new();
     for msg in messages {
         match msg {
             UsnWatchMsg::Event(e) => events.push(e),
             UsnWatchMsg::StatRefresh { .. } => stats.push(msg),
+            UsnWatchMsg::Close { file_id } => closes.push(file_id),
             _ => {}
         }
     }
@@ -920,6 +938,11 @@ fn publish_watch_batch(
         next_usn,
     })
     .map_err(|_| findx2_core::Error::Platform("watch receiver closed".into()))?;
+    // W6：CLOSE 跟随该批命名空间事件之后、Checkpoint 之前送达；run.rs 收齐事件后通知内容索引 settle/commit。
+    for file_id in closes {
+        tx.send(UsnWatchMsg::Close { file_id })
+            .map_err(|_| findx2_core::Error::Platform("watch receiver closed".into()))?;
+    }
     if !stats.is_empty() {
         let items = stats.into_iter().filter_map(|msg| match msg {
             UsnWatchMsg::StatRefresh { file_id, file_id_128 } => Some((file_id, file_id_128)),
@@ -969,5 +992,33 @@ mod publish_tests {
             rx.recv().unwrap(),
             UsnWatchMsg::Checkpoint { next_usn: 20, .. }
         ));
+    }
+
+    #[test]
+    fn close_reason_wakes_content_without_extra_namespace_event() {
+        let mut msgs = Vec::new();
+        for r in coalesce_watch_batch(vec![
+            super::tests::rec(77, USN_REASON_DATA_EXTEND, "saved.txt"),
+            super::tests::rec(77, USN_REASON_DATA_EXTEND | USN_REASON_CLOSE, "saved.txt"),
+        ]) {
+            emit_coalesced_watch_rec(&r, &mut msgs);
+        }
+        assert!(msgs.iter().any(|m| matches!(m, UsnWatchMsg::Close { file_id: 77 })), "{msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, UsnWatchMsg::Event(ChangeEvent::Delete { .. }))));
+        // 目录 CLOSE 不唤醒内容索引；普通创建+关闭仍只发一次 CreatePending。
+        let mut dir = super::tests::rec(78, USN_REASON_FILE_CREATE | USN_REASON_CLOSE, "dir");
+        dir.attrs |= 0x10;
+        dir.is_dir = true;
+        let mut dmsgs = Vec::new();
+        for r in coalesce_watch_batch(vec![dir]) {
+            emit_coalesced_watch_rec(&r, &mut dmsgs);
+        }
+        assert!(!dmsgs.iter().any(|m| matches!(m, UsnWatchMsg::Close { .. })));
+        // publish_watch_batch 保留 Close，位于 NamespaceBatch 之后、Checkpoint 之前。
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        publish_watch_batch(vec![UsnWatchMsg::Close { file_id: 9 }], 3, 44, &tx).unwrap();
+        assert!(matches!(rx.recv().unwrap(), UsnWatchMsg::NamespaceBatch { .. }));
+        assert!(matches!(rx.recv().unwrap(), UsnWatchMsg::Close { file_id: 9 }));
+        assert!(matches!(rx.recv().unwrap(), UsnWatchMsg::Checkpoint { next_usn: 44, .. }));
     }
 }

@@ -24,6 +24,8 @@ thiserror = "1"
 memmap2 = "0.9"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
+zstd = "0.13"
+crc32fast = "1"
 # OCR 是可选组件（按需下载）：引擎动态加载组件目录里的 onnxruntime.dll。
 rapidocr-core = { version = "0.3.1", default-features = false, features = ["load-dynamic"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }
@@ -31,7 +33,11 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 [dev-dependencies]
 tempfile = "3"
 
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3"
+
 [target.'cfg(windows)'.dependencies]
+findx2-windows = { path = "../findx2-windows" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Com",

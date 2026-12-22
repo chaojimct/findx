@@ -59,6 +59,13 @@ pub fn normalize_pipe_ex(pipe_name: &str, allow_production: bool) -> Result<Stri
 
 /// 隔离数据目录：Windows 为 `%LOCALAPPDATA%\FindX-native-dev`。
 pub fn isolated_data_dir() -> std::path::PathBuf {
+    // E4：显式 FINDX_PROFILE 隔离目录（截图回归四档各自独立配置，不污染真实用户数据）。
+    if let Ok(profile) = std::env::var("FINDX_PROFILE") {
+        let profile = profile.trim();
+        if !profile.is_empty() {
+            return std::path::PathBuf::from(profile).join(APP_DIR_NAME);
+        }
+    }
     #[cfg(windows)]
     {
         if let Ok(base) = std::env::var("LOCALAPPDATA") {

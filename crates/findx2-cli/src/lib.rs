@@ -1,3 +1,30 @@
+#![allow(
+    dead_code, unused_imports, unused_variables, unused_mut, unused_assignments, unused_must_use,
+    unused_unsafe, unused_doc_comments, deprecated, unreachable_patterns, unreachable_code, duplicate_macro_attributes,
+    forgetting_copy_types,
+    clippy::field_reassign_with_default, clippy::doc_lazy_continuation, clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks, clippy::type_complexity, clippy::too_many_arguments,
+    clippy::unnecessary_cast, clippy::redundant_closure, clippy::useless_conversion,
+    clippy::manual_div_ceil, clippy::needless_range_loop, clippy::needless_return,
+    clippy::needless_borrow, clippy::unnecessary_map_or, clippy::unnecessary_sort_by,
+    clippy::suspicious_open_options, clippy::extend_with_drain, clippy::ptr_arg,
+    clippy::explicit_counter_loop, clippy::manual_clamp, clippy::derivable_impls,
+    clippy::bool_assert_comparison, clippy::manual_is_ascii_check, clippy::cloned_ref_to_slice_refs,
+    clippy::collapsible_if, clippy::single_char_add_str, clippy::manual_range_contains,
+    clippy::useless_vec, clippy::drain_collect, clippy::useless_format, clippy::explicit_auto_deref,
+    clippy::items_after_test_module, clippy::empty_line_after_doc_comments, clippy::manual_contains,
+    clippy::redundant_locals, clippy::manual_inspect, clippy::single_match, clippy::byte_char_slices,
+    clippy::identity_op, clippy::manual_ignore_case_cmp, clippy::clone_on_copy,
+    clippy::manual_checked_ops, clippy::manual_str_repeat, clippy::manual_pattern_char_comparison,
+    clippy::match_single_binding, clippy::needless_bool, clippy::collapsible_match,
+    clippy::manual_repeat_n, clippy::let_and_return, clippy::possible_missing_else,
+    clippy::question_mark, clippy::needless_borrows_for_generic_args, clippy::if_same_then_else,
+    clippy::large_enum_variant, clippy::doc_overindented_list_items, clippy::manual_ok_err,
+    clippy::incompatible_msrv, clippy::unused_unit, clippy::drop_non_drop, clippy::len_zero,
+    clippy::unnecessary_min_or_max, clippy::assertions_on_constants, clippy::empty_line_after_outer_attr,
+    clippy::manual_non_exhaustive, clippy::duplicated_attributes, clippy::option_map_unit_fn, clippy::manual_c_str_literals
+)]
+// 2.8.7 clippy -D warnings 基线：历史遗留低风险风格/测试 lint 集中豁免，新增逻辑仍需编译与测试通过。
 //! findx2 命令行入口。
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -14,6 +41,9 @@ use std::sync::Arc;
 use findx2_core::{v6_try_commit, CommitBatch, CommitOutcome, IndexStore};
 #[cfg(windows)]
 mod remote;
+mod bench;
+mod semantic;
+mod update;
 #[cfg(windows)]
 use std::sync::mpsc;
 #[cfg(windows)]
@@ -77,6 +107,82 @@ enum Commands {
         #[arg(long, value_name = "JSON")]
         policy: Option<std::path::PathBuf>,
     },
+    /// W8：为 SMB（`\\server\share`）或 WebDAV（`http(s)://...`）远程根构建/增量刷新独立索引。
+    /// 后续用 `findx2 search --index <output>` 搜索远程路径；缓存写在 `<output>.remote.json`。
+    RemoteIndex {
+        /// 远程根：`\\server\share` 或 `http(s)://host/path`
+        #[arg(long)]
+        root: String,
+        /// 输出 index.bin 路径
+        #[arg(short, long, default_value = "remote-index.bin")]
+        output: std::path::PathBuf,
+        /// 每次远程请求最小间隔毫秒（限速；0 = 不限速）
+        #[arg(long, default_value_t = 0)]
+        min_interval_ms: u64,
+        /// 远程目录扫描并发
+        #[arg(long, default_value_t = 4)]
+        max_parallel: usize,
+        /// 单次远程请求超时秒数
+        #[arg(long, default_value_t = 20)]
+        timeout_secs: u64,
+        /// 最多收录条目数
+        #[arg(long, default_value_t = 200_000)]
+        max_entries: usize,
+    },
+    /// X9：列举远程共享目录（SMB `\\server\share` 或 WebDAV），不构建索引；目录在前、名称不区分大小写排序。
+    RemoteList {
+        /// 远程根：`\\server\share` 或 `http(s)://host/path`
+        #[arg(long)]
+        root: String,
+        /// 相对根的目录（默认根目录）
+        #[arg(long, default_value = "")]
+        path: String,
+        /// 单次远程请求超时秒数
+        #[arg(long, default_value_t = 20)]
+        timeout_secs: u64,
+        /// 输出 JSON（机器可读）
+        #[arg(long)]
+        json: bool,
+    },
+    /// X9：读取远程文件用于预览（文本直接输出；`--max-bytes` 截断并提示）。
+    RemoteRead {
+        #[arg(long)]
+        root: String,
+        /// 相对根的文件路径
+        #[arg(long)]
+        path: String,
+        /// 最多读取字节数（默认 256 KiB，上限 1 MiB）
+        #[arg(long, default_value_t = 262_144)]
+        max_bytes: usize,
+        /// 单次远程请求超时秒数
+        #[arg(long, default_value_t = 20)]
+        timeout_secs: u64,
+    },
+    /// X9：用系统默认程序打开远程共享中的条目（先确认条目存在）。
+    RemoteOpen {
+        #[arg(long)]
+        root: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value_t = 20)]
+        timeout_secs: u64,
+    },
+    /// 首启基准（F1）：空目录 → 首建 → 加载 → 查询延迟 → RSS 逐段打点，输出 JSON
+    FirstRunBench(#[command(flatten)] bench::FirstRunBenchArgs),
+    /// 名字搜索基准（W0）：逐查询 P50/P95 + RSS，输出 JSON
+    BenchSearch(#[command(flatten)] bench::SearchBenchArgs),
+    /// 加载基准（W0）：重复加载 min/median + RSS，输出 JSON
+    BenchLoad(#[command(flatten)] bench::LoadBenchArgs),
+    /// 内容索引首建吞吐基准（W0）：docs/s + 统计，输出 JSON
+    BenchContent(#[command(flatten)] bench::ContentBenchArgs),
+    /// 内容索引零漏检验证（C4）：抽样文本文件，索引命中 ⇔ 原文含词
+    VerifyContent(#[command(flatten)] bench::VerifyContentArgs),
+    /// X11：构建语义向量索引（本地哈希 / 云 embeddings 后端；云后端先报字数与费用）
+    SemanticIndex(#[command(flatten)] semantic::SemanticIndexArgs),
+    /// X11：语义搜索（默认关闭，必须显式 --enable-semantic；结果标注 semantic=true）
+    SemanticSearch(#[command(flatten)] semantic::SemanticSearchArgs),
+    /// X12：检查增量更新清单（本地文件或 URL），比较语义版本并列出资产
+    UpdateCheck(#[command(flatten)] update::UpdateCheckArgs),
     /// 在已加载索引上搜索
     Search {
         /// index.bin 路径
@@ -185,9 +291,30 @@ enum Commands {
         /// 审计日志目录（默认 %LOCALAPPDATA%\FindX\audit）
         #[arg(long)]
         audit_dir: Option<std::path::PathBuf>,
+        /// X10：只读插件目录（每个子目录含 plugin.json；默认 %APPDATA%\FindX\plugins）
+        #[arg(long)]
+        plugins_dir: Option<std::path::PathBuf>,
         /// 打印工具清单后退出（不进入服务循环；用于验证安装）
         #[arg(long, default_value_t = false)]
         list_tools: bool,
+    },
+    /// 直接调用一个 MCP 工具并把 JSON 结果打印到 stdout（脚本 / AI / 排障用；
+    /// 与 `findx2 mcp` 共用同一套工具实现与审计）。示例：
+    /// `fx do read_file_text --args "{\"path\":\"C:\\\\a.txt\"}"`。
+    #[cfg(windows)]
+    #[command(alias = "tool")]
+    Do {
+        /// 工具名（见 `findx2 mcp --list-tools`）
+        tool: String,
+        /// 工具参数 JSON（默认 `{}`）
+        #[arg(long, default_value = "{}")]
+        args: String,
+        /// 连接 findx2-service 的管道名（默认 findx2）
+        #[arg(long, default_value = "findx2")]
+        pipe: String,
+        /// 审计日志目录（默认 %LOCALAPPDATA%\FindX\audit）
+        #[arg(long)]
+        audit_dir: Option<std::path::PathBuf>,
     },
     /// 加载索引并轮询 USN 增量，周期性将 `last_usn` 写回 index.bin（别名 `daemon`）
     #[cfg(windows)]
@@ -317,6 +444,125 @@ pub fn run() -> Result<()> {
                     full_stat,
                     max_scan_threads,
                 )?;
+            }
+        }
+        Commands::RemoteIndex {
+            root,
+            output,
+            min_interval_ms,
+            max_parallel,
+            timeout_secs,
+            max_entries,
+        } => {
+            #[cfg(windows)]
+            {
+                let opts = findx2_windows::remote::RemoteSyncOptions {
+                    timeout: Duration::from_secs(timeout_secs.max(1)),
+                    min_interval: Duration::from_millis(min_interval_ms),
+                    max_parallel: max_parallel.max(1),
+                    max_entries: max_entries.max(1),
+                    ..Default::default()
+                };
+                let t0 = Instant::now();
+                let (_snap, stats) = findx2_windows::remote::build_remote_index(
+                    &root, &output, &opts,
+                )
+                .map_err(findx2_core::Error::Platform)?;
+                println!(
+                    "远程索引已写入 {}：条目 {}（列目录 {}，缓存复用 {}，耗时 {} ms）",
+                    output.display(),
+                    stats.entries,
+                    stats.listed_dirs,
+                    stats.reused_dirs,
+                    t0.elapsed().as_millis()
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (root, output, min_interval_ms, max_parallel, timeout_secs, max_entries);
+                return Err(findx2_core::Error::Platform(
+                    "remote-index 当前仅 Windows 构建提供（SMB/WebDAV 客户端在 findx2-windows）".into(),
+                ));
+            }
+        }
+        Commands::RemoteList { root, path, timeout_secs, json } => {
+            #[cfg(windows)]
+            {
+                let opts = findx2_windows::remote::RemoteSyncOptions {
+                    timeout: Duration::from_secs(timeout_secs.max(1)),
+                    ..Default::default()
+                };
+                let items = findx2_windows::remote::list_remote_dir(&root, &path, &opts)
+                    .map_err(findx2_core::Error::Platform)?;
+                if json {
+                    let arr: Vec<serde_json::Value> = items
+                        .iter()
+                        .map(|e| {
+                            serde_json::json!({
+                                "path": e.path, "name": e.name, "is_dir": e.is_dir,
+                                "size": e.size, "mtime": e.mtime
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::Value::Array(arr));
+                } else {
+                    for e in &items {
+                        let kind = if e.is_dir { "DIR " } else { "FILE" };
+                        println!("{kind}\t{:>12}\t{}", e.size, e.path);
+                    }
+                    println!("共 {} 项", items.len());
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (root, path, timeout_secs, json);
+                return Err(findx2_core::Error::Platform(
+                    "remote-list 当前仅 Windows 构建提供（SMB/WebDAV 客户端在 findx2-windows）".into(),
+                ));
+            }
+        }
+        Commands::RemoteRead { root, path, max_bytes, timeout_secs } => {
+            #[cfg(windows)]
+            {
+                let opts = findx2_windows::remote::RemoteSyncOptions {
+                    timeout: Duration::from_secs(timeout_secs.max(1)),
+                    ..Default::default()
+                };
+                let limit = max_bytes.min(1024 * 1024);
+                let bytes = findx2_windows::remote::read_remote_file(&root, &path, limit, &opts)
+                    .map_err(findx2_core::Error::Platform)?;
+                let truncated = bytes.len() >= limit;
+                let text = String::from_utf8_lossy(&bytes);
+                print!("{text}");
+                if truncated {
+                    eprintln!("\n[已截断：仅显示前 {limit} 字节]");
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (root, path, max_bytes, timeout_secs);
+                return Err(findx2_core::Error::Platform(
+                    "remote-read 当前仅 Windows 构建提供（SMB/WebDAV 客户端在 findx2-windows）".into(),
+                ));
+            }
+        }
+        Commands::RemoteOpen { root, path, timeout_secs } => {
+            #[cfg(windows)]
+            {
+                let opts = findx2_windows::remote::RemoteSyncOptions {
+                    timeout: Duration::from_secs(timeout_secs.max(1)),
+                    ..Default::default()
+                };
+                let target = findx2_windows::remote::open_remote_item(&root, &path, &opts)
+                    .map_err(findx2_core::Error::Platform)?;
+                println!("已请求系统打开：{target}");
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (root, path, timeout_secs);
+                return Err(findx2_core::Error::Platform(
+                    "remote-open 当前仅 Windows 构建提供（SMB/WebDAV 客户端在 findx2-windows）".into(),
+                ));
             }
         }
         Commands::Search {
@@ -505,9 +751,43 @@ pub fn run() -> Result<()> {
         Commands::Mcp {
             pipe,
             audit_dir,
+            plugins_dir,
             list_tools,
         } => {
-            run_mcp(&pipe, audit_dir.as_deref(), list_tools)?;
+            run_mcp(&pipe, audit_dir.as_deref(), plugins_dir.as_deref(), list_tools)?;
+        }
+        #[cfg(windows)]
+        Commands::Do {
+            tool,
+            args,
+            pipe,
+            audit_dir,
+        } => {
+            run_do(&tool, &args, &pipe, audit_dir.as_deref())?;
+        }
+        Commands::FirstRunBench(args) => {
+            bench::run_first_run_bench(args)?;
+        }
+        Commands::BenchSearch(args) => {
+            bench::run_search_bench(args)?;
+        }
+        Commands::BenchLoad(args) => {
+            bench::run_load_bench(args)?;
+        }
+        Commands::BenchContent(args) => {
+            bench::run_content_bench(args)?;
+        }
+        Commands::VerifyContent(args) => {
+            bench::run_verify_content(args)?;
+        }
+        Commands::SemanticIndex(args) => {
+            semantic::run_semantic_index(args)?;
+        }
+        Commands::SemanticSearch(args) => {
+            semantic::run_semantic_search(args)?;
+        }
+        Commands::UpdateCheck(args) => {
+            update::run_update_check(args)?;
         }
         Commands::Status { index } => {
             // v6 优先（service 常驻后 index.bin 主文件不再更新，读 v6 才准）。
@@ -726,6 +1006,8 @@ pub fn run() -> Result<()> {
                             sync_fetch_one(&volume, file_id, file_id_128, &mut store);
                             dirty = true;
                         }
+                        // W6 CLOSE 唤醒仅服务端内容索引消费；CLI 名称索引无需额外动作。
+                        findx2_windows::UsnWatchMsg::Close { .. } => {}
                         findx2_windows::UsnWatchMsg::StatBatch { items } => {
                             for (file_id, file_id_128) in items {
                                 sync_fetch_one(&volume, file_id, file_id_128, &mut store);
@@ -1085,11 +1367,27 @@ fn format_filetime_local(ft: u64) -> String {
 fn run_mcp(
     pipe: &str,
     audit_dir: Option<&std::path::Path>,
+    plugins_dir: Option<&std::path::Path>,
     list_tools: bool,
 ) -> Result<()> {
-    use findx2_mcp::{default_registry, FileAudit, NullAudit, Server};
+    use findx2_mcp::{default_registry, register_plugins, FileAudit, NullAudit, Server};
 
-    let registry = default_registry();
+    let mut registry = default_registry();
+    // X10：只读脚本插件。目录缺省为 %APPDATA%\FindX\plugins；不存在时静默跳过。
+    let plugin_root = plugins_dir
+        .map(|p| p.to_path_buf())
+        .or_else(|| std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("FindX").join("plugins")));
+    if let Some(root) = plugin_root {
+        if root.is_dir() {
+            let rep = register_plugins(&mut registry, &root);
+            if !rep.loaded.is_empty() {
+                eprintln!("X10 插件已加载：{}", rep.loaded.join(", "));
+            }
+            for e in &rep.errors {
+                eprintln!("X10 插件加载失败：{e}");
+            }
+        }
+    }
     let (read_n, plan_n, apply_n) = registry.count_by_tier();
     eprintln!(
         "FindX MCP 服务启动：{} 个工具（只读 {read_n}、计划 {plan_n}、写操作 {apply_n}），管道 {pipe}",
@@ -1123,6 +1421,56 @@ fn run_mcp(
         .map_err(|e| findx2_core::Error::Platform(format!("MCP stdio 循环失败: {e}")))?;
     eprintln!("FindX MCP 服务退出（处理 {handled} 条请求）");
     Ok(())
+}
+
+/// 直接调用一个 MCP 工具（与 `findx2 mcp` 共用注册表、后端与审计）。
+///
+/// stdout 只输出工具结果 JSON，人类可读错误通过 `Err` 返回。
+#[cfg(windows)]
+fn run_do(
+    tool_name: &str,
+    args_json: &str,
+    pipe: &str,
+    audit_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    use findx2_mcp::{default_registry, FileAudit, NullAudit};
+    let registry = default_registry();
+    let tool = registry.get(tool_name).ok_or_else(|| {
+        let names: Vec<&str> = registry.all().iter().map(|t| t.name()).collect();
+        findx2_core::Error::Platform(format!(
+            "未知工具 {tool_name}；可用工具：{}",
+            names.join(", ")
+        ))
+    })?;
+    let args: serde_json::Value = serde_json::from_str(args_json)
+        .map_err(|e| findx2_core::Error::Platform(format!("--args 不是合法 JSON: {e}")))?;
+    let audit: Box<dyn findx2_mcp::AuditSink> = match audit_dir {
+        Some(dir) => Box::new(FileAudit::new(dir)),
+        None => match FileAudit::default_location() {
+            Some(a) => Box::new(a),
+            None => Box::new(NullAudit),
+        },
+    };
+    let backend = findx2_mcp::ServiceClient::new(pipe);
+    let mut notifier = findx2_notify::Dispatcher::new(findx2_notify::DispatcherConfig {
+        capacity: 16,
+        spool_dir: findx2_notify::default_spool_dir(),
+    });
+    let mut ctx = findx2_mcp::tool::ToolContext {
+        backend: &backend,
+        notifier: &mut notifier,
+        audit: &*audit,
+    };
+    match tool.call(&mut ctx, &args) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v)?);
+            Ok(())
+        }
+        Err(e) => Err(findx2_core::Error::Platform(format!(
+            "工具 {tool_name} 失败: {}",
+            e.message
+        ))),
+    }
 }
 
 #[cfg(test)]

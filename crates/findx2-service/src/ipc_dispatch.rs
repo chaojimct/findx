@@ -118,6 +118,17 @@ pub(crate) fn req_kind_label(r: &IpcRequest) -> &'static str {
 }
 
 pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse {
+    process_request_with_caller(slot, req, None)
+}
+
+/// X8：带调用者令牌的请求分发；内容类请求按 `AccessCheck` 过滤无读权限文件的文本回显。
+/// `caller == None` 表示进程内/旧路径不附加限制；命名管道会话总是在内容请求上传入
+/// 捕获到的 token（捕获失败时传 `CallerToken::deny_all()`）。
+pub(crate) fn process_request_with_caller(
+    slot: &EngineSlot,
+    req: IpcRequest,
+    caller: Option<&crate::caller_access::CallerToken>,
+) -> IpcResponse {
     let engine = slot.read().ok().and_then(|g| g.clone());
     match (req, engine) {
         (IpcRequest::PrepareStop{..}|IpcRequest::CommitStop{..}|IpcRequest::CancelStop{..}|IpcRequest::CheckpointIdentity{..},_)=>IpcResponse::Error{message:"requires authenticated elevated Windows pipe transport".into()},
@@ -299,6 +310,8 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             Some(eng),
         ) => {
             let flag = register_search(request_id);
+            // S4 SearchGuard：交互搜索活跃期间，内容索引在批边界让路（见 content_index::note_search_*）。
+            crate::content_index::note_search_begin();
             // 压缩包条目命中排在全部文件命中之后：先取 [0, offset+limit) 的文件命中前缀，
             // 再由 merge_archive_page 按合并序列切出当前页（limit=0 时保持旧的第一页行为）。
             let fetch_limit = if limit == 0 {
@@ -320,6 +333,7 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 flag.as_deref(),
             );
             unregister_search(request_id);
+            crate::content_index::note_search_end();
             match outcome {
                 Ok((hits, total, elapsed_ms)) => {
                     let (hits, total) =
@@ -614,7 +628,11 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             // 按需补摘要（选中行场景一次 1 个）：截断防刷，无摘要行缺席。
             // query 取原文，service 侧自行提取 content: 取值（与 Search 一致）。
             const SNIPPET_FETCH_CAP: usize = 64;
-            let idxs: Vec<u32> = entry_indices.into_iter().take(SNIPPET_FETCH_CAP).collect();
+            let idxs: Vec<u32> = entry_indices
+                .into_iter()
+                .take(SNIPPET_FETCH_CAP)
+                .filter(|idx| caller_allows_entry(&eng, caller, *idx))
+                .collect();
             match QueryParser::parse(&query) {
                 Ok(pq) => {
                     let needles = content_needles(&pq);
@@ -660,6 +678,9 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             Some(eng),
         ) => {
             // 编号命中列表：单文档全窗一次回读（cap 钳制，逐窗 DTO 复用展示）。
+            if !caller_allows_entry(&eng, caller, entry_index) {
+                return IpcResponse::ContentSnippets { snippets: vec![] };
+            }
             let cap = cap.min(crate::content_index::SNIPPET_ALL_CAP).max(1);
             match QueryParser::parse(&query) {
                 Ok(pq) => {
@@ -703,7 +724,15 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 page,
             },
             Some(eng),
-        ) => match QueryParser::parse(&query) {
+        ) => {
+            if !caller_allows_entry(&eng, caller, entry_index) {
+                return IpcResponse::ContentPdfBoxes {
+                    rects: Vec::new(),
+                    page_w: 0.0,
+                    page_h: 0.0,
+                };
+            }
+            match QueryParser::parse(&query) {
             Ok(pq) => {
                 let needles: Vec<String> =
                     content_needles(&pq).into_iter().map(str::to_string).collect();
@@ -725,8 +754,12 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 page_w: 0.0,
                 page_h: 0.0,
             },
-        },
+            }
+        }
         (IpcRequest::ContentPdfHitPages { query, entry_index }, Some(eng)) => {
+            if !caller_allows_entry(&eng, caller, entry_index) {
+                return IpcResponse::ContentPdfHitPages { pages: Vec::new() };
+            }
             let pages = crate::content_index::pdf_hit_pages_for(&eng, &query, entry_index);
             IpcResponse::ContentPdfHitPages { pages }
         }
@@ -744,7 +777,11 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 entry_index,
             },
             Some(eng),
-        ) => match QueryParser::parse(&query) {
+        ) => {
+            if !caller_allows_entry(&eng, caller, entry_index) {
+                return IpcResponse::ContentImageBoxes { rects: Vec::new() };
+            }
+            match QueryParser::parse(&query) {
             Ok(pq) => {
                 let needles: Vec<String> =
                     content_needles(&pq).into_iter().map(str::to_string).collect();
@@ -754,7 +791,8 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
                 }
             }
             Err(_) => IpcResponse::ContentImageBoxes { rects: Vec::new() },
-        },
+            }
+        }
         (IpcRequest::ContentImageBoxes { .. }, None) => {
             IpcResponse::ContentImageBoxes { rects: Vec::new() }
         }
@@ -765,6 +803,14 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
             },
             Some(eng),
         ) => {
+            if !caller_allows_entry(&eng, caller, entry_index) {
+                return IpcResponse::ContentFullText {
+                    text: String::new(),
+                    spans: Vec::new(),
+                    total: 0,
+                    truncated: false,
+                };
+            }
             match QueryParser::parse(&query) {
                 Ok(pq) => {
                     let needles = content_needles(&pq);
@@ -810,6 +856,21 @@ pub(crate) fn process_request(slot: &EngineSlot, req: IpcRequest) -> IpcResponse
 }
 
 /// 各分支的 `content:`/`utf8content:` 取值（主分支 + 顶层 `|` OR 分支）。
+/// X8：检查调用者 token 是否可读取该条目对应的文件；无 caller 表示进程内不限制。
+fn caller_allows_entry(
+    eng: &findx2_core::SearchEngine,
+    caller: Option<&crate::caller_access::CallerToken>,
+    entry_index: u32,
+) -> bool {
+    let Some(token) = caller else { return true };
+    let store = eng.index_store();
+    let Some(entry) = store.entries.get(entry_index as usize) else {
+        return false;
+    };
+    let _ = entry;
+    let path = store.entry_display_path(entry_index as usize).unwrap_or_default();
+    !path.is_empty() && token.allows_path(&path)
+}
 /// snippet 分词与拼音打标只看这些，不看整串 query（操作符名本身不是关键词）。
 fn content_needles(pq: &findx2_core::ParsedQuery) -> Vec<&str> {
     let mut out = Vec::new();

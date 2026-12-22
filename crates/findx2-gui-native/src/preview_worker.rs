@@ -10,6 +10,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// X3：预览硬时限（超时即终止独立解码进程，保留 UI 可响应）。
+pub const HARD_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct PdfOptions {
     pub page: u32,
@@ -270,7 +273,7 @@ fn supervised(
             break Err("预览已取消".into());
         }
         if started.elapsed() >= timeout {
-            break Err("预览超时，已终止独立解码进程；可重试或选择其他文件".into());
+            break Err("预览超时（3 秒硬时限），已终止独立解码进程（部分内容可能未显示）；可重试或选择其他文件".into());
         }
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(result) => break result,
@@ -299,25 +302,18 @@ pub fn worker_main() {
                     .map(|text| (OutputHead::Text(text), None))
             }
             Request::Pdf { path, page, edge } => {
-                #[cfg(windows)]
-                {
-                    crate::document_preview::pdf_page(std::path::Path::new(&path), page, edge).map(
-                        |(png, count, width, height)| {
-                            let head = OutputHead::Pdf {
-                                png_len: png.len(),
-                                count,
-                                width,
-                                height,
-                            };
-                            (head, Some(png))
-                        },
-                    )
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = (path, page, edge);
-                    Err("PDF 预览需要 Windows PDF 引擎".into())
-                }
+                // hayro 为纯 Rust 跨平台光栅，三平台共用同一条路径。
+                crate::document_preview::pdf_page(std::path::Path::new(&path), page, edge).map(
+                    |(png, count, width, height)| {
+                        let head = OutputHead::Pdf {
+                            png_len: png.len(),
+                            count,
+                            width,
+                            height,
+                        };
+                        (head, Some(png))
+                    },
+                )
             }
         }
     };
@@ -433,6 +429,10 @@ mod tests {
         c.args(["--exact", "preview_worker::tests::child_delay"])
             .env("FINDX_PREVIEW_DELAY_TEST", "1");
         c
+    }
+    #[test]
+    fn hard_timeout_is_three_seconds() {
+        assert_eq!(HARD_TIMEOUT, Duration::from_secs(3));
     }
     #[test]
     fn timeout_kills_only_owned_worker() {

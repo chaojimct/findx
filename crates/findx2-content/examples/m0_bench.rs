@@ -74,6 +74,7 @@ fn main() {
                         size: t.raw_bytes,
                         meta: t.meta.clone(),
                         tags: Vec::new(),
+                        fingerprint: None,
                     },
                     &t.text,
                 ) {

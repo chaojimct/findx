@@ -95,6 +95,8 @@ pub mod property_columns;
 
 #[cfg(windows)]
 pub mod native_tray;
+#[cfg(windows)]
+pub mod native_hotkey;
 
 pub mod indexed_depth;
 pub mod indexed_siblings;
@@ -108,3 +110,5 @@ pub mod installer_health;
 pub mod gui_quit;
 
 pub mod legacy_compat;
+
+pub mod screenshot_mode;

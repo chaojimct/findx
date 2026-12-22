@@ -1,0 +1,37 @@
+[package]
+name = "findx-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+findx2-core = { path = "../crates/findx2-core" }
+findx2-content = { path = "../crates/findx2-content" }
+
+[[bin]]
+name = "query_parser"
+path = "fuzz_targets/query_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tri_parse"
+path = "fuzz_targets/tri_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "content_extract"
+path = "fuzz_targets/content_extract.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

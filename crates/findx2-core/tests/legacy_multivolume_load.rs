@@ -131,6 +131,7 @@ fn write_legacy_flat(root: &std::path::Path) -> V6Manifest {
         dir_paths_len: 0,
         metadata_ready: true,
         wal_seq: 0,
+        segments: Default::default(),
         volumes: vec![
             V6Volume {
                 letter: b'E',

@@ -4,6 +4,7 @@ use crate::search_logic::{format_size_known, format_time, highlight_segments};
 use findx2_ipc::SearchHitDto;
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{Icon, IconName, h_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -48,6 +49,7 @@ impl TableDelegate for ResultsTable {
         let right_owner = owner.clone();
         let up_owner = owner.clone();
         let press_owner = owner.clone();
+        let hover_owner = owner.clone();
         let painted_scope = owner.read_with(cx, |view, _| view.row_paint_scope(true)).ok().flatten();
         let selected = owner
             .read_with(cx, |view, cx| view.context_row_selected(true, row, cx))
@@ -73,6 +75,9 @@ impl TableDelegate for ResultsTable {
             .cloned();
         div()
             .id(("row", row))
+            .on_hover(move |hovering: &bool, _, cx| {
+                let _ = hover_owner.update(cx, |view, cx| view.set_results_hovered(*hovering, cx));
+            })
             // 剪切板来源行淡化（粘贴/Ctrl+C 后集合更新即恢复）。
             .when(cut, |v| v.opacity(0.55))
             // Selection is a full-row fill, never an accent underline.
@@ -155,6 +160,7 @@ impl TableDelegate for ResultsTable {
             _ => "修改时间".into(),
         };
         let tokens = *cx.global::<crate::theme::FindxTokens>();
+        let dbl_owner = self.owner.clone();
         h_flex()
             .id(("th-search-sort", col_ix))
             .w_full()
@@ -189,6 +195,12 @@ impl TableDelegate for ResultsTable {
                     .size_3()
                     .text_color(tokens.accent),
                 )
+            })
+            .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
+                if event.click_count == 2 {
+                    let _ = dbl_owner.update(cx, |view, cx| view.autofit_columns_on_header_dblclick(cx));
+                    cx.stop_propagation();
+                }
             })
             .on_click(move |_, _, cx| {
                 let _ = owner.update(cx, |view, cx| {
@@ -364,7 +376,7 @@ impl TableDelegate for ResultsTable {
                 .into_any_element();
         }
         let text = match col {
-            1 => hit.path.clone(),
+            1 => crate::search_logic::ellipsize_middle_path(&hit.path, 64),
             2 => format_size_known(hit.size, hit.mtime, hit.is_directory),
             _ => format_time(hit.mtime),
         };
@@ -380,7 +392,12 @@ impl TableDelegate for ResultsTable {
     }
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let label = self.owner.read_with(cx, |view, cx| view.search_empty_message(cx)).unwrap_or_default();
+        let unindexed = self
+            .owner
+            .read_with(cx, |view, cx| view.unindexed_volumes_for_prompt(cx))
+            .unwrap_or_default();
         let tokens = *cx.global::<crate::theme::FindxTokens>();
+        let owner = self.owner.clone();
         div()
             .size_full()
             .flex()
@@ -390,11 +407,27 @@ impl TableDelegate for ResultsTable {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(360.))
+                    .max_w(px(420.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
                     .text_center()
                     .whitespace_normal()
                     .text_color(tokens.text_secondary)
-                    .child(label),
+                    .child(label)
+                    .when(!unindexed.is_empty(), |this| {
+                        this.child(
+                            Button::new("search-add-unindexed-volumes")
+                                .primary()
+                                .h(px(30.))
+                                .label("加入索引并重建")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    let owner = owner.clone();
+                                    let _ = owner.update(cx, |view, cx| view.one_click_add_index(cx));
+                                })),
+                        )
+                    }),
             )
     }
     fn has_more(&self, _: &App) -> bool {

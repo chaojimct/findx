@@ -35,6 +35,81 @@ fn effective_sort_field(store: &IndexStore, q: &ParsedQuery) -> SortField {
     }
 }
 
+/// X2：最匹配排序的查询词列表（裸词 + 单关键词，统一小写）。
+fn relevance_terms(q: &ParsedQuery) -> Vec<String> {
+    let mut terms: Vec<String> = q
+        .name_terms
+        .iter()
+        .chain(q.substring.iter())
+        .map(|s| s.to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+/// X2：最匹配权重（纯函数，便于单测）。
+///
+/// 权重口径（分数越高越靠前）：
+/// - 名称命中查询词：完全相同词干 +80、前缀命中 +50、包含 +25；
+/// - 程序 / 脚本（exe/msi/lnk/bat/cmd/com/ps1/py/js/ts/sh/app）+40，文档（pdf/doc/docx/xls/xlsx/ppt/pptx/md/txt/rtf）+20；
+/// - 临时 / 备份后缀（tmp/log/bak/old）+? 降权 -15；
+/// - 低优先目录（node_modules/target/dist/build/.git/vendor/__pycache__/tmp/temp/cache/.cache/WinSxS/Windows/AppData/Local/Temp）每级 -40，最多 -120；
+/// - 名字越短略加分（最多 +10），避免长杂名压过短名。
+pub fn relevance_score(name: &str, path: &str, terms: &[String]) -> i64 {
+    let mut score = 0i64;
+    let lname = name.to_lowercase();
+    let stem = lname.rsplit_once('.').map(|(s, _)| s).unwrap_or(&lname);
+    let ext = lname.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match ext {
+        "exe" | "msi" | "lnk" | "bat" | "cmd" | "com" | "ps1" | "py" | "js" | "ts" | "sh"
+        | "app" => score += 40,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "md" | "txt" | "rtf" => {
+            score += 20
+        }
+        "tmp" | "log" | "bak" | "old" => score -= 15,
+        _ => {}
+    }
+    let mut penalty = 0i64;
+    let lpath = path.to_lowercase();
+    for seg in lpath.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        let low = matches!(
+            seg,
+            "node_modules"
+                | "target"
+                | "dist"
+                | "build"
+                | ".git"
+                | "vendor"
+                | "__pycache__"
+                | "tmp"
+                | "temp"
+                | "cache"
+                | ".cache"
+                | "winsxs"
+                | "windows"
+        );
+        let appdata_temp = lpath.contains("appdata\\local\\temp")
+            || lpath.contains("appdata/local/temp");
+        if low || appdata_temp {
+            penalty -= 40;
+        }
+    }
+    score += penalty.max(-120);
+    for t in terms {
+        if stem == t {
+            score += 80;
+        } else if lname.starts_with(t) {
+            score += 50;
+        } else if lname.contains(t) {
+            score += 25;
+        }
+    }
+    score += 10 - (lname.chars().count().min(10) as i64);
+    score
+}
+
 /// 启动历史路径归一化：与 service `launch_hist` 的键口径一致（小写、反斜杠）。
 pub fn normalize_launch_path(path: &str) -> String {
     path.replace('/', "\\").to_lowercase()
@@ -822,7 +897,7 @@ impl SearchEngine {
             self.metadata_overlay.put(idx, size, mtime, ctime);
             // 物理口径：overlay 只带逻辑大小，所以这里沿用索引里已有的 `allocated`；
             // 两侧都未知时保持 None，目录聚合如实标成「未覆盖」。
-            let alloc = guard.entries.get(idx).map(|e| e.allocated).unwrap_or(0);
+            let alloc = guard.allocated.get(idx);
             let alloc_opt = (alloc != 0).then_some(alloc);
             usage.overlay_delta(parent, old, size, was_unknown, idx, alloc_opt, alloc_opt);
         }
@@ -980,15 +1055,44 @@ impl SearchEngine {
     /// - `total` 是「截断与排序前」的全部匹配条目数，用于 GUI 状态栏「匹配 N 条」。
     ///   Everything 左下角显示的就是这个数；查询 `android` 全盘可能 8M+。
     pub fn search(&self, q: &ParsedQuery, opt: &SearchOptions) -> Result<(Vec<SearchHit>, u32)> {
+        // X6：交互式名字搜索固定走独立搜索 lane，不被内容构建/大查询占用全局 rayon 池拖慢。
+        crate::lanes::run_search_lane(|| self.search_impl(q, opt))
+    }
+
+    fn search_impl(&self, q: &ParsedQuery, opt: &SearchOptions) -> Result<(Vec<SearchHit>, u32)> {
         let store = self.store.read();
         let rev = self.revision.load(Ordering::Relaxed);
-        // P0-3：`path:` 查询复用缓存表（非 path: 查询零开销，见 `dir_path_table_cached`）。
-        let dir_table = if q.path_match.is_some() {
+        // P0-3：`path:` 查询复用缓存表；W2 起 `sort:path` 排序也复用同一张表（零分配路径键）。
+        let dir_table = if q.path_match.is_some()
+            || effective_sort_field(&store, q) == SortField::Path
+        {
             self.dir_path_table_cached(&store, rev)
         } else {
             None
         };
-        Self::search_inner(&store, q, opt, &self.metadata_overlay, None, dir_table.as_deref())
+        let (mut hits, mut total) =
+            Self::search_inner(&store, q, opt, &self.metadata_overlay, None, dir_table.as_deref())?;
+        // P2 同音错字容错：汉字 query 字面 0 结果时改写成全拼再搜一次（如「年度报高」→
+        // niandubaogao 命中「年度报告」）。只做一次、只在 0 命中时触发，不改变正常路径。
+        #[cfg(feature = "pinyin")]
+        if total == 0 {
+            if let Some(q2) = homophone_fallback_query(q, opt) {
+                if let Ok((h2, t2)) = Self::search_inner(
+                    &store,
+                    &q2,
+                    opt,
+                    &self.metadata_overlay,
+                    None,
+                    dir_table.as_deref(),
+                ) {
+                    if t2 > 0 {
+                        hits = h2;
+                        total = t2;
+                    }
+                }
+            }
+        }
+        Ok((hits, total))
     }
 
     /// 分页搜索（GUI 无限滚动 / IPC 分页用）。
@@ -1016,6 +1120,22 @@ impl SearchEngine {
     /// 会话可复用的查询限纯字面 fused 路径（pin/parent:/OR/ext/regex/glob 回退全量）。
     /// 注：门控是解析结构而非文本前缀（修饰符前置语法下文本前缀 ≠ 语义前缀）。
     pub fn search_paged(
+        &self,
+        query_text: &str,
+        q: &ParsedQuery,
+        opt: &SearchOptions,
+        offset: usize,
+        limit: usize,
+        cancel: Option<&AtomicBool>,
+        session: Option<u64>,
+    ) -> Result<(Vec<SearchHit>, u32)> {
+        // X6：分页搜索（含缓存命中）同样走搜索 lane，与内容构建 lane 隔离。
+        crate::lanes::run_search_lane(|| {
+            self.search_paged_impl(query_text, q, opt, offset, limit, cancel, session)
+        })
+    }
+
+    fn search_paged_impl(
         &self,
         query_text: &str,
         q: &ParsedQuery,
@@ -1088,7 +1208,10 @@ impl SearchEngine {
                 };
                 // P0-3：`path:` 查询复用按 revision 缓存的目录表（只建一次；
                 // 非 path: 查询不进这里，零开销；SMALL_HITS 小路也用此表，免逐条回溯）。
-                let dir_table = if q.path_match.is_some() {
+                // W2：`sort:path` 排序也用同一张表构造无分配路径键。
+                let dir_table = if q.path_match.is_some()
+                    || effective_sort_field(&store, q) == SortField::Path
+                {
                     self.dir_path_table_cached(&store, rev_now)
                 } else {
                     None
@@ -1142,11 +1265,11 @@ impl SearchEngine {
                             top_try
                         } else {
                             let k = want_end.max(PAGE_CACHE_TOP).min(filtered.len());
-                            Self::sort_top_k(&store, &self.metadata_overlay, &filtered, q, k, opt.launch_path_scores.as_deref())
+                            Self::sort_top_k(&store, &self.metadata_overlay, &filtered, q, k, opt.launch_path_scores.as_deref(), dir_table_ref)
                         }
                     } else {
                         let k = want_end.max(PAGE_CACHE_TOP).min(filtered.len());
-                        Self::sort_top_k(&store, &self.metadata_overlay, &filtered, q, k, opt.launch_path_scores.as_deref())
+                        Self::sort_top_k(&store, &self.metadata_overlay, &filtered, q, k, opt.launch_path_scores.as_deref(), dir_table_ref)
                     };
                     // P0-2：续写后刷新会话基（收窄集 + 新 top，下一次继续复用）。
                     self.session_store(
@@ -1157,7 +1280,7 @@ impl SearchEngine {
                 } else {
                     let total = unordered.len() as u32;
                     let k = want_end.max(PAGE_CACHE_TOP).min(unordered.len());
-                    let top = Self::sort_top_k(&store, &self.metadata_overlay, &unordered, q, k, opt.launch_path_scores.as_deref());
+                    let top = Self::sort_top_k(&store, &self.metadata_overlay, &unordered, q, k, opt.launch_path_scores.as_deref(), dir_table_ref);
                     // P0-2：miss 全量扫描后刷新会话基（续写链越走集合越小）。
                     // 带启动历史时不写会话基：加权顺序只属于本次查询，不能污染后续无加权复用。
                     if opt.launch_path_scores.is_none() {
@@ -1254,7 +1377,7 @@ impl SearchEngine {
         let flat_us = t_flat.elapsed().as_micros();
         let total = hits.len() as u32;
         let t_fin = std::time::Instant::now();
-        let out = Self::finalize_hits(store, &mut hits, q, opt, overlay, pin_res_ref)?;
+        let out = Self::finalize_hits(store, &mut hits, q, opt, overlay, pin_res_ref, dir_table)?;
         let fin_us = t_fin.elapsed().as_micros();
         if dbg {
             eprintln!(
@@ -1687,6 +1810,7 @@ impl SearchEngine {
         opt: &SearchOptions,
         overlay: &MetaOverlay,
         pin_res: &PinList<'_>,
+        dir_table: Option<&DirPathTable>,
     ) -> Result<Vec<SearchHit>> {
         let limit = q.limit as usize;
         if limit == 0 {
@@ -1695,8 +1819,15 @@ impl SearchEngine {
         let _dbg_fin = std::env::var("FINDX2_DEBUG_SEARCH").is_ok();
         let _t_sort = std::time::Instant::now();
         let _hits_total = hits.len();
-        let ordered: Vec<u32> =
-            Self::sort_top_k(store, overlay, hits, q, limit, opt.launch_path_scores.as_deref());
+        let ordered: Vec<u32> = Self::sort_top_k(
+            store,
+            overlay,
+            hits,
+            q,
+            limit,
+            opt.launch_path_scores.as_deref(),
+            dir_table,
+        );
         let _sort_us = _t_sort.elapsed().as_micros();
         let (out, stats) =
             Self::build_hit_page(store, &ordered, q, opt, overlay, pin_res, _dbg_fin)?;
@@ -1726,6 +1857,7 @@ impl SearchEngine {
         q: &ParsedQuery,
         k: usize,
         launch: Option<&std::collections::HashMap<String, u64>>,
+        dir_table: Option<&DirPathTable>,
     ) -> Vec<u32> {
         if k == 0 || hits.is_empty() {
             return vec![];
@@ -1749,7 +1881,7 @@ impl SearchEngine {
                             sa.cmp(&sb)
                         }
                     };
-                    select_top_k_then_sort(&mut out, k, cmp);
+                    select_top_k_then_sort_par(&mut out, k, cmp);
                     out
                 }
             }
@@ -1769,7 +1901,7 @@ impl SearchEngine {
                             sa.cmp(&sb)
                         }
                     };
-                    select_top_k_then_sort(&mut out, k, cmp);
+                    select_top_k_then_sort_par(&mut out, k, cmp);
                     out
                 }
             }
@@ -1789,8 +1921,40 @@ impl SearchEngine {
                             sa.cmp(&sb)
                         }
                     };
-                    select_top_k_then_sort(&mut out, k, cmp);
+                    select_top_k_then_sort_par(&mut out, k, cmp);
                     out
+                }
+            }
+            // X2 最匹配排序：程序/脚本优先、低优先目录降权、贴近查询词加分；同分按名字升序、再按 entry_idx 稳定。
+            SortField::Relevance => {
+                let v = hits;
+                if v.is_empty() {
+                    vec![]
+                } else {
+                    let terms = relevance_terms(q);
+                    let desc = q.sort_desc;
+                    let mut keyed: Vec<(u32, i64, String)> = v
+                        .par_iter()
+                        .map(|&idx| {
+                            let e = &store.entries[idx as usize];
+                            let name = String::from_utf8_lossy(store.name_bytes(e)).to_string();
+                            let path = store.entry_display_path(idx as usize).unwrap_or_default();
+                            let score = relevance_score(&name, &path, &terms);
+                            (idx, score, name.to_lowercase())
+                        })
+                        .collect();
+                    let cmp_key = |a: &(u32, i64, String), b: &(u32, i64, String)| {
+                        let primary = if desc {
+                            b.1.cmp(&a.1)
+                        } else {
+                            a.1.cmp(&b.1)
+                        };
+                        primary
+                            .then_with(|| a.2.cmp(&b.2))
+                            .then_with(|| a.0.cmp(&b.0))
+                    };
+                    select_top_k_slice_then_sort_par(&mut keyed, k, cmp_key);
+                    keyed.into_iter().map(|(idx, _, _)| idx).collect()
                 }
             }
             // Name 排序热路径：避免 to_string() 堆分配（之前对每条 hit 都构造 String 塞 BinaryHeap，
@@ -1822,7 +1986,7 @@ impl SearchEngine {
                                     let nb = store.name_bytes(&store.entries[*b as usize]);
                                     na.cmp(nb)
                                 };
-                                select_top_k_then_sort(&mut rest, k - boosted.len(), cmp);
+                                select_top_k_then_sort_par(&mut rest, k - boosted.len(), cmp);
                                 let mut out = boosted;
                                 out.extend(rest);
                                 return out;
@@ -1840,7 +2004,7 @@ impl SearchEngine {
                             na.cmp(nb)
                         }
                     };
-                    select_top_k_then_sort(&mut out, k, cmp);
+                    select_top_k_then_sort_par(&mut out, k, cmp);
                     out
                 }
             }
@@ -1852,6 +2016,9 @@ impl SearchEngine {
                 let v = hits;
                 if v.is_empty() {
                     vec![]
+                } else if let Some(table) = dir_table {
+                    // W2 folderRanks：无分配分段键（与旧 String 路径比较逐条等价）。
+                    sort_path_keys(store, table, v, k, q.sort_desc)
                 } else {
                     let desc = q.sort_desc;
                     let mut keyed: Vec<(u32, String)> = v
@@ -1864,7 +2031,7 @@ impl SearchEngine {
                         })
                         .collect();
                     // tie 决胜：路径相等时按 entry_idx 升序（理由见 select_top_k_then_sort）。
-                    let mut cmp_key =
+                    let cmp_key =
                         |a: &(u32, String), b: &(u32, String)| -> std::cmp::Ordering {
                             let primary = if desc {
                                 b.1.cmp(&a.1)
@@ -1873,12 +2040,7 @@ impl SearchEngine {
                             };
                             primary.then_with(|| a.0.cmp(&b.0))
                         };
-                    if keyed.len() > k {
-                        let pivot = k - 1;
-                        keyed.select_nth_unstable_by(pivot, &mut cmp_key);
-                        keyed.truncate(k);
-                    }
-                    keyed.sort_unstable_by(&mut cmp_key);
+                    select_top_k_slice_then_sort_par(&mut keyed, k, cmp_key);
                     keyed.into_iter().map(|(idx, _)| idx).collect()
                 }
             }
@@ -2009,7 +2171,7 @@ impl SearchEngine {
                         if let Some(e) = g.entries.get(idx as usize) {
                             let mut bytes = [0u8; 26];
                             bytes[..8].copy_from_slice(&e.size.to_le_bytes());
-                            bytes[8..16].copy_from_slice(&e.allocated.to_le_bytes());
+                            bytes[8..16].copy_from_slice(&g.allocated.get(idx as usize).to_le_bytes());
                             bytes[16..20].copy_from_slice(&e.mtime.to_le_bytes());
                             bytes[20..24].copy_from_slice(&e.ctime.to_le_bytes());
                             bytes[24..26].copy_from_slice(&e._pad.to_le_bytes());
@@ -2079,7 +2241,7 @@ impl SearchEngine {
                 if let Some(e) = g.entries.get(idx as usize) {
                     let mut bytes = [0u8; 26];
                     bytes[..8].copy_from_slice(&e.size.to_le_bytes());
-                    bytes[8..16].copy_from_slice(&e.allocated.to_le_bytes());
+                    bytes[8..16].copy_from_slice(&g.allocated.get(idx as usize).to_le_bytes());
                     bytes[16..20].copy_from_slice(&e.mtime.to_le_bytes());
                     bytes[20..24].copy_from_slice(&e.ctime.to_le_bytes());
                     bytes[24..26].copy_from_slice(&e._pad.to_le_bytes());
@@ -2306,7 +2468,7 @@ impl SearchEngine {
         let was_unknown = self.metadata_overlay.get(idx).is_none();
         // `patch_entry_metadata` 不改 `allocated`（回填只补 size/mtime/ctime），
         // 所以物理口径前后一致。
-        let alloc = g.entries.get(idx).map(|e| e.allocated).unwrap_or(0);
+        let alloc = g.allocated.get(idx);
         let alloc_opt = (alloc != 0).then_some(alloc);
         g.patch_entry_metadata(idx, size, mtime, ctime)?;
         self.usage.lock().metadata_sync(parent, old, size, was_unknown, idx, alloc_opt, alloc_opt);
@@ -2500,24 +2662,46 @@ fn collect_pinyin_needles(q: &ParsedQuery, opt: &SearchOptions) -> Vec<String> {
     }
     let mut out: Vec<String> = Vec::new();
     if !q.name_terms.is_empty() {
-        out.extend(q.name_terms.iter().filter(|s| !s.is_empty()).cloned());
+        out.extend(q.name_terms.iter().filter(|s| !s.is_empty()).map(|s| pinyin_separator_pattern(s)));
     } else if let Some(s) = q.substring.as_ref() {
         if !s.is_empty() {
-            out.push(s.clone());
+            out.push(pinyin_separator_pattern(s));
         }
     }
     // startwith/endwith 与 Windows 一样走拼音：`startwith:bei` 能命中「北京」
     if let Some(s) = q.starts_with.as_ref() {
         if !s.is_empty() && !out.iter().any(|x| x == s) {
-            out.push(s.clone());
+            out.push(pinyin_separator_pattern(s));
         }
     }
     if let Some(s) = q.ends_with.as_ref() {
         if !s.is_empty() && !out.iter().any(|x| x == s) {
-            out.push(s.clone());
+            out.push(pinyin_separator_pattern(s));
         }
     }
     out
+}
+
+/// P1 音节分隔：查询里的 `'` / `’` 作为硬音节边界。
+///
+/// ib-matcher 0.4.5 原生不支持 `xi'an`（实测只匹配带撇号的字面串）。把内部撇号改写成
+/// 正则 `'?` 后，`xi'?an` 只匹配「西 + 安 / 西 + 岸」这类两个音节拼出的名字，
+/// 不再匹配单音节 `先 / 线`；普通 `xian` 不受影响（仍匹配 西安 / 先 / 线）。
+/// 仅在 `collect_pinyin_needles`（拼音 matcher 专用串）里改写，字面匹配仍按原样保留。
+#[cfg(feature = "pinyin")]
+fn pinyin_separator_pattern(needle: &str) -> String {
+    if !needle.contains('\'') && !needle.contains('’') {
+        return needle.to_string();
+    }
+    let segs: Vec<&str> = needle
+        .split(['\'', '’'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.len() < 2 {
+        return needle.to_string();
+    }
+    let joined = segs.join("'?");
+    if joined.is_empty() { needle.to_string() } else { joined }
 }
 
 /// P0-P2（ASCII 门）：参与 pin 收集的 needle 是否全为纯 ASCII。
@@ -2565,6 +2749,52 @@ fn build_pinyin_matcher(needle: &str) -> Result<IbRegex<'_>> {
         .map_err(|e| crate::Error::Query(format!("拼音 matcher 构建失败: {e}")))
 }
 
+/// 同音错字容错（P2）：把「纯汉字 needle」改写成全拼 ASCII 串，交给拼音 matcher 重搜。
+/// 仅处理单 substring / 单 name_term、无正则/glob/扩展名等结构修饰的查询；返回 None 表示不适用。
+#[cfg(feature = "pinyin")]
+fn homophone_fallback_query(q: &ParsedQuery, opt: &SearchOptions) -> Option<ParsedQuery> {
+    if !opt.allow_pinyin || q.pinyin_only || q.no_pinyin || q.case_sensitive {
+        return None;
+    }
+    if q.regex_pattern.is_some()
+        || q.glob_pattern.is_some()
+        || !q.or_branches.is_empty()
+        || q.parent_path.is_some()
+        || q.path_match.is_some()
+    {
+        return None;
+    }
+    let src: &str = if q.name_terms.len() == 1 {
+        // 解析器对单裸词会同时写 name_terms[0] 与 substring（两者一致），优先取 name_terms。
+        q.name_terms[0].as_str()
+    } else if q.name_terms.is_empty() {
+        q.substring.as_deref()?
+    } else {
+        return None;
+    };
+    if src.is_empty() || !src.chars().any(findx2_pinyin::is_cjk) {
+        return None;
+    }
+    let mut py = String::new();
+    for ch in src.chars() {
+        if ch.is_ascii_alphanumeric() {
+            py.push(ch.to_ascii_lowercase());
+        } else if findx2_pinyin::is_cjk(ch) {
+            let (full, _) = findx2_pinyin::pinyin_of(ch)?;
+            py.push_str(full);
+        } else {
+            return None; // 含符号/空格等：不做同音改写
+        }
+    }
+    if py.len() < 2 || py.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut q2 = q.clone();
+    q2.name_terms.clear();
+    q2.substring = Some(py);
+    Some(q2)
+}
+
 fn fused_scan(
     store: &IndexStore,
     overlay: &MetaOverlay,
@@ -2572,7 +2802,7 @@ fn fused_scan(
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u32>> {
     let n = store.entries.len() as u32;
-    fused_scan_par(store, overlay, q, (0..n).into_par_iter(), cancel)
+    fused_scan_par(store, overlay, q, (0..n).into_par_iter(), n as usize, cancel)
 }
 
 /// 候选集版本：trigram 剪枝后只在候选 idx 上跑同一套融合过滤。
@@ -2584,7 +2814,14 @@ fn fused_scan_cand(
     ids: &[u32],
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u32>> {
-    fused_scan_par(store, overlay, q, ids.into_par_iter().copied(), cancel)
+    fused_scan_par(
+        store,
+        overlay,
+        q,
+        ids.into_par_iter().copied(),
+        ids.len(),
+        cancel,
+    )
 }
 
 /// trigram 剪枝候选（含 pending 并入）。返回 `None` 表示不适合剪枝，应回退全表扫描。
@@ -2703,11 +2940,181 @@ fn pinyin_candidate_ids(store: &IndexStore, q: &ParsedQuery) -> Option<Vec<u32>>
     Some(bm.iter().collect())
 }
 /// 融合扫描主体：`ids` 是并行迭代器（全表 Range 或 trigram 候选 Vec），过滤逻辑完全一致。
+/// ASCII 大小写不敏感的“是否包含 needle”检查：与「先把名字整体拷成 ASCII 小写再 memmem」
+/// 逐字节等价（>127 的字节两边都不变），但省掉每条目一次名字拷贝 + 小写转换
+/// （4.5M 条目约 60 MB 写流量/查询；单字符首键尤其明显）。
+/// `needle` 必须已由 `to_ascii_lowercase()` 归一化且非空。
+#[inline]
+fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return true;
+    }
+    let first = needle[0];
+    let mut i = 0usize;
+    while i + nlen <= hay.len() {
+        let Some(off) = memchr::memchr2(first, first.to_ascii_uppercase(), &hay[i..]) else {
+            return false;
+        };
+        let pos = i + off;
+        if pos + nlen > hay.len() {
+            return false;
+        }
+        if hay[pos..pos + nlen].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+/// 查询级「唯一名字匹配位图」（W2 NameBits）：按 `names_buf` 字节偏移索引，1 bit / 字节
+/// （4.79M 条目 names_buf ~30 MB → 位图 ~3.8 MB，查询结束即释放）。
+///
+/// 用法：候选规模足够大时，对 `IndexStore::name_starts` 里的每个唯一名字**并行**跑一次
+/// matcher 置位；条目遍只做 O(1) 位测试，重复名字（index.js / README.md…）不再反复跑 matcher，
+/// 也不再在每个线程维护 4096 条就清空的 HashMap。候选很窄（trigram 已剪到远小于唯一名字数）
+/// 时仍走旧的每线程小缓存路径，由 [`should_use_name_bits`] 决定。
+struct NameBits {
+    words: Vec<u64>,
+}
+
+impl NameBits {
+    fn new(names_len: usize) -> Self {
+        NameBits {
+            words: vec![0u64; (names_len + 63) / 64],
+        }
+    }
+    #[inline]
+    fn set(&mut self, off: u32) {
+        let o = off as usize;
+        if let Some(w) = self.words.get_mut(o >> 6) {
+            *w |= 1u64 << (o & 63);
+        }
+    }
+    #[inline]
+    fn get(&self, off: u32) -> bool {
+        let o = off as usize;
+        self.words
+            .get(o >> 6)
+            .map_or(false, |&w| (w >> (o & 63)) & 1 != 0)
+    }
+}
+
+/// NameBits 是否划算：位图法对全部唯一名字跑一遍 matcher（并行），缓存法只对候选条目跑。
+/// 候选条目数 ≥ 唯一名字数（有 size/time/attr 前置过滤时要求 ≥2×，因为缓存法只对通过前置
+/// 过滤的条目才算 matcher）才切换到 NameBits。
+fn should_use_name_bits(store: &IndexStore, cand_len: usize, has_prefilter: bool) -> bool {
+    let uniq = store.name_starts.len();
+    if uniq == 0 || store.names_buf.is_empty() || store.name_traits.len() != uniq {
+        return false;
+    }
+    let need = uniq.saturating_mul(if has_prefilter { 2 } else { 1 });
+    cand_len >= need
+}
+
+/// 取 names_buf 中偏移 `off` 处的名字字节（到 NUL 或缓冲末尾）。
+#[inline]
+fn name_bytes_at(names: &[u8], off: u32) -> &[u8] {
+    let o = off as usize;
+    let Some(rest) = names.get(o..) else {
+        return &[];
+    };
+    match rest.iter().position(|&b| b == 0) {
+        Some(r) => &rest[..r],
+        None => rest,
+    }
+}
+
+/// 字面路径的 NameBits：对每个唯一名字跑与 `fused_scan_par` 完全相同的字面 matcher
+/// （AND-needles；纯 ASCII + CI 走 `contains_ascii_ci`；其余走 lower + memmem）。
+fn build_literal_name_bits(
+    store: &IndexStore,
+    finders: &[memmem::Finder<'static>],
+    needles: &[Vec<u8>],
+    ascii_ci: bool,
+    case_sensitive: bool,
+) -> NameBits {
+    let starts = &store.name_starts;
+    let names = &store.names_buf;
+    let threads = rayon::current_num_threads().max(1);
+    let chunk = (starts.len() / (threads * 4)).max(4096);
+    let hits: Vec<Vec<u32>> = starts
+        .par_chunks(chunk)
+        .map(|chunk| {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 256];
+            for &off in chunk {
+                let nb = name_bytes_at(names, off);
+                let m = if ascii_ci {
+                    needles.iter().all(|n| contains_ascii_ci(nb, n))
+                } else if case_sensitive {
+                    finders.iter().all(|f| f.find(nb).is_some())
+                } else if nb.len() <= buf.len() {
+                    for (d, &b) in buf[..nb.len()].iter_mut().zip(nb.iter()) {
+                        *d = b.to_ascii_lowercase();
+                    }
+                    let lb = &buf[..nb.len()];
+                    finders.iter().all(|f| f.find(lb).is_some())
+                } else {
+                    let lb: Vec<u8> = nb.iter().map(|b| b.to_ascii_lowercase()).collect();
+                    finders.iter().all(|f| f.find(&lb).is_some())
+                };
+                if m {
+                    out.push(off);
+                }
+            }
+            out
+        })
+        .collect();
+    let mut bits = NameBits::new(names.len());
+    for chunk_hits in hits {
+        for off in chunk_hits {
+            bits.set(off);
+        }
+    }
+    bits
+}
+
+/// 拼音路径的 NameBits：每个 rayon 分块持有一份 `IbRegex` clone（与 `fused_scan_pinyin_par`
+/// 相同的 per-thread clone 约定），对每个唯一名字跑一次 AND 匹配。
+#[cfg(feature = "pinyin")]
+fn build_pinyin_name_bits(store: &IndexStore, pin_res: &[IbRegex<'_>]) -> NameBits {
+    let starts = &store.name_starts;
+    let names = &store.names_buf;
+    let threads = rayon::current_num_threads().max(1);
+    let chunk = (starts.len() / (threads * 4)).max(4096);
+    let hits: Vec<Vec<u32>> = starts
+        .par_chunks(chunk)
+        .map(|chunk| {
+            let pin_local = pin_res.to_vec();
+            let mut out = Vec::new();
+            for &off in chunk {
+                let nb = name_bytes_at(names, off);
+                // SAFETY：建索引阶段已保证 name 是合法 UTF-8（与 fused_scan_pinyin_par 同约定）。
+                let s = unsafe { std::str::from_utf8_unchecked(nb) };
+                if pin_local.iter().all(|re| re.find(s).is_some()) {
+                    out.push(off);
+                }
+            }
+            out
+        })
+        .collect();
+    let mut bits = NameBits::new(names.len());
+    for chunk_hits in hits {
+        for off in chunk_hits {
+            bits.set(off);
+        }
+    }
+    bits
+}
+
 fn fused_scan_par<PI>(
     store: &IndexStore,
     overlay: &MetaOverlay,
     q: &ParsedQuery,
     ids: PI,
+    cand_len: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u32>>
 where
@@ -2744,6 +3151,11 @@ where
         .iter()
         .map(|n| memmem::Finder::new(n.as_slice()).into_owned())
         .collect();
+    // 纯 ASCII needle + 大小写不敏感：可直接在原始名字字节上做 ASCII CI 查找，免去每条的
+    // 栈缓冲拷贝与小写转换（名字里的非 ASCII 字节两侧都原样保留，语义与 lower+memmem 一致）。
+    let ascii_ci = !q.case_sensitive
+        && !needles_owned.is_empty()
+        && needles_owned.iter().all(|n| n.is_ascii());
 
     let only_files = q.only_files;
     let only_dirs = q.only_dirs;
@@ -2764,6 +3176,26 @@ where
     let any_time_filter =
         mtime_min.is_some() || mtime_max.is_some() || ctime_min.is_some() || ctime_max.is_some();
 
+    // W2 NameBits：候选足够宽时，对全部唯一名字并行算一次匹配位图，条目遍只查位。
+    let name_bits = if !finders.is_empty()
+        && should_use_name_bits(
+            store,
+            cand_len,
+            any_size_filter || any_time_filter || attrib_must != 0,
+        )
+    {
+        Some(build_literal_name_bits(
+            store,
+            &finders,
+            &needles_owned,
+            ascii_ci,
+            case_sensitive,
+        ))
+    } else {
+        None
+    };
+    let name_bits_ref = name_bits.as_ref();
+
     // par_iter().fold + reduce：每个线程 chunk 内 push 进一个 Vec，最后一次性 extend 到主 Vec。
     // 这比 .collect::<Vec<_>>() 在大候选 + 大命中时更稳，避免 rayon 默认中间结构反复分配。
     let _dbg = std::env::var("FINDX2_DEBUG_SEARCH").is_ok();
@@ -2774,7 +3206,9 @@ where
         0
     };
     let result = ids
-        .try_fold(Vec::new as fn() -> Vec<u32>, |mut acc, idx| -> Result<Vec<u32>> {
+        .try_fold(
+            || (Vec::<u32>::new(), HashMap::<u32, bool>::new()),
+            |(mut acc, mut name_cache), idx| -> Result<(Vec<u32>, HashMap<u32, bool>)> {
             // 取消检查：每 4096 条一次（P0-1），分支可预测，热循环开销忽略。
             if idx & 0xFFF == 0 && is_cancelled(cancel) {
                 return Err(Error::Cancelled);
@@ -2782,91 +3216,116 @@ where
             let e = unsafe { store.entries.get_unchecked(idx as usize) };
             // 1) deleted（最常 false，先剪枝）
             if e.is_deleted() {
-                return Ok(acc);
+                return Ok((acc, name_cache));
             }
             if check_deleted_bm && (store.deleted.contains(idx) || store.policy_excluded.contains(idx)) {
-                return Ok(acc);
+                return Ok((acc, name_cache));
             }
             // 2) dir/file 类型
             let is_dir = e.is_dir_entry();
             if only_files && is_dir {
-                return Ok(acc);
+                return Ok((acc, name_cache));
             }
             if only_dirs && !is_dir {
-                return Ok(acc);
+                return Ok((acc, name_cache));
             }
             // 3) attribute mask
             if attrib_must != 0 {
                 let a = e.attrs & 0xff;
                 if (a & attrib_must) != attrib_must {
-                    return Ok(acc);
+                    return Ok((acc, name_cache));
                 }
             }
             // 4) 元数据：size 仅 metadata_ready 后可信；单条未验证位在全局位翻回后仍然排除。
             if any_size_filter {
-                if e.metadata_unverified() { return Ok(acc); }
+                if e.metadata_unverified() { return Ok((acc, name_cache)); }
                 if let Some(v) = size_min {
                     if e.size < v {
-                        return Ok(acc);
+                        return Ok((acc, name_cache));
                     }
                 }
                 if let Some(v) = size_max {
                     if e.size > v {
-                        return Ok(acc);
+                        return Ok((acc, name_cache));
                     }
                 }
             }
             if any_time_filter {
-                if e.metadata_unverified() { return Ok(acc); }
+                if e.metadata_unverified() { return Ok((acc, name_cache)); }
                 let (_, mt, ct) = entry_meta_for_filter(overlay, store, idx);
                 if let Some(v) = mtime_min {
                     if mt < v {
-                        return Ok(acc);
+                        return Ok((acc, name_cache));
                     }
                 }
                 if let Some(v) = mtime_max {
                     if mt > v {
-                        return Ok(acc);
+                        return Ok((acc, name_cache));
                     }
                 }
                 if let Some(v) = ctime_min {
                     if ct < v {
-                        return Ok(acc);
+                        return Ok((acc, name_cache));
                     }
                 }
                 if let Some(v) = ctime_max {
                     if ct > v {
-                        return Ok(acc);
+                        return Ok((acc, name_cache));
                     }
                 }
             }
             // 5) 名字 substring（AND）
             // 栈缓冲做即时 ASCII 小写，无堆分配；超长名（>256B，<0.1%）兜底走 heap。
+            // 与拼音路径相同：同一 name_offset 的字面匹配结果缓存在每线程小表里，
+            // 重复名字只做一次（上限 4096，超限清空，内存有界）。
             if !finders.is_empty() {
-                let mut buf = [0u8; 256];
-                let lower_cow;
-                let nb: &[u8] = if case_sensitive {
-                    store.name_bytes(e)
+                let matched = if let Some(bits) = name_bits_ref {
+                    // 唯一名字位图路径：O(1) 位测试，matcher 已对每个唯一名字算过。
+                    bits.get(e.name_offset)
                 } else {
-                    lower_cow = store.name_lower_into(e, &mut buf);
-                    &*lower_cow
-                };
-                for f in finders.iter() {
-                    if f.find(nb).is_none() {
-                        return Ok(acc);
+                    match name_cache.get(&e.name_offset) {
+                        Some(&m) => m,
+                        None => {
+                            let m = if ascii_ci {
+                                let nb = store.name_bytes(e);
+                                needles_owned.iter().all(|n| contains_ascii_ci(nb, n))
+                            } else {
+                                let mut buf = [0u8; 256];
+                                let lower_cow;
+                                let nb: &[u8] = if case_sensitive {
+                                    store.name_bytes(e)
+                                } else {
+                                    lower_cow = store.name_lower_into(e, &mut buf);
+                                    &*lower_cow
+                                };
+                                finders.iter().all(|f| f.find(nb).is_some())
+                            };
+                            if name_cache.len() >= 4096 {
+                                name_cache.clear();
+                            }
+                            name_cache.insert(e.name_offset, m);
+                            m
+                        }
                     }
+                };
+                if !matched {
+                    return Ok((acc, name_cache));
                 }
             }
             acc.push(idx);
-            Ok(acc)
+            Ok((acc, name_cache))
         })
-        .try_reduce(Vec::new as fn() -> Vec<u32>, |mut a, mut b| {
-            if a.len() < b.len() {
-                std::mem::swap(&mut a, &mut b);
-            }
-            a.extend_from_slice(&b);
-            Ok(a)
-        })?;
+        .try_reduce(
+            || (Vec::<u32>::new(), HashMap::<u32, bool>::new()),
+            |(mut a, _ca), (mut b, _cb)| {
+                if a.len() < b.len() {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                a.extend_from_slice(&b);
+                Ok((a, HashMap::new()))
+            },
+        )?
+        .0;
     if _dbg {
         eprintln!(
             "[fused_scan] entries={} hits={} threads={} took={:.2}ms needles={}",
@@ -2906,10 +3365,21 @@ fn fused_scan_pinyin(
         "fused_scan_pinyin 调用方必须保证 pin_res 非空"
     );
     match cands {
-        Some(ids) => fused_scan_pinyin_par(store, overlay, q, pin_res, ids.into_par_iter(), cancel),
+        Some(ids) => {
+            let len = ids.len();
+            fused_scan_pinyin_par(store, overlay, q, pin_res, ids.into_par_iter(), len, cancel)
+        }
         None => {
             let n = store.entries.len() as u32;
-            fused_scan_pinyin_par(store, overlay, q, pin_res, (0..n).into_par_iter(), cancel)
+            fused_scan_pinyin_par(
+                store,
+                overlay,
+                q,
+                pin_res,
+                (0..n).into_par_iter(),
+                n as usize,
+                cancel,
+            )
         }
     }
 }
@@ -2921,6 +3391,7 @@ fn fused_scan_pinyin_par<PI>(
     q: &ParsedQuery,
     pin_res: &[IbRegex<'_>],
     ids: PI,
+    cand_len: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u32>>
 where
@@ -2942,6 +3413,18 @@ where
     let any_time_filter =
         mtime_min.is_some() || mtime_max.is_some() || ctime_min.is_some() || ctime_max.is_some();
 
+    // W2 NameBits（拼音）：对全部唯一名字并行跑 lita matcher 得位图，条目遍只查位。
+    let name_bits = if should_use_name_bits(
+        store,
+        cand_len,
+        any_size_filter || any_time_filter || attrib_must != 0,
+    ) {
+        Some(build_pinyin_name_bits(store, pin_res))
+    } else {
+        None
+    };
+    let name_bits_ref = name_bits.as_ref();
+
     let _dbg = std::env::var("FINDX2_DEBUG_SEARCH").is_ok();
     let _t_par = std::time::Instant::now();
     let _n_threads = if _dbg {
@@ -2955,92 +3438,106 @@ where
     // fold 的 identity 在每线程（及切分）调用一次，clone 数有界；匹配语义与共享引用一致。
     let result = ids
         .try_fold(
-            || (Vec::new(), pin_res.to_vec()),
-            |(mut acc, pin_local), idx| -> Result<(Vec<u32>, Vec<IbRegex<'_>>)> {
+            || (Vec::new(), pin_res.to_vec(), HashMap::<u32, bool>::new()),
+            |(mut acc, pin_local, mut name_cache), idx| -> Result<(Vec<u32>, Vec<IbRegex<'_>>, HashMap<u32, bool>)> {
                 // 取消检查（P0-1）：同 fused_scan_par，每 4096 条一次。
                 if idx & 0xFFF == 0 && is_cancelled(cancel) {
                     return Err(Error::Cancelled);
                 }
                 let e = unsafe { store.entries.get_unchecked(idx as usize) };
                 if e.is_deleted() {
-                    return Ok((acc, pin_local));
+                    return Ok((acc, pin_local, name_cache));
                 }
                 if check_deleted_bm && (store.deleted.contains(idx) || store.policy_excluded.contains(idx)) {
-                    return Ok((acc, pin_local));
+                    return Ok((acc, pin_local, name_cache));
                 }
                 let is_dir = e.is_dir_entry();
                 if only_files && is_dir {
-                    return Ok((acc, pin_local));
+                    return Ok((acc, pin_local, name_cache));
                 }
                 if only_dirs && !is_dir {
-                    return Ok((acc, pin_local));
+                    return Ok((acc, pin_local, name_cache));
                 }
                 if attrib_must != 0 {
                     let a = e.attrs & 0xff;
                     if (a & attrib_must) != attrib_must {
-                        return Ok((acc, pin_local));
+                        return Ok((acc, pin_local, name_cache));
                     }
                 }
                 if any_size_filter {
-                    if e.metadata_unverified() { return Ok((acc, pin_local)); }
+                    if e.metadata_unverified() { return Ok((acc, pin_local, name_cache)); }
                     if let Some(v) = size_min {
                         if e.size < v {
-                            return Ok((acc, pin_local));
+                            return Ok((acc, pin_local, name_cache));
                         }
                     }
                     if let Some(v) = size_max {
                         if e.size > v {
-                            return Ok((acc, pin_local));
+                            return Ok((acc, pin_local, name_cache));
                         }
                     }
                 }
                 if any_time_filter {
-                    if e.metadata_unverified() { return Ok((acc, pin_local)); }
+                    if e.metadata_unverified() { return Ok((acc, pin_local, name_cache)); }
                     let (_, mt, ct) = entry_meta_for_filter(overlay, store, idx);
                     if let Some(v) = mtime_min {
                         if mt < v {
-                            return Ok((acc, pin_local));
+                            return Ok((acc, pin_local, name_cache));
                         }
                     }
                     if let Some(v) = mtime_max {
                         if mt > v {
-                            return Ok((acc, pin_local));
+                            return Ok((acc, pin_local, name_cache));
                         }
                     }
                     if let Some(v) = ctime_min {
                         if ct < v {
-                            return Ok((acc, pin_local));
+                            return Ok((acc, pin_local, name_cache));
                         }
                     }
                     if let Some(v) = ctime_max {
                         if ct > v {
-                            return Ok((acc, pin_local));
+                            return Ok((acc, pin_local, name_cache));
                         }
                     }
                 }
                 // 名字匹配（AND）：lita::Regex 接 &str；name_str 在 UTF-8 校验失败时会用 lossy。
                 // 我们的索引 name 必为合法 UTF-8（建索引时强制），unsafe 走原始字节避免重复校验。
-                let name_bytes = store.name_bytes(e);
-                // SAFETY：建索引阶段已保证 entry.name 是合法 UTF-8（FRN→name 通过 OS API 取的 wide string 转过来）。
-                let name_str = unsafe { std::str::from_utf8_unchecked(name_bytes) };
-                // 用本线程 clone 的 matcher（pin_local），不碰共享实例的内部 cache pool。
-                for re in pin_local.iter() {
-                    if re.find(name_str).is_none() {
-                        return Ok((acc, pin_local));
+                // 名字按 name_offset 去重：同一名字（如大量 index.js / README.md）只跑一次
+                // 拼音 matcher，结果缓存在每线程小表内；超过上限直接清空，内存有界。
+                let matched = if let Some(bits) = name_bits_ref {
+                    bits.get(e.name_offset)
+                } else {
+                    match name_cache.get(&e.name_offset) {
+                        Some(&m) => m,
+                        None => {
+                            let name_bytes = store.name_bytes(e);
+                            // SAFETY：建索引阶段已保证 entry.name 是合法 UTF-8。
+                            let name_str = unsafe { std::str::from_utf8_unchecked(name_bytes) };
+                            let m = pin_local.iter().all(|re| re.find(name_str).is_some());
+                            if name_cache.len() >= 4096 {
+                                name_cache.clear();
+                            }
+                            name_cache.insert(e.name_offset, m);
+                            m
+                        }
                     }
+                };
+                if !matched {
+                    return Ok((acc, pin_local, name_cache));
                 }
                 acc.push(idx);
-                Ok((acc, pin_local))
+                Ok((acc, pin_local, name_cache))
             },
         )
         .try_reduce(
-            || (Vec::new(), pin_res.to_vec()),
-            |(mut a, pa), (mut b, _pb)| {
+            || (Vec::new(), pin_res.to_vec(), HashMap::new()),
+            |(mut a, pa, _ca), (mut b, _pb, _cb)| {
                 if a.len() < b.len() {
                     std::mem::swap(&mut a, &mut b);
                 }
                 a.extend_from_slice(&b);
-                Ok((a, pa))
+                Ok((a, pa, HashMap::new()))
             },
         )?
         .0;
@@ -3060,6 +3557,13 @@ where
 /// 文件名最后一段后缀（小写 ASCII）；无 `.` 或空后缀则 `None`。
 fn entry_ext_lower_ascii(store: &IndexStore, idx: u32) -> Option<String> {
     let e = store.entries.get(idx as usize)?;
+    // 名字特征字节：扩展名长度为 0（无 `.` 或 `.` 在末尾）直接剪掉，不读名字字节。
+    if let Some(t) = store.name_trait_at_offset(e.name_offset) {
+        if (t >> crate::index::NAME_TRAIT_EXT_LEN_SHIFT) & crate::index::NAME_TRAIT_EXT_LEN_MASK == 0
+        {
+            return None;
+        }
+    }
     let name = store.name_str(e).ok()?;
     let (_, ext) = name.rsplit_once('.')?;
     if ext.is_empty() {
@@ -3388,6 +3892,232 @@ fn build_dir_path_table(store: &IndexStore) -> DirPathTable {
         ranges[i] = (start as u32, len as u32);
     }
     DirPathTable { buf, ranges }
+}
+
+/// 路径排序键（W2 folderRanks）：把「卷前缀 + 目录路径 + 文件名」拆成借用分段，
+/// 排序时按分段流式比较，**不再为每个 hit 构造全路径 `String`**。
+///
+/// 旧实现（Schwartzian `Vec<(u32, String)>`）在 429 万命中下要分配数百 MB 的路径串
+/// 并逐条做 `entry_display_path`；分段键的拼接结果与 [`IndexStore::entry_display_path`]
+/// **逐字节相同**（普通盘符 / WSL UNC 前缀 / 目录条目 / 大小写规则），tie 仍由
+/// entry_idx 决胜，因此排序与旧实现逐条等价。
+///
+/// 注：计划里的「目录整数 rank」在根目录文件与子目录竞争时（`C:\z` vs `C:\a\x`、
+/// `C:\_x` vs `C:\a\x`）并不等价于整串字节序——`\`(0x5C) 分隔符本身参与比较，
+/// 整串序不是 (目录, 名字) 元组序；所以这里用精确的无分配分段比较来落地目录排序加速。
+#[derive(Clone)]
+enum PathKeyBody {
+    /// 文件：`vol_prefix + 目录(去首尾 '\') + ["\"] + name(原始大小写)`。
+    File { dir_idx: u32 },
+    /// 目录条目：`vol_prefix + 目录自身小写路径(去首尾 '\')`，整段取自 [`DirPathTable`]。
+    Dir { dir_idx: u32 },
+    /// 兜底（表项缺失 / unix / 异常）：直接存 `entry_display_path` 的结果。
+    Own(String),
+}
+
+#[derive(Clone)]
+struct PathKey {
+    idx: u32,
+    vol: u16,
+    body: PathKeyBody,
+}
+
+/// 每卷的路径前缀字节（与 `compose_volume_dir_path` 的非 unix 分支一致）：
+/// 下标 0 = 无卷信息时的缺省前缀 `C:\`；下标 i+1 对应 `store.volumes[i]`。
+fn build_vol_prefixes(store: &IndexStore) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(store.volumes.len() + 1);
+    out.push(b"C:\\".to_vec());
+    for v in &store.volumes {
+        let bytes: Vec<u8> = if v.is_unix() {
+            Vec::new()
+        } else {
+            let prefix = v.root_prefix.trim_end_matches('\\');
+            let rb = v.root_prefix.as_bytes();
+            let drive_like =
+                v.root_prefix.len() == 3 && rb[1] == b':' && rb[0].is_ascii_alphabetic();
+            if !prefix.is_empty() && !drive_like {
+                let mut s = prefix.as_bytes().to_vec();
+                s.push(b'\\');
+                s
+            } else {
+                let letter = if v.volume_letter == 0 {
+                    'C'
+                } else {
+                    (v.volume_letter as char).to_ascii_uppercase()
+                };
+                format!("{letter}:\\").into_bytes()
+            }
+        };
+        out.push(bytes);
+    }
+    out
+}
+
+#[inline]
+fn trim_bs(mut s: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = s.split_first() {
+        if b == b'\\' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&b, rest)) = s.split_last() {
+        if b == b'\\' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn make_path_key(store: &IndexStore, table: &DirPathTable, idx: u32) -> PathKey {
+    let i = idx as usize;
+    let own = |store: &IndexStore| PathKey {
+        idx,
+        vol: 0,
+        body: PathKeyBody::Own(store.entry_display_path(i).unwrap_or_default()),
+    };
+    let Some(e) = store.entries.get(i) else {
+        return own(store);
+    };
+    let vol = store
+        .volume_for_entry_by_parent(i)
+        .or_else(|| store.volume_for_entry(i));
+    if vol.map(|v| v.is_unix()).unwrap_or(false) {
+        return own(store);
+    }
+    let vol_id = match vol {
+        Some(v) => store
+            .volumes
+            .iter()
+            .position(|x| std::ptr::eq(x, v))
+            .map(|p| p as u16 + 1)
+            .unwrap_or(0),
+        None => 0,
+    };
+    if e.is_dir_entry() {
+        let fr = store.frns.get(i).copied().unwrap_or(0);
+        if let Some(di) = store.directory_for_display(fr, e.dir_idx) {
+            if !trim_bs(table.get(di)).is_empty() {
+                return PathKey {
+                    idx,
+                    vol: vol_id,
+                    body: PathKeyBody::Dir { dir_idx: di },
+                };
+            }
+        }
+        return own(store);
+    }
+    let rel = table.get(e.dir_idx);
+    if rel.is_empty() && !store.resolve_dir_path_lower(e.dir_idx).is_empty() {
+        // 表项缺失但目录确实非根（拓扑序异常等兜底）：走 Own，绝不静默丢目录段。
+        return own(store);
+    }
+    PathKey {
+        idx,
+        vol: vol_id,
+        body: PathKeyBody::File {
+            dir_idx: e.dir_idx,
+        },
+    }
+}
+
+/// 取路径键的分段借用视图（最多 4 段：卷前缀 / 目录 / 分隔符 / 文件名）。
+#[inline]
+fn path_key_segments<'a>(
+    k: &'a PathKey,
+    store: &'a IndexStore,
+    table: &'a DirPathTable,
+    vols: &'a [Vec<u8>],
+) -> ([&'a [u8]; 4], usize) {
+    const E: &[u8] = b"";
+    match &k.body {
+        PathKeyBody::Own(s) => ([s.as_bytes(), E, E, E], 1),
+        PathKeyBody::Dir { dir_idx } => {
+            let vp: &[u8] = &vols[k.vol as usize];
+            let rel = trim_bs(table.get(*dir_idx));
+            ([vp, rel, E, E], 2)
+        }
+        PathKeyBody::File { dir_idx } => {
+            let vp: &[u8] = &vols[k.vol as usize];
+            let rel = trim_bs(table.get(*dir_idx));
+            let ent = &store.entries[k.idx as usize];
+            let name = store.name_bytes(ent);
+            if rel.is_empty() {
+                // 根目录文件：`C:\` + name（卷前缀已含结尾分隔符）
+                ([vp, name, E, E], 2)
+            } else {
+                ([vp, rel, b"\\", name], 4)
+            }
+        }
+    }
+}
+
+/// 两串「分段拼接后的字节流」做字典序比较（零分配）。
+#[inline]
+fn cmp_concat(a: &[&[u8]], b: &[&[u8]]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut i, mut j) = (0usize, 0usize);
+    let (mut ai, mut bi) = (0usize, 0usize);
+    loop {
+        while i < a.len() && ai >= a[i].len() {
+            i += 1;
+            ai = 0;
+        }
+        while j < b.len() && bi >= b[j].len() {
+            j += 1;
+            bi = 0;
+        }
+        if i >= a.len() || j >= b.len() {
+            break;
+        }
+        let x = &a[i][ai..];
+        let y = &b[j][bi..];
+        let m = x.len().min(y.len());
+        match x[..m].cmp(&y[..m]) {
+            Ordering::Equal => {
+                ai += m;
+                bi += m;
+            }
+            ord => return ord,
+        }
+    }
+    match (i >= a.len(), j >= b.len()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        _ => Ordering::Equal,
+    }
+}
+
+/// 路径排序的无分配实现：并行构键（每 hit 一个 `PathKey`）→ 分片有界 Top-K → 返回 idx。
+fn sort_path_keys(
+    store: &IndexStore,
+    table: &DirPathTable,
+    hits: &[u32],
+    k: usize,
+    desc: bool,
+) -> Vec<u32> {
+    if k == 0 || hits.is_empty() {
+        return vec![];
+    }
+    let vols = build_vol_prefixes(store);
+    let mut keys: Vec<PathKey> = hits
+        .par_iter()
+        .with_min_len(1024)
+        .map(|&idx| make_path_key(store, table, idx))
+        .collect();
+    let cmp_key = |a: &PathKey, b: &PathKey| -> std::cmp::Ordering {
+        let (sa, na) = path_key_segments(a, store, table, &vols);
+        let (sb, nb) = path_key_segments(b, store, table, &vols);
+        let primary = cmp_concat(&sa[..na], &sb[..nb]);
+        let primary = if desc { primary.reverse() } else { primary };
+        primary.then_with(|| a.idx.cmp(&b.idx))
+    };
+    select_top_k_slice_then_sort_par(&mut keys, k, cmp_key);
+    keys.into_iter().map(|key| key.idx).collect()
 }
 
 /// 用预建目录表取「全路径小写字节」：卷符 + 目录路径 + `\` + 小写名。
@@ -4292,11 +5022,148 @@ where
     }
     let mut total_cmp = |a: &u32, b: &u32| cmp(a, b).then_with(|| a.cmp(b));
     if v.len() > k {
+        // S2（局部 Top-K）：大命中（如单字符「w」53 万条）+ 小 k（首屏 1000）时，
+        // 单遍扫 + 大小 k 的最大堆：绝大多数候选只与堆顶比 1 次就被拒，避免 select_nth
+        // 在 53 万元素上做分区交换。total_cmp 是严格全序，结果集与排序和
+        // select_nth_unstable_by + truncate + sort 完全一致。
+        if k.saturating_mul(4) < v.len() {
+            let mut heap: Vec<u32> = v[..k].to_vec();
+            for i in (0..k / 2).rev() {
+                sift_down_max(&mut heap, i, &mut total_cmp);
+            }
+            for &item in &v[k..] {
+                if total_cmp(&item, &heap[0]) == std::cmp::Ordering::Less {
+                    heap[0] = item;
+                    sift_down_max(&mut heap, 0, &mut total_cmp);
+                }
+            }
+            heap.sort_unstable_by(&mut total_cmp);
+            *v = heap;
+            return;
+        }
         let pivot = k - 1;
         v.select_nth_unstable_by(pivot, &mut total_cmp);
         v.truncate(k);
     }
     v.sort_unstable_by(&mut total_cmp);
+}
+
+/// W2：分片局部 Top-K。大命中集 + 小 k 时把命中切成若干块，每块独立维护
+/// 自己的有界最大堆（只保留局部 k 个），最后把所有块的局部 top-k 合并再做一次
+/// 全局选择。因为 `cmp` 已补 `entry_idx` 决胜形成严格全序，全局 top-k 必然落在
+/// 各分片局部 top-k 的并集里，结果与串行全量选择逐条等价。
+///
+/// 小命中 / 大 k / 单线程时直接回退既有串行路径，避免 rayon 切分开销与中间内存放大。
+fn select_top_k_then_sort_par<F>(v: &mut Vec<u32>, k: usize, cmp: F)
+where
+    F: Fn(&u32, &u32) -> std::cmp::Ordering + Sync,
+{
+    let threads = rayon::current_num_threads();
+    if k == 0
+        || v.len() <= 32_768
+        || threads <= 1
+        || k.saturating_mul(4) >= v.len()
+    {
+        select_top_k_then_sort(v, k, |a, b| cmp(a, b));
+        return;
+    }
+    // 每片至少 8192 条，避免小任务调度开销；分片数不超过线程数×4，防止中间 top-k 过多。
+    let target_chunks = (threads * 4).min(v.len() / 8192).max(1);
+    if k.saturating_mul(target_chunks) > v.len() {
+        select_top_k_then_sort(v, k, |a, b| cmp(a, b));
+        return;
+    }
+    let chunk_len = v.len().div_ceil(target_chunks);
+    let parts: Vec<Vec<u32>> = v
+        .par_chunks(chunk_len)
+        .map(|chunk| {
+            let mut local = chunk.to_vec();
+            select_top_k_then_sort(&mut local, k, |a, b| cmp(a, b));
+            local
+        })
+        .collect();
+    let cap: usize = parts.iter().map(Vec::len).sum();
+    let mut merged = Vec::with_capacity(cap.min(v.len()));
+    for part in parts {
+        merged.extend_from_slice(&part);
+    }
+    select_top_k_then_sort(&mut merged, k, |a, b| cmp(a, b));
+    *v = merged;
+}
+
+/// 带预计算 key 的集合版分片 Top-K（Path 排序 `(idx, path)` 使用）。
+/// 与 [`select_top_k_then_sort_par`] 同样的分片思路，但元素本身携带 key，
+/// 比较器必须是全序（Path 已把 entry_idx 纳入 tie-break）。小集合/大 k 回退串行。
+fn select_top_k_slice_then_sort_par<T, F>(v: &mut Vec<T>, k: usize, cmp: F)
+where
+    T: Clone + Send + Sync,
+    F: Fn(&T, &T) -> std::cmp::Ordering + Sync,
+{
+    fn serial<T, F>(v: &mut Vec<T>, k: usize, cmp: &F)
+    where
+        F: Fn(&T, &T) -> std::cmp::Ordering,
+    {
+        if k == 0 {
+            v.clear();
+            return;
+        }
+        if v.len() > k {
+            v.select_nth_unstable_by(k - 1, cmp);
+            v.truncate(k);
+        }
+        v.sort_unstable_by(cmp);
+    }
+    let threads = rayon::current_num_threads();
+    if k == 0 || v.len() <= 32_768 || threads <= 1 || k.saturating_mul(4) >= v.len() {
+        serial(v, k, &cmp);
+        return;
+    }
+    let target_chunks = (threads * 4).min(v.len() / 8192).max(1);
+    if k.saturating_mul(target_chunks) > v.len() {
+        serial(v, k, &cmp);
+        return;
+    }
+    let chunk_len = v.len().div_ceil(target_chunks);
+    let parts: Vec<Vec<T>> = v
+        .par_chunks(chunk_len)
+        .map(|chunk| {
+            let mut local = chunk.to_vec();
+            serial(&mut local, k, &cmp);
+            local
+        })
+        .collect();
+    let cap: usize = parts.iter().map(Vec::len).sum();
+    let mut merged = Vec::with_capacity(cap.min(v.len()));
+    for mut part in parts {
+        merged.append(&mut part);
+    }
+    serial(&mut merged, k, &cmp);
+    *v = merged;
+}
+
+/// 最大堆下沉：`cmp` 严格全序，堆顶是当前保留集里「最差」的元素。
+fn sift_down_max<F>(heap: &mut [u32], mut i: usize, cmp: &mut F)
+where
+    F: FnMut(&u32, &u32) -> std::cmp::Ordering,
+{
+    let n = heap.len();
+    loop {
+        let l = 2 * i + 1;
+        if l >= n {
+            break;
+        }
+        let r = l + 1;
+        let mut largest = l;
+        if r < n && cmp(&heap[r], &heap[l]) == std::cmp::Ordering::Greater {
+            largest = r;
+        }
+        if cmp(&heap[largest], &heap[i]) == std::cmp::Ordering::Greater {
+            heap.swap(i, largest);
+            i = largest;
+        } else {
+            break;
+        }
+    }
 }
 
 /// finalize 阶段一次性备好的高亮 needle（per-query 构建一次，per-hit 只读共享）。
@@ -5258,5 +6125,864 @@ mod tag_filter_tests {
         let parsed = crate::QueryParser::parse("tag:合同").unwrap();
         let err = engine.search(&parsed, &SearchOptions::default()).unwrap_err();
         assert!(format!("{err}").contains("标签"), "错误应说明标签不可用: {err}");
+    }
+}
+
+#[cfg(all(test, feature = "pinyin"))]
+mod homophone_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn chinese_query_rewrites_to_pinyin() {
+        let q = crate::QueryParser::parse("年度报高").unwrap();
+        let opt = SearchOptions { allow_pinyin: true, ..SearchOptions::default() };
+        let q2 = homophone_fallback_query(&q, &opt).expect("汉字 0 命中应可改写为全拼");
+        let py = q2.substring.clone().unwrap_or_default();
+        assert!(!py.is_empty());
+        assert!(py.is_ascii());
+        // 错字「高」与正字「告」同音 → 都归一为 gao，拼音串一致。
+        let q_ok = crate::QueryParser::parse("年度报告").unwrap();
+        let q2_ok = homophone_fallback_query(&q_ok, &opt).unwrap();
+        assert_eq!(q2_ok.substring, q2.substring);
+    }
+
+    #[test]
+    fn ascii_or_mixed_queries_not_rewritten() {
+        let opt = SearchOptions::default();
+        for s in ["kernel32", "年度 report", "a*b"] {
+            let q = crate::QueryParser::parse(s).unwrap();
+            assert!(homophone_fallback_query(&q, &opt).is_none(), "{s} 不应走同音改写");
+        }
+    }
+}
+
+/// P4 拼音评测集（fixture）：把拼音归一化、首字母、同音错字改写、剪枝一致性钉在 CI 上。
+#[cfg(all(feature = "pinyin", test))]
+mod pinyin_fixture_tests {
+    use super::*;
+
+    #[test]
+    fn v_to_umlaut_normalised_to_ascii_lv() {
+        // 键盘打不出 ü：索引侧与查询侧统一走 plain_ascii → "lv"。
+        let (initials, full) = findx2_pinyin::pinyin_texts("绿证");
+        assert_eq!(full, "lv zheng", "ü 应归一为 v（full={full}）");
+        assert_eq!(initials, "lz");
+    }
+
+    #[test]
+    fn common_word_initials_fixture() {
+        let (ini, full) = findx2_pinyin::pinyin_texts("计算器");
+        assert_eq!(ini, "jsq");
+        assert_eq!(full, "ji suan qi");
+        let (ini2, full2) = findx2_pinyin::pinyin_texts("微信");
+        assert_eq!(ini2, "wx");
+        assert_eq!(full2, "wei xin");
+    }
+
+    #[test]
+    fn mixed_syllable_query_rewrite_is_stable() {
+        let opt = SearchOptions { allow_pinyin: true, ..SearchOptions::default() };
+        let q = crate::QueryParser::parse("年度报高").unwrap();
+        let q2 = homophone_fallback_query(&q, &opt).unwrap();
+        let py = q2.substring.clone().unwrap_or_default();
+        // 全拼改写必须是纯 ASCII 小写且与繁体/简体同音一致。
+        assert!(py.bytes().all(|b| b.is_ascii_lowercase()), "改写串应纯 ASCII 小写: {py}");
+        let q_trad = crate::QueryParser::parse("年度報告").unwrap();
+        let q2_trad = homophone_fallback_query(&q_trad, &opt).unwrap();
+        assert_eq!(q2_trad.substring, q2.substring, "简繁同音应归一到同一拼音串");
+    }
+
+    #[test]
+    fn apostrophe_is_hard_syllable_separator() {
+        assert_eq!(pinyin_separator_pattern("xi'an"), "xi'?an");
+        assert_eq!(pinyin_separator_pattern("xi’an"), "xi'?an");
+        assert_eq!(pinyin_separator_pattern("xian"), "xian");
+        assert_eq!(pinyin_separator_pattern("xi'an'g"), "xi'?an'?g");
+        assert_eq!(pinyin_separator_pattern("'"), "'");
+        let pat = pinyin_separator_pattern("xi'an");
+        let re = build_pinyin_matcher(&pat).unwrap();
+        assert!(re.find("西安").is_some(), "xi'an 应匹配 西安");
+        assert!(re.find("西岸").is_some(), "xi'an 应匹配 西岸");
+        assert!(re.find("先").is_none(), "xi'an 不应匹配单音节 先");
+        assert!(re.find("线").is_none(), "xi'an 不应匹配单音节 线");
+        // 普通全拼不改变语义：仍匹配 西安 / 先 / 线。
+        let re_plain = build_pinyin_matcher("xian").unwrap();
+        assert!(re_plain.find("西安").is_some());
+        assert!(re_plain.find("先").is_some());
+        assert!(re_plain.find("线").is_some());
+        // 查询解析后经 collect_pinyin_needles 也应带出硬分隔模式。
+        let opt = SearchOptions { allow_pinyin: true, ..SearchOptions::default() };
+        let q = crate::QueryParser::parse("xi'an").unwrap();
+        let needles = collect_pinyin_needles(&q, &opt);
+        assert!(needles.iter().any(|n| n == "xi'?an"), "needles={needles:?}");
+    }
+}
+
+
+#[cfg(test)]
+mod ascii_ci_tests {
+    use super::contains_ascii_ci;
+    use memchr::memmem;
+
+    #[test]
+    fn matches_lowercase_memmem_semantics() {
+        let names: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"Windows",
+            b"KERNEL32.DLL",
+            b"kernel32.dll",
+            "微信wx".as_bytes(),
+            b"exe",
+            b"\xff\xfeWeiXin",
+            b"a-b_c.D",
+        ];
+        let needles = ["w", "we", "win", "dll", "kernel32", "exe", "x", "z", "1", "32", ".", "-b", "kx"];
+        for name in names {
+            for n in needles {
+                let needle_lower = n.to_ascii_lowercase().into_bytes();
+                let mut lower = name.to_vec();
+                lower.make_ascii_lowercase();
+                let expect = memmem::find(&lower, &needle_lower).is_some();
+                assert_eq!(
+                    contains_ascii_ci(name, &needle_lower),
+                    expect,
+                    "name={name:?} needle={n}"
+                );
+            }
+        }
+        // 非 ASCII needle 不走该函数（由 ascii_ci 门控），单独确认不会误命中。
+        assert!(!contains_ascii_ci("微信".as_bytes(), "wx".as_bytes()));
+    }
+}
+#[cfg(test)]
+mod top_k_tests {
+    use super::{
+        select_top_k_slice_then_sort_par, select_top_k_then_sort, select_top_k_then_sort_par,
+    };
+
+    #[test]
+    fn heap_path_matches_select_nth_reference() {
+        let mut seed = 0x1234_5678u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for &(n, k) in &[
+            (5000usize, 7usize),
+            (5000, 100),
+            (300, 50),
+            (1000, 0),
+            (1000, 1000),
+            (1000, 1001),
+        ] {
+            let data: Vec<u32> = (0..n).map(|_| next() % 97).collect();
+            let cmp = |a: &u32, b: &u32| a.cmp(b);
+            let mut got = data.clone();
+            select_top_k_then_sort(&mut got, k, cmp);
+            let mut want = data.clone();
+            if k == 0 {
+                want.clear();
+            } else {
+                let mut total = |a: &u32, b: &u32| cmp(a, b).then_with(|| a.cmp(b));
+                if want.len() > k {
+                    want.select_nth_unstable_by(k - 1, &mut total);
+                    want.truncate(k);
+                }
+                want.sort_unstable_by(&mut total);
+            }
+            assert_eq!(got, want, "n={n} k={k}");
+        }
+    }
+
+    #[test]
+    fn parallel_chunk_topk_matches_serial_with_ties() {
+        let mut seed = 0xfeed_beefu64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for &(n, k) in &[(70_000usize, 17usize), (120_000, 250), (40_000, 1024), (50_000, 0)] {
+            let data: Vec<u32> = (0..n).map(|_| next() % 131).collect();
+            // 故意制造大量主键相等：排序最终要靠 entry_idx 决胜。
+            let key = |x: &u32| *x % 131;
+            let cmp = |a: &u32, b: &u32| key(a).cmp(&key(b));
+            let mut serial = data.clone();
+            select_top_k_then_sort(&mut serial, k, cmp);
+            let mut par = data.clone();
+            select_top_k_then_sort_par(&mut par, k, cmp);
+            assert_eq!(par, serial, "n={n} k={k}");
+        }
+    }
+
+    #[test]
+    fn parallel_keyed_chunk_topk_matches_serial_path_order() {
+        let data: Vec<(u32, String)> = (0..90_000u32)
+            .map(|i| (i, format!("c:\\dir{}\\file{}.txt", i % 37, i % 101)))
+            .collect();
+        let cmp = |a: &(u32, String), b: &(u32, String)| {
+            a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+        };
+        for &k in &[1usize, 33, 500, 5000, 0] {
+            let mut want = data.clone();
+            if k == 0 {
+                want.clear();
+            } else {
+                if want.len() > k {
+                    want.select_nth_unstable_by(k - 1, &cmp);
+                    want.truncate(k);
+                }
+                want.sort_unstable_by(&cmp);
+            }
+            let mut got = data.clone();
+            select_top_k_slice_then_sort_par(&mut got, k, cmp);
+            assert_eq!(got, want, "k={k}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod path_sort_tests {
+    use super::*;
+    use crate::index::IndexBuilder;
+    use crate::platform::RawEntry;
+
+    fn raw(id: u64, parent: u64, name: &str, dir: bool) -> RawEntry {
+        RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name: name.into(),
+            size: 1,
+            allocated: 0,
+            mtime: 1,
+            ctime: 1,
+            attrs: if dir { 0x10 } else { 0 },
+            is_dir: dir,
+        }
+    }
+
+    fn tricky_store() -> IndexStore {
+        let dirs_raw: Vec<RawEntry> = vec![
+            raw(100, 0, "root", true),
+            raw(101, 100, "a", true),
+            raw(102, 100, "ab", true),
+            raw(103, 100, "a b", true),
+            raw(104, 100, "_x", true),
+            raw(105, 100, "1dir", true),
+            raw(106, 101, "inner", true),
+            raw(107, 102, "inner", true),
+            raw(108, 100, "中文目录", true),
+            raw(109, 100, "UPPER", true),
+        ];
+        let mut files_raw: Vec<RawEntry> = Vec::new();
+        let dir_ids = [100u64, 101, 102, 103, 104, 105, 106, 107, 108, 109];
+        let names = [
+            "z", "_x", "a", "A.txt", "a.txt", "1", "ab", " b", "~", "中.txt", "readme.MD", "x\ty",
+        ];
+        let mut id = 1000u64;
+        for &d in &dir_ids {
+            for n in names {
+                files_raw.push(raw(id, d, n, false));
+                id += 1;
+            }
+        }
+        IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files_raw, dirs_raw, true)
+            .unwrap()
+    }
+
+    fn reference_path_sorted(store: &IndexStore, hits: &[u32], k: usize, desc: bool) -> Vec<u32> {
+        let mut keyed: Vec<(u32, String)> = hits
+            .iter()
+            .map(|&idx| (idx, store.entry_display_path(idx as usize).unwrap_or_default()))
+            .collect();
+        let cmp_key = |a: &(u32, String), b: &(u32, String)| {
+            let primary = if desc { b.1.cmp(&a.1) } else { a.1.cmp(&b.1) };
+            primary.then_with(|| a.0.cmp(&b.0))
+        };
+        select_top_k_slice_then_sort_par(&mut keyed, k, cmp_key);
+        keyed.into_iter().map(|(idx, _)| idx).collect()
+    }
+
+    #[test]
+    fn path_rank_order_equivalent() {
+        let store = tricky_store();
+        let table = build_dir_path_table(&store);
+        let hits: Vec<u32> = (0..store.entries.len() as u32).collect();
+        // 确认走的是无分配分段键热路径（不是集体退回 Own 兜底）。
+        let keys: Vec<PathKey> = hits.iter().map(|&i| make_path_key(&store, &table, i)).collect();
+        let own = keys
+            .iter()
+            .filter(|k| matches!(k.body, PathKeyBody::Own(_)))
+            .count();
+        assert_eq!(own, 0, "正常多卷/单卷目录下不应有条件外的 Own 兜底");
+        for desc in [false, true] {
+            for k in [1usize, 3, 17, hits.len()] {
+                let want = reference_path_sorted(&store, &hits, k, desc);
+                let got = sort_path_keys(&store, &table, &hits, k, desc);
+                assert_eq!(got, want, "desc={desc} k={k}");
+            }
+        }
+    }
+}
+
+/// 合成语料 A/B（默认 ignored；`cargo test --release -p findx2-core --lib namebits_tests::namebits_ab_bench -- --ignored --nocapture`）：
+/// 80 万条目 / 10 万唯一名字（每名 8 份副本），对比「每线程 4096 小缓存」与「NameBits 唯一名字位图」
+/// 两条全表字面扫描路径的 P50 耗时。
+#[cfg(test)]
+mod namebits_ab_bench_tests {
+    use super::*;
+    use crate::index::IndexBuilder;
+    use crate::platform::RawEntry;
+
+    #[test]
+    #[ignore]
+    fn namebits_ab_bench() {
+        let dirs = vec![RawEntry {
+            file_id: 1,
+            file_id_128: None,
+            parent_id: 0,
+            name: "root".into(),
+            size: 0,
+            allocated: 0,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0x10,
+            is_dir: true,
+        }];
+        let mut files = Vec::with_capacity(800_000);
+        let mut id = 1000u64;
+        for c in 0..8u64 {
+            for u in 0..100_000u64 {
+                files.push(RawEntry {
+                    file_id: id,
+                    file_id_128: None,
+                    parent_id: 1,
+                    name: format!("item{u:06}.txt"),
+                    size: 1,
+                    allocated: 0,
+                    mtime: 1,
+                    ctime: 1,
+                    attrs: 0,
+                    is_dir: false,
+                });
+                id += 1;
+            }
+            let _ = c;
+        }
+        let store = IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files, dirs, true)
+            .unwrap();
+        let overlay = MetaOverlay::new(store.entries.len());
+        let n = store.entries.len() as u32;
+        let q = crate::QueryParser::parse("item00500").unwrap();
+        let mut cache_ms = Vec::new();
+        let mut bits_ms = Vec::new();
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            let a = fused_scan_par(&store, &overlay, &q, (0..n).into_par_iter(), 0, None).unwrap();
+            cache_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let b = fused_scan_par(&store, &overlay, &q, (0..n).into_par_iter(), n as usize, None)
+                .unwrap();
+            bits_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(a.len(), b.len());
+            assert_eq!(a.len(), 8 * 10);
+        }
+        cache_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        bits_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p50 = |v: &[f64]| v[v.len() / 2];
+        println!(
+            "entries={} uniq={} cache_p50={:.2}ms bits_p50={:.2}ms speedup={:.2}x",
+            n,
+            store.name_starts.len(),
+            p50(&cache_ms),
+            p50(&bits_ms),
+            p50(&cache_ms) / p50(&bits_ms)
+        );
+    }
+}
+
+#[cfg(test)]
+mod namebits_tests {
+    use super::*;
+    use crate::index::{
+        FileEntry, IndexBuilder, Mutation, NAME_TRAIT_EXT_LEN_MASK, NAME_TRAIT_EXT_LEN_SHIFT,
+        NAME_TRAIT_HAS_NON_ASCII, NAME_TRAIT_HAS_PINYIN_CAPABLE,
+    };
+    use crate::platform::RawEntry;
+
+    fn raw(id: u64, parent: u64, name: &str, dir: bool) -> RawEntry {
+        RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name: name.into(),
+            size: 1,
+            allocated: 0,
+            mtime: 1,
+            ctime: 1,
+            attrs: if dir { 0x10 } else { 0 },
+            is_dir: dir,
+        }
+    }
+
+    const NB_NAMES: [&str; 12] = [
+        "index.js",
+        "README.md",
+        "报告.docx",
+        "我的文档.txt",
+        "IMG_0001.JPG",
+        "main.rs",
+        "测试文件-中文.txt",
+        "a b c.md",
+        "archive.tar.gz",
+        "noext",
+        "Doc.TXT",
+        "doc.txt",
+    ];
+
+    /// 大量重名副本（`n_copies` × 12 个名字），唯一名字数远小于条目数 → 走 NameBits。
+    fn nb_store(n_copies: usize) -> IndexStore {
+        let dirs = vec![
+            raw(500, 0, "root", true),
+            raw(501, 500, "中文目录", true),
+            raw(502, 500, "docs", true),
+            raw(503, 500, "src", true),
+        ];
+        let mut files = Vec::new();
+        for c in 0..n_copies {
+            for (i, n) in NB_NAMES.iter().enumerate() {
+                let parent = 501 + ((c + i) % 3) as u64;
+                files.push(raw(10_000 + (c * NB_NAMES.len() + i) as u64, parent, n, false));
+            }
+        }
+        IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files, dirs, true)
+            .unwrap()
+    }
+
+    fn needles_of(q: &ParsedQuery) -> Vec<Vec<u8>> {
+        let raw_needles: Vec<&str> = if !q.name_terms.is_empty() {
+            q.name_terms.iter().map(|s| s.as_str()).collect()
+        } else if let Some(ref s) = q.substring {
+            vec![s.as_str()]
+        } else {
+            Vec::new()
+        };
+        raw_needles
+            .into_iter()
+            .map(|s| {
+                if q.case_sensitive {
+                    s.as_bytes().to_vec()
+                } else {
+                    s.to_ascii_lowercase().into_bytes()
+                }
+            })
+            .filter(|v| !v.is_empty())
+            .collect()
+    }
+
+    /// 与 fused_scan 字面规则一致的暴力参考实现。
+    fn brute_literal(store: &IndexStore, q: &ParsedQuery) -> Vec<u32> {
+        let needles = needles_of(q);
+        let mut out = Vec::new();
+        for (i, e) in store.entries.iter().enumerate() {
+            if e.is_deleted() {
+                continue;
+            }
+            let nb = store.name_bytes(e);
+            let hay: Vec<u8> = if q.case_sensitive {
+                nb.to_vec()
+            } else {
+                nb.iter().map(|b| b.to_ascii_lowercase()).collect()
+            };
+            if needles.iter().all(|n| memchr::memmem::find(&hay, n).is_some()) {
+                out.push(i as u32);
+            }
+        }
+        out
+    }
+
+    fn run_literal(store: &IndexStore, q: &ParsedQuery, cand_len: usize) -> Vec<u32> {
+        let overlay = MetaOverlay::new(store.entries.len());
+        let n = store.entries.len() as u32;
+        let mut v = fused_scan_par(
+            store,
+            &overlay,
+            q,
+            (0..n).into_par_iter(),
+            cand_len,
+            None,
+        )
+        .unwrap();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn namebits_equivalent_to_full_scan() {
+        let store = nb_store(120);
+        let n = store.entries.len();
+        assert!(n >= 12 * 120);
+        assert!(store.name_starts.len() <= 32, "唯一名字应远少于条目: {}", store.name_starts.len());
+        assert!(
+            should_use_name_bits(&store, n, false),
+            "全表候选应切换 NameBits 路径"
+        );
+        assert!(
+            !should_use_name_bits(&store, 1, false),
+            "极窄候选应保留每线程缓存路径"
+        );
+
+        // ---- 字面：单子串 / 大小写 / 非 ASCII / 多点后缀 ----
+        let mut cases: Vec<ParsedQuery> = Vec::new();
+        for s in [
+            "index", "INDEX.JS", "readme", "报告", "中文", "tar.gz", "doc.txt", "noext", "a b c",
+            "IMG_0001",
+        ] {
+            let mut q = crate::QueryParser::parse(s).unwrap();
+            q.limit = 100_000;
+            cases.push(q);
+        }
+        // 多 term AND
+        {
+            let mut q = crate::QueryParser::parse("index").unwrap();
+            q.substring = None;
+            q.name_terms = vec!["index".into(), "J".into()];
+            cases.push(q);
+        }
+        // 区分大小写
+        {
+            let mut q = crate::QueryParser::parse("Doc.TXT").unwrap();
+            q.case_sensitive = true;
+            cases.push(q);
+        }
+        for q in &cases {
+            let cache_path = run_literal(&store, q, 0);
+            let bits_path = run_literal(&store, q, n);
+            let brute = brute_literal(&store, q);
+            assert!(!bits_path.is_empty(), "query {q:?} 不应为空集");
+            assert_eq!(cache_path, brute, "cache path vs brute: {q:?}");
+            assert_eq!(bits_path, cache_path, "NameBits vs cache: {q:?}");
+        }
+
+        // ---- startwith / endwith：走 SearchEngine 完整链路（慢路径，不经 NameBits），
+        // 结果仍应与暴力参考一致（说明特征字节剪枝等改动未改变语义）。
+        let engine = SearchEngine::new(store.clone());
+        for (syntax, want_pred) in [
+            (
+                "startwith:index",
+                Box::new(|nm: &str| nm.to_ascii_lowercase().starts_with("index"))
+                    as Box<dyn Fn(&str) -> bool>,
+            ),
+            (
+                "startwith:报告",
+                Box::new(|nm: &str| nm.starts_with("报告")) as Box<dyn Fn(&str) -> bool>,
+            ),
+            (
+                "endwith:.docx",
+                Box::new(|nm: &str| nm.to_ascii_lowercase().ends_with(".docx"))
+                    as Box<dyn Fn(&str) -> bool>,
+            ),
+            (
+                "endwith:中文.txt",
+                Box::new(|nm: &str| nm.ends_with("中文.txt")) as Box<dyn Fn(&str) -> bool>,
+            ),
+        ] {
+            let mut q = crate::QueryParser::parse(syntax).unwrap();
+            q.limit = 100_000;
+            let (hits, _total) = engine.search(&q, &SearchOptions::default()).unwrap();
+            let mut got: Vec<u32> = hits.iter().map(|h| h.entry_idx).collect();
+            got.sort_unstable();
+            let mut want: Vec<u32> = Vec::new();
+            for (i, e) in store.entries.iter().enumerate() {
+                if e.is_deleted() {
+                    continue;
+                }
+                if let Ok(nm) = store.name_str(e) {
+                    if want_pred(nm) {
+                        want.push(i as u32);
+                    }
+                }
+            }
+            assert!(!want.is_empty(), "{syntax} 参考集不应为空");
+            assert_eq!(got, want, "{syntax} 引擎结果应等于暴力参考");
+        }
+    }
+
+    #[cfg(feature = "pinyin")]
+    #[test]
+    fn namebits_pinyin_equivalent_to_full_scan() {
+        let store = nb_store(60);
+        let overlay = MetaOverlay::new(store.entries.len());
+        let n = store.entries.len() as u32;
+        let opt = SearchOptions {
+            allow_pinyin: true,
+            pinyin_match_mode: PinyinMatchMode::Auto,
+            ..SearchOptions::default()
+        };
+        assert!(should_use_name_bits(&store, n as usize, false));
+        let mut case_strs: Vec<Vec<String>> = Vec::new();
+        for s in ["baogao", "wendang", "ceshi", "zhongwen"] {
+            let q = crate::QueryParser::parse(s).unwrap();
+            let needles = collect_pinyin_needles(&q, &opt);
+            if !needles.is_empty() {
+                case_strs.push(needles);
+            }
+        }
+        // 多 needle AND：同时匹配两个拼音串。
+        {
+            let mut q = crate::QueryParser::parse("baogao").unwrap();
+            q.substring = None;
+            q.name_terms = vec!["baogao".into(), "doc".into()];
+            let needles = collect_pinyin_needles(&q, &opt);
+            if needles.len() >= 2 {
+                case_strs.push(needles);
+            }
+        }
+        assert!(!case_strs.is_empty(), "应至少构造出拼音 needle 用例");
+        for needles in &case_strs {
+            let pin_res: Vec<IbRegex<'_>> = needles
+                .iter()
+                .map(|s| build_pinyin_matcher(s.as_str()).unwrap())
+                .collect();
+            let q = crate::QueryParser::parse("baogao").unwrap();
+            let mut cache_v = fused_scan_pinyin_par(
+                &store,
+                &overlay,
+                &q,
+                &pin_res,
+                (0..n).into_par_iter(),
+                0,
+                None,
+            )
+            .unwrap();
+            let mut bits_v = fused_scan_pinyin_par(
+                &store,
+                &overlay,
+                &q,
+                &pin_res,
+                (0..n).into_par_iter(),
+                n as usize,
+                None,
+            )
+            .unwrap();
+            cache_v.sort_unstable();
+            bits_v.sort_unstable();
+            // 暴力参考：按同一批 IbRegex 逐条匹配。
+            let mut brute = Vec::new();
+            for (i, e) in store.entries.iter().enumerate() {
+                if e.is_deleted() {
+                    continue;
+                }
+                let nm = std::str::from_utf8(store.name_bytes(e)).unwrap();
+                if pin_res.iter().all(|re| re.find(nm).is_some()) {
+                    brute.push(i as u32);
+                }
+            }
+            assert!(!brute.is_empty(), "needles={needles:?} 不应为空集");
+            assert_eq!(cache_v, brute, "cache path vs brute: {needles:?}");
+            assert_eq!(bits_v, cache_v, "NameBits(pinyin) vs cache: {needles:?}");
+        }
+    }
+
+    #[test]
+    fn name_trait_rebuild() {
+        let mut store = nb_store(5);
+        assert_eq!(store.name_starts.len(), store.name_traits.len());
+        let uniq = store.name_starts.len();
+        assert!(uniq >= NB_NAMES.len());
+        // 起点升序、每段以 NUL 收尾、特征与直接重算一致。
+        let mut prev: Option<u32> = None;
+        for (&off, &tr) in store.name_starts.iter().zip(store.name_traits.iter()) {
+            if let Some(p) = prev {
+                assert!(off > p, "name_starts 必须严格升序");
+            }
+            prev = Some(off);
+            let nb = super::name_bytes_at(&store.names_buf, off);
+            assert_eq!(tr, crate::index::name_trait_byte(nb), "off={off}");
+        }
+        let trait_of = |store: &IndexStore, name: &str| -> u8 {
+            let idx = store
+                .entries
+                .iter()
+                .position(|e| store.name_bytes(e) == name.as_bytes())
+                .unwrap_or_else(|| panic!("找不到名字 {name}"));
+            store
+                .name_trait_at_offset(store.entries[idx].name_offset)
+                .unwrap()
+        };
+        let t = trait_of(&store, "index.js");
+        assert_eq!(t & NAME_TRAIT_HAS_NON_ASCII, 0);
+        assert_eq!((t >> NAME_TRAIT_EXT_LEN_SHIFT) & NAME_TRAIT_EXT_LEN_MASK, 2);
+        let t = trait_of(&store, "报告.docx");
+        assert_eq!(t & NAME_TRAIT_HAS_NON_ASCII, NAME_TRAIT_HAS_NON_ASCII);
+        assert_eq!(t & NAME_TRAIT_HAS_PINYIN_CAPABLE, NAME_TRAIT_HAS_PINYIN_CAPABLE);
+        assert_eq!((t >> NAME_TRAIT_EXT_LEN_SHIFT) & NAME_TRAIT_EXT_LEN_MASK, 4);
+        let t = trait_of(&store, "noext");
+        assert_eq!((t >> NAME_TRAIT_EXT_LEN_SHIFT) & NAME_TRAIT_EXT_LEN_MASK, 0);
+        assert_eq!(t & (NAME_TRAIT_HAS_NON_ASCII | NAME_TRAIT_HAS_PINYIN_CAPABLE), 0);
+        let t = trait_of(&store, "Doc.TXT");
+        assert_eq!((t >> NAME_TRAIT_EXT_LEN_SHIFT) & NAME_TRAIT_EXT_LEN_MASK, 3);
+        assert_eq!(t & NAME_TRAIT_HAS_NON_ASCII, 0);
+
+        // cjk_names 用特征位图重建，与旧的逐条扫名字字节结果一致。
+        let old_cjk = store.cjk_names.clone();
+        store.rebuild_cjk_bitmap();
+        assert_eq!(store.cjk_names, old_cjk, "特征位图重建的 cjk_names 应逐位一致");
+
+        // 整表重建幂等。
+        let starts_before = store.name_starts.clone();
+        let traits_before = store.name_traits.clone();
+        store.rebuild_name_tables();
+        assert_eq!(store.name_starts, starts_before);
+        assert_eq!(store.name_traits, traits_before);
+
+        // ext 剪枝：name_trait 判定「无扩展名」与真实 rsplit 语义一致（含 `.` 结尾的怪名）。
+        let mut files = vec![raw(1, 500, "trailing.dot.", false)];
+        files.push(raw(2, 500, ".bashrc", false));
+        let s2 = IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files, vec![raw(500, 0, "root", true)], true)
+            .unwrap();
+        for i in 0..s2.entries.len() {
+            let e = &s2.entries[i];
+            let nm = s2.name_str(e).unwrap();
+            let rsplit_ext = nm.rsplit_once('.').and_then(|(_, x)| if x.is_empty() { None } else { Some(x) });
+            let got = super::entry_ext_lower_ascii(&s2, i as u32);
+            assert_eq!(
+                got.as_deref(),
+                rsplit_ext.map(|x| x.to_ascii_lowercase()).as_deref(),
+                "name={nm}"
+            );
+        }
+    }
+
+    #[test]
+    fn namebits_invalidation_on_mutations() {
+        let mut store = nb_store(80);
+        let starts0 = store.name_starts.len();
+        let buf0 = store.names_buf.len();
+        assert_eq!(starts0, store.name_traits.len());
+
+        // 1) PushFile：names 追加 + 名字表尾部增量追加（旧项不重算）。
+        let new_name = "新增报告-中文名称.txt".as_bytes();
+        let off = store.names_buf.len() as u32;
+        let entry = FileEntry {
+            size: 7,
+            mtime: 10,
+            ctime: 10,
+            name_offset: off,
+            dir_idx: 0,
+            attrs: 0,
+            n_len: new_name.len() as u16,
+            _pad: 0,
+        };
+        let ck = store.namespace_checkpoint();
+        store
+            .replay_mutation(&Mutation::PushFile {
+                entry,
+                frn: 999_001,
+                name: new_name.to_vec(),
+            })
+            .unwrap();
+        assert_eq!(store.name_starts.len(), starts0 + 1);
+        assert_eq!(store.name_traits.len(), starts0 + 1);
+        assert_eq!(*store.name_starts.last().unwrap(), off);
+        assert_eq!(store.name_id_of_offset(off), Some(starts0 as u32));
+        let tr = *store.name_traits.last().unwrap();
+        assert_ne!(tr & NAME_TRAIT_HAS_NON_ASCII, 0);
+        assert_ne!(tr & NAME_TRAIT_HAS_PINYIN_CAPABLE, 0);
+        assert_eq!((tr >> NAME_TRAIT_EXT_LEN_SHIFT) & NAME_TRAIT_EXT_LEN_MASK, 3);
+        assert_eq!(
+            store.name_starts[..starts0],
+            nb_store(80).name_starts[..],
+            "旧名字表项不应被改动"
+        );
+
+        // 新名字立刻进入 NameBits 位图（含中文拼音可命中字节 → cjk_names 同步）。
+        let new_idx = store.entries.len() as u32 - 1;
+        assert!(store.cjk_names.contains(new_idx));
+        let mut q = crate::QueryParser::parse("新增报告").unwrap();
+        q.limit = 100_000;
+        let hits = run_literal(&store, &q, store.entries.len());
+        assert_eq!(hits, vec![new_idx], "NameBits 路径应命中新追加名字的条目");
+
+        // 2) RepathFile：改名后追加新名字段，旧名字匹配立即失效。
+        let rn = b"renamed_only_ascii.bin";
+        let off2 = store.names_buf.len() as u32;
+        let mut e2 = store.entries[new_idx as usize];
+        e2.name_offset = off2;
+        e2.n_len = rn.len() as u16;
+        store
+            .replay_mutation(&Mutation::RepathFile {
+                idx: new_idx,
+                entry: e2,
+                name: rn.to_vec(),
+            })
+            .unwrap();
+        assert_eq!(store.name_starts.len(), starts0 + 2);
+        assert_eq!(store.name_id_of_offset(off2), Some((starts0 + 1) as u32));
+        let tr2 = *store.name_traits.last().unwrap();
+        assert_eq!(tr2 & (NAME_TRAIT_HAS_NON_ASCII | NAME_TRAIT_HAS_PINYIN_CAPABLE), 0);
+        assert_eq!((tr2 >> NAME_TRAIT_EXT_LEN_SHIFT) & NAME_TRAIT_EXT_LEN_MASK, 3);
+        let hits_old = run_literal(&store, &q, store.entries.len());
+        assert!(hits_old.is_empty(), "改名后旧名字不应再命中: {hits_old:?}");
+        assert!(!store.cjk_names.contains(new_idx), "改成纯 ASCII 名后应退出 cjk_names");
+        let q_ascii = crate::QueryParser::parse("renamed_only").unwrap();
+        let hits_ascii = run_literal(&store, &q_ascii, store.entries.len());
+        assert_eq!(hits_ascii, vec![new_idx]);
+
+        // 3) 回滚：names_buf 与名字表同步截回 checkpoint（表长度/偏移完全复原）。
+        store.rollback_namespace(ck);
+        assert_eq!(store.names_buf.len(), buf0);
+        assert_eq!(store.name_starts.len(), starts0);
+        assert_eq!(store.name_traits.len(), starts0);
+        assert!(store.name_id_of_offset(off).is_none());
+        assert!(store.name_id_of_offset(off2).is_none());
+        let hits_after_rb = run_literal(&store, &q, store.entries.len());
+        assert!(hits_after_rb.is_empty(), "回滚后新名字不应命中: {hits_after_rb:?}");
+        let hits_ascii_rb = run_literal(&store, &q_ascii, store.entries.len());
+        assert!(hits_ascii_rb.is_empty(), "回滚后改名字亦应消失: {hits_ascii_rb:?}");
+    }
+
+    #[test]
+    fn x2_relevance_weights_prefer_programs_and_penalize_low_priority_dirs() {
+        let terms = vec!["report".to_string()];
+        let exe = relevance_score("report.exe", "C:\\Tools\\report.exe", &terms);
+        let doc = relevance_score("report.pdf", "C:\\Docs\\report.pdf", &terms);
+        let nm = relevance_score(
+            "report.exe",
+            "C:\\proj\\node_modules\\pkg\\target\\report.exe",
+            &terms,
+        );
+        let loose = relevance_score("old-report-draft.txt", "C:\\Downloads\\old-report-draft.txt", &terms);
+        assert!(exe > doc, "程序应优先于文档：exe={exe} doc={doc}");
+        assert!(doc > loose, "名称贴近/文档应高于松散命中：doc={doc} loose={loose}");
+        assert!(exe > nm, "低优先目录应降权：exe={exe} nm={nm}");
+        let lower = relevance_score(
+            "report.exe",
+            "C:\\a\\target\\b\\dist\\c\\build\\report.exe",
+            &terms,
+        );
+        assert!(exe - lower <= 120, "目录降权应有上限：exe={exe} lower={lower}");
+        // 无查询词时也按类型 + 名字长度打分，且不 panic。
+        assert!(relevance_score("a.exe", "C:\\a.exe", &[]) > relevance_score("long-temp-file.tmp", "C:\\long-temp-file.tmp", &[]));
+    }
+
+    #[test]
+    fn x2_query_parser_exposes_relevance_sort_and_orders_best_first() {
+        let q = crate::query::QueryParser::parse("report sort:relevance").unwrap();
+        assert_eq!(q.sort_by, SortField::Relevance);
+        assert!(q.sort_explicit);
+        assert!(q.sort_desc, "最匹配默认高分在前");
+        let asc = crate::query::QueryParser::parse("report sort:relevance:asc").unwrap();
+        assert_eq!(asc.sort_by, SortField::Relevance);
+        assert!(!asc.sort_desc);
     }
 }

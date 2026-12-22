@@ -114,7 +114,7 @@ pub async fn pipe_accept_loop(pipe_path: String, slot: EngineSlot) -> anyhow::Re
     }
     // 任一 worker 退出（无论 Ok 还是 Err）都视为致命：accept 能力缺损必须让
     // 外层 main 看到（沿用旧语义：listener 起不来不静默 hang，而是直接报错退出）。
-    while let Some(r) = set.join_next().await {
+    if let Some(r) = set.join_next().await {
         match r {
             Err(e) => return Err(anyhow::anyhow!("accept worker 崩溃: {e}")),
             Ok(Err(e)) => return Err(e),
@@ -204,18 +204,29 @@ async fn handle_client(
                 // 用户看到 ERROR_PIPE_BUSY (231)。挪到 blocking pool 隔离。
                 let management=requires_management_authorization(&req);
                 let authorized=if management {management_authorized(pipe_handle)}else{false};
+                // X8：内容类请求在派发前于独立线程模拟管道客户端并复制主令牌；
+                // 捕获失败使用 deny_all（元数据查询仍可用，但绝不回显正文/摘要）。
+                let caller = if crate::caller_access::request_needs_caller_check(&req) {
+                    Some(
+                        crate::caller_access::capture_from_pipe(pipe_handle)
+                            .unwrap_or_else(crate::caller_access::CallerToken::deny_all),
+                    )
+                } else {
+                    None
+                };
                 let slot_cloned = slot.clone();
                 let req_kind = req_kind_label(&req);
                 debug!(sid, kind = req_kind, "spawn_blocking 派发");
                 let blocking_started = std::time::Instant::now();
                 let result =
                     tokio::task::spawn_blocking(move || {
+                        let caller_ref = caller.as_ref();
                         if management&&authorized {
                             match slot_cloned.read().ok().and_then(|s|s.clone()){
                                 Some(e)=>crate::runtime_lifecycle::management(&e,req),
                                 None=>IpcResponse::Error{message:"engine not loaded".into()}
                             }
-                        }else{process_request(&slot_cloned, req)}
+                        }else{crate::ipc_dispatch::process_request_with_caller(&slot_cloned, req, caller_ref)}
                     }).await;
                 let blocking_ms = blocking_started.elapsed().as_millis();
                 if blocking_ms > 200 {

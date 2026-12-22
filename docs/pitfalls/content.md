@@ -1,0 +1,23 @@
+# 内容索引（全文 / 压缩包）踩坑记录
+
+## 抽取 worker 必须套 Job Object 沙箱
+
+- 现象：PDF / IFilter 解析库崩溃或吃满内存会把 `findx2-service` 一起带走，甚至拉起子进程失控。
+- 约定（2.7.17 起）：`crates/findx2-content/src/sandbox.rs` 把 worker 放进 Job Object：内存上限 + 禁子进程，超限直接杀 worker 由主服务重启；沙箱失败时按「未抽取」降级，不得影响文件索引与搜索主链路。
+
+## 「保存即搜」依赖 1 秒批 + 每批立即 commit
+
+- 约定（2.7.17 起）：内容增量 worker 用 `recv_timeout(1s)` 攒批（原 5 s），每批处理完立刻提交 FTS，不能等 idle 才 flush；忙时仍按 5000 条封顶。改批次参数要同步看 `content_index` 的扫尾/提交测试。
+
+## 交互搜索与后台内容索引会抢锁抢 CPU：SearchGuard 让路
+
+- 现象：搜索进行中遇到内容索引提交/全量构建分片，搜索尾延迟被拉高。
+- 约定（2.7.21 起）：
+  - `findx2-content/src/guard.rs` 提供进程级探针：`set_priority_probe`、`priority_search_active`、`yield_to_search(cap_ms)`（10 ms 步进，`cap_ms` 封顶）。
+  - `findx2-service/src/content_index.rs` 维护 `SEARCH_IN_FLIGHT` + `SEARCH_QUIET_AFTER_MS`，`init()` 注入 `search_priority_active`；`ipc_dispatch.rs` 的 `Search` 分支进出 `note_search_begin / note_search_end`。
+  - 让路点：内容 worker 循环顶（100 ms）、批内每 8 个 job（60 ms）、全量分片边界（200 ms）、`findx2-content/src/build.rs` 抽取生产批边界（150 ms）。
+  - 单测：`guard::tests::probe_gates_yield`（探针 true 时确实休眠、false 时零等待）。改动这些常量要重跑该测试并观察搜索延迟基线。
+
+## 内容拼音辅库不要阻塞主库就绪
+
+- 现状：`content_index.rs` 在主库就绪前同步跑 `build_aux_from_index`，小索引无感、大索引会推迟首可搜时间（P3 待办：后台化）。别把这段说成已经异步。

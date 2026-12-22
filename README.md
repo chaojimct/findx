@@ -39,7 +39,7 @@
 
 ## 功能概览（v2）
 
-- **索引与增量**：MFT 首建 + USN 续跑，支持多卷、checkpoint 与元数据后台回填（详见下文「建索引与元数据回填」）。
+- **索引与增量**：`$MFT` 直读首建（同步填满元数据，直写 v7 分段目录）+ USN 续跑，支持多卷、checkpoint 与 WAL v2（详见下文「建索引与元数据回填」）。
 - **多入口**：`findx2` CLI 本地搜 / 建库；`findx2-service` 做命名管道与 Everything 兼容；**FindX**（原生 GPUI）托盘与搜索 UI，可选服务模式或单进程提权模式。
 - **查询语法**：顶层 `|` OR、多词 AND、排除 `!`、各类 `func:` 与时间/大小/路径修饰符等（详见下文「查询语法」）。
 - **全文与内容检索**：tantivy 倒排 + jieba 分词，覆盖 Office / PDF / 代码 / 纯文本，可选 OCR；拼音辅库让中文名能按拼音命中。
@@ -50,19 +50,22 @@
 
 ## 性能与内存
 
-实测于本机 8.5M 条目 / 1.25M 目录单库（D 盘 NTFS，service 默认开启异步 OpenFileById 元数据回填）：
+**口径说明（2026-12，2.7.16 复核）**：下表是 2.3–2.4 时期 **v5 单文件格式**的实测值，仅作历史参照；
+2.4.7 起主格式为**分段目录**，2.7.0 起为 **v7**（`FORMAT_VERSION_CURRENT = V7`，`FileEntry` 40 B 含 `AllocationSize`，
+`ENTRY_SIZE = 40`；落盘目录名沿用 `index.bin.v6/`，真实版本号在 `manifest.json`）。v7 的磁盘/内存/加载/搜索延迟
+请以 `findx2 first-run-bench` / `perf_suite` 的当测输出和发版记录为准：2.7.0 生产库实测 185.5 MB → 202.8 MB
+（+17.3 MB）、内存 +18.9 MB（1.85M 条目）。**不要把下表当作当前版本的数据。**
 
-| 指标 | findx2 | Everything 1.5 |
+| 指标（v5 单文件口径，2.3–2.4） | findx2 | Everything 1.5 |
 | --- | --- | --- |
-| 服务常驻 RSS | **691.9 MB** | ~700 MB |
-| `index.bin` 体积（当时口径，v5 单文件） | **550 MiB** | n/a |
+| 服务常驻 RSS | 691.9 MB | ~700 MB |
+| `index.bin` 体积（v5） | 550 MiB | n/a |
 | 索引加载耗时 | 6.4 s | n/a |
 | 常用单词搜索延迟（500 hits 截断） | 75 – 89 ms | ~80 ms |
 | 全表扫描（429 万 hits、`n` 单字符） | 110 ms | n/a |
 
-> 上表是 2.3–2.4 时期 **v5 单文件格式**的口径。2.5 起主格式改为 **v6/v7 分段目录**，
-> 2.7 又因纳入 `AllocationSize` 让 `FileEntry` 回到 40 B：生产库实测 185.5 MB → 202.8 MB
-> （+17.3 MB）、内存 +18.9 MB。判断当前体积与内存请以当版发版记录为准。
+2.5.14 起元数据不再靠后台回填：全量重建走 **`$MFT` extent 直读**（见下文「建索引与元数据回填」），
+428 万条目端到端约 **282 s → ~15 s**。首建直写 v7 分段目录与首启内存优化见 `docs/` 下的全局改进方案。
 
 近期内存优化路径（1.2 GB → 691 MB）：
 
@@ -163,20 +166,29 @@ v6/v7 分段索引为省内存**刻意不物化**目录全路径（与 Everythin
 
 ## 建索引与元数据回填
 
-CLI / service 默认走 **fast 首遍**：
+（2026-12，2.7.16 口径；此前本节写的「fast 首遍 size 留 0 / 后台两阶段 fetch_dir_meta_batched」已过时。）
 
-- `findx2 index -v C:` 仅枚举 MFT 拿到名字 + 父链 + FRN + **USN TimeStamp**（作为 mtime/ctime 近似值，零额外 IO），size 暂留 0；
-- 加 `--full-stat` 时立刻走 **NtQueryDirectoryFile 批量快路径**：对每个目录 `OpenFileById(vol, dir_frn)` + `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`，一次 syscall 拿一批子项的 `(FRN, size, mtime, ctime)`，摊销到单文件 ~几百纳秒。兜底才走 `OpenFileById` 逐文件。
+**首遍扫描即带完整元数据。** `findx2_windows::mft::scan_volume_inner` 两条路径都同步填满 `size / mtime / ctime / allocated`：
 
-service 启动时若加载到的索引 `metadata_ready=false`，后台线程按**同样**的两阶段跑：
+- **`$MFT` extent 直读（优先，2.5.14 起）**：`mft_extents::scan_volume_extents` 用 `FSCTL_GET_RETRIEVAL_POINTERS`
+  拿到 `$MFT` 的 extent 列表并行解析（`mft_read`），一次读出全部记录的 `$DATA` 大小、`AllocatedSize`、时间戳与
+  `FILE_NAME`；尾部缺口用 `OpenFileById` 补齐。2.5.16 修 USA/fixup 污染与异常超大 size（>1 PiB 时回退 ENUM）。
+  同机 428 万条目端到端约 **282 s → ~15 s**。可用 `FINDX2_MFT_SOURCE=auto|extents|enum` 控制。
+- **ENUM 回退**（extent 不可用 / 非 NTFS）：SSD 走 `NtQueryDirectoryFile` + `OpenFileById` 兜底；HDD 走
+  `mft_read::read_mft_metadata($MFT 直读)` + `OpenFileById` 兜底。FAT/exFAT 走目录遍历索引（2.7.13，无 USN 增量）。
+- 是否"元数据已全"由扫描结果如实判定（`metadata_is_complete`），**不再等于 `--full-stat`**。
 
-1. `findx2_windows::fetch_dir_meta_batched` — 按卷分组、一卷一个 rayon 池、每目录 1 次 open + K 次 `GetFileInformationByHandleEx`；
-2. 未命中条目（reparse / 孤儿）走 `fill_metadata_by_id_pooled` 兜底；
-3. 进度写 `metadata_overlay` + 周期 checkpoint，搜索全程零阻塞。
+**首建直写 v7 分段目录（2.7.17 起）**：`build_full_disk_index` 不再写 v5 单文件 `index.bin`，而是把 trigram 边车
+挂回 store 后直接 `v6_save_full` 发布 v7 首代（`manifest.json` / `published.json` 为提交点，含 entries 40 B、
+frns、dirs、ranges、names、dirpaths 与 trigram）。服务启动 `v6_load` 直接命中；v5 `index.bin` 仅作老库只读迁移回退。
 
-判据是 `FileEntry.size == 0 && !is_dir`（真空文件会多跑一次，代价可忽略）。可用 `FINDX2_DISABLE_BACKFILL=1` 关掉。
+**回填（仅老库升级/异常时触发）**：service 启动若 `metadata_ready=false` 或 `allocated_ready=false`（v5/v6 老库缺
+`allocated`），才跑 `backfill.rs`；2.7.11 起它也是 **`$MFT` 卷扫描**（`findx2_windows::scan_volume`，C 盘 350 万文件实测
+约 2.5 分钟）。批 ≤2 MiB、终态 `FullResync` 落盘、进度写 `metadata_overlay` 不阻塞搜索。`FINDX2_DISABLE_BACKFILL=1` 可关。
 
-> 历史上还实现过"一次顺序读 `\\?\\X:\\$MFT` 建立 FRN→meta 表"（FindX C++ `LoadNtfsMftMetaMap` 同思路），实测在 Win10/11 用户态 100% 被 `ERROR_ACCESS_DENIED(5)` 拒访（即便管理员），已在 commit 中删除。
+> 历史备注：用户态直接 `CreateFile("\\?\X:\$MFT")` 读取曾在 Win10/11 被 `ERROR_ACCESS_DENIED(5)` 拒绝（服务以
+> SYSTEM 运行后不再受限）；现在直读走应用层 `$MFT` extent 解析（`mft_read.rs` / `mft_extents.rs`），旧的
+> 「两阶段 `fetch_dir_meta_batched`」只剩 `nt_dir_query.rs` 里的兜底实现。
 
 ## 可复用库（xdoc-model / xdoc-gpui / findx2-pinyin）
 

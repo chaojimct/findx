@@ -131,6 +131,13 @@ pub struct LocalPrefs {
     /// 不能因为新增字段让用户丢全部设置。
     #[serde(default)]
     pub notice: crate::notice_settings::NoticeSettings,
+    /// X1：全局呼出快捷键：`double-ctrl`（默认）/ `double-alt` / `ctrl-alt-space` / `off`。
+    #[serde(default = "default_quick_search_hotkey")]
+    pub quick_search_hotkey: String,
+}
+
+fn default_quick_search_hotkey() -> String {
+    "double-ctrl".to_string()
 }
 
 fn default_usage_depth()->usize{3}
@@ -180,6 +187,7 @@ impl Default for LocalPrefs {
             material_opacity: default_material_opacity(),
             onboarding_version: 0,
             notice: Default::default(),
+            quick_search_hotkey: default_quick_search_hotkey(),
         }
     }
 }

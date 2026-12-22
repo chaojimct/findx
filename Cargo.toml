@@ -22,8 +22,10 @@ members = [
 ]
 
 [workspace.package]
-version = "2.7.16"
+version = "2.8.7"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 # aws-sdk-s3 1.166（S3 远端只读）要求 1.94.1。
 rust-version = "1.94.1"
+
+

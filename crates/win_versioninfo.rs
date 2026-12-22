@@ -8,10 +8,18 @@ pub fn embed(binaries: &[(&str, &str, &str)]) {
         return;
     }
     let version = env::var("CARGO_PKG_VERSION").unwrap();
+    // 预发布版本（如 2.8.0-alpha.0）在 VERSIONINFO 的数值产品版本里只取前三段数字，
+    // 预发布后缀只保留在字符串版本里。
     let numbers: Vec<_> = version
         .split('.')
         .take(3)
-        .map(|s| s.parse::<u16>().expect("numeric product version"))
+        .map(|s| {
+            s.split(['-', '+'])
+                .next()
+                .unwrap_or(s)
+                .parse::<u16>()
+                .expect("numeric product version")
+        })
         .collect();
     assert_eq!(numbers.len(), 3);
     let numeric = format!("{},{},{},0", numbers[0], numbers[1], numbers[2]);

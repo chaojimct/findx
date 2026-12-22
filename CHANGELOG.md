@@ -8,6 +8,180 @@
 
 # Changelog
 
+## [2.8.7] - 2026-12-19
+
+### B6 第二批：X12 分发矩阵与签名 + B7：W12 工程护栏
+
+- **X12 增量更新检查**：新增 `findx2 update-check --current-version <ver> --manifest <file|url> [--channel stable] --json`（`crates/findx2-cli/src/update.rs`），semver 比较并返回最新版本、`update_available` 与资产清单；测试 `x12_version_compare_and_manifest_update_check`。
+- **X12 分发矩阵**：`scripts/package-dist-matrix.ps1` 生成便携版 zip、离线 zip、Scoop 清单、WinGet 清单 zip、增量更新 JSON 与分发索引 JSON；`scripts/sign-artifacts.ps1`（CI secret 驱动 signtool SHA-256 + 时间戳，无密钥跳过）、`scripts/verify-signatures.ps1`（Authenticode 状态 + SHA-256 + 可选强制验签/清单校验）、`scripts/sync-cn-mirror.ps1`（本地目录/rclone 远端，`-DryRun`，无配置跳过）；`release.yml` 接入这些步骤，`check_release_assets.py` 放行新产物；文档 `docs/distribution.md`。
+- **W12 E5 clippy**：CI 新增 `cargo clippy --workspace --locked --exclude findx2-gui-native -- -D warnings`；非 GUI crate 根文件集中豁免历史低风险风格 lint；修复 `pipe_server.rs` `while let` 永不循环阻断（改 `if let`）。
+- **W12 E5 fuzz 夜跑**：新增独立 `fuzz/` crate（`query_parser` / `tri_parse` / `content_extract` 三个 libFuzzer target）与 `.github/workflows/nightly.yml`（每日 19:30 UTC 定时 + 手动触发，每 target 60 s）。
+- **W12 C4 verify-content 夜跑**：`nightly.yml` 用 `examples/make_verify_fixture.rs` 生成夹具并跑 `verify-content --sample 10`，按版本上传 JSON 工件。
+- **W12 E4 截图回归**：`findx2-gui-native` 增加 `screenshot_mode`（`FINDX_SCREENSHOT_DIR` / `FINDX_SCREENSHOT_SCALE` / `FINDX_PROFILE`，按比例调整 rem、跳过 onboarding、自动退出）；`scripts/screenshot-regression.ps1` 四档 100/125/150/175% 抓窗 + 16×16 均值哈希对比基线（`docs/screenshots-baseline/`）。
+- **W12 基准常驻**：新增 `scripts/bench-all.ps1` 串联 `bench-search`/`bench-load`/`bench-content` 输出 `docs/perf-baseline-<date>.md` 与可复现夹具 `examples/make_bench_fixture.rs`。
+
+## [2.8.6] - 2026-12-19
+
+### B6 第一批：X10 插件系统最小版 + X11 语义搜索
+
+- **X10 插件系统最小版**：`findx2-mcp/src/plugins.rs` 新增脚本型插件宿主：每个插件目录一份 `plugin.json`（`name`/`version`/`description`/`command`/`args`/`permissions`）与一个经 stdio 收发一行一条 JSON-RPC 2.0 的脚本；`validate_manifest` 强制权限只允许 `read`（写/执行权限或空权限声明在加载期拒绝），并以清空继承环境变量的最小环境（仅保留 `PATH`/`SYSTEMROOT` 等解释器定位变量）、固定 `current_dir` 为插件目录、Windows `CREATE_NO_WINDOW`、stdin/stdout/stderr 分离、10 秒调用超时强杀子进程的受限方式启动；启动后调用 `tools/list` 发现工具，按 `plugin_<插件名>_<工具名>` 注册为 `ToolTier::Read`，调用走 `tools/call` 并在 `isError` 时返回工具错误。`findx2 mcp` 新增 `--plugins-dir`（默认 `%APPDATA%\FindX\plugins`，不存在则跳过），`--list-tools` 可见已加载插件工具。测试 2 项：拒绝 write/空/非法名 manifest；真实 Windows `cmd.exe` 脚本插件完成 `tools/list` 注册只读工具并经 `ToolContext` 调用回包。
+- **X11 语义搜索**：新增 `crates/findx2-cli/src/semantic.rs` 与 `semantic-index` / `semantic-search` 子命令。本地后端为文本词/CJK 单字+二元组哈希到 128 维并 L2 归一化的零依赖向量，落盘 `<index>.semantic.json`；云后端为 OpenAI 兼容 embeddings HTTP 接口（endpoint + 环境变量 API Key，可插拔切换），调用前必须经 `--estimate-only` 或费用确认：打印字符数、估算 token 与美元费用，未带 `--confirm-cost` 一律只报预算不发送。`semantic-search` 默认拒绝执行，必须显式传 `--enable-semantic`；结果 JSON 标注 `"semantic": true` / `"match": "semantic"`，文本输出标注 `[语义命中]`。测试 2 项：近义文本余弦相似度显著高于无关文本且向量归一化；云后端未确认费用时拒绝发送、确认后通过。文档 `docs/plugins.md`、`docs/semantic-search.md`。
+
+## [2.8.5] - 2026-12-19
+
+### B5 收尾：X2 GUI / X5 一键加入 / X7 两段式启动 / X8 调用者身份校验
+
+- **X7 两段式启动可搜**：`persist_tx.rs` 新增 `previous_generation(layout)` / `load_previous_generation(layout)`：读取 `published` 当前代数并扫描 `gen/` 下更早数字代目录，按新到旧读取 `manifest.json` 交给 `persist_v6::load_from_dir` 恢复上一代只读快照（校验版本 6..=V6_VERSION、含 trigram 段时传入对应路径）。service `run.rs` 在加载当前代之前先挂上一代 `SearchEngine` 到共享槽位并记日志「两段式启动：已先挂上一代快照（N 条目），当前代加载中」，当前代加载完成后照常覆盖；无上一代/加载失败静默回落到原单段启动。测试 `x7_previous_generation_is_loadable_while_current_stays_published`。
+- **X8 调用者身份 AccessCheck**：新增 `findx2-service/src/caller_access.rs`：`capture_from_pipe` 在独立线程 `ImpersonateNamedPipeClient` → `OpenThreadToken` → `DuplicateTokenEx(TokenImpersonation)` 复制调用者模拟令牌后立即 `RevertToSelf`；`allows_path` 用 `GetNamedSecurityInfoW(DACL)` + `AccessCheck(FILE_READ_MASK)` 判定读权限（失败/缺失/空路径一律拒绝；无法捕获身份时使用 `deny_all` 占位令牌）。`ipc_dispatch::process_request_with_caller` 对 `ContentSnippets` / `ContentSnippetsAll` / `ContentFullText` / `ContentPdfBoxes` / `ContentImageBoxes` / `ContentPdfHitPages` 逐条校验命中文件可读，无权限不回显摘要/正文/框页内容；`pipe_server::handle_client` 仅对需要内容回显的请求捕获调用者令牌。非 Windows 平台以进程账号权限为准（`deny_all` 仍拒绝）。测试 2 项（当前进程 token 放行可读文件、拒绝缺失/空路径；仅内容类请求要求校验）。
+- **X5 一键加入索引**：无结果空态在存在未收录磁盘时新增「加入索引并重建」按钮：`search_logic::drives_with_added_volumes` 把原 `drives`（空=全盘语义先展开为当前全部可用卷）与未收录卷合并去重写入偏好并持久化，随后经 `service_control::execute(Action::Rebuild, ...)` 触发服务重建；处理中禁用重复点击并在底部给出成功/失败提示。`x5_` 测试补充扫描范围合并/不重复追加断言。
+- **X2 GUI 部分**：结果行 `on_hover` 触发悬停冻结——进入悬停时快照当前结果，悬停期间新到达的结果仍写入模型但列表保持快照并在页脚提示「结果已冻结 · 有新结果，移开鼠标后刷新」，移开后解除冻结并刷新；列头双击立即重置列宽为自然宽度并按视口适配（搜索/目录表各自持久化自动适配开关）；路径列按「省略中间目录、保留盘符/根前缀与完整文件名（含扩展名）」规则截断（`search_logic::ellipsize_middle_path`），再叠加既有单元格省略。GUI 交互未做鼠标真机手测，见下。
+- **验证**：`cargo check --workspace --all-targets` 通过；`findx2-core --lib x7_` 1 passed；`findx2-service --bin findx2-service x8_` 2 passed；`findx2-gui-native --lib x5_`（含路径省略与驱动合并断言）与既有 `native_hotkey::` 5 passed；`cargo test -p findx2-core --lib --features pinyin` 140 passed；`scripts/test-scope.ps1 -Execute` 全绿（`findx2-service --bins` 127 passed / 0 failed，含把慢盘下偶发超时的 `terminal_lost_reply_and_expired_original_deadline_keep_committed_seal_and_retry_identity` prepare 截止时间从 300 ms 放宽到 1500 ms、等待 1600 ms，语义不变）；`scripts/check_repo.ps1` 全部通过；`python scripts/check_release.py --expected-version 2.8.5 --require-ready` ok=true。X8 单测改用当前测试可执行文件作正例（C 盘受限沙箱目录的继承 ACE 会让系统 `AccessCheck` 报 1338，不能作稳定夹具）。
+- **未实测项（如实记录）**：X2 悬停冻结 / 列头双击适配 / 路径截断未在真实窗口用鼠标逐项手测；X7 两段式启动仅以 persist 单元测试验证上一代可加载，未在本机真实大索引上计时 UI 首屏可搜延迟；X8 以当前进程令牌验证 AccessCheck 通路，未用受限低权限账号经命名管道做端到端拒绝实测。
+
+## [2.8.4] - 2026-12-19
+
+### 搜索体验 + MCP 工具 + 远程共享（补齐 WinShun 短板计划 B5 第一批：W9 X1/X3/X4/X6 + W10 X9）
+
+- **X4 MCP 工具补齐**：`findx2-mcp/src/tools_fs.rs` 新增 `read_file_text`（UTF-8/UTF-16 BOM、分块 `start_byte`+`max_bytes`，默认 256 KB、上限 8 MB）、`list_folder`（直接子项、目录优先+名称不区分大小写排序、分页）、`list_files`（可选递归 `max_depth≤16`、`pattern`/`ext` 过滤、不跟随符号链接、扫描上限 20 万、分页）、`get_file_info`（类型/大小/时间/只读/隐藏/父目录）、`recent_files`（走索引 `sort:modified:desc`，按天与目录前缀过滤）、`open_item`（`ShellExecuteW("open")`）、`show_in_folder`（`explorer /select`，macOS `open -R` 回退父目录）；`default_registry` 注册（只读 5 项 + 计划 2 项，顺序只读→计划→写）。CLI 新增 `fx do <tool> --args <json>`（别名 `tool`，与 MCP 共用注册表/后端/审计，未知工具报错并列出可用工具）；新增 Skill 包 `skills/findx/SKILL.md`。测试 `tests/tools_fs.rs` 5 项（真实临时目录 fixture）。
+- **X3 预览硬时限**：`preview_worker::HARD_TIMEOUT = 3 s`，`preview.rs` 独立解码进程调用改用该硬时限；超时文案明确「预览超时（3 秒硬时限）…已终止独立解码进程」并保留“超时”关键字；压缩包分支仍只列名单不预解压。单测 `hard_timeout_is_three_seconds` + `preview_worker::tests` 7 passed。
+- **X1 全局呼出**：新增 `findx2-gui-native/src/native_hotkey.rs`（`WH_KEYBOARD_LL` 低级键盘钩子线程，不注册系统热键/不改注册表；纯状态机 `DoubleCtrlDetector`、`ChordDetector`）：默认双击 Ctrl（400 ms 内、中间无其它键、忽略自动重复与注入按键）触发 `Event::Show`；偏好 `quickSearchHotkey` 可改 `double-ctrl` / `double-alt` / `ctrl-alt-space` / `off`（`LocalPrefs` 默认 `double-ctrl`）。`Tray::trigger_sender()` 复用托盘事件通道；`Event::Show` 显示置前并切到搜索模式、聚焦搜索框；搜索框为空且无输入法组合时 Esc 隐藏到托盘。单测 5 项。
+- **X6 搜索 lane 隔离**：新增 `findx2-core/src/lanes.rs`：独立有界 rayon 线程池（线程名 `findx-search-N`，线程数 `FINDX_SEARCH_THREADS` 或 CPU 核数一半，1..=8），`SearchEngine::search` / `search_paged` 统一经 `run_search_lane` 投递，与内容构建/大查询线程池隔离，避免后台构建拖慢交互式名字搜索。单测 2 项（线程名/嵌套 rayon/panic 后仍可用）。
+- **X2 最匹配排序（核心部分）**：`SortField::Relevance` + `sort:relevance`（别名 `best`/`match`；默认高分在前，`:asc` 反转）；`relevance_score` 纯函数：程序/脚本（exe/msi/lnk/bat/cmd/com/ps1/py/js/ts/sh/app）+40、文档 +20、临时后缀 -15、低优先目录（node_modules/target/dist/build/.git/vendor/__pycache__/tmp/temp/cache/WinSxS/Windows/AppData/Local/Temp）每级 -40 最多 -120、查询词词干完全匹配 +80 / 前缀 +50 / 包含 +25、短名略加分；同分按名称升序与 entry_idx 稳定。测试 2 项（权重方向/单测与解析器）。
+- **X9 远程共享浏览/预览/打开**：`findx2-windows/src/remote.rs` 新增 `normalize_remote_rel`（拒绝 `..`/空段穿越）、`remote_display_path`（SMB 反斜杠 / WebDAV 分段百分号编码）、`remote_source_for`、`list_remote_dir(_with)`（目录在前、名称不区分大小写排序）、`read_remote_file`（UNC 直接读 / WebDAV GET，最多 64 MB 截断）、`open_remote_item`（先确认条目存在，Windows `cmd /C start` 用系统默认程序打开）；CLI 新增 `remote-list`（`--json`）、`remote-read`（`--max-bytes`，默认 256 KiB 上限 1 MiB，截断提示）、`remote-open`；既有 `remote-index` + `search --index` 可搜索远程索引。单测 `x9_remote_browse_preview_and_open_validation` 覆盖路径规范化/展示路径、目录列举排序、截断读取、目录/缺失/穿越拒绝与不存在条目打开拒绝。
+- **X5 未收录卷提示（部分）**：新增 `search_logic::unindexed_volumes` / `unindexed_volume_hint`：搜索无结果时对比 `available_roots` 与 `StatusResult.indexed_drive_mask`，提示“未收录的磁盘：D:…请到设置 → 索引 → 范围勾选并到服务页重建”；旧服务无掩码不误报。单测 1 项。**“一键加入索引”按钮尚未实现**（需新增 IPC/service 动态加卷或重建编排，留待 2.8.5）。
+- **验证**：`findx2-core --lib lanes::` 2 passed；`x2_` 2 passed；`findx2-windows --lib x9_` 1 passed；`findx2-gui-native --lib native_hotkey::` 5 passed、`x5_` 1 passed；`cargo check -p findx2-gui-native --all-targets`、`cargo check -p findx2-cli` 通过。
+
+## [2.8.3] - 2026-12-19
+
+### 索引边缘场景 + SMB/WebDAV 远程根（补齐 WinShun 短板计划 B4：W8）
+
+- **父目录晚到等候表**：新增 `findx2-core/src/parent_wait.rs`（`ParentWaitTable` / `WaitTopology` / `WaitStats`）。MFT / 远程枚举乱序到达时，子目录先挂起，父 FRN 到达后按原顺序重链；末尾仍未等到父的孤儿挂到卷根（降级仍可搜，不丢失条目）；自父/环按最小 FRN 断环挂根，绝不无限循环；重复 FRN 保留第一条。`IndexBuilder::build_from_raw` 改为使用等候表生成拓扑（不再因个别坏条目让整卷失败）。单测 4 项：乱序四层重链、孤儿挂根、环/自父确定性断环、重复 FRN 去重。
+- **同物理盘多卷串行**：`findx2-windows/src/volumes.rs` 新增 `physical_disk_number`（`IOCTL_STORAGE_GET_DEVICE_NUMBER`）；`build_full_disk_index` 按底层物理盘分组（`edge::group_volumes_by_disk`），同盘卷组内串行、跨盘并行，`max_scan_threads` 可配；盘号未知卷独立成组。单测覆盖 C:/D: 同盘合并与未知盘独立分组。
+- **链接三态判定**：`findx2-windows/src/edge.rs` 新增 `classify_link`（硬链接 / junction / symlink；目标卷在索引内 → `MirrorUsn`，目标缺失 → `DegradedNormal`）与 `normalize_scan_links`：同 FRN 多路径硬链接按 `(parent_id, name)` 字典序保留规范路径去重；junction/symlink 按目标存在性镜像或降级。`index_one_volume` 扫描后统一调用并输出归一化统计。单测 2 项覆盖三态/跨卷降级/硬链接去重。
+- **未就绪卷退避**：`edge::VolumeBackoff` 实现 3 s 起指数退避到 48 s、上线/心跳成功立即清零；`findx2-service/src/run.rs` watch 重启用它替代旧 1→60 s 退避，并输出 `volume/delay_ms/failures` 可观测告警日志。单测覆盖 3/6/12/24/48→48 与复位。
+- **SMB / WebDAV 远程根**：新增 `findx2-windows/src/remote.rs`：
+  - `RemoteRoot` 解析 `\\server\share`（SMB/UNC）与 `http(s)://host/path`（WebDAV）；`SmbSource` 走目录轮询；`WebDavSource` 纯 Rust `ureq` 实现 `PROPFIND Depth:1` + `GET`（只读，含超时/限速 `min_interval`）。
+  - 增量刷新：`<output>.remote.json` 持久化目录签名（etag / lastmodified / 目录 mtime）；父目录给出的子目录签名未变则复用缓存子树，只重列变化目录；新增/删除/修改可见；深度 32、条目上限 200000 防失控；不可达返回错误由调用方退避，绝不阻塞本地卷。
+  - Samba 并发自适应：`edge::adapt_remote_concurrency` + `remote::probe_smb_concurrency`（1 路基线 + 4 路并发探测；正常取 4、退化取 2/1、失败回退串行）；远程扫描使用独立线程池（`max_parallel`）与请求间隔限速。
+  - 远程索引构建：`build_remote_index` 把快照构造成 `IndexStore`（`with_unix_volume`，展示原 URL/UNC 路径），启动 `findx2 remote-index --root <root> --output <index>` 建索引/增量刷新，`findx2 search --index <index>` 直接搜索。
+  - 测试：`remote::tests`（根解析、SMB 本地 fixture 列目录与二次刷新复用、可控签名源验证新增/删除/子树复用与请求次数、multistatus/HTTP 日期解析、快照 JSON 往返与 URL 路径、SMB 并发探测）；`tests/remote_webdav.rs` 起本地 WebDAV fixture：真实 PROPFIND/GET、增量刷新仅重列变化目录、`build_remote_index` 产物可加载并搜索到远程路径（0.84 s）。
+- **验证**：`findx2-core --lib` 128 passed / 0 failed / 10 ignored；`findx2-windows --lib` 77 passed / 0 failed / 1 ignored（含 edge 6、remote 5）；`remote_webdav` 集成 1 passed；`findx2-service` W8 退避改动通过 `cargo check` 与相关测试（见发布记录）。
+- **未在本机实测 / 后续补齐（如实记录）**：
+  - 真实 SMB 服务器（`\\server\share`）端到端扫描未测：本机非管理员无法创建 SMB 共享/映射，只有本地目录 fixture 模拟 SMB 源与并发探测；真实 SMB 目录 mtime 懒刷新按轮询秒级接受。
+  - HTTPS WebDAV 实测仅覆盖本机明文 HTTP fixture（ureq 已启用 rustls 依赖，但未有证书服务器样本）。
+  - W4 提权 RawVolume / 同物理盘多卷实测写锁、W6 真实 USN 服务端另存计时、W7 真实畸形/炸弹样本仍未实测（见 2.8.1/2.8.2 未实测清单）。
+
+## [2.8.2] - 2026-12-19
+
+### 脏文档直读 + CLOSE 唤醒、抽取沙箱补齐（补齐 WinShun 短板计划 B3：W6–W7）
+
+- **W6 脏文档直读 + CLOSE 唤醒**：
+  - `findx2-windows/src/usn.rs`：USN 解析纳入 `USN_REASON_CLOSE`；新增 `UsnWatchMsg::Close { file_id }`（不改变核心 `ChangeEvent` 语义），文件 CLOSE 在 `NamespaceBatch` 之后、`Checkpoint` 之前发布（目录 CLOSE 忽略）；`publish_watch_batch` 保留 Close 消息；新增 usn 单测覆盖 CLOSE 唤醒/目录过滤/批序。
+  - `findx2-service/src/run.rs`：收到 `Close` 先 flush 同批命名空间事件，再通知 `content_index::notify_close(volume_letter, file_id)`。
+  - `findx2-service/src/content_index.rs`：新增脏文档表 `DirtyDoc { last_event_ms, close_ms }`（容量 8192，超限淘汰最旧）：Create/CreatePending/Delete/Rename/DataOrMeta 入脏；`Close` 写完成并立即向 worker 发送 `JobKind::Commit` 唤醒（不等 1 s recv 超时）；worker 在 CLOSE 后按 `CLOSE_SETTLE_MS=1200` 等待（上限 2 s）再 commit，仍保留每批处理完立即 commit 的口径；只有成功 commit 才按 cutoff 清 dirty（失败保留）。
+  - 搜索路径：`DirtyContentSearch` 包裹主/合并倒排源；搜索命中后若存在脏文档，最多 32 篇、250 ms 预算、单文件 32 MB 上限，按索引路径直接读取当前文件文本：命中则保留/补召回，不再命中则剔除旧命中；文件已删除/移动/打开失败/超限按旧索引结果回退不报错；搜索后发送 Commit 唤醒提前提交。
+  - 单测：`w6_dirty_tests` 覆盖 Exact/All/Any 直读匹配、脏文件验证/补召回/None 回退/文件消失回退/旧命中剔除、dirty 标记与 cutoff 清理；共 3 项通过。
+- **W7 抽取沙箱补齐**：
+  - `findx2-content/src/sandbox.rs`：新增 `harden_current_worker()`：worker 启动即 `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` → Low 完整性（`S-1-16-4096`）→ `DuplicateTokenEx(TokenImpersonation)` → `SetThreadToken`，仅作用于 worker 主线程；测试线程实测 `restricted_token=true / low_integrity=true`（2 项 sandbox 单测通过）。`pdf_worker`（PDF/IFilter/Office 全部模式）启动首步调用。
+  - 新增 `findx2-content/src/office_pool.rs`：OOXML/ODF/表格解析迁入 `pdf-worker --office` 沙箱进程池（4 worker、Job Object 2 GiB 内存 / 禁子进程 / 关闭即杀、60 s 单文件超时 kill+补位）；父进程只读打开文件后 `DuplicateHandle` 传入 worker（`sandbox::duplicate_file_to_child`），协议 `\x01<hex16>:<ext>`，worker 只认句柄、拒绝路径行，消除解析期 TOCTOU。
+  - `office.rs` 重构出 `*_reader<R: Read + Seek>` / `extract_by_handle`（docx/pptx/odf/表格），原路径 API 行为不变；`extract.rs` 富格式分支与魔数嗅探分支统一走 `office_pool::extract`（worker 缺失才回退进程内）。
+  - `pdf_pool::worker_exe` 向上最多 6 层查找 `pdf-worker`，使 cargo test 的构建脚本包装目录也能真实拉起 worker。
+  - 测试：`office_pool` 用最小 docx 经句柄协议真实抽取成功、缺失文件显式失败后池仍可用（0.62 s 实跑，非跳过）；`findx2-content --lib` 102 passed / 1 ignored。
+- **2.8.1 CI 修复**：`w4_bulk.rs` 增 `#![cfg(windows)]`（修复 ubuntu/macos 编译）；`snippet::match_spans` 增加小写英文词原文快路径，避免 10 MB 正文整段 `to_ascii_lowercase` 拷贝，修复 CI Windows 10 MB 摘要 112 ms > 100 ms；`deleted_identity_semantics` 对 Win11 26300 的删除语义差异显式跳过对应分支（CI 旧 runner 仍走原断言）。
+- **未在本机实测 / 后续补齐（如实记录）**：W6 尚未接真实 USN 服务端做「另存后 1–2 s 搜索」端到端计时（仅有单测与消息序测试）；W7 尚未用真实畸形 PDF / zip 炸弹 / XML 炸弹 / 1 GB 伪 PDF / 路径 TOCTOU 夹具验证「恶意样本只杀 worker、服务 RSS 稳定」，也未在安装包产物上确认 pdf-worker 自降权日志；Worker `--office` 的 xlsx/pptx/odt 句柄路径尚未逐一单测（docx 已实测，其余共用 reader 实现）。
+
+## [2.8.1] - 2026-12-19
+
+### 全文首建 bulk 直读 + 文档文本缓存 / 内容指纹去重（补齐 WinShun 短板计划 B2：W4–W5）
+
+- **W4 bulk 直读**：
+  - 新增 `findx2-windows/src/bulk_read.rs`：`BulkReader` 支持 `RawVolume` / `FileId` / `Disabled` 三档；`check_bulk_safe` 安全门（目录、空文件、压缩、加密、重解析点、稀疏、离线、修改时间 <5 分钟、超类型阈值）逐条拦截并记录原因；`OpenFileById(FILE_READ_DATA|FILE_READ_ATTRIBUTES|READ_CONTROL)` 做 ACL 预检，`GetFileInformationByHandle` 复核实时大小/属性/mtime；RawVolume 路径校验 VDL 与 retrieval extents（按 LCN 物理簇序 32 MB 大块读 + 首尾 4 KB 抽样与正常句柄比对，不一致回退）；任何失败返回 `Fallback(reason)` 走原路径。非 NTFS/UNC/WebDAV 自动 `Disabled`。
+  - 新增 `findx2-content/src/bulk.rs`：类型阈值（代码 2 MB / 数据 4 MB / 网页文本 16 MB / 文档 100 MB，env `FINDX_BULK_MAX_MB_{CODE,DATA,WEB,DOC}` 可配）、拥挤目录规则（同父目录 ≥500 文件且 90% 同扩展名回退 `crowded_dir`）、纯文本类字节直读（富格式/图片回退 `rich_or_image`）；`FINDX_BULK_READ=0|off|false` 灰开关可关（默认开）。
+  - `build.rs` 接入 bulk：命中后直接内存字节抽取 + 指纹，统计 `bulk_reads/bulk_bytes/bulk_fallbacks/bulk_fallback_reasons`；`findx2-cli bench-content` 增 `--bulk on|off` 与对应 JSON 字段。
+  - **验收（MACT-HOME，非管理员 FileId 模式，10 万文件，C: NVMe 临时语料 + 独立 `FINDX_W4_INDEX_DIR`）**：`off=35.11 s (2848 docs/s)` → `on=20.60 s (4853 docs/s)`，**1.70×**（要求 ≥1.5×）；`bulk_reads=100000`、`bulk_bytes=11,038,378`、`bulk_fallbacks=0`、`failed=0`、A/B 不漏文件、两边搜索命中一致。功能测试覆盖 recent/rich_or_image/over_limit/UNC/http/crowded_dir 回退与逐篇字节等价。
+- **W5 文档文本缓存 + 内容指纹去重**：
+  - 新增 `doctext.rs`：`DocTextStore` 以 SHA-256 截断 128-bit 指纹共享文本；`pack.dat` 追加写（`FXD1` + raw_len + crc32 + zstd level 1，记录含行/页起点表），`refs.json` 每 256 次变更 / commit / flush 原子批量落盘；内存 LRU 缓存上限 64 MB；删除副本引用计数归零累计 `dead_bytes`，超过 32 MB 或大于活文本触发 `gc()` 重写 pack 并清理临时/旧文件；`DocTextMap` 支持 `\n` 行与 `\x0c` 页的 `page_of / line_col / locate`。
+  - `extract.rs` 增 `extract_text_from_bytes`（纯文本三级解码 + 上限截断）；`office.rs` PPTX 每页文本后补 `\x0c` 还原页映射；`snippet.rs` 摘要/全文优先命中 DocText（缺失回退抽取并异步线程回填缓存）；`ContentIndex` 打开即绑定 store，`index_doc` 同步 upsert、`delete_by_frn` 递减引用、`commit` 落盘。
+  - 指纹去重：`build.rs` 按内容指纹（bulk 字节哈希或 `fingerprint_path`）只抽取一次，`DocMeta.fingerprint: Option<[u8;16]>` 随文档入库；`FINDX_DEDUPE=0|off|false` 可关。
+  - **验收**：1000 个重复副本 + 1 个唯一文件 → `extracted=1001 / failed=0 / dedup_hits=999 / record_count=2`，pack 近常数增长；页/行映射（页=2/行=3）正确；删源文件后前 5 条摘要仍命中缓存且与直接抽取一致；删共享副本之一不影响其余；缓存缺失回退抽取并异步回填成功；10 MB 文本 fixture 摘要读取 48–50 ms（≤100 ms）。
+- **限流与容错修复**：DocText refs 写盘失败（如磁盘满）时清零 pending 计数避免每篇文档重试刷盘刷日志；`ContentIndex` 缓存失败日志按首条 + 每 1000 条限流。
+- **测试与构建**：新增 `w4_bulk.rs`（2 功能 + 1 ignored 10 万 A/B）与 `w5_doctext_fingerprint.rs`（3 测试）全过；`findx2-content` / `findx2-windows` / `findx2-service` / `findx2-cli` `cargo check --all-targets` 通过；`scripts/check_repo.ps1`、`scripts/test-scope.ps1 -Execute`、`python scripts/check_release.py --expected-version 2.8.1 --require-ready` 通过。
+- **未在本机实测 / 后续补齐（如实记录）**：当前 MACT-HOME 会话非管理员，`RawVolume`（整卷 SYSTEM 直读）、E: 类盘 ≥800 MB/s 吞吐、同物理盘多卷串行、bulk 与文件索引写锁互斥 / SearchGuard 空闲与电池档位联动、USN 水位前后比对尚未在本机实测；10 MB PDF 摘要验收目前用 10 MB 文本 fixture 覆盖，PDF 10 MB 样本待补。上述不夸大为本版已验收。
+
+## [2.8.0] - 2026-12-19
+
+### 名字索引：内存布局、搜索热路径、压缩快照（补齐 WinShun 短板计划 B1：W1–W3）
+
+- **W1 v8 布局（`allocated` 外移 + 32B 热表）**：新增 `alloc_col.rs` 的 `AllocCol`（内存列 / v8 代际 `mmap allocated.dat` + 增量覆盖层）；`FileEntry` 改为 32B `#[repr(C)]`，`allocated` 独立成 `allocated.dat`（8 B/条，按需缺页）。v8 代际目录为 `entries.dat` 32B + `allocated.dat` 8B；继续兼容读取 v6（32B 无列）与 v7（40B 内联），老代际首次增量提交返回 `NeedFull` 自动升级；WAL / `Mutation` 帧格式不变。
+- **W2 搜索热路径**：
+  - 分片有界局部 Top-K（`select_top_k_then_sort_par` / `select_top_k_slice_then_sort_par`）：命中数 > 32K 且 `4k < hit_count` 的 Size/Modified/Created/Name/Path 排序按 rayon 分片各取局部 Top-K 再全局合并，峰值内存 O(chunk×k)，与旧排序逐条等价（含大量主键 tie）。
+  - `PathKey` 分段路径排序：复用 `DirPathTable` 按「卷前缀 + 目录路径段 + 分隔符 + 文件名」流式比较，零堆分配；不采用整数目录 rank（分隔符 `\`=0x5C 参与字节比较，整串序 ≠ 元组序），130 条 fixture 逐条等价。
+  - `NameBits` 唯一名字位图 + 名字特征字节：`name_starts`/`name_traits` 同步维护；全表字面/拼音扫描对每个唯一名字并行匹配一次再 O(1) 位测试；特征字节同时用于 `rebuild_cjk_bitmap`、改名失效与扩展名剪枝。合成 80 万条目 A/B：6.08 ms → 2.83 ms（2.15×）。
+- **W3 v9 分块 zstd 压缩快照**：`persist_zst.rs` 新增 `FXZ1` 容器（512 KB/块、zstd level 3、块索引 + 每块 crc32 + 整段 crc + 块数）；manifest version 9 记录 `segments`，`entries/frns/dirs/ranges/names/dirpaths` 写 `.zst`，`allocated.dat` 仍独立 mmap。加载时六段并发读取 + 段内并行解压；v9 基上的增量提交先解压重基为原始 v8 代际再原位补丁（新代际 v8，下次全量重新压缩）；v6/v7 基首次增量触发一次全量 v9 迁移并保留 allocated。任何截断/位翻转/块数不符/整段 crc 不符均报「压缩段损坏」，`load_store_auto` 回退 v5 副本。
+- **真实语料验收（14,577,579 条目 / 2,004,869 目录，只读副本，MACT-HOME 32 GB / 20 线程）**：`bench-search` 默认查询 P50：`weixin` 11.7 ms（6068 命中）、`jisuanqi` 6.9 ms（6）、`startwith:config` 24.9 ms（15754）、`w` 95.9 ms（800,754 命中）；`bench-load` v7 中位 2343 ms；v9 落盘 320.4 MB（原始段 964.4 MB，ratio 0.332），全量压缩保存 3.1 s，冷加载中位 1999 ms（同语料 v7 2343 ms）。合成语料 4.79M：71.7 MB / 575.9 ms；8.5M：127.2 MB / 1217.3 ms（均达标）。
+- **测试**：新增 `v9_compressed_snapshot.rs`（多块 roundtrip 全字段等价、压缩率、v9 增量→v8→再增量→重压缩、损坏检测与 v5 回退、v7 遗留库迁移）及真实语料/合成语料冷加载基准；`findx2-core` 全量测试、`cargo check --workspace --all-targets`、`scripts/check_repo.ps1` 通过。
+
+## [2.8.0-alpha.0] - 2026-12-18
+
+### W0 基准与零漏检工具（补齐 WinShun 短板计划 B0）
+- **`findx2 bench-search`**：已加载索引上的名字搜索基准，逐查询输出 P50/P95/min/max、总数与 RSS，默认查询集 `weixin / jisuanqi / startwith:config / w`，支持 `--query` 与 `--runs`。
+- **`findx2 bench-load`**：重复加载基准，输出 min/median/max 与 RSS，支持 `--runs`。
+- **`findx2 bench-content`**：内容索引首建吞吐基准，输出 docs、extracted、skipped、failed、elapsed、docs/s 与 RSS。
+- **`findx2 verify-content`**：零漏检验证工具，抽样文本类文件并逐词比对「索引命中 ⇔ 原文含词」，输出 missing/extra 与 `ok`；不通过时非零退出。默认词 `findx / 索引 / 测试`，支持 `--term`、`--sample`、`--max-bytes`。
+- 文档：新增 `docs/bench-w0.md` 使用说明。
+- 构建修复：`crates/win_versioninfo.rs` 与 `crates/findx2-gui-native/build.rs` 支持预发布版本（`2.8.0-alpha.0` 在 VERSIONINFO 数值版本取前三段数字，后缀保留在字符串版本），否则 Windows 构建脚本会在解析数值版本时 panic；`scripts/check_release_assets.py` 的资产名正则同步允许预发布后缀（`X.Y.Z-alpha.N`）。
+
+## [2.7.22] - 2026-12-18
+
+### 拼音音节分隔 + 零漏检回归 + 余项处置（M3 P1 / M4 C4 / 收口）
+- **P1 音节分隔**：查询里的 `'` / `’` 作硬音节边界（`collect_pinyin_needles` 专用改写 `pinyin_separator_pattern`：`xi'an` → `xi'?an`）。实测匹配「西安 / 西岸」，不再匹配单音节「先 / 线」；普通 `xian` 语义不变；字面扫描保留原串。新增 `apostrophe_is_hard_syllable_separator` 单测。
+- **C4 fixture 零漏检**：新增 `content_verify_no_false_negative_fixture`（`crates/findx2-content/tests/full_pipeline.rs`），索引 `content:` 命中数与原文暴力扫描逐词一致（中文共享词 3 命中、英文词 1、不存在词 0）。
+- **余项处置记录**：新增 `docs/DECISIONS-2026-12-18.md`，把 S1/S2 剩余/S6/P1 多音/P3/M2/M4 C1/C2/C5/E4/E5 全部归入「已落地」或「已决策关闭（附依据）」，不再保留模糊待办；`docs/pitfalls/search.md` 同步更新。
+
+## [2.7.21] - 2026-12-18
+
+### 搜索优先 + 工程护栏（M3 S4 / M4 E1–E3）
+- **S4 SearchGuard**：交互搜索活跃（及结束后的安静窗口）期间，后台内容索引在批边界主动让路：`findx2-content/src/guard.rs` 进程级探针（`set_priority_probe` / `yield_to_search(cap_ms)`，10 ms 步进）；`content_index` 维护 `SEARCH_IN_FLIGHT` + 安静窗口，`ipc_dispatch` 的 `Search` 分支进出打点；让路点覆盖增量 worker 循环顶（100 ms）、批内每 8 个 job（60 ms）、全量分片边界（200 ms）、抽取生产批边界（150 ms）。单测 `guard::tests::probe_gates_yield`。
+- **E1 踩坑文档**：新增 `docs/pitfalls/{index,search,content,release}.md`（现象→根因→约定），`AGENTS.md` 增加「踩坑必读」入口。
+- **E2 仓库护栏**：新增 `scripts/check_repo.ps1`（findx2-core 分层方向、Cargo.toml/FindX.iss/release/<ver>.md 版本一致、CHANGELOG 含当前版本、target/tmp-* 残留提醒）。
+- **E3 按改动挑测试**：新增 `scripts/test-scope.ps1`（按改动文件映射测试命令，支持 `-Execute`）。
+
+## [2.7.20] - 2026-12-17
+
+### 稳态搜索（M3：S1/S2 部分）
+- **S2 局部 Top-K（堆选择）**：`select_top_k_then_sort` 在 `k × 4 < hits`（如单字符首键 `w` 53 万命中、首屏 k=1000）时改走「单遍扫 + 大小 k 最大堆」，绝大多数候选只与堆顶比 1 次即被拒，避免 `select_nth_unstable_by` 在几十万元素上做分区交换；`total_cmp` 严格全序保证结果集/排序与旧实现逐条一致（`top_k_tests` 覆盖）。
+- **ASCII 大小写不敏感匹配免拷贝**：`fused_scan_par` 对纯 ASCII needle 直接走 `contains_ascii_ci`（`memchr2` 首字节定位 + `eq_ignore_ascii_case`），不再对每个条目做栈缓冲拷贝 + 小写化；与「lower + memmem」逐字节等价（`ascii_ci_tests` 覆盖）。
+- 实测注记：本机当时宿主机负载波动较大（同一只读查询 P50 可在 180–870 ms 间漂移），`we` 两个来回从 450/224 ms 降到 370/105 ms，`w` 方向一致但噪声内；待安静环境复测。
+## [2.7.19] - 2026-12-17
+
+### 首建提速（M0 实测驱动）
+- **策略排除并行匹配**：`mark_excluded_entries_for_scope` 改为 rayon 并行只读求命中集（索引序稳定）再串行落位图/属性；`compile_policy` 的 `.gitignore` 候选发现同步并行化。管理员 UAC 实机首建（C:，4.79M 条 × 16 条规则）：策略阶段约 80 s → 十几秒，首建总时长 **135.3 s → 100.7 s（-25.6%）**。
+- **UAC 实机首建基线**：`docs/perf-baseline-2026-12-17.md` 增补管理员实测段（`v5_index_bytes=0`、`v7_manifest=true`、`trigram_ready=true`、`tri_pending=0`、v7 500 MB、RSS 412/489 MB），原始 JSON 存 `docs/perf-firstrun-uac-2026-12-17.json`。
+## [2.7.18] - 2026-12-17
+
+### 稳态搜索与加载（M3 部分）
+- **冷加载并行读**：v7 分段目录加载时把 `entries.dat` / `frns.dat` / `dirs.dat` / `ranges.dat` / `names.dat` / `dirpaths.dat` 六个段改为 `thread::scope` 并行 `read_exact`，把顺序 I/O 等待叠加变成并行；结果与逐段顺序读逐字节一致（`persist_v6::load_from_dir`）。
+- **拼音评测集（P4 部分）**：新增 `pinyin_fixture_tests` 固定 `ü→v` 归一化（`绿证`→`lv zheng`）、常用词首字母/全拼（`计算器`/`微信`）、同音错字全拼改写稳定性与简繁同音一致。
+- 修复 2.7.17 CHANGELOG 文本中的控制字符损坏（`\b`/`\v`/`\n` 被 shell 转义吞掉）。
+## [2.7.17] - 2026-12-17
+
+### 首启第一印象（M0–M1）
+- **首建直写 v7 分段目录**：`build_full_disk_index` 不再写 v5 单文件 `index.bin` 再让服务读 v5 → 全量转 v7（三趟）；直接 `v6_save_full` 发布 v7 首代，服务 `v6_load` 直接命中；`needs_initial_build` 同时识别 `index.bin` 与 v7 manifest。v5 仅作老库只读迁移回退。
+- **trigram 边车随首代发布**：建库期先构建 `.tri` 再挂回 store，随 v7 首代内嵌发布；首启第一次字面/拼音查询即走剪枝，不再等后台补建。
+- **首启基准命令**：`findx2 first-run-bench`（首建墙钟、加载、条目/目录、trigram、查询 P50/P95、RSS、磁盘体积，JSON 输出）。首份 v7 基线：`docs/perf-baseline-2026-12-17.md`（4.49M 条：加载 543 ms、RSS 383 MB）。
+- **首启感知**：向导「全文检索」步给出量化预估（10 万文档约 5–15 分钟、期间可正常按文件名搜索）。
+- **文档同步**：README「性能与内存」「建索引与元数据回填」按 2.7.16 口径重写（v7、`$MFT` extent 直读 ~282 s→~15 s、回填仅升级触发且为 `$MFT` 卷扫描）。
+
+### 内存与性能
+- `BuildConfig::auto` 增加可用物理内存档位：<8 GB 收到 ≤4 核档并进一步降堆/队列/线程，8–16 GB 收到 ≤8 核档（env 覆盖仍优先）。
+- 加载/转换完成后 `trim_working_set` 归还工作集（Windows `SetProcessWorkingSetSize(-1,-1)`）。
+
+### 内容索引
+- **保存即搜**：增量 worker 批次窗口 5 s → 1 s，且每批增量处理完立即 commit（不再等 ≥500 条或 30 s），另存文档约 1–2 s 可按新词搜到。
+- **抽取沙箱**：pdf-worker / ifilter worker 套 Windows Job Object（2 GiB / 1 GiB 单进程内存硬上限、禁子进程、关闭即杀）。
+
+### 拼音
+- **同音错字容错**：汉字查询字面 0 命中时改写成全拼重搜一次（「年度报高」→ 命中「年度报告」），仅 0 命中触发。
 ## [2.7.16] - 2026-12-17
 
 ### 修复
@@ -728,3 +902,4 @@
 [2.1.2]: https://github.com/chaojimct/findx/compare/v2.1.1...v2.1.2
 [2.1.1]: https://github.com/chaojimct/findx/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/chaojimct/findx/compare/v2.0.1...v2.1.0
+

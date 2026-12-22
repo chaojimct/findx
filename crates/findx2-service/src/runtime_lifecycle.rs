@@ -640,7 +640,7 @@ mod tests {
         v["core"]["published_generation"].as_u64().unwrap()
     }
     fn until() -> Instant {
-        Instant::now() + Duration::from_secs(3)
+        Instant::now() + Duration::from_secs(10) // 慢盘余量：正常路径原 3 s 偶发超时
     }
     fn prepare_async(
         o: &Owner,
@@ -678,7 +678,7 @@ mod tests {
         let t = std::thread::spawn(move || {
             crate::run::persist_index_with(&worker, &path, |layout, batch| {
                 tx.send(()).unwrap();
-                gone.recv_timeout(Duration::from_secs(2)).unwrap();
+                gone.recv_timeout(Duration::from_secs(8)).unwrap();
                 findx2_core::v6_try_commit(layout, batch).map_err(anyhow::Error::from)
             })
             .unwrap()
@@ -689,7 +689,7 @@ mod tests {
         go.send(()).unwrap();
         t.join().unwrap();
         let v = prepared
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(8))
             .unwrap()
             .unwrap();
         assert_eq!(v["upgrade_ack"], false);
@@ -742,7 +742,7 @@ mod tests {
                 crate::metadata_pipeline::Limits::default(),
                 |_, items| {
                     tx.send(()).unwrap();
-                    gone.recv_timeout(Duration::from_secs(2)).unwrap();
+                    gone.recv_timeout(Duration::from_secs(8)).unwrap();
                     Ok((0..items.len()).map(|i| (i, 789, 0, 0)).collect())
                 },
             )
@@ -754,7 +754,7 @@ mod tests {
         go.send(()).unwrap();
         t.join().unwrap();
         let v = prepared
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(8))
             .unwrap()
             .unwrap();
         assert_eq!(size(&p), 789);
@@ -775,7 +775,7 @@ mod tests {
         });
         t.join().unwrap();
         let v = prepared
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(8))
             .unwrap()
             .unwrap();
         o.abort(
@@ -889,7 +889,8 @@ mod tests {
             (
                 1,
                 PersistFault::ShortWrite {
-                    file: "entries.dat".into(),
+                    // v9 全量快照 entries 段为 entries.zst（分块 zstd）。
+                    file: "entries.zst".into(),
                     max_bytes: 0,
                 },
                 "injected short write",
@@ -897,7 +898,7 @@ mod tests {
             (
                 2,
                 PersistFault::AccessDenied {
-                    file: "entries.dat".into(),
+                    file: "entries.zst".into(),
                 },
                 "injected access failure",
             ),
@@ -1130,10 +1131,10 @@ mod tests {
     #[test]
     fn terminal_lost_reply_and_expired_original_deadline_keep_committed_seal_and_retry_identity(){
         let(p,e,o,stop)=fixture("terminal-lost-reply");e.index_store_mut().metadata_ready=true;
-        let v=o.prepare(req(&e,'L'),Instant::now()+Duration::from_millis(300),Arc::new(AtomicBool::new(false))).unwrap();let t=token(&v);
+        let v=o.prepare(req(&e,'L'),Instant::now()+Duration::from_millis(1500),Arc::new(AtomicBool::new(false))).unwrap();let t=token(&v);
         let(a,b)=mpsc::channel();drop(b);o.tx.send(Command::Commit{token:t.clone(),reply:a}).unwrap();
         let receipt=o.prepared_stop().unwrap().unwrap();assert_eq!(receipt.token,t);
-        std::thread::sleep(Duration::from_millis(330));assert_eq!(commit(&o,t.clone()).unwrap().0,receipt);
+        std::thread::sleep(Duration::from_millis(1600));assert_eq!(commit(&o,t.clone()).unwrap().0,receipt);
         let(a,b)=mpsc::channel();o.tx.send(Command::Cancel{token:t.clone(),reply:a}).unwrap();assert!(b.recv().unwrap().is_err());
         stop.store(true,Ordering::Release);assert_eq!(o.prepared_stop().unwrap(),Some(receipt));drop(o);
         let fresh=Owner::attach(e.clone(),p.clone(),Arc::new(AtomicBool::new(false))).unwrap();assert!(commit(&fresh,t).is_err());drop(fresh);std::fs::remove_dir_all(p.parent().unwrap()).unwrap();

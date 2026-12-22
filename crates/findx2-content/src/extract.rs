@@ -580,8 +580,11 @@ fn extract_text_inner(path: &Path) -> Result<ExtractedText> {
     // M1 富格式走专用抽取器。
     match ext.as_str() {
         "docx" | "docm" | "dotx" | "dotm" => {
-            let (text, n, c) =
-                with_embedded_ocr(path, &["word/media/"], crate::office::extract_docx(path))?;
+            let (text, n, c) = with_embedded_ocr(
+                path,
+                &["word/media/"],
+                crate::office_pool::extract(path, &ext),
+            )?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (n, c)));
         }
@@ -589,19 +592,19 @@ fn extract_text_inner(path: &Path) -> Result<ExtractedText> {
             let (text, n, c) = with_embedded_ocr(
                 path,
                 &["xl/media/"],
-                crate::office::extract_sheet_book(path),
+                crate::office_pool::extract(path, &ext),
             )?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (n, c)));
         }
         "odt" | "odp" | "otp" => {
-            let text = crate::office::extract_odf_text(path)?;
+            let text = crate::office_pool::extract(path, &ext)?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (0, 0)));
         }
         "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => {
             let (text, n, c) =
-                with_embedded_ocr(path, &["ppt/media/"], crate::office::extract_pptx(path))?;
+                with_embedded_ocr(path, &["ppt/media/"], crate::office_pool::extract(path, &ext))?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (n, c)));
         }
@@ -647,20 +650,14 @@ fn sniff_retry(path: &Path, ext: &str, original: Error) -> Result<ExtractedText>
                 continue;
             }
             let r = match candidate {
-                "docx" => with_embedded_ocr(
-                    path,
-                    &["word/media/"],
-                    crate::office::extract_docx(path),
-                ),
-                "xlsx" => with_embedded_ocr(
-                    path,
-                    &["xl/media/"],
-                    crate::office::extract_sheet_book(path),
-                ),
                 _ => with_embedded_ocr(
                     path,
-                    &["ppt/media/"],
-                    crate::office::extract_pptx(path),
+                    match candidate {
+                        "docx" => &["word/media/"][..],
+                        "xlsx" => &["xl/media/"][..],
+                        _ => &["ppt/media/"][..],
+                    },
+                    crate::office_pool::extract(path, candidate),
                 ),
             };
             if let Ok((text, ocr_n, ocr_c)) = r {
@@ -695,6 +692,20 @@ fn is_probably_text(path: &Path) -> bool {
     let mut buf = [0u8; 4096];
     let n = f.read(&mut buf).unwrap_or(0);
     !buf[..n].contains(&0)
+}
+
+/// W4/W5：对已读入内存的纯文本/代码字节直接解码抽取（bulk 直读与指纹去重共用）。
+/// 仅用于纯文本类（非富格式/非图片）；语义与 `extract_plain` 一致（三级解码 + 入库上限截断）。
+pub fn extract_text_from_bytes(path: &Path, bytes: &[u8]) -> Result<ExtractedText> {
+    let cap = indexed_text_cap().min(max_text_bytes()) as usize;
+    let raw = &bytes[..bytes.len().min(cap)];
+    let (text, _) = decode_best_effort(raw);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    Ok(finish(path, &ext, text, raw.len() as u64, (0, 0)))
 }
 
 /// 纯文本/代码路径：整读 → UTF-8 / GB18030 / lossy 三级解码。

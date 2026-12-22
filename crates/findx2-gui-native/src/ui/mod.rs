@@ -156,9 +156,14 @@ pub fn start(opts: LaunchOptions) {
             let title_for_window = title.clone();
             let _ = gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title(&title_for_window);
+                if let Some(s) = crate::screenshot_mode::scale() {
+                    // E4：GPUI 的 rem 缩放等价于整体 UI 缩放（100%→16px）。
+                    window.set_rem_size(gpui_kit::px(16.0 * s));
+                }
                 cx.new(|cx| MainWindow::new(session_for_window, window, cx))
             })
             .expect("open FindX native window");
+            crate::screenshot_mode::schedule_exit(cx);
             crate::installer_health::checkpoint("native-window-created");
 
             if crate::isolation::development_var_os("FINDX_NATIVE_OPEN_ABOUT").is_some() {

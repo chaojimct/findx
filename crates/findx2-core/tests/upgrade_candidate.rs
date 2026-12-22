@@ -136,15 +136,53 @@ fn legacy_flat_in_place_prefix_is_still_unsafe() {
     let source = store();
     let layout = V6Layout::for_index(&dir.join("fixture.bin"));
     v6_save_full(&layout, &source).unwrap();
-    let ptr = read_published(&layout).unwrap().unwrap();
-    let gen = generation_dir(&layout, ptr.manifest.generation);
-    for name in ["entries.dat","frns.dat","dirs.dat","ranges.dat","names.dat","dirpaths.dat","manifest.json"] {
+    // v9 全量快照是压缩代际；做一次增量提交落到原始 v8 代际，再把原始段复制成扁平遗留布局
+    // （v6/v7/v8 老扁平目录仍按原始段读取）。
+    let mut working = v6_load(&layout).unwrap();
+    working.set_track_mutations(true);
+    let target = working.entries.iter().position(|e| !e.is_dir_entry()).unwrap();
+    let fid = working.frns[target];
+    working
+        .apply_change_event(&findx2_core::ChangeEvent::DataOrMeta {
+            file_id: fid,
+            size: Some(12345),
+            mtime: None,
+            ctime: None,
+            create_if_missing: None,
+        })
+        .unwrap();
+    let batch = findx2_core::CommitBatch {
+        mutations: working.take_mutations(),
+        entry_count: working.entries.len(),
+        dir_count: working.dirs.len(),
+        names_len: working.names_buf.len(),
+        dir_paths_len: working.dir_paths_buf.len(),
+        metadata_ready: working.metadata_ready,
+        volumes: working.volumes.clone(),
+        tri_pending: working.tri_pending.clone(),
+        tri_snap: 0,
+        has_trigram: false,
+        wal_seq: 0,
+    };
+    let (ptr, gen) = match findx2_core::v6_try_commit(&layout, &batch).unwrap() {
+        findx2_core::CommitOutcome::Delta { generation, .. } => {
+            (read_published(&layout).unwrap().unwrap(), generation_dir(&layout, generation))
+        }
+        findx2_core::CommitOutcome::NeedFull { reason } => panic!("unexpected NeedFull: {reason}"),
+    };
+    // 释放旧代际 mmap（allocated.dat）后再重命名 gen 目录（Windows 不允许移动被映射的目录）。
+    drop(working);
+    assert_eq!(ptr.manifest.version, 8, "增量产物为原始 v8 段");
+    for name in ptr.files.keys() {
         std::fs::copy(gen.join(name), layout.dir.join(name)).unwrap();
     }
+    std::fs::copy(gen.join("manifest.json"), layout.dir.join("manifest.json")).unwrap();
     std::fs::remove_file(published_path(&layout)).unwrap();
     std::fs::rename(layout.dir.join("gen"), dir.join("set-aside-gen")).unwrap();
     let manifest = std::fs::read(layout.dir.join("manifest.json")).unwrap();
-    let changed = source.entries[0].size + 123;
+    let before = v6_load(&layout).unwrap();
+    let changed = before.entries[0].size + 123;
+    drop(before);
     let mut file = std::fs::OpenOptions::new().write(true).open(layout.dir.join("entries.dat")).unwrap();
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(&changed.to_le_bytes()).unwrap();
@@ -167,7 +205,8 @@ fn transactional_save_copies_legacy_and_ignores_later_prefix_patches() {
     assert_eq!(v6_load(&layout).unwrap().entries[0].size, original);
     // In-place mutation of the live generation is detected, not mixed with leftover files.
     let ptr = read_published(&layout).unwrap().unwrap();
-    let live = generation_dir(&layout, ptr.manifest.generation).join("entries.dat");
+    // v9 压缩代际：entries 段为 entries.zst。
+    let live = generation_dir(&layout, ptr.manifest.generation).join("entries.zst");
     let mut file = std::fs::OpenOptions::new().write(true).open(&live).unwrap();
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(&(original + 123).to_le_bytes()).unwrap();
@@ -205,7 +244,7 @@ fn legacy_second_volume_paths_are_canonical_without_rewriting_indexes() {
     let published = std::fs::read(published_path(&layout)).unwrap();
     let ptr = read_published(&layout).unwrap().unwrap();
     let gen = generation_dir(&layout, ptr.manifest.generation);
-    let names = ["entries.dat", "frns.dat", "dirs.dat", "ranges.dat", "names.dat", "dirpaths.dat", "manifest.json"];
+    let names = ["entries.zst", "allocated.dat", "frns.zst", "dirs.zst", "ranges.zst", "names.zst", "dirpaths.zst", "manifest.json"];
     let original: Vec<_> = names.iter().map(|name| std::fs::read(gen.join(name)).unwrap()).collect();
     for _ in 0..2 {
         let restarted = v6_load(&layout).unwrap();

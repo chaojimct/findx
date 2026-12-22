@@ -1,0 +1,47 @@
+name: Nightly Fuzz & Verify (W12)
+
+on:
+  schedule:
+    - cron: "30 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [query_parser, tri_parse, content_extract]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz ${{ matrix.target }} (60s)
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=60 -rss_limit_mb=2048
+
+  verify-content:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve version
+        id: ver
+        run: echo "VERSION=$(python3 -c "import tomllib;print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")" >> "$GITHUB_OUTPUT"
+      - name: Prepare fixture index
+        run: |
+          cargo run --locked -p findx2-cli --example make_verify_fixture -- "$RUNNER_TEMP/verify-fixture"
+      - name: Run verify-content --sample 10
+        run: |
+          mkdir -p "artifacts"
+          cargo run --locked -p findx2-cli -- verify-content --index "$RUNNER_TEMP/verify-fixture/index.bin" --sample 10 --term 共享词 --term 不存在的词 > "artifacts/verify-content-${{ steps.ver.outputs.VERSION }}.json"
+          cat "artifacts/verify-content-${{ steps.ver.outputs.VERSION }}.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verify-content-${{ steps.ver.outputs.VERSION }}
+          path: artifacts/verify-content-*.json

@@ -25,6 +25,8 @@ struct Worker {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// C3 沙箱：Job Object（1 GiB 内存上限 / 禁子进程 / 关闭即杀）。
+    _job: Option<crate::sandbox::JobHandle>,
 }
 
 pub struct IfilterPool {
@@ -75,6 +77,7 @@ impl IfilterPool {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| Error::Extract("ifilter-worker".into(), format!("启动失败: {e}")))?;
+        let job = crate::sandbox::attach_job(&child, 1024);
         let stdin = child
             .stdin
             .take()
@@ -87,6 +90,7 @@ impl IfilterPool {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            _job: job,
         });
         st.spawned += 1;
         Ok(())

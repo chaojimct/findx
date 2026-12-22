@@ -7,12 +7,20 @@ from __future__ import annotations
 import argparse, re, sys
 from pathlib import Path
 
-WINDOWS_SETUP = re.compile(r"^FindX-(\d+\.\d+\.\d+)-setup\.exe$")
-LINUX_DEB = re.compile(r"^FindX-(\d+\.\d+\.\d+)-linux-x64\.deb$")
-LINUX_TAR = re.compile(r"^FindX-(\d+\.\d+\.\d+)-linux-x64\.tar\.gz$")
-MAC_DMG = re.compile(r"^FindX-(\d+\.\d+\.\d+)-macos-(x64|aarch64)\.dmg$")
-SHA = re.compile(r"^FindX-(\d+\.\d+\.\d+)-(linux-x64|macos-(x64|aarch64))\.sha256$")
-ALLOWED = (WINDOWS_SETUP, LINUX_DEB, LINUX_TAR, MAC_DMG, SHA)
+WINDOWS_SETUP = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-setup\.exe$")
+LINUX_DEB = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.deb$")
+LINUX_TAR = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.tar\.gz$")
+MAC_DMG = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-(x64|aarch64)\.dmg$")
+SHA = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-(linux-x64|macos-(x64|aarch64))\.sha256$")
+# X12 分发矩阵资产（与官方安装包同版本）
+PORTABLE = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-portable\.zip$")
+OFFLINE = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-offline\.zip$")
+SCOOP = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-scoop\.json$")
+WINGET = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-winget\.zip$")
+UPDATE_JSON = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-update\.json$")
+DISTRIBUTION = re.compile(r"^FindX-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-distribution\.json$")
+ALLOWED = (WINDOWS_SETUP, LINUX_DEB, LINUX_TAR, MAC_DMG, SHA, PORTABLE, OFFLINE, SCOOP, WINGET, UPDATE_JSON, DISTRIBUTION)
+SMALL_META = (SCOOP, UPDATE_JSON, DISTRIBUTION)
 
 def classify(name: str):
     for rx in ALLOWED:
@@ -54,7 +62,7 @@ def validate(dist: Path, expected: str, require_unix: bool = True) -> list[str]:
         elif rx is MAC_DMG:
             has_mac = True
         path = dist / name
-        if path.stat().st_size < 1024:
+        if rx not in SMALL_META and path.stat().st_size < 1024:
             errors.append(f"asset is too small to be a real official package: {name}")
     if expected:
         if any(v != expected for v in versions):

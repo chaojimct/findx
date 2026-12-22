@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use findx2_core::{merge_index_stores, save_exclude_sidecar, save_index_bin, IndexBuilder, IndexStore};
+use findx2_core::{merge_index_stores, save_exclude_sidecar, IndexBuilder, IndexStore};
 use rayon::prelude::*;
 
 /// 与 CLI `index` 子命令一致的卷列表解析。
@@ -61,7 +61,7 @@ fn index_one_volume(
     let path_enumerated = crate::is_path_enumerated_filesystem(&fs_name);
     // FAT/exFAT 没有 USN journal，不要发必然失败的 journal ioctl；游标记 0 后，
     // service watch loop 会跳过实时监听并在健康状态中说明需重建。
-    let ((journal_id, next_usn), (mut files, dirs)) = if path_enumerated {
+    let ((journal_id, next_usn), (mut files, mut dirs)) = if path_enumerated {
         findx2_core::progress!(
             "卷 {} 为 {}：使用目录遍历全量扫描，无 USN 增量游标",
             volume_trim,
@@ -111,6 +111,24 @@ fn index_one_volume(
         fill_missing_sizes(&mut files, volume_trim);
     }
 
+    // W8 链接三态归一化：硬链接同 FRN 多路径去重；junction/symlink 目标存在则镜像、缺失降级。
+    let indexed_vols: std::collections::HashSet<char> =
+        [(letter as char).to_ascii_uppercase()].into_iter().collect();
+    let link_stats = crate::edge::normalize_scan_links(&mut files, &mut dirs, &indexed_vols);
+    if link_stats.hardlinks_dropped > 0
+        || link_stats.junctions > 0
+        || link_stats.symlinks > 0
+    {
+        findx2_core::progress!(
+            "卷 {} 链接归一化：硬链接去重 {} / junction {} / symlink {}（镜像 {}，降级 {}）",
+            volume_trim,
+            link_stats.hardlinks_dropped,
+            link_stats.junctions,
+            link_stats.symlinks,
+            link_stats.mirrored,
+            link_stats.degraded
+        );
+    }
     // journal 保障已在上方 NTFS/USN 分支完成；FAT/exFAT 使用 (0,0) 游标。
     let builder = IndexBuilder::new(letter, serial, journal_id, next_usn);
     findx2_core::progress!(
@@ -223,19 +241,20 @@ pub fn build_full_disk_index(
     //
     // 这里改为由扫描结果如实判定（见 `index_one_volume`）。
     let legacy_excludes = policy.legacy_excluded_dirs();
-    // P1-5：HDD 卷串行（多磁头并行只会互相抢寻道）；SSD 卷仍可并行。
-    let (ssd_vols, hdd_vols): (Vec<String>, Vec<String>) = vol_list
-        .iter()
-        .cloned()
-        .partition(|v| !crate::volume_incurs_seek_penalty(v));
-    if !hdd_vols.is_empty() {
+    // W8：同物理盘多卷串行（避免多卷同时扫描抢同一块磁盘 IO），不同物理盘可并行。
+    // 底层盘号拿不到时各自独立成组。
+    let disk_groups: Vec<Vec<String>> = crate::edge::group_volumes_by_disk(&vol_list, |v| {
+        crate::physical_disk_number(v)
+    });
+    if vol_list.len() > 1 {
         findx2_core::progress!(
-            "建库画像：SSD {} 卷并行 / HDD {} 卷串行",
-            ssd_vols.len(),
-            hdd_vols.len()
+            "建库画像：{} 卷 / {} 个物理盘分组（同盘串行，跨盘并行，最大线程 {}）",
+            vol_list.len(),
+            disk_groups.len(),
+            max_scan_threads.max(1)
         );
     }
-    let threads = max_scan_threads.max(1).min(ssd_vols.len().max(1));
+    let threads = max_scan_threads.max(1).min(disk_groups.len().max(1));
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
@@ -324,15 +343,12 @@ pub fn build_full_disk_index(
         r
     };
 
-    let mut part: Vec<findx2_core::Result<IndexStore>> = Vec::with_capacity(vol_list.len());
-    if !ssd_vols.is_empty() {
-        let ssd_part: Vec<findx2_core::Result<IndexStore>> =
-            pool.install(|| ssd_vols.par_iter().map(scan_one).collect());
-        part.extend(ssd_part);
-    }
-    for v in &hdd_vols {
-        part.push(scan_one(v));
-    }
+    let part: Vec<findx2_core::Result<IndexStore>> = pool.install(|| {
+        disk_groups
+            .par_iter()
+            .flat_map_iter(|group| group.iter().map(|v| scan_one(v)))
+            .collect()
+    });
 
     // 扫描全部完成，停 ticker；后续 merging/writing 阶段进度由各自显式 write_index_progress 推送。
     ticker_stop.store(true, Ordering::Relaxed);
@@ -392,7 +408,27 @@ pub fn build_full_disk_index(
     );
     findx2_core::progress!("正在写入 {} …", output.display());
     tracing::info!("正在写入 {} …", output.display());
-    save_index_bin(output, &store)?;
+    // F2：首建直写 v7 分段目录，不再「写 v5 单文件 → 服务 v6_load 失败 → 读 v5 → 全量转 v7」三趟。
+    // F4：先把 trigram 边车建到经典路径再挂回 store，随首个 v7 代一起发布——首启第一次
+    // 搜索（含拼音）即走剪枝，不用等后台补建。
+    if store.trigram.is_none() {
+        match findx2_core::build_trigram_sidecar(&store, output) {
+            Ok(()) => match findx2_core::TrigramIndex::load(&findx2_core::tri_sidecar_path(output)) {
+                Ok(Some(t)) => store.trigram = Some(std::sync::Arc::new(t)),
+                Ok(None) => {}
+                Err(e) => findx2_core::progress!("trigram 边车加载失败（搜索将回退全表扫描）: {e}"),
+            },
+            // 剪枝层缺失只影响性能（回退全表扫描），不阻断建库主流程。
+            Err(e) => findx2_core::progress!("trigram 边车构建失败（搜索将回退全表扫描）: {e}"),
+        }
+    }
+    let layout = findx2_core::V6Layout::for_index(output);
+    let generation = findx2_core::v6_save_full(&layout, &store)?;
+    findx2_core::progress!(
+        "v7 分段目录已发布（generation {generation}，{} 条，trigram={}）",
+        store.entry_count(),
+        if store.trigram.is_some() { "已内嵌" } else { "无" }
+    );
     // 新策略边车是权威；旧 `.exclude.json` 继续写一份，兼容旧版 GUI/回滚。
     findx2_core::policy_io::save(output, &policy)?;
     findx2_core::policy_io::mark_applied(output, &policy);
@@ -403,11 +439,6 @@ pub fn build_full_disk_index(
         .map(|v| ((v.volume_letter as char).to_ascii_uppercase()).to_string())
         .collect();
     findx2_core::build_id::write_new(output, "full", volumes)?;
-    // trigram 倒排边车：建库后一次性构建（service 启动时若缺失也会后台补建）。
-    if let Err(e) = findx2_core::build_trigram_sidecar(&store, output) {
-        // 剪枝层缺失只影响性能（回退全表扫描），不阻断建库主流程。
-        findx2_core::progress!("trigram 边车构建失败（搜索将回退全表扫描）: {e}");
-    }
     let _ = std::fs::remove_file(progress_path.as_ref());
     tracing::info!("已写入 {}，条目 {}", output.display(), entry_count);
     println!("已写入 {}，条目 {}", output.display(), entry_count);

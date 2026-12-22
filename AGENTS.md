@@ -21,6 +21,11 @@ C 盘曾被 `target/` 下几十个历史任务 staging 目录塞满（192GB，�
 **发版、升级 gpui-kit、版本策略、失败处置，一律照**
 `docs/XDOC-RELEASE-RUNBOOK.md` **执行**（AI 可直接按步骤做）。
 
+## 踩坑必读（动手前先翻）
+
+- `docs/pitfalls/{index,search,content,release}.md`：每条「现象 → 根因 → 约定」，改索引/搜索/内容索引/发版前先对照；新坑直接追加。
+- 机械护栏：`powershell -File scripts/check_repo.ps1`（分层方向 + 版本三处一致 + CHANGELOG）；按改动挑测试：`scripts/test-scope.ps1 -Execute`。
+
 必须记住的硬约束（校验器会拦）：
 
 - 发布顺序：`findx2-pinyin → xdoc-model → xdoc-gpui`

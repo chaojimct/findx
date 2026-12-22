@@ -260,7 +260,9 @@ pub(crate) fn run_foreground(
     if flags.no_watch && (!flags.no_backfill || !flags.no_everything_ipc) {
         anyhow::bail!("--no-watch requires --no-backfill --no-everything-ipc (strict isolation)");
     }
-    let needs_initial_build = !index.exists();
+    // F2：首次建库直写 v7 分段目录（manifest/published 存在即视为已有索引），不再要求 v5 `index.bin`。
+    let initial_v6 = V6Layout::for_index(&index);
+    let needs_initial_build = !index.exists() && !initial_v6.manifest_exists();
     if needs_initial_build && flags.no_watch {
         return Err(anyhow::anyhow!(
             "索引文件 {} 不存在；strict fixture 模式不会自动建库，请先准备索引。",
@@ -347,6 +349,21 @@ pub(crate) fn run_foreground(
     // v5 回退路径保留上游的 load_state 进度上报（千万级库加载要几十秒，Status 不能静默）。
     let v6 = V6Layout::for_index(&index);
     crate::run::note_index_layout_dir(v6.dir.clone());
+    // X7 两段式启动：当前代校验/加载较慢时，先把仍保留在 gen/ 的上一代完整快照挂进
+    // EngineSlot（只读可搜），随后正常加载当前代并在下方用新引擎替换；旧快照加载失败
+    // 或不存在时静默回退到原子加载，不影响启动正确性。
+    match findx2_core::persist_tx::load_previous_generation(&v6) {
+        Ok(Some(prev)) => {
+            let prev_entries = prev.entries.len();
+            *slot.write().expect("EngineSlot 写锁中毒") =
+                Some(Arc::new(SearchEngine::new(prev)));
+            info!("X7 两段式启动：已先挂上一代快照（{prev_entries} 条目），当前代加载中");
+        }
+        Ok(None) => {}
+        Err(e) => {
+            info!("X7 两段式启动：上一代快照不可用，跳过（{e}）");
+        }
+    }
     let mut store = match v6_load(&v6) {
         Ok(s) => {
             load_state::note_entry_count(s.entry_count() as u64);
@@ -390,6 +407,8 @@ pub(crate) fn run_foreground(
             s
         }
     };
+    // F3：加载/转换结束后把一次性工作集还给系统（冷页进 standby，再访问不落盘）。
+    findx2_core::mem::trim_working_set();
     // v6 变更记录从此刻开始：之后的 mark/compact/USN 都会进日志，commit 时回放进分段文件。
     crate::load_state::note_custom_phase("正在回放变更日志");
     replay_wal_at_boot(&v6, &mut store);
@@ -1089,7 +1108,7 @@ fn usn_watch_loop(
     // - JournalGap（ID 变化/游标被覆写）→ 全卷重建后用新游标续跑（≤3 次，防疯狂 wrap 死循环）；
     // - 其它错误/panic → 指数退避重启；
     // - 健康状态实时进 watch_health → IPC Status → GUI 状态栏。
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = findx2_windows::edge::VolumeBackoff::default();
     let mut gap_rebuilds: u32 = 0;
     // journal 覆写预警（P2）：每次 checkpoint 查 FirstUsn（QUERY 一次 ioctl，很轻）。
 
@@ -1282,6 +1301,11 @@ fn usn_watch_loop(
                         dirty_count += flush_pending(&mut pending)?;
                     }
                 }
+                findx2_windows::UsnWatchMsg::Close { file_id } => {
+                    // W6：先把同批命名空间事件 apply 完，再通知内容索引 CLOSE 写完成（settle 后 commit）。
+                    dirty_count += flush_pending(&mut pending)?;
+                    crate::content_index::notify_close(volume_letter, file_id);
+                }
                 findx2_windows::UsnWatchMsg::StatRefresh {
                     file_id,
                     file_id_128,
@@ -1336,7 +1360,7 @@ fn usn_watch_loop(
                     }
                     // 存活确认：收到 journal 心跳即视为健康，复位退避/重建计数。
                     // P1-3：自愈计数器同步清零（增量链跑通的证明）。
-                    backoff = Duration::from_secs(1);
+                    backoff.record_online();
                     gap_rebuilds = 0;
                     crate::rebuild_health::record_success(&index_path, letter);
                     if let Some(w) = probe_journal_wrap_warning(&volume_path, letter, next_usn) {
@@ -1428,8 +1452,15 @@ fn usn_watch_loop(
                         return Err(anyhow::anyhow!("卷 {letter} 重启监听时索引中无卷元数据"));
                     }
                 }
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(Duration::from_secs(60));
+                // W8：未就绪卷 3 s 起指数退避到 48 s，卷上线/心跳成功后 record_online 立即恢复。
+                let delay = backoff.record_unready();
+                tracing::warn!(
+                    volume = %letter,
+                    delay_ms = delay.as_millis() as u64,
+                    failures = backoff.failures(),
+                    "卷未就绪/监听退出，指数退避后重启（上线自动恢复）"
+                );
+                std::thread::sleep(delay);
                 continue;
             }
         }
@@ -2552,6 +2583,7 @@ allocated: 0,
         use findx2_core::PersistFault;
         for (label, fault, expected) in [
             ("quota", PersistFault::DiskFull { max_bytes: 0 }, "disk full (injected quota"),
+            // 该路径是 v9 基上的增量提交：先解压重基为原始 v8 段，故障注入落在 entries.dat。
             ("short", PersistFault::ShortWrite { file: "entries.dat".into(), max_bytes: 0 }, "injected short write: entries.dat"),
             ("access", PersistFault::AccessDenied { file: "entries.dat".into() }, "injected access failure: entries.dat"),
             ("synced", PersistFault::AfterDataSync, "injected failure after data sync"),

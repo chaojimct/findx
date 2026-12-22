@@ -63,7 +63,7 @@ windows = { version = "0.61.3", features = ["Data_Pdf", "Storage", "Storage_Stre
 windows-core = "0.61"
 # Windows 凭据管理器（远程位置密码/私钥口令）。
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
-# PDF 真文档渲染：pdfium 光栅（RGBA 直传）+ 字符层，与索引侧同引擎保证坐标同源。
+# PDF 预览走 xdoc-model::extract::pdf_page（hayro 纯 Rust 光栅，跨平台）；索引侧文本由内容索引管线负责。
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

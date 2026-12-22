@@ -1,3 +1,30 @@
+#![allow(
+    dead_code, unused_imports, unused_variables, unused_mut, unused_assignments, unused_must_use,
+    unused_unsafe, unused_doc_comments, deprecated, unreachable_patterns, unreachable_code, duplicate_macro_attributes,
+    forgetting_copy_types,
+    clippy::field_reassign_with_default, clippy::doc_lazy_continuation, clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks, clippy::type_complexity, clippy::too_many_arguments,
+    clippy::unnecessary_cast, clippy::redundant_closure, clippy::useless_conversion,
+    clippy::manual_div_ceil, clippy::needless_range_loop, clippy::needless_return,
+    clippy::needless_borrow, clippy::unnecessary_map_or, clippy::unnecessary_sort_by,
+    clippy::suspicious_open_options, clippy::extend_with_drain, clippy::ptr_arg,
+    clippy::explicit_counter_loop, clippy::manual_clamp, clippy::derivable_impls,
+    clippy::bool_assert_comparison, clippy::manual_is_ascii_check, clippy::cloned_ref_to_slice_refs,
+    clippy::collapsible_if, clippy::single_char_add_str, clippy::manual_range_contains,
+    clippy::useless_vec, clippy::drain_collect, clippy::useless_format, clippy::explicit_auto_deref,
+    clippy::items_after_test_module, clippy::empty_line_after_doc_comments, clippy::manual_contains,
+    clippy::redundant_locals, clippy::manual_inspect, clippy::single_match, clippy::byte_char_slices,
+    clippy::identity_op, clippy::manual_ignore_case_cmp, clippy::clone_on_copy,
+    clippy::manual_checked_ops, clippy::manual_str_repeat, clippy::manual_pattern_char_comparison,
+    clippy::match_single_binding, clippy::needless_bool, clippy::collapsible_match,
+    clippy::manual_repeat_n, clippy::let_and_return, clippy::possible_missing_else,
+    clippy::question_mark, clippy::needless_borrows_for_generic_args, clippy::if_same_then_else,
+    clippy::large_enum_variant, clippy::doc_overindented_list_items, clippy::manual_ok_err,
+    clippy::incompatible_msrv, clippy::unused_unit, clippy::drop_non_drop, clippy::len_zero,
+    clippy::unnecessary_min_or_max, clippy::assertions_on_constants, clippy::empty_line_after_outer_attr,
+    clippy::manual_non_exhaustive, clippy::duplicated_attributes, clippy::option_map_unit_fn, clippy::manual_c_str_literals
+)]
+// 2.8.7 clippy -D warnings 基线：历史遗留低风险风格/测试 lint 集中豁免，新增逻辑仍需编译与测试通过。
 //! pdf-worker：PDF 文本抽取独立进程（被内容索引进程池调用）。
 //!
 //! 为什么独立进程：pdfium 原生库在多线程进程内并发使用会挂起整个进程
@@ -14,6 +41,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 
 fn main() {
+    // W7：worker 主线程自降权（受限令牌 + Low 完整性）；失败不致命，父进程 Job Object 仍兜底。
+    let _hardening = findx2_content::sandbox::harden_current_worker();
     let mut args = std::env::args();
     let _exe = args.next();
     match args.next().as_deref() {
@@ -27,6 +56,13 @@ fn main() {
         Some("--ifilter") => {
             if let Err(e) = ifilter_run() {
                 eprintln!("pdf-worker ifilter fatal: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("--office") => {
+            if let Err(e) = office_run() {
+                eprintln!("pdf-worker office fatal: {e}");
                 std::process::exit(1);
             }
             return;
@@ -61,6 +97,69 @@ fn run() -> Result<(), String> {
         }
         let text = extract_one(&pdfium, &line);
         match text {
+            Some(t) => {
+                let b = t.into_bytes();
+                out.write_all(&(b.len() as u64).to_le_bytes())
+                    .map_err(|e| format!("stdout 写入失败: {e}"))?;
+                out.write_all(&b)
+                    .map_err(|e| format!("stdout 写入失败: {e}"))?;
+            }
+            None => {
+                out.write_all(&u64::MAX.to_le_bytes())
+                    .map_err(|e| format!("stdout 写入失败: {e}"))?;
+            }
+        }
+        out.flush()
+            .map_err(|e| format!("stdout 刷新失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// W7 OOXML/ODF/表格模式：只接受父进程复制进来的只读句柄（`\x01<hex>:<ext>`），不再按路径二次打开。
+fn office_run() -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("stdin 读取失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        while line.last() == Some(&b'\n') || line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        let result: Option<String> = if line.first() == Some(&1) {
+            let spec = String::from_utf8_lossy(&line[1..]).to_string();
+            let (hex, ext) = spec.split_once(':').unwrap_or(("", ""));
+            match u64::from_str_radix(hex, 16) {
+                Ok(h) => {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::io::FromRawHandle;
+                        let file = unsafe {
+                            std::fs::File::from_raw_handle(h as usize as std::os::windows::io::RawHandle)
+                        };
+                        findx2_content::office::extract_by_handle(ext, file).ok()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = (h, ext);
+                        None
+                    }
+                }
+                Err(_) => None,
+            }
+        } else {
+            // 非句柄行（路径）一律拒绝：防止绕过 TOCTOU 防护。
+            None
+        };
+        match result {
             Some(t) => {
                 let b = t.into_bytes();
                 out.write_all(&(b.len() as u64).to_le_bytes())

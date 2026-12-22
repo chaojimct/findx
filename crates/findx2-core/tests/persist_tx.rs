@@ -116,14 +116,15 @@ fn missing_sidecar_and_bad_crc_after_publish_do_not_mix_legacy_bytes() {
     let pending = live.join("tri.pending");
     std::fs::write(&pending, b"not-a-sidecar").unwrap();
     // pending not in published file list unless has_trigram; add a listed file miss:
-    let names = live.join("names.dat");
+    // v9 压缩快照的段文件为 names.zst / entries.zst。
+    let names = live.join("names.zst");
     let backup = std::fs::read(&names).unwrap();
     std::fs::remove_file(&names).unwrap();
     assert!(v6_load(&layout).is_err());
     std::fs::write(&names, backup).unwrap();
-    let mut bytes = std::fs::read(live.join("entries.dat")).unwrap();
+    let mut bytes = std::fs::read(live.join("entries.zst")).unwrap();
     bytes[0] ^= 0xFF;
-    std::fs::write(live.join("entries.dat"), bytes).unwrap();
+    std::fs::write(live.join("entries.zst"), bytes).unwrap();
     assert!(v6_load(&layout).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -133,7 +134,8 @@ fn old_windows_mapping_keeps_previous_generation_bytes() {
     let (dir, layout) = tmp("map");
     let mut store = sample();
     let g1 = v6_save_full(&layout, &store).unwrap();
-    let prev = generation_dir(&layout, g1).join("entries.dat");
+    // v9 压缩快照代际里的 entries 段是 entries.zst。
+    let prev = generation_dir(&layout, g1).join("entries.zst");
     let kept = std::fs::read(&prev).unwrap();
     // Hold a shared mapping / open handle across the next publish, as an old reader would.
     let handle = std::fs::File::open(&prev).unwrap();
