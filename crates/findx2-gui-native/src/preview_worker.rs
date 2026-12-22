@@ -302,25 +302,18 @@ pub fn worker_main() {
                     .map(|text| (OutputHead::Text(text), None))
             }
             Request::Pdf { path, page, edge } => {
-                #[cfg(windows)]
-                {
-                    crate::document_preview::pdf_page(std::path::Path::new(&path), page, edge).map(
-                        |(png, count, width, height)| {
-                            let head = OutputHead::Pdf {
-                                png_len: png.len(),
-                                count,
-                                width,
-                                height,
-                            };
-                            (head, Some(png))
-                        },
-                    )
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = (path, page, edge);
-                    Err("PDF 预览需要 Windows PDF 引擎".into())
-                }
+                // hayro 为纯 Rust 跨平台光栅，三平台共用同一条路径。
+                crate::document_preview::pdf_page(std::path::Path::new(&path), page, edge).map(
+                    |(png, count, width, height)| {
+                        let head = OutputHead::Pdf {
+                            png_len: png.len(),
+                            count,
+                            width,
+                            height,
+                        };
+                        (head, Some(png))
+                    },
+                )
             }
         }
     };

@@ -2340,11 +2340,15 @@ impl MainWindow {
                             // 直接点单元格 → 选中该格（显示高亮 + 展开浮层）。
                             let on_select_cell: Option<
                                 std::rc::Rc<
-                                    dyn Fn(usize, usize, &mut gpui_kit::App),
+                                    dyn Fn(usize, usize, &mut gpui_kit::Window, &mut gpui_kit::App),
                                 >,
                             > = {
                                 let entity = cx.entity();
-                                Some(std::rc::Rc::new(move |r, c, cx| {
+                                Some(std::rc::Rc::new(move |r, c, window, cx| {
+                                    // 正在拖选单元格文字时不弹格浮层，让选区保持可见、可复制。
+                                    if gpui_kit::base::TextSelection::has_selection(window, cx) {
+                                        return;
+                                    }
                                     entity.update(cx, |this, cx| {
                                         this.sheet_selected = Some((r, c));
                                         this.sheet_scroll_to = None;

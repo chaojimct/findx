@@ -42,7 +42,11 @@ impl MdDoc {
             MdBlock::Heading { text, .. } => text.clone(),
             MdBlock::Paragraph { text } => text.clone(),
             MdBlock::Code { text, .. } => text.clone(),
-            MdBlock::List { items, .. } => items.join(" "),
+            MdBlock::List { items, .. } => items
+                .iter()
+                .map(|s| s.trim_start_matches('\u{1}'))
+                .collect::<Vec<_>>()
+                .join(" "),
             MdBlock::Table { headers, rows } => {
                 let mut s = headers.join("\t");
                 for r in rows {
@@ -68,6 +72,16 @@ impl MdDoc {
     }
 }
 
+#[derive(Default)]
+struct ListFrame {
+    ordered: bool,
+    items: Vec<String>,
+    cur: String,
+    /// 子列表项暂存：列表结束时给每项加一层 `\u{1}` 缩进前缀，压平进父列表项序列，
+    /// 保持文档顺序与父列表编号连续（不单独拆成打乱顺序的 Block）。
+    nested: Vec<String>,
+}
+
 /// 解析 md 文本为块模型（不截断：渲染走滚动，整篇都要能看/能命中）。
 pub fn parse(text: &str) -> MdDoc {
     use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -81,7 +95,7 @@ pub fn parse(text: &str) -> MdDoc {
     let mut cur_heading: Option<u8> = None;
     let mut cur_code_lang = None::<String>;
     let mut in_code = false;
-    let mut list_stack: Vec<(bool, Vec<String>)> = Vec::new();
+    let mut list_stack: Vec<ListFrame> = Vec::new();
     let mut table_headers: Option<Vec<String>> = None;
     let mut table_rows: Vec<Vec<String>> = Vec::new();
     let mut table_cell = String::new();
@@ -140,26 +154,49 @@ pub fn parse(text: &str) -> MdDoc {
                 });
             }
             Event::Start(Tag::List(first)) => {
-                flush_para(&mut doc, &mut cur_text);
-                list_stack.push((first.is_some(), Vec::new()));
+                // 嵌套列表开始时不要清空/冲刷父项正在累积的文本。
+                if list_stack.is_empty() {
+                    flush_para(&mut doc, &mut cur_text);
+                }
+                list_stack.push(ListFrame {
+                    ordered: first.is_some(),
+                    ..Default::default()
+                });
             }
             Event::End(TagEnd::List(_)) => {
-                if let Some((ordered, items)) = list_stack.pop() {
+                if let Some(frame) = list_stack.pop() {
+                    let ListFrame { ordered, items, .. } = frame;
                     if !items.is_empty() {
-                        doc.blocks.push(MdBlock::List { ordered, items });
+                        if let Some(parent) = list_stack.last_mut() {
+                            for it in items {
+                                let mut s = String::with_capacity(it.len() + 1);
+                                s.push('\u{1}');
+                                s.push_str(&it);
+                                parent.nested.push(s);
+                            }
+                        } else {
+                            doc.blocks.push(MdBlock::List { ordered, items });
+                        }
                     }
                 }
             }
             Event::Start(Tag::Item) => {
-                cur_text.clear();
+                if let Some(frame) = list_stack.last_mut() {
+                    frame.cur.clear();
+                }
             }
             Event::End(TagEnd::Item) => {
-                let t = cur_text.trim().to_string();
-                cur_text.clear();
-                if !t.is_empty() {
-                    if let Some((_, items)) = list_stack.last_mut() {
-                        items.push(t);
-                    } else {
+                if let Some(frame) = list_stack.last_mut() {
+                    let t = frame.cur.trim().to_string();
+                    frame.cur.clear();
+                    if !t.is_empty() {
+                        frame.items.push(t);
+                    }
+                    frame.items.append(&mut frame.nested);
+                } else {
+                    let t = cur_text.trim().to_string();
+                    cur_text.clear();
+                    if !t.is_empty() {
                         doc.blocks.push(MdBlock::List {
                             ordered: false,
                             items: vec![t],
@@ -206,7 +243,9 @@ pub fn parse(text: &str) -> MdDoc {
                 table_cell.clear();
             }
             Event::Start(Tag::Paragraph) => {
-                cur_text.clear();
+                if list_stack.is_empty() {
+                    cur_text.clear();
+                }
             }
             Event::End(TagEnd::Paragraph) => {
                 if in_table_cell {
@@ -214,14 +253,21 @@ pub fn parse(text: &str) -> MdDoc {
                 }
                 if cur_heading.is_none() && !in_code && list_stack.is_empty() {
                     flush_para(&mut doc, &mut cur_text);
-                } else if !list_stack.is_empty() {
+                } else if let Some(frame) = list_stack.last_mut() {
                     // 列表项内段落：并入当前项文本。
-                    cur_text.push(' ');
+                    frame.cur.push(' ');
                 }
             }
             Event::Text(t) | Event::Code(t) => {
                 if in_table_cell {
                     table_cell.push_str(&t);
+                } else if !in_code && cur_heading.is_none() && !list_stack.is_empty() {
+                    if let Some(frame) = list_stack.last_mut() {
+                        frame.cur.push_str(&t);
+                        if matches!(t.chars().last(), Some('\n')) {
+                            frame.cur.push(' ');
+                        }
+                    }
                 } else {
                     cur_text.push_str(&t);
                     // 软换行保留空格，避免词粘连。
@@ -233,6 +279,10 @@ pub fn parse(text: &str) -> MdDoc {
             Event::SoftBreak | Event::HardBreak => {
                 if in_table_cell {
                     table_cell.push(' ');
+                } else if !in_code && cur_heading.is_none() && !list_stack.is_empty() {
+                    if let Some(frame) = list_stack.last_mut() {
+                        frame.cur.push(' ');
+                    }
                 } else {
                     cur_text.push(' ');
                 }
@@ -261,6 +311,28 @@ mod tests {
         assert!(doc.blocks.iter().any(|b| matches!(b, MdBlock::List { .. })));
         assert!(doc.blocks.iter().any(|b| matches!(b, MdBlock::Table { .. })));
     }
+    #[test]
+    fn nested_ordered_list_keeps_order() {
+        let doc = parse("1. one\n2. two\n   - sub a\n   - sub b\n3. three\n");
+        assert_eq!(doc.blocks.len(), 1, "嵌套列表不应拆成多个乱序块: {:?}", doc.blocks);
+        match &doc.blocks[0] {
+            MdBlock::List { ordered, items } => {
+                assert!(ordered);
+                assert_eq!(
+                    items,
+                    &vec![
+                        "one".to_string(),
+                        "two".to_string(),
+                        "\u{1}sub a".to_string(),
+                        "\u{1}sub b".to_string(),
+                        "three".to_string(),
+                    ]
+                );
+            }
+            other => panic!("expected list, got {other:?}"),
+        }
+    }
+
     #[test]
     fn code_block_kept() {
         let doc = parse("```rust\nlet x = 1;\n```\n");

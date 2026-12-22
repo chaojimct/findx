@@ -12,7 +12,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui_kit::{AnyElement, App, ScrollHandle, UniformListScrollHandle};
+use gpui_kit::{AnyElement, App, ScrollHandle, UniformListScrollHandle, Window};
 
 use crate::theme::FindxTokens;
 use xdoc_gpui::{DocTheme, ImageProvider, ImageState};
@@ -92,7 +92,7 @@ pub fn render_sheet(
     hit_words: &[String],
     popup_close: Option<Rc<dyn Fn(&mut App)>>,
     popup_max_h: f32,
-    on_select_cell: Option<Rc<dyn Fn(usize, usize, &mut App)>>,
+    on_select_cell: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut App)>>,
 ) -> AnyElement {
     let theme = doc_theme(tokens);
     xdoc_gpui::render_sheet(
