@@ -770,3 +770,22 @@ fn recent_locations_live_in_an_anchored_toolbar_popup() {
  assert!(!home.contains("usage_scene_scan=")&&!home.contains("usage_scene_scan ="),"home completion must not touch the published scene scan");
  assert!(home.contains("usage_scene_key = None"),"home completion must still trigger a scene rebuild");
 }
+
+#[test] fn result_row_hover_unfreeze_never_resets_scroll_without_pending_results() {
+ // Regression: wheel scrolling moves rows under the pointer, firing hover=false
+ // for the old row. Unfreezing must not call sync_table(true) (scroll_to_row(0))
+ // unless a new query result actually arrived while frozen, and row-to-row moves
+ // are debounced with a per-row token instead of releasing immediately.
+ let table = include_str!("result_table.rs");
+ assert!(table.contains("set_result_row_hovered(row"), "rows must report their row index on hover");
+ assert!(!table.contains("set_results_hovered("), "stale bool-only hover hook would reset scroll on every wheel step");
+ let search = include_str!("main_window_search.rs");
+ let release = search.split("fn release_results_hover").nth(1).unwrap()
+     .split("pub(crate) fn sync_table").next().unwrap();
+ assert!(release.contains("let pending = self.results_pending_while_hovered;"));
+ assert!(release.contains("self.sync_table(pending, cx);"));
+ assert!(!release.contains("sync_table(true"), "unhover without pending results must preserve scroll/selection");
+ let sync = search.split("pub(crate) fn sync_table").nth(1).unwrap()
+     .split("pub(crate) fn load_next_page").next().unwrap();
+ assert!(sync.contains("f.hits = self.hits.clone();"), "append-only updates must refresh the frozen snapshot so pagination stays visible while hovered");
+}

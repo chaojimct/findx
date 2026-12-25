@@ -418,10 +418,23 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// X2：悬停冻结。进入结果行悬停时拍快照；悬停期间新结果照常进 `self.hits`，
-/// 但列表继续展示快照，页脚提示有新结果；移开后解除冻结并刷新列表。
-    pub(crate) fn set_results_hovered(&mut self, hovering: bool, cx: &mut Context<Self>) {
+    /// X2：悬停冻结。指针停在结果行上时拍快照；悬停期间新结果照常进 `self.hits`，
+    /// 但列表继续展示快照，页脚提示有新结果；离开结果区后解除冻结并刷新列表。
+    ///
+    /// 滚轮滚动时指针下的行不停切换（旧行 hover=false / 新行 hover=true）。
+    /// 行间移动不算离开：只有短暂延迟后仍无任何行被悬停才解冻；且解冻仅当
+    /// 悬停期间确实来过新查询结果（`results_pending_while_hovered`）才重置
+    /// 滚动/选中，否则保留滚动位置——否则每滚过一行就被 `sync_table(true)`
+    /// 拉回顶部、清掉滚动。
+    pub(crate) fn set_result_row_hovered(
+        &mut self,
+        row: usize,
+        hovering: bool,
+        cx: &mut Context<Self>,
+    ) {
         if hovering {
+            self.results_hover_row = Some(row);
+            self.results_hover_token = self.results_hover_token.wrapping_add(1);
             if !self.results_hovered {
                 self.results_hovered = true;
                 let more = self.hits.len() < self.match_total as usize
@@ -435,13 +448,34 @@ impl MainWindow {
                 self.results_pending_while_hovered = false;
                 cx.notify();
             }
-        } else if self.results_hovered {
-            self.results_hovered = false;
-            self.frozen_results = None;
-            self.results_pending_while_hovered = false;
-            self.sync_table(true, cx);
-            cx.notify();
+        } else if self.results_hover_row == Some(row) {
+            self.results_hover_row = None;
+            let token = self.results_hover_token.wrapping_add(1);
+            self.results_hover_token = token;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(40))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.results_hover_token == token && this.results_hover_row.is_none() {
+                        this.release_results_hover(cx);
+                    }
+                });
+            })
+            .detach();
         }
+    }
+
+    fn release_results_hover(&mut self, cx: &mut Context<Self>) {
+        if !self.results_hovered {
+            return;
+        }
+        self.results_hovered = false;
+        self.frozen_results = None;
+        let pending = self.results_pending_while_hovered;
+        self.results_pending_while_hovered = false;
+        self.sync_table(pending, cx);
+        cx.notify();
     }
 
     /// X2：列头双击立即重置为自然列宽并按当前视口宽度适配（无需先去设置页开自动适配）。
@@ -467,8 +501,19 @@ impl MainWindow {
 
     pub(crate) fn sync_table(&mut self, reset: bool, cx: &mut Context<Self>) {
         let frozen = self.frozen_results.is_some();
-        if frozen && reset {
-            self.results_pending_while_hovered = true;
+        let more_now = self.hits.len() < self.match_total as usize
+            && !self.page_loading
+            && !self.page_error;
+        if frozen {
+            if reset {
+                self.results_pending_while_hovered = true;
+            } else if let Some(f) = self.frozen_results.as_mut() {
+                // 追加/过滤刷新不是换查询：把快照同步到最新模型。否则悬停中
+                // 滚到底触发翻页，新行永远进不了当前展示的冻结快照。
+                f.hits = self.hits.clone();
+                f.match_total = self.match_total;
+                f.more = more_now;
+            }
         }
         let display_hits = if let Some(f) = &self.frozen_results {
             f.hits.clone()
@@ -478,7 +523,7 @@ impl MainWindow {
         let more = if let Some(f) = &self.frozen_results {
             f.more
         } else {
-            self.hits.len() < self.match_total as usize && !self.page_loading && !self.page_error
+            more_now
         };
         let tag_rows = self.tag_row_map(display_hits.iter().map(|h| h.path.as_str()));
         let paths: Vec<String> = display_hits.iter().map(|h| h.path.clone()).collect();

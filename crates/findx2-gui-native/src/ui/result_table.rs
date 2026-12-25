@@ -76,7 +76,7 @@ impl TableDelegate for ResultsTable {
         div()
             .id(("row", row))
             .on_hover(move |hovering: &bool, _, cx| {
-                let _ = hover_owner.update(cx, |view, cx| view.set_results_hovered(*hovering, cx));
+                let _ = hover_owner.update(cx, |view, cx| view.set_result_row_hovered(row, *hovering, cx));
             })
             // 剪切板来源行淡化（粘贴/Ctrl+C 后集合更新即恢复）。
             .when(cut, |v| v.opacity(0.55))

@@ -509,6 +509,10 @@ pub struct MainWindow {
     results_hovered: bool,
     frozen_results: Option<FrozenResults>,
     results_pending_while_hovered: bool,
+    /// X2：当前悬停行号 + 延迟解冻令牌。滚轮滚动时旧行 false / 新行 true
+    /// 交替出现，行间移动不算离开结果区，只有延迟后仍无悬停行才解冻。
+    results_hover_row: Option<usize>,
+    results_hover_token: u64,
     selected: Option<usize>,
     match_total: u32,
     search_status: SharedString,
@@ -1012,6 +1016,8 @@ impl MainWindow {
             results_hovered: false,
             frozen_results: None,
             results_pending_while_hovered: false,
+            results_hover_row: None,
+            results_hover_token: 0,
             selected: None,
             match_total: 0,
             search_status: "就绪".into(),
