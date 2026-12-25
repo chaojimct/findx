@@ -283,9 +283,11 @@ const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 50_000_000;
 const MAX_XML_NODES: usize = 400_000;
 const MAX_XML_DEPTH: usize = 256;
-/// 整个 pptx 文件大小上限：与 ppt/xlsx 对齐 128 MiB。媒体多的演示文稿常见
-/// 70–100 MiB，旧的 64 MiB 上限会把它们直接拒收（单部件预算仍另行限制）。
-const MAX_PPTX_BYTES: u64 = 128 * 1024 * 1024;
+/// 整个 pptx 文件大小上限：1 GiB。整包大小不是解析成本——媒体字节不整解码，
+/// 74 MiB 媒体型演示文稿实测 ~99 ms；真正的成本由单部件预算约束
+/// （MAX_PART_XML / MAX_IMAGE_BYTES / 每页对象·图片·文本上限）。
+/// 留这个粗上限只为拦住明显异常的巨型文件，不作为 zip 炸弹的唯一防线。
+const MAX_PPTX_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// `&entity;`（quick-xml 0.42 的 `Event::GeneralRef`）解析成字符串。
 fn general_ref(r: quick_xml::events::BytesRef<'_>) -> String {
@@ -485,17 +487,21 @@ pub fn parse_fast(path: &str, max_slides: usize) -> Result<Deck, String> {
     parse_with_limit(path, Some(max_slides.max(1)))
 }
 
+fn ensure_pptx_size(len: u64) -> Result<(), String> {
+    if len > MAX_PPTX_BYTES {
+        Err(format!(
+            "pptx 超过 {} MiB 上限",
+            MAX_PPTX_BYTES / (1024 * 1024)
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn parse_with_limit(path: &str, max_slides: Option<usize>) -> Result<Deck, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    // 与 ppt/xlsx 对齐：媒体多的演示文稿常见 70–100 MiB，按下发上限放宽到 128 MiB
-    //（单部件仍有 MAX_PART_XML / MAX_IMAGE_BYTES / 对象预算保护）。
-    if len > MAX_PPTX_BYTES {
-        return Err(format!(
-            "pptx 超过 {} MiB 上限",
-            MAX_PPTX_BYTES / (1024 * 1024)
-        ));
-    }
+    ensure_pptx_size(len)?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("pptx 打开失败: {e}"))?;
 
     let mut deck = Deck::default();
@@ -3112,18 +3118,13 @@ mod tests {
     }
 
     #[test]
-    fn pptx_size_cap_accepts_media_heavy_decks_up_to_128_mib() {
-        // 74 MiB 媒体型演示文稿曾被 64 MiB 上限直接拒收，GUI 又静默停在加载态。
-        assert_eq!(MAX_PPTX_BYTES, 128 * 1024 * 1024);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("seventy_mib.pptx");
-        let f = std::fs::File::create(&path).unwrap();
-        f.set_len(70 * 1024 * 1024).unwrap();
-        drop(f);
-        let err = parse(path.to_str().unwrap()).unwrap_err();
-        assert!(
-            !err.contains("MiB 上限") && err.contains("pptx 打开失败"),
-            "70 MiB 文件不应再被大小上限拒收: {err}"
-        );
+    fn pptx_size_cap_allows_large_media_heavy_decks_up_to_1_gib() {
+        // 74 MiB 媒体型演示文稿实测 ~99 ms（媒体不整解码）：整包大小不是成本，
+        // 上限放到 1 GiB，实际预算由单部件 XML/图片/对象上限约束。
+        assert_eq!(MAX_PPTX_BYTES, 1024 * 1024 * 1024);
+        assert!(ensure_pptx_size(74 * 1024 * 1024).is_ok());
+        assert!(ensure_pptx_size(400 * 1024 * 1024).is_ok());
+        let err = ensure_pptx_size(MAX_PPTX_BYTES + 1).unwrap_err();
+        assert!(err.contains("1024 MiB 上限"), "{err}");
     }
 }
