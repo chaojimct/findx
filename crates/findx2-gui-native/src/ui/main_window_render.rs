@@ -2487,7 +2487,10 @@ impl MainWindow {
                                     vec![div()
                                         .text_sm()
                                         .text_color(tokens.text_tertiary)
-                                        .child("正在加载命中上下文…")
+                                        .child(match self.deck_error.as_deref() {
+                                            Some(err) => format!("无法预览：{err}"),
+                                            None => "正在加载命中上下文…".to_string(),
+                                        })
                                         .into_any_element()]
                                 } else {
                                     // 按行切块渲染：ScrollHandle::scroll_to_top_of_item(块号)

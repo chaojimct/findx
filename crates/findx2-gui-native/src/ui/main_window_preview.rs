@@ -1650,6 +1650,7 @@ impl MainWindow {
     pub(crate) fn fetch_deck(&mut self, path: String, cx: &mut Context<Self>) {
         self.deck = None;
         self.deck_hits.clear();
+        self.deck_error = None;
         self.deck_scroll = gpui_kit::UniformListScrollHandle::new();
         self.sheet_selected = None;
         self.content_loading = true;
@@ -1671,12 +1672,24 @@ impl MainWindow {
                     return;
                 }
                 this.content_loading = false;
-                if let Ok(Ok(deck)) = parsed {
-                    this.deck_hits = crate::docx_blocks::match_hits_multi(&deck.plain, &needles);
-                    this.deck = Some(std::sync::Arc::new(deck));
-                    this.refresh_list_cache(cx);
-                    cx.notify();
-                    this.maybe_auto_first_hit(cx);
+                match parsed {
+                    Ok(Ok(deck)) => {
+                        this.deck_hits =
+                            crate::docx_blocks::match_hits_multi(&deck.plain, &needles);
+                        this.deck = Some(std::sync::Arc::new(deck));
+                        this.refresh_list_cache(cx);
+                        cx.notify();
+                        this.maybe_auto_first_hit(cx);
+                    }
+                    Ok(Err(err)) => {
+                        // 解析失败要给出原因，否则空文本兜底会永远显示「正在加载…」。
+                        this.deck_error = Some(err);
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        this.deck_error = Some("解析线程异常退出".into());
+                        cx.notify();
+                    }
                 }
             });
         })

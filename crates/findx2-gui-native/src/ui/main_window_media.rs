@@ -1244,6 +1244,7 @@ impl MainWindow {
         // 任何新目标都先清空 docx 状态：非 docx 文件不会走 fetch_docx_blocks，
         // 不清就会渲染上一个 docx 的内容（预览卡住）。
         self.content_loading = false;
+        self.deck_error = None;
         self.docx_doc = None;
         self.docx_hits.clear();
         self.docx_focus = None;

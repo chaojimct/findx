@@ -875,6 +875,7 @@ impl MainWindow {
         self.md_hits.clear();
         self.deck = None;
         self.deck_hits.clear();
+        self.deck_error = None;
         self.sheet_book = None;
         self.sheet_selected = None;
         self.sheet_scroll_to = None;

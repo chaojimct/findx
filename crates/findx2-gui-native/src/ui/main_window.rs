@@ -627,6 +627,9 @@ pub struct MainWindow {
     system_preview: bool,
     /// 内容模型（docx/md/xlsx/pptx）解析中：显示 loading，而不是先把抽取文本闪一下。
     content_loading: bool,
+    /// 内容模型解析失败原因（如 pptx 超上限/损坏）：兜底空文本时明确显示，
+    /// 不能一直停在「正在加载命中上下文…」。
+    deck_error: Option<String>,
     /// PDF 命中点页号缓存：(entry_idx, search_gen, pages)。
     pdf_hit_pages: Option<(u32, u64, std::rc::Rc<Vec<u32>>)>,
     /// 页号表还没回来时，等回来再跳的 (entry_idx, 命中序号)。
@@ -1100,6 +1103,7 @@ impl MainWindow {
             sheet_hx_seen: 0.0,
             system_preview: false,
             content_loading: false,
+            deck_error: None,
             pdf_hit_pages: None,
             pdf_jump_pending: None,
             pdf_scroll: gpui_kit::ScrollHandle::new(),

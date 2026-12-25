@@ -283,6 +283,9 @@ const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 50_000_000;
 const MAX_XML_NODES: usize = 400_000;
 const MAX_XML_DEPTH: usize = 256;
+/// 整个 pptx 文件大小上限：与 ppt/xlsx 对齐 128 MiB。媒体多的演示文稿常见
+/// 70–100 MiB，旧的 64 MiB 上限会把它们直接拒收（单部件预算仍另行限制）。
+const MAX_PPTX_BYTES: u64 = 128 * 1024 * 1024;
 
 /// `&entity;`（quick-xml 0.42 的 `Event::GeneralRef`）解析成字符串。
 fn general_ref(r: quick_xml::events::BytesRef<'_>) -> String {
@@ -485,8 +488,13 @@ pub fn parse_fast(path: &str, max_slides: usize) -> Result<Deck, String> {
 fn parse_with_limit(path: &str, max_slides: Option<usize>) -> Result<Deck, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > 64 * 1024 * 1024 {
-        return Err("pptx 超过 64 MiB 上限".into());
+    // 与 ppt/xlsx 对齐：媒体多的演示文稿常见 70–100 MiB，按下发上限放宽到 128 MiB
+    //（单部件仍有 MAX_PART_XML / MAX_IMAGE_BYTES / 对象预算保护）。
+    if len > MAX_PPTX_BYTES {
+        return Err(format!(
+            "pptx 超过 {} MiB 上限",
+            MAX_PPTX_BYTES / (1024 * 1024)
+        ));
     }
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("pptx 打开失败: {e}"))?;
 
@@ -3101,5 +3109,21 @@ mod tests {
         assert_eq!(deck.slides[1].paragraphs, vec!["真正的备注".to_string()]);
         assert!(!deck.plain.contains("1.7.2013"));
         assert!(!deck.plain.contains("‹#›"));
+    }
+
+    #[test]
+    fn pptx_size_cap_accepts_media_heavy_decks_up_to_128_mib() {
+        // 74 MiB 媒体型演示文稿曾被 64 MiB 上限直接拒收，GUI 又静默停在加载态。
+        assert_eq!(MAX_PPTX_BYTES, 128 * 1024 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seventy_mib.pptx");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(70 * 1024 * 1024).unwrap();
+        drop(f);
+        let err = parse(path.to_str().unwrap()).unwrap_err();
+        assert!(
+            !err.contains("MiB 上限") && err.contains("pptx 打开失败"),
+            "70 MiB 文件不应再被大小上限拒收: {err}"
+        );
     }
 }

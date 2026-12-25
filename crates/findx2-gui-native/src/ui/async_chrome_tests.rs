@@ -789,3 +789,15 @@ fn recent_locations_live_in_an_anchored_toolbar_popup() {
      .split("pub(crate) fn load_next_page").next().unwrap();
  assert!(sync.contains("f.hits = self.hits.clone();"), "append-only updates must refresh the frozen snapshot so pagination stays visible while hovered");
 }
+
+#[test] fn deck_parse_errors_are_surfaced_not_stuck_on_loading_text() {
+ // A 74 MiB media-heavy pptx hit the old 64 MiB cap; fetch_deck ignored the
+ // Err and never notified, leaving the pane on "正在加载命中上下文…" forever.
+ let prev = include_str!("main_window_preview.rs");
+ let deck = prev.split("pub(crate) fn fetch_deck").nth(1).unwrap()
+     .split("pub(crate) fn fetch_csv_table").next().unwrap();
+ assert!(deck.contains("this.deck_error = Some(err);"), "deck parse errors must be recorded");
+ assert!(deck.contains("解析线程异常退出"), "a dead parse thread must also produce a visible error");
+ let render = include_str!("main_window_render.rs");
+ assert!(render.contains("无法预览：{err}"), "the preview fallback must render the parse error");
+}
