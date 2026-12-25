@@ -3170,7 +3170,10 @@ where
     let ctime_max = q.ctime_max.map(crate::index::filetime_to_unix_secs);
     let case_sensitive = q.case_sensitive;
     // RoaringBitmap.contains 单次约 50–200 ns；空集时整个 8M 全表会浪费 0.5–1.5s。
+    // policy_excluded 与 deleted 互相独立：墓碑压缩后 deleted 可能为空，但策略排除
+    //（如默认排除的 $Recycle.Bin、node_modules）仍在位图里，必须单独判空。
     let check_deleted_bm = !store.deleted.is_empty();
+    let check_policy_bm = !store.policy_excluded.is_empty();
     let n = store.entries.len() as u32;
     let any_size_filter = metadata_ready && (size_min.is_some() || size_max.is_some());
     let any_time_filter =
@@ -3218,7 +3221,9 @@ where
             if e.is_deleted() {
                 return Ok((acc, name_cache));
             }
-            if check_deleted_bm && (store.deleted.contains(idx) || store.policy_excluded.contains(idx)) {
+            if (check_deleted_bm && store.deleted.contains(idx))
+                || (check_policy_bm && store.policy_excluded.contains(idx))
+            {
                 return Ok((acc, name_cache));
             }
             // 2) dir/file 类型
@@ -3409,6 +3414,7 @@ where
     let ctime_min = q.ctime_min.map(crate::index::filetime_to_unix_secs);
     let ctime_max = q.ctime_max.map(crate::index::filetime_to_unix_secs);
     let check_deleted_bm = !store.deleted.is_empty();
+    let check_policy_bm = !store.policy_excluded.is_empty();
     let any_size_filter = metadata_ready && (size_min.is_some() || size_max.is_some());
     let any_time_filter =
         mtime_min.is_some() || mtime_max.is_some() || ctime_min.is_some() || ctime_max.is_some();
@@ -3448,7 +3454,9 @@ where
                 if e.is_deleted() {
                     return Ok((acc, pin_local, name_cache));
                 }
-                if check_deleted_bm && (store.deleted.contains(idx) || store.policy_excluded.contains(idx)) {
+                if (check_deleted_bm && store.deleted.contains(idx))
+                    || (check_policy_bm && store.policy_excluded.contains(idx))
+                {
                     return Ok((acc, pin_local, name_cache));
                 }
                 let is_dir = e.is_dir_entry();
@@ -6984,5 +6992,145 @@ mod namebits_tests {
         let asc = crate::query::QueryParser::parse("report sort:relevance:asc").unwrap();
         assert_eq!(asc.sort_by, SortField::Relevance);
         assert!(!asc.sort_desc);
+    }
+}
+
+/// 回归：墓碑位图为空时，策略排除条目（如默认排除的 `$Recycle.Bin`）仍必须被
+/// 所有名字扫描路径过滤——deleted 与 policy_excluded 是两个独立位图。
+#[cfg(test)]
+mod policy_excluded_scan_tests {
+    use super::*;
+    use crate::index::IndexBuilder;
+    use crate::platform::RawEntry;
+
+    fn raw(id: u64, parent: u64, name: &str, dir: bool) -> RawEntry {
+        RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name: name.into(),
+            size: if dir { 0 } else { 10 },
+            allocated: 0,
+            mtime: 0,
+            ctime: 0,
+            attrs: if dir { 0x10 } else { 0 },
+            is_dir: dir,
+        }
+    }
+
+    fn store_with_policy_excluded() -> (IndexStore, u32, u32) {
+        let files = vec![
+            raw(20, 3, "$I00001.txt", false),
+            raw(21, 1, "keep.txt", false),
+        ];
+        let dirs = vec![
+            raw(1, 0, "root", true),
+            raw(2, 1, "$Recycle.Bin", true),
+            raw(3, 2, "S-1-5-21-123", true),
+        ];
+        let mut store = IndexBuilder::new(b'C', 1, 7, 10)
+            .build_from_raw(files, dirs, true)
+            .unwrap();
+        let policy = findx2_policy::IndexPolicy {
+            rules: vec![findx2_policy::ExcludeRule {
+                id: "test:recycle".into(),
+                pattern: findx2_policy::RulePattern::DirPrefix {
+                    base: findx2_policy::Base::AllVolumes,
+                    path: r"\$Recycle.Bin".into(),
+                },
+                scopes: findx2_policy::Scopes::ALL,
+                source: findx2_policy::RuleSource::User,
+                enabled: true,
+                note: String::new(),
+            }],
+            ..findx2_policy::IndexPolicy::default()
+        };
+        store.set_policy(policy).unwrap();
+        let marked = store.mark_excluded_entries_for_scope(findx2_policy::Scope::FileIndex);
+        assert_eq!(marked, 3, "回收站目录、SID 子目录及其中文件都应标记为策略排除");
+        assert!(
+            store.deleted.is_empty(),
+            "测试前提：墓碑位图为空，旧代码会因此跳过 policy_excluded 检查"
+        );
+        let excluded = *store.frn_to_entry.get(&20).unwrap();
+        let keep = *store.frn_to_entry.get(&21).unwrap();
+        assert!(store.policy_excluded.contains(excluded));
+        assert!(!store.policy_excluded.contains(keep));
+        (store, excluded, keep)
+    }
+
+    #[test]
+    fn policy_excluded_entries_are_filtered_even_when_deleted_bitmap_is_empty() {
+        let (store, excluded, keep) = store_with_policy_excluded();
+        let q = crate::QueryParser::parse("txt").unwrap();
+        let overlay = MetaOverlay::new(store.entries.len());
+        let n = store.entries.len() as u32;
+        for cand_len in [0usize, n as usize] {
+            let hits = fused_scan_par(
+                &store,
+                &overlay,
+                &q,
+                (0..n).into_par_iter(),
+                cand_len,
+                None,
+            )
+            .unwrap();
+            assert!(hits.contains(&keep), "正常文件应命中: {hits:?}");
+            assert!(
+                !hits.contains(&excluded),
+                "策略排除条目不应命中（cand_len={cand_len}）: {hits:?}"
+            );
+        }
+        let engine = SearchEngine::new(store);
+        let (hits, _) = engine.search(&q, &SearchOptions::default()).unwrap();
+        let ids: Vec<u32> = hits.iter().map(|h| h.entry_idx).collect();
+        assert_eq!(ids, vec![keep]);
+    }
+
+    #[cfg(feature = "pinyin")]
+    #[test]
+    fn policy_excluded_entries_are_filtered_in_pinyin_scan_path() {
+        let files = vec![
+            raw(20, 3, "回收站测试.txt", false),
+            raw(21, 1, "测试正常.txt", false),
+        ];
+        let dirs = vec![
+            raw(1, 0, "root", true),
+            raw(2, 1, "$Recycle.Bin", true),
+            raw(3, 2, "S-1-5-21-123", true),
+        ];
+        let mut store = IndexBuilder::new(b'C', 1, 7, 10)
+            .build_from_raw(files, dirs, true)
+            .unwrap();
+        let policy = findx2_policy::IndexPolicy {
+            rules: vec![findx2_policy::ExcludeRule {
+                id: "test:recycle".into(),
+                pattern: findx2_policy::RulePattern::DirPrefix {
+                    base: findx2_policy::Base::AllVolumes,
+                    path: r"\$Recycle.Bin".into(),
+                },
+                scopes: findx2_policy::Scopes::ALL,
+                source: findx2_policy::RuleSource::User,
+                enabled: true,
+                note: String::new(),
+            }],
+            ..findx2_policy::IndexPolicy::default()
+        };
+        store.set_policy(policy).unwrap();
+        let marked = store.mark_excluded_entries_for_scope(findx2_policy::Scope::FileIndex);
+        assert_eq!(marked, 3);
+        assert!(store.deleted.is_empty());
+        let excluded = *store.frn_to_entry.get(&20).unwrap();
+        let keep = *store.frn_to_entry.get(&21).unwrap();
+
+        let q = crate::QueryParser::parse("ceshi").unwrap();
+        let re = build_pinyin_matcher("ceshi").unwrap();
+        let overlay = MetaOverlay::new(store.entries.len());
+        let hits = fused_scan_pinyin(&store, &overlay, &q, &[re], None, None).unwrap();
+        assert!(hits.contains(&keep), "正常文件应拼音命中: {hits:?}");
+        assert!(
+            !hits.contains(&excluded),
+            "策略排除条目不应拼音命中: {hits:?}"
+        );
     }
 }

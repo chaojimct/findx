@@ -29,27 +29,47 @@ pub fn applied_sidecar_path(index: &Path) -> PathBuf {
 struct AppliedPolicy {
     revision: u64,
     crc32: u32,
+    /// 应用策略后 `IndexStore::policy_excluded` 的条目数。sidecar 只证明「策略版本
+    /// 复核过」，不能证明当前加载的索引快照真的带着 `ATTR_POLICY_EXCLUDED`
+    ///（v5→v6 转换/旧快照回退都可能丢位）。USN 增量会正常增减排除条目，所以不要求
+    /// 数量精确相等；只在「当时有排除条目、当前却一条都没有」时判定快照丢位并强制重算。
+    /// 旧版 sidecar 无此字段视为不可信，首次启动重算一次。
+    #[serde(default)]
+    excluded_count: Option<u64>,
 }
 
 fn policy_crc(policy: &IndexPolicy) -> u32 {
     crc32fast::hash(&serde_json::to_vec(policy).unwrap_or_default())
 }
 
-/// 上次启动/应用时已复核过该策略版本；内容一致时可跳过全表墓碑/复活扫描。
-pub fn applied_matches(index: &Path, policy: &IndexPolicy) -> bool {
-    let Ok(bytes) = std::fs::read(applied_sidecar_path(index)) else {
-        return false;
-    };
-    let Ok(applied) = serde_json::from_slice::<AppliedPolicy>(&bytes) else {
-        return false;
-    };
-    applied.revision == policy.revision && applied.crc32 == policy_crc(policy)
+fn read_applied(index: &Path) -> Option<AppliedPolicy> {
+    let bytes = std::fs::read(applied_sidecar_path(index)).ok()?;
+    serde_json::from_slice::<AppliedPolicy>(&bytes).ok()
 }
 
-pub fn mark_applied(index: &Path, policy: &IndexPolicy) {
+/// 上次启动/应用时已复核过该策略版本，且索引快照仍带有策略排除位时返回 true；
+/// 否则需要重跑全表墓碑/复活扫描。
+pub fn applied_matches(index: &Path, policy: &IndexPolicy, excluded_count: u64) -> bool {
+    let Some(applied) = read_applied(index) else {
+        return false;
+    };
+    let version_ok = applied.revision == policy.revision && applied.crc32 == policy_crc(policy);
+    if !version_ok {
+        return false;
+    }
+    match applied.excluded_count {
+        // 旧版 marker 没有记录排除位数，无法证明快照带位：重算一次补齐。
+        None => false,
+        // 原策略本就零命中，或当前快照仍有排除条目（数量随增量变动属正常）：可信。
+        Some(recorded) => recorded == 0 || excluded_count > 0,
+    }
+}
+
+pub fn mark_applied(index: &Path, policy: &IndexPolicy, excluded_count: u64) {
     let marker = AppliedPolicy {
         revision: policy.revision,
         crc32: policy_crc(policy),
+        excluded_count: Some(excluded_count),
     };
     let path = applied_sidecar_path(index);
     let tmp = path.with_extension("policy-applied.json.tmp");
@@ -161,6 +181,42 @@ mod tests {
         with_bom.extend(bytes);
         std::fs::write(policy_sidecar_path(&index), with_bom).unwrap();
         assert!(load(&index).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn applied_marker_ties_excluded_count_to_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "findx-policy-applied-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("index.bin");
+        let policy = IndexPolicy::with_defaults();
+
+        // 旧版 sidecar 没有 excluded_count：不能证明快照带排除位，必须视为未应用。
+        std::fs::write(
+            applied_sidecar_path(&index),
+            format!(
+                r#"{{"revision":{},"crc32":{}}}"#,
+                policy.revision,
+                policy_crc(&policy)
+            ),
+        )
+        .unwrap();
+        assert!(!applied_matches(&index, &policy, 0));
+
+        // 新版记录排除条目数：快照丢位变成 0 时必须触发重算；增量引起的数量变化仍可信。
+        mark_applied(&index, &policy, 1234);
+        assert!(applied_matches(&index, &policy, 1234));
+        assert!(applied_matches(&index, &policy, 1200));
+        assert!(!applied_matches(&index, &policy, 0));
+        mark_applied(&index, &policy, 0);
+        assert!(applied_matches(&index, &policy, 0));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
