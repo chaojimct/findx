@@ -62,6 +62,38 @@ pub fn fingerprint_path(path: &Path) -> std::io::Result<Fingerprint> {
     Ok(fp)
 }
 
+/// 构建期用的有界采样指纹：避免为了去重把大 PDF/大源码整份再读一遍。
+///
+/// 小文件（≤ 768 KiB）整份读取；大文件取 头 256 KiB + 中间 256 KiB + 尾 256 KiB +
+/// 文件长度一起算 SHA-256 前 128 bit。完全相同的副本指纹一致；只差中段的
+/// 同名近似文件也会因头/中/尾或长度不同而分开。抽取阶段本来就只关心正文前部，
+/// 这里不再为大文件多付一次整文件读盘。
+pub fn fingerprint_path_sampled(path: &Path) -> std::io::Result<Fingerprint> {
+    const SAMPLE: usize = 256 * 1024;
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut h = Sha256::new();
+    h.update(b"findx-sampled-v1");
+    h.update(len.to_le_bytes());
+    if len <= (SAMPLE as u64) * 3 {
+        let mut buf = Vec::with_capacity(len as usize);
+        f.read_to_end(&mut buf)?;
+        h.update(&buf);
+    } else {
+        let mut buf = vec![0u8; SAMPLE];
+        let offsets = [0u64, len / 2 - (SAMPLE as u64) / 2, len - SAMPLE as u64];
+        for off in offsets {
+            f.seek(SeekFrom::Start(off))?;
+            f.read_exact(&mut buf)?;
+            h.update(&buf);
+        }
+    }
+    let out = h.finalize();
+    let mut fp = [0u8; 16];
+    fp.copy_from_slice(&out[..16]);
+    Ok(fp)
+}
+
 pub fn fp_hex(fp: &Fingerprint) -> String {
     let mut s = String::with_capacity(32);
     for b in fp {
@@ -765,5 +797,41 @@ mod tests {
         assert_eq!(dead, 0, "死文本多于活文本应已触发 GC/重写");
         assert!(gc_runs >= 1);
         assert_eq!(store.record_count(), 1);
+    }
+
+    #[test]
+    fn sampled_fingerprint_stable_and_sensitive_to_head_mid_tail() {
+        let d = tempfile::tempdir().unwrap();
+        let make = |name: &str, patch: Option<usize>| {
+            let p = d.path().join(name);
+            let mut buf: Vec<u8> = (0..(1024 * 1024usize))
+                .map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
+                .collect();
+            if let Some(off) = patch {
+                buf[off] ^= 0x5a;
+            }
+            std::fs::write(&p, &buf).unwrap();
+            p
+        };
+        let base = make("base.bin", None);
+        let copy = make("copy.bin", None);
+        let f0 = fingerprint_path_sampled(&base).unwrap();
+        assert_eq!(f0, fingerprint_path_sampled(&copy).unwrap(), "相同大文件副本指纹一致");
+        assert_ne!(f0, fingerprint_path_sampled(&make("head.bin", Some(64))).unwrap());
+        assert_ne!(
+            f0,
+            fingerprint_path_sampled(&make("mid.bin", Some(512 * 1024))).unwrap()
+        );
+        assert_ne!(
+            f0,
+            fingerprint_path_sampled(&make("tail.bin", Some(1024 * 1024 - 32))).unwrap()
+        );
+        // 小文件走整份读取分支，同样稳定。
+        let small = d.path().join("small.txt");
+        std::fs::write(&small, b"hello world").unwrap();
+        assert_eq!(
+            fingerprint_path_sampled(&small).unwrap(),
+            fingerprint_path_sampled(&small).unwrap()
+        );
     }
 }

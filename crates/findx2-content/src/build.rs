@@ -1236,13 +1236,14 @@ impl ContentBuilder {
                                     };
                                 }
                                 let ext = ext_lower_of(&item.path);
+                                let plain_bytes = crate::bulk::bytes_extractable(&ext);
                                 let mut fp: Option<[u8; 16]> = None;
                                 let mut pre: Option<Vec<u8>> = None;
                                 let mut bulk_read_bytes = 0u64;
                                 let mut bulk_fallback: Option<&'static str> = None;
                                 let t0 = std::time::Instant::now();
                                 if bulk_ref.enabled {
-                                    if !crate::bulk::bytes_extractable(&ext) {
+                                    if !plain_bytes {
                                         bulk_fallback = Some("rich_or_image");
                                     } else if crowded_ref.contains(&parent_dir_key(&item.path)) {
                                         bulk_fallback = Some("crowded_dir");
@@ -1268,6 +1269,20 @@ impl ContentBuilder {
                                         bulk_fallback = Some("non_drive");
                                     }
                                 }
+                                // 单次读取：bulk 回退（拥挤目录/超过阈值/不支持卷）时，
+                                // 纯文本 ≤16MiB 直接一次读入完成指纹+解码，避免旧路径
+                                // fingerprint_path 与 extract_plain 两次全量读盘。
+                                const SINGLE_READ_MAX_BYTES: u64 = 16 * 1024 * 1024;
+                                if pre.is_none()
+                                    && plain_bytes
+                                    && item.size > 0
+                                    && item.size <= SINGLE_READ_MAX_BYTES
+                                {
+                                    if let Ok(bytes) = std::fs::read(path) {
+                                        fp = Some(crate::doctext::fingerprint_bytes(&bytes));
+                                        pre = Some(bytes);
+                                    }
+                                }
                                 let t0 = t0;
                                 let mut dedup_hit = false;
                                 let extracted_one = |pre: &Option<Vec<u8>>| match pre {
@@ -1279,7 +1294,7 @@ impl ContentBuilder {
                                     if dedupe_on {
                                         let fp_opt = match fp {
                                             Some(f) => Some(f),
-                                            None => crate::doctext::fingerprint_path(path).ok(),
+                                            None => crate::doctext::fingerprint_path_sampled(path).ok(),
                                         };
                                         if let Some(f) = fp_opt {
                                             let slot = {
