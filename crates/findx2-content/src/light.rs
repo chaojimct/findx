@@ -5,11 +5,11 @@
 //! - CJK 单字 + 相邻字对 gram；
 //! - ASCII 字母小写化、空白折叠后取 3-gram（空格/标点参与）；
 //! - 96-bit 内容指纹去重：相同文本只存一份 print，倒排中只出现一次 print id；
-//! - 不可变段文件 + mmap 只读打开，查询走 binary search + posting 交集。
+//! - 不可变段文件 + mmap 只读打开，查询走 binary search + posting 交集；
+//! - v3 postings 改为按 gram 的 delta-varint 编码（内存构建仍用 u32 列表，
+//!   落盘和查询解码按需进行），显著减小段文件与磁盘写入量。
 //!
-//! 本模块目前是 P2-1 的独立原型段，不改变现有 Tantivy 服务路径；后续工作包再接入
-//! 构建管线、DocText 与查询 IPC。短于 3 个 ASCII 字符且无 CJK 的查询在原型中返回空，
-//! 由旧路径兜底（接入时补齐）。
+//! 短于 3 个 ASCII 字符且无 CJK 的查询在原型中返回空，由旧路径兜底（接入时补齐）。
 
 use crate::{Error, Result};
 use memmap2::{Mmap, MmapOptions};
@@ -23,7 +23,8 @@ use std::io::Write;
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"FXLIGHT1";
-const VERSION: u32 = 2;
+/// v3：postings 区从定长 u32 数组改为 delta-varint 字节流（gram_offsets 为字节偏移）。
+const VERSION: u32 = 3;
 const HEADER_LEN: usize = 128;
 /// 单条文本解压上限，防止损坏/manifest 欺骗导致超大分配。
 const MAX_TEXT_RECORD_BYTES: usize = 128 * 1024 * 1024;
@@ -397,6 +398,74 @@ fn push_u64(out: &mut Vec<u8>, value: u64) {
 }
 
 #[inline]
+fn encode_varint_u32(mut value: u32, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// 解码一个 gram 的 delta-varint posting 列表：首项存 print_id 绝对值，后续存
+/// `value - prev - 1`（严格递增列表的 delta 至少为 1，减 1 后连续文档差分可压成 1 字节）。
+struct PostingDecoder<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    prev: u32,
+    first: bool,
+}
+
+impl<'a> PostingDecoder<'a> {
+    #[inline]
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            prev: 0,
+            first: true,
+        }
+    }
+
+    #[inline]
+    fn next_value(&mut self) -> Result<Option<u32>> {
+        if self.pos >= self.bytes.len() {
+            return Ok(None);
+        }
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = *self
+                .bytes
+                .get(self.pos)
+                .ok_or_else(|| Error::Index("light: posting varint 不完整".into()))?;
+            self.pos += 1;
+            value |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift >= 35 {
+                return Err(Error::Index("light: posting varint 过长".into()));
+            }
+        }
+        if value > u32::MAX as u64 {
+            return Err(Error::Index("light: posting 值超限".into()));
+        }
+        let v = if self.first {
+            self.first = false;
+            value as u32
+        } else {
+            self.prev
+                .checked_add(value as u32)
+                .and_then(|x| x.checked_add(1))
+                .ok_or_else(|| Error::Index("light: posting delta 溢出".into()))?
+        };
+        self.prev = v;
+        Ok(Some(v))
+    }
+}
+
+#[inline]
 fn extend_u32_slice_le(out: &mut Vec<u8>, values: &[u32]) {
     #[cfg(target_endian = "little")]
     {
@@ -640,7 +709,10 @@ impl LightIndexBuilder {
         posting_pairs.sort_unstable_by_key(|(gram, _)| *gram);
         let mut gram_keys = Vec::with_capacity(posting_pairs.len());
         let mut gram_offsets = Vec::with_capacity(posting_pairs.len() + 1);
-        let mut postings = Vec::new();
+        // postings 按 gram 顺序编码为 delta-varint 字节流；gram_offsets 记录字节偏移。
+        // 1M 合成库此前原始 u32 postings 约 905MB，连续 print/delta 可压到约 1/3 以下。
+        let mut encoded_postings = Vec::new();
+        let mut postings_count = 0u64;
         gram_offsets.push(0u64);
         for (gram, mut list) in posting_pairs {
             let monotonic = list.windows(2).all(|w| w[0] < w[1]);
@@ -648,11 +720,18 @@ impl LightIndexBuilder {
                 list.sort_unstable();
                 list.dedup();
             }
+            debug_assert!(list.windows(2).all(|w| w[0] < w[1]));
             gram_keys.push(gram);
-            postings.extend_from_slice(&list);
-            gram_offsets.push(postings.len() as u64);
+            let mut prev = 0u32;
+            for (i, &value) in list.iter().enumerate() {
+                let delta = if i == 0 { value } else { value - prev - 1 };
+                encode_varint_u32(delta, &mut encoded_postings);
+                prev = value;
+            }
+            postings_count += list.len() as u64;
+            gram_offsets.push(encoded_postings.len() as u64);
         }
-        let postings_count = postings.len() as u64;
+        let postings_bytes = encoded_postings.len() as u64;
 
         let off_doc_keys = HEADER_LEN as u64;
         let off_doc_prints = off_doc_keys + 8 * doc_count as u64;
@@ -662,7 +741,7 @@ impl LightIndexBuilder {
         let off_gram_keys = off_print_docs + 4 * doc_count as u64;
         let off_gram_offsets = off_gram_keys + 8 * gram_count as u64;
         let off_postings = off_gram_offsets + 8 * (gram_count as u64 + 1);
-        let off_text_offsets = off_postings + 4 * postings_count;
+        let off_text_offsets = off_postings + postings_bytes;
         let off_text_data = off_text_offsets + 8 * (print_count as u64 + 1);
         let mut text_offsets = Vec::with_capacity(self.print_texts.len() + 1);
         let mut cursor = off_text_data;
@@ -695,8 +774,8 @@ impl LightIndexBuilder {
         push_u64(&mut out, off_text_data);
         debug_assert_eq!(out.len(), HEADER_LEN);
 
-        // 小端序编码的整块拷贝：postings 动辄数千万个 u32，逐元素 extend 会放大成
-        // 千万次边界检查/容量更新；这些数组已是 u32/u64，直接按字节切片一次 memcpy。
+        // 小端序编码的整块拷贝：doc_keys/prints/postings 等数组直接按字节切片一次
+        // memcpy；postings 已是压缩后的 varint 字节流，同样整块写出。
         extend_u64_slice_le(&mut out, &self.doc_keys);
         extend_u32_slice_le(&mut out, &self.doc_prints);
         for print in &self.prints {
@@ -706,7 +785,7 @@ impl LightIndexBuilder {
         extend_u32_slice_le(&mut out, &print_docs);
         extend_u64_slice_le(&mut out, &gram_keys);
         extend_u64_slice_le(&mut out, &gram_offsets);
-        extend_u32_slice_le(&mut out, &postings);
+        out.extend_from_slice(&encoded_postings);
         extend_u64_slice_le(&mut out, &text_offsets);
         for blob in &self.print_texts {
             out.extend_from_slice(blob);
@@ -834,13 +913,20 @@ impl LightIndex {
         self.postings_count
     }
 
+    fn postings_bytes(&self) -> u64 {
+        self.off_text_offsets - self.off_postings
+    }
+
     fn validate_sections(&self) -> Result<()> {
-        let postings_end = self
-            .off_postings
-            .checked_add(self.postings_count.checked_mul(4).ok_or_else(|| Error::Index("light: postings 溢出".into()))?)
+        let gram_offsets_end = self
+            .off_gram_offsets
+            .checked_add((self.gram_count as u64 + 1).checked_mul(8).ok_or_else(|| Error::Index("light: gram offsets 溢出".into()))?)
             .ok_or_else(|| Error::Index("light: 段偏移溢出".into()))?;
-        if postings_end != self.off_text_offsets {
-            return Err(Error::Index("light: postings 与文本区不衔接".into()));
+        if gram_offsets_end != self.off_postings {
+            return Err(Error::Index("light: gram_offsets 与 postings 区不衔接".into()));
+        }
+        if self.off_postings > self.off_text_offsets {
+            return Err(Error::Index("light: postings 区间非法".into()));
         }
         let text_offsets_end = self
             .off_text_offsets
@@ -858,8 +944,11 @@ impl LightIndex {
             return Err(Error::Index("light: print_offsets 闭合失败".into()));
         }
         let gram_end = self.u64_at(self.off_gram_offsets + 8 * self.gram_count as u64)?;
-        if gram_end != self.postings_count {
+        if gram_end != self.postings_bytes() {
             return Err(Error::Index("light: gram_offsets 闭合失败".into()));
+        }
+        if self.gram_count > 0 && self.u64_at(self.off_gram_offsets)? != 0 {
+            return Err(Error::Index("light: gram_offsets 起点不匹配".into()));
         }
         let text_start = self.u64_at(self.off_text_offsets)?;
         if text_start != self.off_text_data {
@@ -980,15 +1069,28 @@ impl LightIndex {
         }
         let start = self.u64_at(self.off_gram_offsets + 8 * lo as u64)?;
         let end = self.u64_at(self.off_gram_offsets + 8 * (lo as u64 + 1))?;
-        if start > end || end > self.postings_count {
+        if start > end || end > self.postings_bytes() {
             return Err(Error::Index("light: posting 区间非法".into()));
         }
         Ok(Some((start, end)))
     }
 
-    fn posting_at(&self, pos: u64) -> Result<u32> {
-        let raw = self.bytes_at(self.off_postings + 4 * pos, 4)?;
-        Ok(u32::from_le_bytes(raw.try_into().unwrap()))
+    #[inline]
+    fn posting_bytes(&self, start: u64, end: u64) -> Result<&[u8]> {
+        if start > end || end > self.postings_bytes() {
+            return Err(Error::Index("light: posting 区间非法".into()));
+        }
+        self.bytes_at(self.off_postings + start, (end - start) as usize)
+    }
+
+    fn decode_postings(&self, start: u64, end: u64) -> Result<Vec<u32>> {
+        let bytes = self.posting_bytes(start, end)?;
+        let mut decoder = PostingDecoder::new(bytes);
+        let mut out = Vec::with_capacity((end - start).min(4096) as usize);
+        while let Some(value) = decoder.next_value()? {
+            out.push(value);
+        }
+        Ok(out)
     }
 
     pub fn doc_key_at(&self, doc_id: u32) -> Result<u64> {
@@ -1010,39 +1112,29 @@ impl LightIndex {
                 _ => return Ok(Vec::new()),
             }
         }
+        // 先解压字节区间最短的 postings 作为候选集，其余列表顺序流式解码做归并交集；
+        // 避免把大 gram 的完整 posting 一次性展开到内存。
         ranges.sort_by_key(|(start, end)| end - start);
         let (cur_start, cur_end) = ranges[0];
-        let mut candidates = Vec::with_capacity((cur_end - cur_start).min(4096) as usize);
-        for pos in cur_start..cur_end {
-            candidates.push(self.posting_at(pos)?);
-        }
+        let mut candidates = self.decode_postings(cur_start, cur_end)?;
         for &(other_start, other_end) in &ranges[1..] {
             if candidates.is_empty() {
                 return Ok(Vec::new());
             }
-            let mut next =
-                Vec::with_capacity(candidates.len().min((other_end - other_start) as usize));
-            let mut j = other_start;
-            let mut j_val = if j < other_end {
-                Some(self.posting_at(j)?)
-            } else {
-                None
-            };
-            for &c in &candidates {
-                while let Some(v) = j_val {
-                    if v < c {
-                        j += 1;
-                        j_val = if j < other_end {
-                            Some(self.posting_at(j)?)
-                        } else {
-                            None
-                        };
-                    } else {
-                        break;
-                    }
+            let bytes = self.posting_bytes(other_start, other_end)?;
+            let mut decoder = PostingDecoder::new(bytes);
+            let mut next = Vec::with_capacity(candidates.len().min((other_end - other_start) as usize));
+            let mut ci = 0usize;
+            while let Some(v) = decoder.next_value()? {
+                while ci < candidates.len() && candidates[ci] < v {
+                    ci += 1;
                 }
-                if j_val == Some(c) {
-                    next.push(c);
+                if ci >= candidates.len() {
+                    break;
+                }
+                if candidates[ci] == v {
+                    next.push(v);
+                    ci += 1;
                 }
             }
             candidates = next;
@@ -1226,6 +1318,49 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         fs::write(&path, &bytes[..HEADER_LEN + 3]).unwrap();
         assert!(LightIndex::open(&path).is_err());
+    }
+
+    #[test]
+    fn varint_postings_roundtrip_and_sparse_search() {
+        // 直接校验 delta-varint 编解码（含多字节首项/大间隔/边界值）。
+        let values = vec![0u32, 1, 127, 128, 129, 1000, 70_000, 5_000_000, u32::MAX];
+        let mut bytes = Vec::new();
+        let mut prev = 0u32;
+        for (i, &value) in values.iter().enumerate() {
+            let delta = if i == 0 { value } else { value - prev - 1 };
+            encode_varint_u32(delta, &mut bytes);
+            prev = value;
+        }
+        let mut decoder = PostingDecoder::new(&bytes);
+        let mut decoded = Vec::new();
+        while let Some(value) = decoder.next_value().unwrap() {
+            decoded.push(value);
+        }
+        assert_eq!(decoded, values);
+
+        // 稀疏 gram 的 posting 列表存在 >127 的 print_id 间隔，验证段内查询交集正确。
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("varint.fxlight");
+        let mut builder = LightIndexBuilder::new();
+        for i in 0..500u64 {
+            let text = if i % 200 == 0 {
+                format!("raregram 标记{i} 青松")
+            } else {
+                format!("common filler {i}")
+            };
+            builder.add_document(1000 + i, &text).unwrap();
+        }
+        builder.finish(&path).unwrap();
+        let index = LightIndex::open(&path).unwrap();
+        assert_eq!(index.search_all("raregram", 1000).unwrap(), vec![1000, 1200, 1400]);
+        assert_eq!(index.search_all("common", 1000).unwrap().len(), 497);
+        assert_eq!(index.search_all("raregram 青松", 1000).unwrap(), vec![1000, 1200, 1400]);
+
+        // 截断的 varint（高位仍置位但无后续字节）必须报错而非静默返回截断结果。
+        let mut trunc = PostingDecoder::new(&[0x80]);
+        assert!(trunc.next_value().is_err());
+        let mut overlong = PostingDecoder::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00]);
+        assert!(overlong.next_value().is_err());
     }
 
     #[test]
