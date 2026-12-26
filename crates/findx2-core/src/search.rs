@@ -2521,6 +2521,25 @@ impl SearchEngine {
     /// 这里把残留条目的「未验证」位清掉（它们保留已有元数据，通常 size=0）
     /// 然后置 ready，让回填真正结束。0.57% 条目的元数据不精确，
     /// 换回的是「不再无限重跑」——这个取舍明确写在调用方日志里。
+    /// 统计尚未验证元数据的活跃文件数（不含目录与墓碑）及活跃文件总数。
+    /// 启动时若未验证比例已低于回填残留阈值，可直接接受而不必整库重扫。
+    pub fn unverified_metadata_stats(&self) -> (usize, usize) {
+        let g = self.store.read();
+        let mut unverified = 0usize;
+        let mut files = 0usize;
+        for e in &g.entries {
+            if e.is_deleted() || e.is_dir_entry() {
+                continue;
+            }
+            files += 1;
+            if e.metadata_unverified() || (e.size == 0 && e.mtime == 0) {
+                unverified += 1;
+            }
+        }
+        (unverified, files)
+    }
+
+    /// accept_residual_metadata 的入口：清除未验证标记并置 `metadata_ready=true`。
     pub fn accept_residual_metadata(&self) -> Result<usize> {
         let cleared = {
             let mut g = self.store.write();

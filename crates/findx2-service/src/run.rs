@@ -550,6 +550,23 @@ pub(crate) fn run_foreground(
             "从条目数据重算 ready 标志位"
         );
     }
+    // 运行期 stat 队列溢出可能把少数条目打成未验证并落盘 metadata_ready=false。
+    // 残留比例若已低于回填的 2% 接受阈值，整库重扫最后也会接受残留；直接在启动时
+    // 接受，避免每次重启都重跑回填 + 构建占用树，造成 3GB 级内存峰值。
+    if !engine.index_store().metadata_ready {
+        let (unverified, files) = engine.unverified_metadata_stats();
+        if files > 0 && unverified.saturating_mul(50) <= files {
+            match engine.accept_residual_metadata() {
+                Ok(n) => info!(
+                    unverified,
+                    files,
+                    cleared = n,
+                    "未验证元数据占比低于 2%，启动时直接接受残留（跳过整库回填）"
+                ),
+                Err(e) => tracing::warn!(error = %e, "启动时接受残留元数据失败，仍走回填"),
+            }
+        }
+    }
     // 占用树按需构建：元数据已就绪时启动不建，首次打开占用页再建；
     // 回填依赖占用树（freshness/coverage），所以只有未就绪时才在此立即启用。
     let usage_needed = {

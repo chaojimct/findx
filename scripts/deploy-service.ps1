@@ -55,9 +55,18 @@ try {
     if ($svc) {
         if ($svc.Status -ne 'Stopped') {
             Log "停止服务 $ServiceName（当前 $($svc.Status)）"
-            Stop-Service -Name $ServiceName -Force
-            $svc.WaitForStatus('Stopped', '00:02:00')
-            Log "服务已停止"
+            # 用 sc.exe 发停止请求后限时轮询：Stop-Service 会一直等到 worker 退出，
+            # 而旧 worker 曾卡在 “waiting for watch workers” 让部署无限挂起。
+            & sc.exe stop $ServiceName | Out-Null
+            $deadline = (Get-Date).AddSeconds(20)
+            while ((Get-Date) -lt $deadline) {
+                $st = (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue).Status
+                if ($st -eq 'Stopped' -or -not $st) { break }
+                Start-Sleep -Milliseconds 500
+            }
+            $st = (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue).Status
+            if ($st -eq 'Stopped' -or -not $st) { Log "服务已停止" }
+            else { Log "服务 20s 未退出（当前 $st），强制结束残留进程" }
         }
         # 句柄没释放就复制会失败或被跳过，先把残留进程收干净。
         Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($Target)) -ErrorAction SilentlyContinue |
