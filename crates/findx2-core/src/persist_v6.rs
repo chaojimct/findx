@@ -556,6 +556,7 @@ fn assemble_v6_store(
     };
     store.rebuild_scoped_identity_maps()?;
     store.rebuild_cjk_bitmap();
+    store.ensure_growth_headroom();
     Ok(store)
 }
 

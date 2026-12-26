@@ -762,6 +762,65 @@ impl IndexStore {
         self.entries.len()
     }
 
+    /// 给主列留出约 3% 的增量余量。
+    ///
+    /// 快照加载时 `entries/frns/names_buf/...` 的容量恰好等于长度；之后 WAL 回放或
+    /// USN 增量只要 push 几万条，Rust `Vec` 的 2 倍扩容就会让上亿字节的列直接翻倍
+    /// （实测 17.4M 条目只追加 6 万条，entries/frns/names 常驻从 ~1.52GB 涨到 ~2.6GB）。
+    /// 启动加载后一次性多留 3% 余量，避免「加一条就翻倍」。
+    pub fn ensure_growth_headroom(&mut self) {
+        fn pad<T>(v: &mut Vec<T>, min_extra: usize) {
+            if v.is_empty() {
+                return;
+            }
+            let extra = (v.len() / 32).max(min_extra.min(v.len()));
+            let target = v.len().saturating_add(extra);
+            if v.capacity() < target {
+                let _ = v.try_reserve_exact(target - v.len());
+            }
+        }
+        pad(&mut self.entries, 4096);
+        pad(&mut self.frns, 4096);
+        pad(&mut self.names_buf, 64 * 1024);
+        pad(&mut self.name_starts, 4096);
+        pad(&mut self.name_traits, 4096);
+        pad(&mut self.dirs, 512);
+        pad(&mut self.dir_path_ranges, 512);
+        pad(&mut self.dir_paths_buf, 4096);
+        if let crate::AllocCol::Mem(v) = &mut self.allocated {
+            pad(v, 4096);
+        }
+    }
+
+    /// 回收明显超过「长度 + 约 3% 余量」的膨胀容量（例如 WAL 大规模回放触发过
+    /// `Vec` 翻倍），把容量重建到紧凑值后仍保留增量余量；无膨胀时为 O(1) 空操作。
+    pub fn reclaim_excess_capacity(&mut self) {
+        fn trim<T: Clone>(v: &mut Vec<T>, min_extra: usize) {
+            if v.is_empty() {
+                return;
+            }
+            let slack = (v.len() / 32).max(min_extra.min(v.len()));
+            let target = v.len().saturating_add(slack);
+            // 仅当容量超过目标 4 倍余量（即膨胀 > 12%）才值得整列拷贝一次。
+            if v.capacity() > target.saturating_add(slack.saturating_mul(3)) {
+                let mut next = Vec::with_capacity(target);
+                next.extend(v.iter().cloned());
+                *v = next;
+            }
+        }
+        trim(&mut self.entries, 4096);
+        trim(&mut self.frns, 4096);
+        trim(&mut self.names_buf, 64 * 1024);
+        trim(&mut self.name_starts, 4096);
+        trim(&mut self.name_traits, 4096);
+        trim(&mut self.dirs, 512);
+        trim(&mut self.dir_path_ranges, 512);
+        trim(&mut self.dir_paths_buf, 4096);
+        if let crate::AllocCol::Mem(v) = &mut self.allocated {
+            trim(v, 4096);
+        }
+    }
+
     /// trigram 剪枝的名字变更登记：新条目 / 改名条目调用。
     /// 纯元数据更新（size/mtime）不需要 —— posting 与名字内容无关。
     #[inline]

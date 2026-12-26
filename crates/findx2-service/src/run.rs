@@ -412,6 +412,9 @@ pub(crate) fn run_foreground(
     // v6 变更记录从此刻开始：之后的 mark/compact/USN 都会进日志，commit 时回放进分段文件。
     crate::load_state::note_custom_phase("正在回放变更日志");
     replay_wal_at_boot(&v6, &mut store);
+    // WAL 回放可能追加了条目/名字；若超过加载时预留的 3% 余量触发了 Vec 翻倍，
+    // 这里把它收回到紧凑容量 + 余量（无膨胀时是空操作）。
+    store.reclaim_excess_capacity();
     // Boot is not a fold: the clock starts now so the first periodic ticks
     // only heartbeat. (A restart backlog folds on size/journal bounds.)
     stamp_fold_clock();
@@ -2242,15 +2245,32 @@ fn fold_if_due(
     engine: &Arc<SearchEngine>, path: &Path, dirty_count: &mut usize, force: bool,
     fold_policy: FoldPolicy,
 ) -> anyhow::Result<()> {
+    // 多卷 USN watch 线程会各自按 50ms 轮询 try_maybe_persist；staleness 到点时
+    // 若同时看到"该 fold 了"，旧实现会一起打印 fold due 并排队做多次全量快照
+    // （实测一次 staleness 刷出 ~700 行日志 + 重复 gen）。这里用非阻塞门闸让
+    // 只一个线程执行 fold，其余直接跳过；force（shutdown/fullresync）才排队等待。
+    let _gate = if force {
+        Some(fold_gate().lock().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        match fold_gate().try_lock() {
+            Ok(g) => Some(g),
+            Err(_) => return Ok(()),
+        }
+    };
     let Some(reason) = fold_reason(engine, path, *dirty_count, force, fold_policy) else { return Ok(()); };
-    tracing::info!(reason, dirty = *dirty_count, "fold due");
-    crate::win_service::append_service_log(&format!("fold due ({reason}), dirty {dirty_count}"));
     if persist_index(engine, path)? {
+        tracing::info!(reason, dirty = *dirty_count, "fold due");
+        crate::win_service::append_service_log(&format!("fold due ({reason}), dirty {dirty_count}"));
         *dirty_count = 0;
         last_fold_ms().store(commit_clock_ms(), Ordering::Relaxed);
         if engine.metadata_ready() { maybe_rebuild_trigram(engine, path); }
     }
     Ok(())
+}
+
+fn fold_gate() -> &'static std::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 /// Pure fold predicate (unit-tested): fold when the WAL is big, the journal

@@ -467,9 +467,33 @@ pub(crate) fn wal_lock() -> std::sync::MutexGuard<'static, ()> {
 /// In-memory tip per layout dir (WAL file is append-only; rescanning up to
 /// hundreds of MB per heartbeat is not an option). Initialized from disk
 /// once per layout, then advanced under [`wal_lock`].
-fn wal_tips() -> &'static Mutex<HashMap<PathBuf, u64>> {
-    static T: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+/// 每个 WAL 的已知尾状态：`(tip_seq, end_offset)`。
+///
+/// 稳态 append 只需核对文件长度与缓存一致，O(1) 追加一帧；只有首次打开、
+/// 外部截断/重写或崩溃留下 torn tail 时才回退全文件扫描并修复。
+fn wal_tips() -> &'static Mutex<HashMap<PathBuf, (u64, u64)>> {
+    static T: OnceLock<Mutex<HashMap<PathBuf, (u64, u64)>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 全文件扫描，返回 `(last_valid_seq, valid_end_offset)`。
+fn scan_file_state<R: std::io::Read + std::io::Seek>(f: &mut R) -> Result<(u64, usize), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(0)).map_err(|e| format!("wal: scan seek: {e}"))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).map_err(|e| format!("wal: scan: {e}"))?;
+    let mut off = 0usize;
+    let mut tip = 0u64;
+    while off < buf.len() {
+        match read_frame_at(&buf, off) {
+            Ok((frame, next)) => {
+                tip = frame.seq;
+                off = next;
+            }
+            Err(_) => break,
+        }
+    }
+    Ok((tip, off))
 }
 
 /// Canonical append entry: lock, ensure tip, append one frame, advance tip.
@@ -482,41 +506,31 @@ pub fn wal_append(layout_dir: &Path, batch: &mut CommitBatch) -> Result<u64, Str
 
 /// Same as [`wal_append`], assuming the caller holds [`wal_lock`].
 pub(crate) fn wal_append_locked(layout_dir: &Path, batch: &mut CommitBatch) -> Result<u64, String> {
+    use std::io::{Seek, SeekFrom};
     let dir = layout_dir.join(WAL_DIR);
     std::fs::create_dir_all(&dir).map_err(|e| format!("wal: mkdir: {e}"))?;
     let path = wal_path(layout_dir);
-    let mut tip = wal_tips().lock().unwrap_or_else(|e| e.into_inner()).get(&path).copied();
+    let cached = wal_tips().lock().unwrap_or_else(|e| e.into_inner()).get(&path).copied();
     let mut f = OpenOptions::new().read(true).write(true).create(true).open(&path).map_err(|e| format!("wal: open: {e}"))?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).map_err(|e| format!("wal: scan: {e}"))?;
-    // Scan once: find the file tip and any torn tail.
-    let mut off = 0usize;
-    let mut scanned = 0u64;
-    while off < buf.len() {
-        match read_frame_at(&buf, off) {
-            Ok((frame, next)) => {
-                scanned = frame.seq;
-                off = next;
+    let actual_len = f.metadata().map_err(|e| format!("wal: meta: {e}"))?.len();
+    // 稳态快路径：缓存尾偏移与文件长度一致说明文件尾部是一帧完整 WAL，
+    // 无需每次把整个 WAL 读进内存重扫（WAL 到 32 MiB 时原来每次 append 读 32 MiB）。
+    let (tip, end): (u64, usize) = match cached {
+        Some((seq, cached_end)) if cached_end == actual_len => (seq, cached_end as usize),
+        _ => {
+            let (scanned_tip, scanned_end) = scan_file_state(&mut f)
+                .map_err(|e| format!("wal: scan: {e}"))?;
+            if scanned_end as u64 != actual_len {
+                // Torn tail (crash mid-append or short/foreign write): truncate
+                // it so the torn frame's seq is reused instead of accumulating
+                // gaps one per crash.
+                f.set_len(scanned_end as u64).map_err(|e| format!("wal: heal: {e}"))?;
+                f.sync_all().map_err(|e| format!("wal: sync: {e}"))?;
             }
-            Err(_) => break,
+            (scanned_tip, scanned_end)
         }
-    }
-    let mut tip = tip.unwrap_or(scanned);
-    if tip < scanned {
-        // Another writer advanced the file without this process's map
-        // (should not happen under the mutex; trust the file).
-        tip = scanned;
-    }
-    if off < buf.len() {
-        // Healed a torn tail: the torn frame's seq is freed for reuse, so
-        // the tip rewinds to the last good frame (gaps would otherwise
-        // accumulate one seq per crash).
-        tip = scanned;
-        f.set_len(off as u64).map_err(|e| format!("wal: heal: {e}"))?;
-    }
-    f.sync_all().map_err(|e| format!("wal: sync: {e}"))?;
-    drop(f);
-    let mut f = OpenOptions::new().append(true).open(&path).map_err(|e| format!("wal: reopen: {e}"))?;
+    };
+    f.seek(SeekFrom::Start(end as u64)).map_err(|e| format!("wal: seek: {e}"))?;
     let next = tip + 1;
     let payload = encode_batch(batch);
     if payload.len() > MAX_FRAME as usize {
@@ -537,7 +551,7 @@ pub(crate) fn wal_append_locked(layout_dir: &Path, batch: &mut CommitBatch) -> R
     f.write_all(&frame).map_err(|e| format!("wal: append: {e}"))?;
     f.sync_all().map_err(|e| format!("wal: sync: {e}"))?;
     drop(f);
-    wal_tips().lock().unwrap_or_else(|e| e.into_inner()).insert(path, next);
+    wal_tips().lock().unwrap_or_else(|e| e.into_inner()).insert(path, (next, (end + frame.len()) as u64));
     batch.wal_seq = next;
     Ok(next)
 }
@@ -553,11 +567,12 @@ pub fn wal_file_len(layout_dir: &Path) -> u64 {
 pub fn wal_current_tip(layout_dir: &Path) -> u64 {
     let path = wal_path(layout_dir);
     let mut tips = wal_tips().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tip) = tips.get(&path).copied() {
+    if let Some(&(tip, _)) = tips.get(&path) {
         return tip;
     }
-    let tip = scan_tip(&path);
-    tips.insert(path, tip);
+    let state = scan_tip(&path);
+    let tip = state.0;
+    tips.insert(path, state);
     tip
 }
 
@@ -607,35 +622,20 @@ pub fn wal_truncate_after(layout_dir: &Path, keep_through: u64) -> Result<(), St
         f.sync_all().map_err(|e| format!("wal: sync: {e}"))?;
     }
     // Re-sync the in-memory tip with the file (a newer tip may have ridden
-    // on truncated frames).
-    let mut tips = wal_tips().lock().unwrap_or_else(|e| e.into_inner());
-    tips.insert(path, scan_tip_at(&buf[..keep_end]));
+    // on truncated frames). Drop the cached end offset so the next append
+    // rescans once and records the true file tail.
+    wal_tips().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
     Ok(())
 }
 
-fn scan_tip(path: &Path) -> u64 {
-    let Ok(mut f) = File::open(path) else { return 0 };
-    let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() {
-        return 0;
+fn scan_tip(path: &Path) -> (u64, u64) {
+    let Ok(mut f) = File::open(path) else { return (0, 0) };
+    match scan_file_state(&mut f) {
+        Ok((tip, end)) => (tip, end as u64),
+        Err(_) => (0, 0),
     }
-    scan_tip_at(&buf)
 }
 
-fn scan_tip_at(buf: &[u8]) -> u64 {
-    let mut off = 0usize;
-    let mut tip = 0u64;
-    while off < buf.len() {
-        match read_frame_at(buf, off) {
-            Ok((frame, next)) => {
-                tip = frame.seq;
-                off = next;
-            }
-            Err(_) => break,
-        }
-    }
-    tip
-}
 
 /// Read all frames with `seq >= from_seq`, in order. A torn FINAL frame is
 /// dropped (`truncated_tail: true`); corruption anywhere else is an error.
@@ -773,6 +773,7 @@ pub fn wal_retain_from(layout_dir: &Path, keep_from: u64) -> Result<(), String> 
     }
     self_replace(&tmp, &path)?;
     crate::persist_tx::sync_dir(&dir).map_err(|e| format!("wal: dirsync: {e}"))?;
+    wal_tips().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
     Ok(())
 }
 
@@ -813,6 +814,7 @@ pub fn wal_truncate_tail_seq(layout_dir: &Path, seq: u64) -> Result<(), String> 
     }
     // Else: seq is not the complete tail (already truncated/compacted or a
     // torn tail follows) — nothing to do; the frame is already unreachable.
+    wal_tips().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
     Ok(())
 }
 
