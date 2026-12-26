@@ -61,7 +61,7 @@ pub use nt_dir_query::{fetch_dir_meta_batched, DirMetaRec};
 #[cfg(windows)]
 pub use usn::{
     ensure_usn_journal, get_volume_serial_number, is_path_enumerated_filesystem,
-    mft_extent_count, query_journal_state, read_usn_changed_frns, usn_watch_forever, volume_filesystem_name,
+    mft_extent_count, query_journal_state, read_usn_changed_frns, usn_watch_forever, volume_filesystem_name, MFT_DATA_MAX_USN_DELTA_BYTES,
     volume_incurs_seek_penalty, UsnJournalWatcher, UsnResume, UsnState, UsnWatchMsg,
 };
 #[cfg(windows)]

@@ -1830,11 +1830,32 @@ fn mft_data_cache_reusable(letter: u8, root: &str, path: &Path) -> bool {
     };
     let (cid, cnext) = cache.usn_watermark();
     let _ = letter;
-    // 之后的写入由 BulkReader 加载时读取 USN 增量按 FRN 标脏回退，无需整表重扫。
+    // 之后的写入由 BulkReader 加载时读取 USN 增量按 FRN 标脏回退，无需整表重扫；
+    // 但增量跨度过大时直接判不可复用，避免加载超大 journal 区间或攒出巨量 dirty 集。
+    let next_u = next.max(0) as u64;
     cid != 0
         && cid == id
-        && cnext <= next.max(0) as u64
+        && cnext <= next_u
         && cnext >= first.max(0) as u64
+        && next_u.saturating_sub(cnext) <= findx2_windows::MFT_DATA_MAX_USN_DELTA_BYTES
+}
+
+fn mft_data_cache_disabled() -> bool {
+    matches!(
+        std::env::var("FINDX_MFT_RAW").as_deref().map(str::trim),
+        Ok("0") | Ok("off") | Ok("false") | Ok("OFF") | Ok("FALSE")
+    ) || std::env::var("FINDX_NO_MFT_DATA_CACHE").is_ok()
+}
+
+fn mft_data_cache_needs_build(letter: u8) -> bool {
+    if mft_data_cache_disabled() {
+        return false;
+    }
+    let root = format!("{}:\\", letter as char);
+    let Some(path) = mft_data_cache_path(letter) else {
+        return false;
+    };
+    std::env::var("FINDX_MFT_DATA_FORCE").is_ok() || !mft_data_cache_reusable(letter, &root, &path)
 }
 
 /// 在整轮构建开始前，为每个卷的候选 FRN 准备 `$MFT` 记录级 `$DATA` 缓存。
@@ -1850,11 +1871,7 @@ fn ensure_mft_data_cache(
     }
     #[cfg(windows)]
     {
-        if matches!(
-            std::env::var("FINDX_MFT_RAW").as_deref().map(str::trim),
-            Ok("0") | Ok("off") | Ok("false") | Ok("OFF") | Ok("FALSE")
-        ) || std::env::var("FINDX_NO_MFT_DATA_CACHE").is_ok()
-        {
+        if mft_data_cache_disabled() {
             return;
         }
         let root = format!("{}:\\", letter as char);
@@ -2251,8 +2268,27 @@ fn run_build(
     // 分阶段做一次真正的全局排序；抽取时再按排序结果按 10 万条切片重建
     // PlanItem。扫描只做过滤/读路径，不触碰文件内容（实测规划本身秒级）。
     let mut order_tables: Option<[Vec<findx2_content::PlanOrderEntry>; 2]> = None;
-    if !lcn_tables.is_empty() && scope == BuildScope::All {
-        if resume.as_ref().is_some_and(|r| !r.ordered) {
+    let mut mft_letters: Vec<u8> = Vec::new();
+    for (root, _) in &vols {
+        if let Some(c) = root.chars().next() {
+            if c.is_ascii_alphabetic() {
+                let letter = c.to_ascii_uppercase() as u8;
+                if !mft_letters.contains(&letter) {
+                    mft_letters.push(letter);
+                }
+            }
+        }
+    }
+    mft_letters.sort_unstable();
+    let want_global_order = !lcn_tables.is_empty() && scope == BuildScope::All;
+    let prep_mft = scope == BuildScope::All
+        && mft_letters
+            .iter()
+            .any(|&letter| mft_data_cache_needs_build(letter));
+    // 没有 LCN 表（首次运行/缓存过期）时也照样预生成 MFT `$DATA` 缓存：
+    // RawVolume 直读只在缓存存在时生效，不能让它隐式依赖 LCN 位置表。
+    if want_global_order || prep_mft {
+        if want_global_order && resume.as_ref().is_some_and(|r| !r.ordered) {
             // 旧版断点的 start 是原始条目下标，语义与全局物理序不兼容；
             // 宁可丢掉旧半成品重新按物理序规划，也不能错位跳过文档。
             tracing::info!("旧断点按条目下标记录进度，切换全局物理序后重建规划");
@@ -2276,22 +2312,26 @@ fn run_build(
         for e in desc {
             if e.phase == 0 { p0.push(e) } else { p1.push(e) }
         }
-        findx2_content::sort_order_entries_by_lcn(&mut p0);
-        findx2_content::sort_order_entries_by_lcn(&mut p1);
-        append_content_timing(&format!(
-            "[{}] 全局物理序规划：阶段0 {} 条 / 阶段1 {} 条 · 耗时 {:.1}s\n",
-            chrono::Local::now().format("%H:%M:%S%.3f"),
-            p0.len(),
-            p1.len(),
-            t_ord.elapsed().as_secs_f64(),
-        ));
-        order_tables = Some([p0, p1]);
-        if let Some(tables) = &order_tables {
-            let mut letters: Vec<u8> = lcn_tables.keys().copied().collect();
-            letters.sort_unstable();
-            for letter in letters {
-                ensure_mft_data_cache(letter, &tables[0], &tables[1]);
+        if want_global_order {
+            findx2_content::sort_order_entries_by_lcn(&mut p0);
+            findx2_content::sort_order_entries_by_lcn(&mut p1);
+            append_content_timing(&format!(
+                "[{}] 全局物理序规划：阶段0 {} 条 / 阶段1 {} 条 · 耗时 {:.1}s\n",
+                chrono::Local::now().format("%H:%M:%S%.3f"),
+                p0.len(),
+                p1.len(),
+                t_ord.elapsed().as_secs_f64(),
+            ));
+        }
+        if prep_mft {
+            for &letter in &mft_letters {
+                if mft_data_cache_needs_build(letter) {
+                    ensure_mft_data_cache(letter, &p0, &p1);
+                }
             }
+        }
+        if want_global_order {
+            order_tables = Some([p0, p1]);
         }
     }
     // ── 大小文件双通道 ───────────────────────────────────────────────────

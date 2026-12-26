@@ -1697,6 +1697,41 @@ mod imp {
         })
     }
 
+    /// 从一块连续的 MFT 原始字节中挑出 wanted FRN 的 `$DATA` 记录：
+    /// 按记录大小切分、逐条 apply_fixups、用 (seq, ordinal) 组成 FRN 过滤后解析。
+    /// 纯内存函数，scan_mft_data_wanted 按 extent/64MB 块调用。
+    fn parse_mft_buffer_wanted(
+        buf: &mut [u8],
+        base_ordinal: u64,
+        record_size: usize,
+        bytes_per_cluster: u64,
+        wanted: &std::collections::HashSet<u64>,
+    ) -> Vec<MftDataRecord> {
+        if record_size == 0 || buf.len() < record_size {
+            return Vec::new();
+        }
+        let usable = buf.len() / record_size * record_size;
+        buf[..usable]
+            .par_chunks_exact_mut(record_size)
+            .enumerate()
+            .filter_map(|(i, rec)| {
+                let ord = base_ordinal + i as u64;
+                if ord == 0 {
+                    return None;
+                }
+                if !apply_fixups(rec) {
+                    return None;
+                }
+                let seq = u16::from_le_bytes([rec[0x10], rec[0x11]]) as u64;
+                let fid = (seq << 48) | ord;
+                if !wanted.contains(&fid) {
+                    return None;
+                }
+                parse_mft_data_record(rec, ord, bytes_per_cluster)
+            })
+            .collect()
+    }
+
     /// 整卷扫一遍 `$MFT`，只为 `wanted` 中的 FRN 生成 `$DATA` 记录。
     /// 与 `file_lcn_map` 一样需要管理员/SYSTEM；失败返回 Err，调用方不启用缓存。
     pub fn scan_mft_data_wanted(
@@ -1798,25 +1833,13 @@ mod imp {
                 }
                 let usable = got / record_size * record_size;
                 let base = vcn * records_per_cluster;
-                let parts: Vec<MftDataRecord> = buf[..usable]
-                    .par_chunks_exact_mut(record_size)
-                    .enumerate()
-                    .filter_map(|(i, rec)| {
-                        let ord = base + i as u64;
-                        if ord == 0 {
-                            return None;
-                        }
-                        if !apply_fixups(rec) {
-                            return None;
-                        }
-                        let seq = u16::from_le_bytes([rec[0x10], rec[0x11]]) as u64;
-                        let fid = (seq << 48) | ord;
-                        if !wanted.contains(&fid) {
-                            return None;
-                        }
-                        parse_mft_data_record(rec, ord, bytes_per_cluster)
-                    })
-                    .collect();
+                let parts = parse_mft_buffer_wanted(
+                    &mut buf[..usable],
+                    base,
+                    record_size,
+                    bytes_per_cluster,
+                    wanted,
+                );
                 out.extend(parts);
                 vcn += usable as u64 / bytes_per_cluster.max(1);
                 if got < to_read {
@@ -2817,6 +2840,55 @@ mod imp {
             let mut badmagic = blob.clone();
             badmagic[0] = b'X';
             assert!(decode_mft_data_cache(&badmagic).is_err());
+        }
+
+        /// 把 synthetic_record 改造成带合法 USA（512B×2 扇区）的磁盘原始记录。
+        fn with_fixups(mut rec: Vec<u8>) -> Vec<u8> {
+            assert_eq!(rec.len(), 1024);
+            let mut shifted = vec![0u8; 1024];
+            shifted[..48].copy_from_slice(&rec[..48]);
+            shifted[56..1024].copy_from_slice(&rec[48..1016]);
+            rec = shifted;
+            rec[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes());
+            rec[4..6].copy_from_slice(&0x30u16.to_le_bytes()); // usa_off
+            rec[6..8].copy_from_slice(&3u16.to_le_bytes()); // usa_count
+            let usn = [0x5Au8, 0xA5];
+            rec[0x30..0x32].copy_from_slice(&usn);
+            let end1 = rec[510..512].to_vec();
+            let end2 = rec[1022..1024].to_vec();
+            rec[0x32..0x34].copy_from_slice(&end1);
+            rec[0x34..0x36].copy_from_slice(&end2);
+            rec[510..512].copy_from_slice(&usn);
+            rec[1022..1024].copy_from_slice(&usn);
+            rec
+        }
+
+        #[test]
+        fn mft_buffer_wanted_filters_by_frn_and_applies_fixups() {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&with_fixups(synthetic_record(
+                40, 2, true, "skip.txt", 1, 5, false, 7,
+            )));
+            buf.extend_from_slice(&with_fixups(synthetic_record(
+                41, 3, true, "keep.txt", 1, 5, false, 12,
+            )));
+            let mut broken = with_fixups(synthetic_record(
+                42, 4, true, "badfix.txt", 1, 5, false, 5,
+            ));
+            broken[1023] ^= 0xFF; // 破坏末尾 USA 校验
+            buf.extend_from_slice(&broken);
+            let wanted: std::collections::HashSet<u64> = [
+                (3u64 << 48) | 41,
+                (4u64 << 48) | 42,
+            ]
+            .into_iter()
+            .collect();
+            let out = parse_mft_buffer_wanted(&mut buf, 40, 1024, 4096, &wanted);
+            assert_eq!(out.len(), 1, "仅 ordinal 41 有效且被 wanted 命中");
+            assert_eq!(out[0].file_id, (3u64 << 48) | 41);
+            assert_eq!(out[0].size, 12);
+            assert_eq!(out[0].reason_code, 0);
+            assert_eq!(out[0].resident.as_ref().unwrap().len(), 12);
         }
 
         #[test]

@@ -166,6 +166,51 @@ fn parse_read_usn_record(
 /// 的 FRN 标脏；调用方只需回退这些文件的旧句柄路径，其余文件仍可 raw 直读，
 /// 不需要因为卷上任何无关写入把整份缓存作废。Journal wrap（start < FirstUsn）
 /// 或 journal id 变化返回错误，调用方应按整份缓存不可用处理。
+/// MFT `$DATA` 缓存允许的最大 USN 增量跨度。缓存加载/复用时若 `NextUsn - 缓存水位`
+/// 超过该值，宁可重扫 MFT 也不要读取超大 journal 区间并在内存里攒出百万级 dirty FRN。
+pub const MFT_DATA_MAX_USN_DELTA_BYTES: u64 = 256 * 1024 * 1024;
+const READ_USN_MAX_DIRTY_FRNS: usize = 2_000_000;
+
+/// 解析一次 `FSCTL_READ_USN_JOURNAL` 缓冲区（前 8 字节为下一游标，随后为变长
+/// `USN_RECORD`），把其中所有记录的 64-bit FRN 收集到 `dirty`。纯函数便于单测。
+fn parse_usn_changed_frns_slice(
+    slice: &[u8],
+    dirty: &mut std::collections::HashSet<u64>,
+) -> Result<()> {
+    if slice.len() < 8 {
+        return Err(findx2_core::Error::Platform(
+            "USN 增量缓冲区缺少游标".into(),
+        ));
+    }
+    let mut off = 8usize;
+    while off + 8 <= slice.len() {
+        let rec_len = u32::from_le_bytes(slice[off..off + 4].try_into().unwrap()) as usize;
+        if rec_len < 8 || off + rec_len > slice.len() {
+            return Err(findx2_core::Error::Platform(
+                "USN 增量记录长度非法，MFT DATA 缓存失效".into(),
+            ));
+        }
+        let rec = &slice[off..off + rec_len];
+        off += rec_len;
+        match parse_read_usn_record(rec) {
+            Some((fr, _, _, _, _, _, _)) => {
+                dirty.insert(fr);
+                if dirty.len() > READ_USN_MAX_DIRTY_FRNS {
+                    return Err(findx2_core::Error::JournalGap(
+                        "USN 增量变更文件数超限，MFT DATA 缓存失效".into(),
+                    ));
+                }
+            }
+            None => {
+                return Err(findx2_core::Error::Platform(
+                    "USN 增量记录版本不支持，MFT DATA 缓存失效".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn read_usn_changed_frns(
     volume: &str,
     journal_id: u64,
@@ -175,6 +220,12 @@ pub fn read_usn_changed_frns(
     let mut dirty = std::collections::HashSet::new();
     if end_usn <= start_usn {
         return Ok(dirty);
+    }
+    if (end_usn as i128 - start_usn as i128) > MFT_DATA_MAX_USN_DELTA_BYTES as i128 {
+        return Err(findx2_core::Error::JournalGap(format!(
+            "USN 增量区间超过 {} MiB，MFT DATA 缓存失效",
+            MFT_DATA_MAX_USN_DELTA_BYTES / (1024 * 1024)
+        )));
     }
     let dev = volume_device_path(volume);
     let h = open_volume_handle(&dev)?;
@@ -248,28 +299,9 @@ pub fn read_usn_changed_frns(
         }
         let slice = &out[..returned as usize];
         let next_cursor = i64::from_le_bytes(slice[0..8].try_into().unwrap());
-        let mut off = 8usize;
-        while off + 8 <= slice.len() {
-            let rec_len = u32::from_le_bytes(slice[off..off + 4].try_into().unwrap()) as usize;
-            if rec_len < 8 || off + rec_len > slice.len() {
-                close();
-                return Err(findx2_core::Error::Platform(
-                    "USN 增量记录长度非法，MFT DATA 缓存失效".into(),
-                ));
-            }
-            let rec = &slice[off..off + rec_len];
-            off += rec_len;
-            match parse_read_usn_record(rec) {
-                Some((fr, _, _, _, _, _, _)) => {
-                    dirty.insert(fr);
-                }
-                None => {
-                    close();
-                    return Err(findx2_core::Error::Platform(
-                        "USN 增量记录版本不支持，MFT DATA 缓存失效".into(),
-                    ));
-                }
-            }
+        if let Err(e) = parse_usn_changed_frns_slice(slice, &mut dirty) {
+            close();
+            return Err(e);
         }
         if next_cursor <= cursor {
             break;
@@ -890,6 +922,34 @@ pub fn mft_extent_count(volume_path: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usn_delta_slice_collects_frns_and_rejects_truncation() {
+        fn v2_record(fr: u64) -> Vec<u8> {
+            let mut rec = vec![0u8; 60];
+            rec[0..4].copy_from_slice(&60u32.to_le_bytes());
+            rec[4..6].copy_from_slice(&2u16.to_le_bytes());
+            rec[8..16].copy_from_slice(&fr.to_le_bytes());
+            rec[16..24].copy_from_slice(&99u64.to_le_bytes());
+            rec[40..44].copy_from_slice(&USN_REASON_DATA_OVERWRITE.to_le_bytes());
+            rec[52..56].copy_from_slice(&0x20u32.to_le_bytes());
+            rec
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&12345i64.to_le_bytes());
+        buf.extend_from_slice(&v2_record((7u64 << 48) | 11));
+        buf.extend_from_slice(&v2_record((8u64 << 48) | 22));
+        let mut dirty = std::collections::HashSet::new();
+        parse_usn_changed_frns_slice(&buf, &mut dirty).unwrap();
+        assert_eq!(dirty.len(), 2);
+        assert!(dirty.contains(&((7u64 << 48) | 11)));
+        assert!(dirty.contains(&((8u64 << 48) | 22)));
+
+        // 截断记录必须报错而不是静默截掉（否则会漏标脏文件）。
+        buf.truncate(buf.len() - 7);
+        assert!(parse_usn_changed_frns_slice(&buf, &mut dirty).is_err());
+        assert!(parse_usn_changed_frns_slice(&[0u8; 4], &mut dirty).is_err());
+    }
 
     pub(super) fn rec(fr: u64, reason: u32, name: &str) -> ParsedWatchRec {
         ParsedWatchRec {

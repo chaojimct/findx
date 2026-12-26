@@ -209,6 +209,10 @@ mod imp {
         {
             return None;
         }
+        let delta_span = cur_next_u.saturating_sub(cache_next);
+        if delta_span > crate::MFT_DATA_MAX_USN_DELTA_BYTES {
+            return None;
+        }
         let dirty = if cache_next == cur_next_u {
             HashSet::new()
         } else {
