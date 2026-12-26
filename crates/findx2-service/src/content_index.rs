@@ -598,7 +598,10 @@ fn direct_text_matches(text: &str, query: &str, mode: findx2_core::ContentMatchM
 }
 
 fn resolve_dirty_target(engine: &SearchEngine, volume: u8, frn: u64) -> Option<(String, String)> {
-    let g = engine.index_store();
+    // 本函数在核心 `search_paged` 持着 IndexStore 读锁期间被调用（filter_content →
+    // ContentSearch）。不能在这里再 `index_store().read()`：parking_lot 的读锁不保证
+    // 递归安全，后台持久化/USN 写线程一旦在排队，重复加读锁就会卡死整个 IPC 搜索线程。
+    let g = engine.try_index_store()?;
     for (i, v) in g.volumes.iter().enumerate() {
         if volume != 0 && v.volume_letter != volume {
             continue;
@@ -3080,6 +3083,63 @@ mod merged_search_tests {
         }
         idx.commit().unwrap();
         idx
+    }
+
+    /// 回归：内容搜索在核心搜索持有 IndexStore 读锁期间调用 dirty overlay 解析路径。
+    /// 如果这里递归 `index_store()` 取读锁、同时后台写线程在排队，就会自锁住
+    /// 整个 IPC 搜索线程（现象：任何 `content:` 查询让服务永久无响应）。
+    #[test]
+    fn resolve_dirty_target_does_not_deadlock_under_held_store_read() {
+        use findx2_core::{IndexBuilder, RawEntry, SearchEngine};
+        let root = RawEntry {
+            file_id: 1,
+            file_id_128: None,
+            parent_id: 0,
+            name: "root".into(),
+            size: 0,
+            allocated: 0,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0x10,
+            is_dir: true,
+        };
+        let file = RawEntry {
+            file_id: 42,
+            file_id_128: None,
+            parent_id: 1,
+            name: "dirty.txt".into(),
+            size: 5,
+            allocated: 4096,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0,
+            is_dir: false,
+        };
+        let store = IndexBuilder::new(b'C', 1, 1, 0)
+            .build_from_raw(vec![file], vec![root], true)
+            .unwrap();
+        let engine = Arc::new(SearchEngine::new(store));
+        let held = engine.index_store();
+        let e2 = engine.clone();
+        let writer = std::thread::spawn(move || {
+            let _write = e2.index_store_mut();
+        });
+        // 等写线程进入排队：parking_lot 的读锁不是递归安全的，旧实现会在这里卡死。
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let t0 = std::time::Instant::now();
+        let _ = resolve_dirty_target(&engine, b'C', 42);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "resolve_dirty_target blocked under queued writer: {:?}",
+            t0.elapsed()
+        );
+        drop(held);
+        writer.join().unwrap();
+        let target = resolve_dirty_target(&engine, b'C', 42);
+        assert!(
+            target.as_ref().is_some_and(|(_, path)| path.ends_with("dirty.txt")),
+            "expected dirty target path, got {target:?}"
+        );
     }
 
     #[test]
