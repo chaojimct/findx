@@ -407,15 +407,22 @@ pub struct BuildConfig {
 impl BuildConfig {
     /// F3：按可用物理内存再收一档——`auto()` 原来只看核数，8 核+16G 但只剩 4G 可用的机器
     /// 会按 8 核档开 768MB 堆 + 256 队列 + 8 抽取线程，容易把系统挤到换页。
-    fn clamp_for_available_mb(&mut self, avail_mb: u64) {
-        if avail_mb < 8 * 1024 {
+    ///
+    /// 注意要结合**物理总内存**判断：32GB 机器装下 2GB 文件索引后只剩 7–10GB 可用很常见
+    /// （其余是 Windows 可回收 standby cache），按 16GB 机器的阈值一刀切会把 16 条抽取线程
+    /// 压成 2 条，冷盘构建吞吐直接掉到 1/4（实测 1000 篇代码样本 26s vs 16 线程 15.7s）。
+    fn clamp_for_available_mb(&mut self, avail_mb: u64, total_mb: u64) {
+        let large_mem = total_mb >= 24 * 1024;
+        let low_mb = if large_mem { 4 * 1024 } else { 8 * 1024 };
+        let mid_mb = if large_mem { 8 * 1024 } else { 16 * 1024 };
+        if avail_mb < low_mb {
             self.index_threads = self.index_threads.min(2);
             self.heap_bytes = self.heap_bytes.min(512 << 20);
             self.batch = self.batch.min(512);
             self.read_mbps = if self.read_mbps == 0 { 40 } else { self.read_mbps.min(40) };
             self.extract_threads = self.extract_threads.min(2);
             self.queue = self.queue.min(64);
-        } else if avail_mb < 16 * 1024 {
+        } else if avail_mb < mid_mb {
             self.index_threads = self.index_threads.min(4);
             self.heap_bytes = self.heap_bytes.min(768 << 20);
             self.extract_threads = self.extract_threads.min(8);
@@ -461,9 +468,9 @@ impl BuildConfig {
                 queue: 512,
             }
         };
-        if let Some(avail_mb) = available_physical_mb() {
+        if let Some((avail_mb, total_mb)) = available_physical_mb() {
             // 环境变量覆盖之前先按内存收档；下面的 env 覆盖仍以用户显式设置为准。
-            cfg.clamp_for_available_mb(avail_mb);
+            cfg.clamp_for_available_mb(avail_mb, total_mb);
         }
         if let Some(v) = std::env::var("FINDX_EXTRACT_THREADS")
             .ok()
@@ -505,8 +512,8 @@ impl BuildConfig {
     }
 }
 
-/// 当前可用物理内存（MB）。非 Windows 或调用失败返回 None（不做内存收档）。
-fn available_physical_mb() -> Option<u64> {
+/// 当前可用/物理总内存（MB）。非 Windows 或调用失败返回 None（不做内存收档）。
+fn available_physical_mb() -> Option<(u64, u64)> {
     #[cfg(windows)]
     {
         #[repr(C)]
@@ -529,7 +536,7 @@ fn available_physical_mb() -> Option<u64> {
             let mut st: MemoryStatusEx = std::mem::zeroed();
             st.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
             if GlobalMemoryStatusEx(&mut st) != 0 {
-                Some(st.ull_avail_phys / (1024 * 1024))
+                Some((st.ull_avail_phys / (1024 * 1024), st.ull_total_phys / (1024 * 1024)))
             } else {
                 None
             }
@@ -773,18 +780,14 @@ pub fn sort_plan_for_locality(items: &mut [PlanItem]) {
     });
 }
 
-/// 排序：**保留路径的目录分组**，只在同一目录内部按文件物理位置（LCN）排。
+/// 排序：按卷分组后按文件物理位置（LCN）全局升序，未命中位置表的条目排在同卷末尾。
 ///
-/// 踩过的坑（都在 E: 机械盘上实测过）：
-/// - 按**文件** `$DATA` 首簇排：4KB–1MB 组 1.87×，但 <4KB 组几乎无差异——小文件的
-///   `read` 只占 1%（数据在 MFT 记录体内），根本没有数据 IO 可优化。
-/// - 按**父目录** `$INDEX_ALLOCATION` 首簇排（冷样本 400+400）：路径序 52.4ms/篇、
-///   目录序 69.3ms/篇，**反而慢 24%**。因为路径序天然让同一父目录下的兄弟目录相邻，
-///   父链（根 → ... → 叶）的访问是聚集的；按叶目录物理位置排会把兄弟目录拆散，
-///   父目录被反复重新打开，代价比省下的那点顺序读更贵。
-///
-/// 所以主键仍是路径（目录分组 + 目录内路径序），次键才是文件 LCN：同目录多文件时
-/// 能拿到数据顺序读的收益，跨目录时一步都不动，任何情况下不会比路径序更差。
+/// 历史版本曾以目录路径为主键、只在同目录内按 LCN 排；那是为旧「逐文件按路径 open」
+/// 路径服务的。W4 bulk 读取器改成 `OpenFileById(FRN)` / RawVolume 按 extent 直读后，
+/// 不再需要目录分组复用路径缓存；反过来，LSM 风格的 1024 篇抽取批如果还按路径/大小
+/// 重排，会把物理相邻的文件打散回随机寻道。全局 LCN 升序（卷内）让原始卷句柄顺序推进，
+/// 常驻小文件也在位置表里记录了自身 MFT 记录簇位置，因此对冷 HDD 上大量小代码文件
+/// 同样有效。未命中 LCN 的文件保持路径序排在最后，不丢条目。
 ///
 /// `by_volume`：卷首字母（大写 ASCII）→ `frn → 卷内簇号`（含目录的
 /// `$INDEX_ALLOCATION` 位置与常驻记录自身的簇位置，供调用方排同目录文件用）。
@@ -801,17 +804,10 @@ pub fn sort_plan_by_lcn(
     let key_of = |vol: u8, frn: u64| -> Option<u64> {
         by_volume.get(&vol).and_then(|m| m.get(&frn)).copied()
     };
-    fn dir_part(p: &str) -> &[u8] {
-        match p.rfind('\\') {
-            Some(i) => &p.as_bytes()[..i],
-            None => p.as_bytes(),
-        }
-    }
     items.sort_by(|a, b| {
         let va = vol_of(&a.path);
         let vb = vol_of(&b.path);
         va.cmp(&vb)
-            .then_with(|| dir_part(&a.path).cmp(dir_part(&b.path)))
             .then_with(|| {
                 let fa = key_of(va, a.frn);
                 let fb = key_of(vb, b.frn);
@@ -857,6 +853,127 @@ fn pdf_skip_note(reason: &str, store: &IndexStore, idx: usize, n: &mut u32) {
     }
 }
 
+/// 全局物理序描述符：不携带路径字符串，全量候选只需约 16–24B/条，
+/// 用来在真正抽取前把整轮（而不是单个 10 万条分片）按卷 → LCN 全局排一次。
+#[derive(Debug, Clone, Copy)]
+pub struct PlanOrderEntry {
+    pub idx: usize,
+    pub phase: u8,
+    pub volume: u8,
+    pub lcn: Option<u64>,
+}
+
+/// 规划单个条目（原 plan_range_from_store 循环体）。统计写入 `st`；
+/// `with_tags=false` 用于全局排序第一遍，只保留分类/物理位置所需字段。
+fn plan_one_from_store(
+    store: &IndexStore,
+    vols: &[(String, String)],
+    idx: usize,
+    tag_map: &std::collections::HashMap<String, Vec<String>>,
+    policy: &findx2_core::policy::CompiledPolicy,
+    st: &mut BuildStats,
+    pdf_n: &mut u32,
+    with_tags: bool,
+) -> Option<PlanItem> {
+    let e = &store.entries[idx];
+    if e.is_dir_entry() || e.is_deleted() {
+        return None;
+    }
+    st.scanned += 1;
+    let mut lower_buf = [0u8; 256];
+    // 1) 扩展名预检：无路径拼接、无 stat、无分配。
+    let lower = store.name_lower_into(e, &mut lower_buf);
+    let is_pdf = lower.ends_with(b".pdf");
+    if is_office_lock_name(&lower) {
+        if is_pdf { pdf_skip_note("lock", store, idx, pdf_n); }
+        st.skipped += 1;
+        return None;
+    }
+    if !lower_name_supported(&lower) {
+        if is_pdf { pdf_skip_note("ext", store, idx, pdf_n); }
+        st.skipped += 1;
+        return None;
+    }
+    if is_disk_image_name(&lower) {
+        if is_pdf { pdf_skip_note("disk", store, idx, pdf_n); }
+        st.skipped += 1;
+        return None;
+    }
+    if is_generated_noise(&lower) {
+        if is_pdf { pdf_skip_note("noise", store, idx, pdf_n); }
+        st.skipped += 1;
+        return None;
+    }
+    let p = match store.entry_display_path(idx) {
+        Ok(p) => p,
+        Err(_) => {
+            st.failed += 1;
+            return None;
+        }
+    };
+    let pl = p.to_lowercase();
+    // 2) 依赖/缓存目录：策略之外的最后一道闸。
+    if is_dep_or_cache_path(&pl) {
+        if is_pdf { pdf_skip_note("dep", store, idx, pdf_n); }
+        st.skipped += 1;
+        return None;
+    }
+    // 3) 统一策略的全文作用域。
+    if policy.is_excluded(&p, findx2_core::policy::Scope::Content) {
+        if is_pdf { pdf_skip_note("policy", store, idx, pdf_n); }
+        st.skipped += 1;
+        return None;
+    }
+    // 4) 代码/数据类小文件的大小下限（默认 0 = 不设限）。
+    if below_size_floor(e.size as u64, &pl, min_code_bytes()) {
+        if is_pdf { pdf_skip_note("floor", store, idx, pdf_n); }
+        st.skipped += 1;
+        return None;
+    }
+    let mut slot = 0usize;
+    let mut best = 0usize;
+    for (i, (pre, _)) in vols.iter().enumerate() {
+        if !pre.is_empty() && pl.starts_with(pre) && pre.len() >= best {
+            best = pre.len();
+            slot = i;
+        }
+    }
+    if slot >= vols.len() {
+        if is_pdf { pdf_skip_note("volume", store, idx, pdf_n); }
+        st.failed += 1;
+        return None;
+    }
+    if vols[slot].0.starts_with("\\\\") {
+        st.skipped += 1;
+        return None;
+    }
+    let frn = store.frns.get(idx).copied().unwrap_or(0);
+    let volume_serial = store.volumes.get(slot).map(|v| v.volume_serial).unwrap_or(0);
+    let tags = if with_tags {
+        lookup_doc_tags(tag_map, volume_serial, &vols[slot].1, frn, &p)
+    } else {
+        Vec::new()
+    };
+    let dir_frn = store.dirs.get(e.dir_idx as usize).map(|d| d.frn).unwrap_or(0);
+    if is_pdf && *pdf_n < 200 {
+        *pdf_n += 1;
+        pdf_diag_log(&format!(
+            "[pdf-plan] PLAN {} size={} attrs=0x{:x}",
+            p, e.size, e.attrs
+        ));
+    }
+    Some(PlanItem {
+        frn,
+        dir_frn,
+        volume_key: vols[slot].1.clone(),
+        path: p,
+        mtime: e.mtime as u64,
+        size: e.size,
+        attrs: e.attrs,
+        tags,
+    })
+}
+
 pub fn plan_range_from_store(
     store: &IndexStore,
     vols: &[(String, String)],
@@ -867,123 +984,90 @@ pub fn plan_range_from_store(
 ) -> Vec<PlanItem> {
     let tag_map = doc_tags_snapshot();
     let mut out = Vec::new();
-    // PDF 规划诊断：全盘 PDF 在索引里能按文件名搜到，却一条都没进内容库，
-    // 且抽取侧（producer）连一条日志都没有——说明它们在规划阶段就被挡掉了。
-    // 每个提前 continue 的分支都留一行，限流 12 条，一轮就能定位是哪道闸。
     let mut pdf_n = 0u32;
-    // 栈中小写缓冲：449 万条目 × 零堆分配（超长名才走堆，万分之一都不到）。
-    let mut lower_buf = [0u8; 256];
     for idx in start.min(store.entries.len())..end.min(store.entries.len()) {
-        let e = &store.entries[idx];
-        if e.is_dir_entry() || e.is_deleted() {
-            continue;
+        if let Some(it) = plan_one_from_store(store, vols, idx, &tag_map, policy, st, &mut pdf_n, true) {
+            out.push(it);
         }
-        st.scanned += 1;
-        // 1) 扩展名预检：无路径拼接、无 stat、无分配。
-        // Office/LibreOffice 锁文件（~$report.docx、.~lock.report.docx#）不是文档：
-        // 跳过它们，避免每轮构建多出必然失败的 docx 抽取。
-        let lower = store.name_lower_into(e, &mut lower_buf);
-        let is_pdf = lower.ends_with(b".pdf");
-        if is_office_lock_name(&lower) {
-            if is_pdf { pdf_skip_note("lock", store, idx, &mut pdf_n); }
-            st.skipped += 1;
-            continue;
-        }
-        let name_ok = lower_name_supported(&lower);
-        if !name_ok {
-            if is_pdf { pdf_skip_note("ext", store, idx, &mut pdf_n); }
-            st.skipped += 1;
-            continue;
-        }
-        // 虚拟磁盘/光盘镜像：扩展名曾在白名单里（.vhd 等被当文本），
-        // 实机上把几十 GB 的 ext4.vhdx 当文档扫了一遍，纯浪费 IO。
-        if is_disk_image_name(&lower) {
-            if is_pdf { pdf_skip_note("disk", store, idx, &mut pdf_n); }
-            st.skipped += 1;
-            continue;
-        }
-        if is_generated_noise(&lower) {
-            if is_pdf { pdf_skip_note("noise", store, idx, &mut pdf_n); }
-            st.skipped += 1;
-            continue;
-        }
-        let p = match store.entry_display_path(idx) {
-            Ok(p) => p,
-            Err(_) => {
-                st.failed += 1;
-                continue;
-            }
-        };
-        let pl = p.to_lowercase();
-        // 2) 依赖/缓存目录：策略之外的最后一道闸。策略边车被写空过，
-        //    实测 node_modules 一个目录就占 244 万候选文件。
-        if is_dep_or_cache_path(&pl) {
-            if is_pdf { pdf_skip_note("dep", store, idx, &mut pdf_n); }
-            st.skipped += 1;
-            continue;
-        }
-        // 3) 统一策略的全文作用域（AppData 等可只排全文、保留文件名）。
-        if policy.is_excluded(&p, findx2_core::policy::Scope::Content) {
-            if is_pdf { pdf_skip_note("policy", store, idx, &mut pdf_n); }
-            st.skipped += 1;
-            continue;
-        }
-        // 4) 代码/数据类小文件的大小下限（默认 0 = 不设限，小文件必须收）。
-        if below_size_floor(e.size as u64, &pl, min_code_bytes()) {
-            if is_pdf { pdf_skip_note("floor", store, idx, &mut pdf_n); }
-            st.skipped += 1;
-            continue;
-        }
-        let mut slot = 0usize;
-        let mut best = 0usize;
-        for (i, (pre, _)) in vols.iter().enumerate() {
-            if !pre.is_empty() && pl.starts_with(pre) && pre.len() >= best {
-                best = pre.len();
-                slot = i;
-            }
-        }
-        if slot >= vols.len() {
-            if is_pdf { pdf_skip_note("volume", store, idx, &mut pdf_n); }
-            st.failed += 1;
-            continue;
-        }
-        // UNC 卷（WSL 9P 共享、网络盘）单文件冷读要几百毫秒，全量建库会拖成
-        // 几十小时；WSL 的内容索引由发行版内 agent 负责，桌面侧只收文件名。
-        if vols[slot].0.starts_with("\\\\") {
-            st.skipped += 1;
-            continue;
-        }
-        let frn = store.frns.get(idx).copied().unwrap_or(0);
-        let volume_serial = store
-            .volumes
-            .get(slot)
-            .map(|v| v.volume_serial)
-            .unwrap_or(0);
-        let tags = lookup_doc_tags(&tag_map, volume_serial, &vols[slot].1, frn, &p);
-        let dir_frn = store
-            .dirs
-            .get(e.dir_idx as usize)
-            .map(|d| d.frn)
-            .unwrap_or(0);
-        if is_pdf && pdf_n < 200 {
-            pdf_n += 1;
-            pdf_diag_log(&format!(
-                "[pdf-plan] PLAN {} size={} attrs=0x{:x}",
-                p, e.size, e.attrs
-            ));
-        }
-        out.push(PlanItem {
-            frn,
-            dir_frn,
-            volume_key: vols[slot].1.clone(),
-            path: p,
-            mtime: e.mtime as u64,
-            size: e.size,
-            attrs: e.attrs,
-            tags,
-        });
     }
     out
+}
+
+/// 按给定条目下标列表重新规划（全局物理序分片使用）。索引条目只追加不移动，
+/// 第一遍扫描得到的下标在本轮内保持有效；统计只在这里计一次。
+pub fn plan_indices_from_store(
+    store: &IndexStore,
+    vols: &[(String, String)],
+    indices: &[usize],
+    st: &mut BuildStats,
+    policy: &findx2_core::policy::CompiledPolicy,
+) -> Vec<PlanItem> {
+    let tag_map = doc_tags_snapshot();
+    let mut out = Vec::with_capacity(indices.len());
+    let mut pdf_n = 0u32;
+    for &idx in indices {
+        if idx < store.entries.len() {
+            if let Some(it) =
+                plan_one_from_store(store, vols, idx, &tag_map, policy, st, &mut pdf_n, true)
+            {
+                out.push(it);
+            }
+        }
+    }
+    out
+}
+
+/// 对 [start,end) 做一遍轻量规划，输出每个候选的 (条目下标, 阶段, 卷, LCN) 描述符，
+/// 供调用方做**整轮全局**物理位置排序（而不是逐 10 万条分片各排各的——那会让
+/// HDD 每个分片都从盘头扫到盘尾，重复十几次全盘寻道）。
+pub fn plan_order_from_store(
+    store: &IndexStore,
+    vols: &[(String, String)],
+    start: usize,
+    end: usize,
+    policy: &findx2_core::policy::CompiledPolicy,
+    lcn_tables: &std::collections::HashMap<u8, std::collections::HashMap<u64, u64>>,
+) -> Vec<PlanOrderEntry> {
+    let tag_map = doc_tags_snapshot();
+    let mut st = BuildStats::default();
+    let mut out = Vec::new();
+    let mut pdf_n = 0u32;
+    for idx in start.min(store.entries.len())..end.min(store.entries.len()) {
+        if let Some(it) =
+            plan_one_from_store(store, vols, idx, &tag_map, policy, &mut st, &mut pdf_n, false)
+        {
+            let volume = it
+                .path
+                .as_bytes()
+                .first()
+                .map(|c| c.to_ascii_uppercase())
+                .unwrap_or(0);
+            let lcn = lcn_tables.get(&volume).and_then(|m| m.get(&it.frn)).copied();
+            out.push(PlanOrderEntry {
+                idx,
+                phase: plan_class(&it.path),
+                volume,
+                lcn,
+            });
+        }
+    }
+    out
+}
+
+/// 全局物理序：卷升序 → 有 LCN 的按簇号升序排在前、未命中的排同卷末尾 → 条目下标。
+/// 与 `sort_plan_by_lcn` 语义一致，但作用在轻量描述符上。
+pub fn sort_order_entries_by_lcn(v: &mut [PlanOrderEntry]) {
+    v.sort_by(|a, b| {
+        a.volume
+            .cmp(&b.volume)
+            .then_with(|| match (a.lcn, b.lcn) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| a.idx.cmp(&b.idx))
+    });
 }
 
 /// 长生命周期构建器：**一个 writer 贯穿整轮构建**。
@@ -1020,6 +1104,9 @@ pub struct ContentBuilder {
     dedupe: Mutex<DedupeMap>,
     /// W4：bulk 直读会话（开关 / 阈值 / 按卷读取器缓存）。
     bulk: crate::bulk::BulkSession,
+    /// 上游已按物理位置（LCN/路径）排好序时，保持批内顺序交给抽取线程，
+    /// 避免按大小 LPT 重排把顺序读打散回随机寻道（service 在 LCN 顺序生效时打开）。
+    preserve_batch_order: bool,
 }
 
 /// 中途 commit 阈值：入库篇数到这个数就提交一次。
@@ -1063,6 +1150,7 @@ impl ContentBuilder {
             last_commit: std::cell::Cell::new(std::time::Instant::now()),
             dedupe: Mutex::new(HashMap::new()),
             bulk: crate::bulk::BulkSession::new(),
+            preserve_batch_order: false,
         })
     }
 
@@ -1072,6 +1160,12 @@ impl ContentBuilder {
 
     pub fn is_fresh(&self) -> bool {
         self.fresh
+    }
+
+    /// 保持传入 items 的批内顺序（不按大小 LPT 重排）。用于上游已做 LCN/局部性排序的
+    /// 机械盘重建，让抽取线程按物理顺序读取。
+    pub fn set_preserve_batch_order(&mut self, yes: bool) {
+        self.preserve_batch_order = yes;
     }
 
     /// 中途 commit 的时机：够多篇，或者够久且确实有新东西。
@@ -1208,6 +1302,7 @@ impl ContentBuilder {
     let crowded_ref = &crowded;
     let dedupe_ref = &self.dedupe;
     let bulk_ref = &self.bulk;
+    let preserve_batch_order = self.preserve_batch_order;
     let dedupe_on = !matches!(
         std::env::var("FINDX_DEDUPE").as_deref().map(str::trim),
         Ok("0") | Ok("off") | Ok("false")
@@ -1229,7 +1324,11 @@ impl ContentBuilder {
                 // LPT 调度：当前批按文件大小降序投入 rayon，大文件/大 PDF 先跑，
             // 避免 1024 篇一批里最后一篇巨型文档拖住整批 barrier 形成长尾。
             let mut cost_order: Vec<usize> = (0..batch.len()).collect();
-            cost_order.sort_unstable_by(|&a, &b| batch[b].size.cmp(&batch[a].size));
+            // 诊断/调优开关：上游已按物理位置（LCN/路径）排序时，批量内再按大小 LPT
+            // 重排会把相邻文件打散成随机读；保留原顺序让 rayon 连续切片顺序读取。
+            if !preserve_batch_order && std::env::var_os("FINDX_BUILD_PRESERVE_ORDER").is_none() {
+                cost_order.sort_unstable_by(|&a, &b| batch[b].size.cmp(&batch[a].size));
+            }
             let extracted: Vec<ExtractOutcome> =
                     extract_pool.install(|| {
                         cost_order
@@ -1279,7 +1378,7 @@ impl ContentBuilder {
                                             item.frn,
                                             &item.path,
                                             item.size,
-                                            item.attrs,
+                                            crate::bulk::win_attrs_from_packed(item.attrs),
                                             item.mtime,
                                         ) {
                                             crate::bulk::BulkFetch::Read(bytes) => {
@@ -1874,6 +1973,70 @@ mod tests {
     }
 
     #[test]
+    fn lcn_sort_orders_globally_within_volume_not_by_directory() {
+        let mut items = vec![
+            plan_item("d", r"d:\zzz\a.rs"),
+            plan_item("d", r"d:\aaa\b.rs"),
+            plan_item("d", r"d:\mmm\c.rs"),
+            plan_item("d", r"d:\aaa\missing.rs"),
+            plan_item("c", r"c:\x\y.rs"),
+        ];
+        items[0].frn = 10; // d:\zzz\a.rs  -> LCN 300
+        items[1].frn = 20; // d:\aaa\b.rs  -> LCN 100
+        items[2].frn = 30; // d:\mmm\c.rs  -> LCN 200
+        items[3].frn = 40; // 未命中 -> 同卷末尾
+        items[4].frn = 50; // c: LCN 50
+        let mut d = HashMap::new();
+        d.insert(10u64, 300u64);
+        d.insert(20, 100);
+        d.insert(30, 200);
+        let mut c = HashMap::new();
+        c.insert(50u64, 50u64);
+        c.insert(40, 999); // 40 属于 d: 卷，查 volume d 不命中，应排在 d: 末尾
+        let mut by_vol = HashMap::new();
+        by_vol.insert(b'D', d);
+        by_vol.insert(b'C', c);
+        sort_plan_by_lcn(&mut items, &by_vol);
+        let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                r"c:\x\y.rs",
+                r"d:\aaa\b.rs",
+                r"d:\mmm\c.rs",
+                r"d:\zzz\a.rs",
+                r"d:\aaa\missing.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn order_entries_sort_globally_by_volume_lcn_and_keep_missing_last() {
+        let e = |idx, phase, volume, lcn| PlanOrderEntry { idx, phase, volume, lcn };
+        let mut v = vec![
+            e(9, 1, b'D', Some(300)),
+            e(2, 1, b'D', None),
+            e(5, 1, b'D', Some(100)),
+            e(7, 1, b'C', Some(900)),
+            e(1, 1, b'D', Some(200)),
+            e(8, 1, b'D', None),
+        ];
+        sort_order_entries_by_lcn(&mut v);
+        let got: Vec<(usize, u8, Option<u64>)> = v.iter().map(|x| (x.idx, x.volume, x.lcn)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (7, b'C', Some(900)),
+                (5, b'D', Some(100)),
+                (1, b'D', Some(200)),
+                (9, b'D', Some(300)),
+                (2, b'D', None),
+                (8, b'D', None),
+            ]
+        );
+    }
+
+    #[test]
     fn prioritize_keeps_locality_inside_each_phase() {
         let mut items = vec![
             plan_item("d", r"d:\zzz\a.rs"),
@@ -1894,6 +2057,39 @@ mod tests {
     fn build_stats_default_has_zero_timings() {
         let st = BuildStats::default();
         assert_eq!(st.stat_us + st.extract_us + st.send_us + st.index_us + st.commit_us, 0);
+    }
+
+    #[test]
+    fn memory_clamp_scales_with_total_physical_memory() {
+        let base = || BuildConfig {
+            index_threads: 8,
+            heap_bytes: 1536 << 20,
+            batch: 1024,
+            read_mbps: 0,
+            extract_threads: 16,
+            queue: 512,
+        };
+        // 32GB 机器：装下索引后剩 7GB 可用不应被当成 16GB 小内存机压成 2 线程。
+        let mut c = base();
+        c.clamp_for_available_mb(7 * 1024, 32 * 1024);
+        assert_eq!(c.extract_threads, 8);
+        assert_eq!(c.batch, 1024);
+        // 32GB 机器仍有 10GB 可用：保持满线程；真正只剩 3GB 时才降到 2 线程。
+        let mut c = base();
+        c.clamp_for_available_mb(10 * 1024, 32 * 1024);
+        assert_eq!(c.extract_threads, 16);
+        let mut c = base();
+        c.clamp_for_available_mb(3 * 1024, 32 * 1024);
+        assert_eq!(c.extract_threads, 2);
+        assert_eq!(c.batch, 512);
+        assert_eq!(c.queue, 64);
+        // 16GB 机器沿用原档位：<8GB 降到 2 线程，<16GB 封顶 8 线程。
+        let mut c = base();
+        c.clamp_for_available_mb(7 * 1024, 16 * 1024);
+        assert_eq!(c.extract_threads, 2);
+        let mut c = base();
+        c.clamp_for_available_mb(12 * 1024, 16 * 1024);
+        assert_eq!(c.extract_threads, 8);
     }
 
     #[test]
@@ -2139,7 +2335,7 @@ mod mem_tier_tests {
     #[test]
     fn low_memory_clamps_to_conservative_tier() {
         let mut c = big();
-        c.clamp_for_available_mb(4 * 1024);
+        c.clamp_for_available_mb(4 * 1024, 16 * 1024);
         assert_eq!(c.index_threads, 2);
         assert_eq!(c.heap_bytes, 512 << 20);
         assert_eq!(c.batch, 512);
@@ -2151,7 +2347,7 @@ mod mem_tier_tests {
     #[test]
     fn mid_memory_clamps_to_8core_tier() {
         let mut c = big();
-        c.clamp_for_available_mb(12 * 1024);
+        c.clamp_for_available_mb(12 * 1024, 16 * 1024);
         assert_eq!(c.index_threads, 4);
         assert_eq!(c.heap_bytes, 768 << 20);
         assert_eq!(c.extract_threads, 8);
@@ -2162,7 +2358,7 @@ mod mem_tier_tests {
     #[test]
     fn plenty_of_memory_keeps_tier() {
         let mut c = big();
-        c.clamp_for_available_mb(64 * 1024);
+        c.clamp_for_available_mb(64 * 1024, 16 * 1024);
         assert_eq!(c.index_threads, 8);
         assert_eq!(c.heap_bytes, 1536 << 20);
         assert_eq!(c.extract_threads, 20);

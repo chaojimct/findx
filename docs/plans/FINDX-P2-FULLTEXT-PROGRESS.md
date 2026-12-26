@@ -67,3 +67,18 @@
 - 当前整体：**P2 约 95%**（P2-1/2/3 完成，P2-4 验收上线约 84%）。
 - 当前阻塞：真实全量重建 ≤3 分钟仍受真实语料冷读与富文档抽取主导——合成 1M 引擎已 4.68s/213,715 docs/s（峰值 WS 228MB），但真实代码 5000 文件冷读 114.2s（抽取线程累计 845s），且生产候选含 27GB PDF/44.9GB 富文档；需用十万级/全量真实样本走服务侧 LCN 顺序排序路径验证端到端耗时；生产部署/重建仍待 UAC 与重建窗口。
 - 下次跟进：在测试副本上用服务侧重建路径（loaded LCN cache）抽 5 万/10 万真实代码样本实测端到端墙钟、LCN 命中率与峰值内存；评估抽取线程数与低并发大文件通道；优化真实代码冷读（目录内连续批/更高并发预读）；最新 release 服务二进制已重建完成，等待用户确认 UAC 后部署并做生产验收。
+## 2026-12-27 真实语料冷读瓶颈修复（bulk 属性 / 内存分档 / 整轮全局物理序）
+
+- [x] **修复 bulk 直读属性语义 bug（关键）**：`FileEntry.attrs` 是打包格式（低 8 位 Win32 属性，bits 8..15 为 ext_hash），旧代码直接传给 `BulkReader` 按 0x200/0x400/0x800/0x4000 判断，导致扩展名哈希被误判为压缩/加密/重解析/稀疏。新增 `win_attrs_from_packed`（取低 8 位、清 bit0/bit5、bit30→reparse），真实压缩/加密/稀疏由实时句柄 `GetFileInformationByHandle` 复核。实测 100 篇真实代码 `--bulk-probe` 由 `ok=1/100`（compressed 42/encrypted 30/reparse 17/sparse 10）提升到 `ok=93/100`（仅 7 篇 reparse）；1000 篇样本 `bulk_reads=936–946`、fallback 仅 7–9 篇。生产服务 LocalSystem 下 RawVolume 命中率预期同步从约 1% 提升到 90%+（尚未提权实测）。
+- [x] **32GB 机器内存分档修正**：`BuildConfig::auto` 结合物理总内存分档；total≥24GB 时 avail<4GB 才降 2 线程、avail<8GB 封顶 8 线程；本机加载生产索引后 auto 从 2 线程/batch512/queue64 恢复为 8 线程/batch1024/queue256。新增 `memory_clamp_scales_with_total_physical_memory` 单测。
+- [x] **机械盘整轮全局物理序**：
+  - `sort_plan_by_lcn` 由「卷→父目录→同目录 LCN→路径」改为「卷→LCN 全局升序→路径，未命中排同卷末尾」；新增 `lcn_sort_orders_globally_within_volume_not_by_directory`。
+  - 服务侧新增 `plan_order_from_store` / `sort_order_entries_by_lcn` / `plan_indices_from_store`：先用轻量描述符（idx/phase/volume/lcn，约 16–24B/条）扫一遍候选，按阶段做整轮全局 LCN 排序，再按 10 万条切片重建 `PlanItem`，避免 1,285,699 条约 13 个分片各自从盘头扫到盘尾；新增 `order_entries_sort_globally_by_volume_lcn_and_keep_missing_last`。
+  - `ContentBuilder::set_preserve_batch_order(true)`：LCN 序生效时批内不再按大小 LPT 重排，避免把顺序读打散回随机寻道（RawVolume 逐文件按 extent 读时尤其关键）。
+  - LCN 缓存 TTL 7 天→30 天（本机缓存已 11.65 天，原会过期退回路径序）。
+  - 断点新增 `ordered` 标记：旧断点 `start` 为原始条目下标、与全局物理序不兼容时丢弃并重新按物理序规划，避免错位跳过文档；不存在旧断点时不生效。
+- [x] **测试**：`cargo test -p findx2-content --lib` **120 passed / 0 failed / 1 ignored**；`cargo test -p findx2-service --bin findx2-service resume` 2 passed；`cargo check -p findx2-service --tests` 通过。
+- [ ] 本轮 `D:\build\findx2-target\release\findx2-service.exe` 重建早于整轮全局物理序改动（仅含 bulk 属性/内存分档/LCN TTL/保序），全局物理序版本需下次重新构建；未部署、未改生产索引、未重启服务。
+- [ ] 仍待完成：提权/RawVolume 实测整轮全局物理序与保序收益；真实达百万级样本或全量 107 万端到端墙钟与峰值内存实测（非管理员 FileId 模式 1000 篇真实代码约 19s/52 docs/s，当前受 HDD 随机读物理限制）；UAC 部署迁移验收。
+
+- 当前整体：**P2 约 96%**（P2-1/2/3 完成，P2-4 验收上线约 88%）。

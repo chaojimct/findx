@@ -1610,6 +1610,8 @@ struct BuildResume {
     attempts: u32,
     tmp: String,
     st: findx2_content::BuildStats,
+    /// `start` 是整轮全局物理序列表中的序号（true）还是原始条目下标（false）。
+    ordered: bool,
 }
 
 /// 内容索引位置的边车文件路径（content_dir_for 读它）。
@@ -1664,7 +1666,7 @@ fn read_build_id(index_bin: &Path) -> String {
 fn save_resume(final_cdir: &Path, r: &BuildResume) {
     let st = &r.st;
     let body = format!(
-        "build_id={}\nschema={}\nscope={}\nphase={}\nstart={}\nentry_total={}\nattempts={}\ntmp={}\nscanned={}\nextracted={}\nskipped={}\nfailed={}\nbytes={}\ndocs={}\nencrypted={}\nrights_managed={}\nneeds_ocr={}\ntoo_large={}\ndamaged={}\npartial={}\nocr_docs={}\nocr_images={}\n",
+        "build_id={}\nschema={}\nscope={}\nphase={}\nstart={}\nentry_total={}\nattempts={}\ntmp={}\nordered={}\nscanned={}\nextracted={}\nskipped={}\nfailed={}\nbytes={}\ndocs={}\nencrypted={}\nrights_managed={}\nneeds_ocr={}\ntoo_large={}\ndamaged={}\npartial={}\nocr_docs={}\nocr_images={}\n",
         r.build_id,
         r.schema,
         r.scope,
@@ -1673,6 +1675,7 @@ fn save_resume(final_cdir: &Path, r: &BuildResume) {
         r.entry_total,
         r.attempts,
         r.tmp,
+        if r.ordered { 1 } else { 0 },
         st.scanned,
         st.extracted,
         st.skipped,
@@ -1715,7 +1718,7 @@ fn lcn_cache_path(letter: u8) -> Option<std::path::PathBuf> {
 /// 为什么要缓存：建表要整卷顺序读一遍 `$MFT`，本机实测 C: 424 万条/171s、
 /// D: 255 万条/515s、E: 72 万条/127s——一次全量构建光建表就 7 分钟往上。
 /// 而按物理位置排序只是启发式优化（实测只在同目录多文件时拿到轻微收益），
-/// 用 7 分钟换这点收益不划算。表落盘后 7 天内直接复用（秒级）。
+/// 用 7 分钟换这点收益不划算。表落盘后 30 天内直接复用（秒级）。
 ///
 /// 不校验索引代数：位置错位只会让排序不那么优，不影响任何正确性。
 ///
@@ -1731,7 +1734,7 @@ fn lcn_map_cached(
                 .modified()
                 .ok()
                 .and_then(|t| t.elapsed().ok())
-                .map(|d| d.as_secs() < 7 * 86400)
+                .map(|d| d.as_secs() < 30 * 86400)
                 .unwrap_or(false);
             if fresh {
                 if let Ok(bytes) = std::fs::read(&p) {
@@ -1841,6 +1844,7 @@ fn load_resume(final_cdir: &Path) -> Option<BuildResume> {
         attempts: num("attempts") as u32,
         tmp: map.get("tmp")?.to_string(),
         st,
+        ordered: num("ordered") != 0,
     })
 }
 
@@ -2022,7 +2026,7 @@ fn run_build(
     // 上次重建没跑完（进程被杀 / 断电 / 服务崩溃 / 构建报错）时接着跑：
     // 断点里的分片偏移可复用（entry 下标只追加不移动），要求文件索引 build id、
     // schema、条目数、scope 全部一致，否则当过期断点丢弃。
-    let resume = if use_tmp {
+    let mut resume = if use_tmp {
         load_resume(&final_cdir).filter(|r| {
             r.attempts < 3
                 && r.entry_total == entry_len
@@ -2138,6 +2142,49 @@ fn run_build(
         }
         m
     };
+    // ── 整轮全局物理序（LCN） ─────────────────────────────────────────────
+    // 只按每个 10 万条分片局部排 LCN 是伪全局序：每个分片都从卷头扫到卷尾，
+    // 1,285,699 条候选 = 13 个分片 = 机械盘重复 13 次全盘来回寻道。
+    // 这里先用轻量描述符（idx/phase/volume/lcn，不存路径）扫一遍索引，
+    // 分阶段做一次真正的全局排序；抽取时再按排序结果按 10 万条切片重建
+    // PlanItem。扫描只做过滤/读路径，不触碰文件内容（实测规划本身秒级）。
+    let mut order_tables: Option<[Vec<findx2_content::PlanOrderEntry>; 2]> = None;
+    if !lcn_tables.is_empty() && scope == BuildScope::All {
+        if resume.as_ref().is_some_and(|r| !r.ordered) {
+            // 旧版断点的 start 是原始条目下标，语义与全局物理序不兼容；
+            // 宁可丢掉旧半成品重新按物理序规划，也不能错位跳过文档。
+            tracing::info!("旧断点按条目下标记录进度，切换全局物理序后重建规划");
+            let _ = std::fs::remove_dir_all(&cdir);
+            clear_resume(&final_cdir);
+            resume = None;
+        }
+        let t_ord = std::time::Instant::now();
+        let g = engine.index_store();
+        let desc = findx2_content::plan_order_from_store(
+            &g,
+            &vols,
+            0,
+            entry_len,
+            &policy,
+            &lcn_tables,
+        );
+        drop(g);
+        let mut p0 = Vec::new();
+        let mut p1 = Vec::new();
+        for e in desc {
+            if e.phase == 0 { p0.push(e) } else { p1.push(e) }
+        }
+        findx2_content::sort_order_entries_by_lcn(&mut p0);
+        findx2_content::sort_order_entries_by_lcn(&mut p1);
+        append_content_timing(&format!(
+            "[{}] 全局物理序规划：阶段0 {} 条 / 阶段1 {} 条 · 耗时 {:.1}s\n",
+            chrono::Local::now().format("%H:%M:%S%.3f"),
+            p0.len(),
+            p1.len(),
+            t_ord.elapsed().as_secs_f64(),
+        ));
+        order_tables = Some([p0, p1]);
+    }
     // ── 大小文件双通道 ───────────────────────────────────────────────────
     // 用户要求：不仅要快，而且**不能牺牲收录完整性**。
     // 大文件（>1 MiB）只占候选的 0.4%，却贡献 68% 的字节量，是构建慢的主因；
@@ -2173,6 +2220,13 @@ fn run_build(
                 None
             }
         };
+        // LCN 位置表命中时 items 已按卷→物理簇号全局排序；批内不能再按大小 LPT
+        // 重排，否则 RawVolume 逐文件读 extent 时会把顺序读打回随机寻道。
+        if !lcn_tables.is_empty() {
+            if let Some(b) = builder.as_mut() {
+                b.set_preserve_batch_order(true);
+            }
+        }
         let run = |b: &findx2_content::ContentBuilder,
                    batch: &[findx2_content::PlanItem],
                    threads: Option<usize>,
@@ -2231,7 +2285,14 @@ fn run_build(
     let last_phase: u8 = if scope == BuildScope::All { 1 } else { 0 };
     let mut start = resume.as_ref().map(|r| r.start).unwrap_or(0);
     'phases: loop {
-        while start < entry_len {
+        // 全局物理序模式：start 是当前阶段有序列表的序号，列表长度就是该阶段
+        // 候选总数；普通模式仍按原始 entry 下标推进。
+        let active_len = order_tables
+            .as_ref()
+            .and_then(|t| t.get(phase as usize))
+            .map(|v| v.len())
+            .unwrap_or(entry_len);
+        while start < active_len {
             if cancel_flag.load(Ordering::Acquire) {
                 result = Err(findx2_content::Error::Cancelled);
                 break;
@@ -2258,7 +2319,7 @@ fn run_build(
                     break;
                 }
             }
-            let end = (start + plan_chunk()).min(entry_len);
+            let end = (start + plan_chunk()).min(active_len);
             // 短持锁：纯内存规划，毫秒级。
             // 但「毫秒级」是假设——真机上要验证：拿锁等了多久、规划本身多久、
             // 真正抽取多久。三者一分开，慢在哪一目了然（实测 CLI 侧规划 52 万条/s，
@@ -2270,14 +2331,24 @@ fn run_build(
                 let g = engine.index_store();
                 t_lock_ms = t_lock.elapsed().as_secs_f64() * 1000.0;
                 let mut tmp_st = findx2_content::BuildStats::default();
-                let items = findx2_content::plan_range_from_store(
-                    &g,
-                    &vols,
-                    start,
-                    end,
-                    &mut tmp_st,
-                    &policy,
-                );
+                let items = if let Some(ord) = &order_tables {
+                    let indices: Vec<usize> = ord[phase as usize][start..end]
+                        .iter()
+                        .map(|e| e.idx)
+                        .collect();
+                    findx2_content::plan_indices_from_store(
+                        &g, &vols, &indices, &mut tmp_st, &policy,
+                    )
+                } else {
+                    findx2_content::plan_range_from_store(
+                        &g,
+                        &vols,
+                        start,
+                        end,
+                        &mut tmp_st,
+                        &policy,
+                    )
+                };
                 st.scanned += tmp_st.scanned;
                 st.failed += tmp_st.failed;
                 // 规划阶段的预过滤跳过（扩展名不支持/锁文件/依赖目录/策略排除…）
@@ -2303,20 +2374,22 @@ fn run_build(
                 }
             };
             // 文档优先：阶段 0 只建文档，阶段 1 才建代码/数据（最终收录范围不变）。
-            if scope == BuildScope::All {
+            // 全局物理序模式下列表已按阶段分好并全局排序，不再逐片 retain/重排。
+            if scope == BuildScope::All && order_tables.is_none() {
                 items.retain(|i| findx2_content::plan_class(&i.path) == phase);
             }
             // 同一阶段内部按物理位置聚拢：机械盘上把每篇一次随机读变成相邻簇连续读。
             // 本机实测随机序 40–41 ms/篇（16 并发也只到 62 篇/秒），纯顺序读可达 177 MB/s。
             // 有 LCN 表就按 LCN 排（真顺序），没有就退回「卷 → 路径」序（次优但零成本）。
             // 只改处理顺序：收录范围、断点、upsert 语义都与顺序无关。
-            if lcn_tables.is_empty() {
+            if order_tables.is_some() {
+                // 已是整轮全局物理序，保持列表顺序不动。
+            } else if lcn_tables.is_empty() {
                 findx2_content::sort_plan_for_locality(&mut items);
             } else {
                 findx2_content::sort_plan_by_lcn(&mut items, &lcn_tables);
-                // 只记一次命中率：LCN 表是按 MFT 文件引用号建的，若索引里的 frn
-                // 语义不同（少序列号/多卷前缀），命中率会很低——那样排序等于退化成路径序。
-                if !lcn_hit_logged && !items.is_empty() {
+            }
+            if !lcn_hit_logged && !items.is_empty() && !lcn_tables.is_empty() {
                     lcn_hit_logged = true;
                     let hit = items
                         .iter()
@@ -2340,7 +2413,6 @@ fn run_build(
                         hit,
                         hit as f64 * 100.0 / items.len() as f64,
                     ));
-                }
             }
             // 规划完成即上报“已扫描”，避免首批抽取较慢时状态栏长时间停在 0。
             if let Ok(mut g) = hub().lock() {
@@ -2373,7 +2445,7 @@ fn run_build(
     
             // 最后一片且积压队列已空 → 整轮结束时做终局段合并（只做一次）。
             let small_is_last =
-                end >= entry_len && phase == last_phase && large_backlog.is_empty();
+                end >= active_len && phase == last_phase && large_backlog.is_empty();
             want_optimize = small_is_last;
             // S4：分片边界让路（分片内每个抽取批也有 content::guard 让路点）。
             findx2_content::guard::yield_to_search(200);
@@ -2411,6 +2483,7 @@ fn run_build(
                         attempts: attempt,
                         tmp: cdir.to_string_lossy().to_string(),
                         st: st.clone(),
+                        ordered: order_tables.is_some(),
                     },
                 );
             }
@@ -3231,6 +3304,7 @@ mod merged_search_tests {
                 attempts: 2,
                 tmp: r"C:\ProgramData\FindX\index.bin.content.build-1".into(),
                 st: st.clone(),
+                ordered: true,
             },
         );
         let back = load_resume(&final_cdir).expect("resume file");
@@ -3239,6 +3313,7 @@ mod merged_search_tests {
         assert_eq!(back.schema, SCHEMA_VERSION);
         assert_eq!(back.scope, "all");
         assert_eq!(back.phase, 1);
+        assert!(back.ordered);
         assert_eq!(back.attempts, 2);
         assert_eq!(back.build_id, "4a5253a01cef9f4af4034346060bc2c3");
         assert_eq!(back.st.scanned, 561_796);

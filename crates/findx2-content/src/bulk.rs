@@ -78,6 +78,24 @@ pub fn classify_ext(ext_lower: &str) -> ExtClass {
     }
 }
 
+/// 从 `FileEntry.attrs` 打包格式还原 Win32 `FILE_ATTRIBUTE_*` 提示位。
+///
+/// 索引条目的 attrs 低 8 位是 Windows 属性（已清掉与内部目录/删除位冲突的 bit0/bit5），
+/// bits[8..15] 是扩展名哈希，bit30 是内部 `ATTR_REPARSE`。不能把整个 u32 直接交给按
+/// 原始 `FILE_ATTRIBUTE_*` 语义检查的 BulkReader，否则扩展名哈希里的 0x200/0x400/0x800/
+/// 0x4000 等随机位会让绝大多数普通文件被误判成 compressed/encrypted/sparse/reparse。
+/// 压缩/加密/稀疏/离线等位不在打包格式里，由 BulkReader 打开句柄后用实时属性复核。
+pub fn win_attrs_from_packed(packed: u32) -> u32 {
+    let mut win = packed & 0xFF;
+    // 打包格式中 bit0=ATTR_IS_DIR（对应 READONLY 位）、bit5=ATTR_DELETED（对应 ARCHIVE 位），
+    // 对活文件都不是真实的 Windows 属性。
+    win &= !(0x01 | 0x20);
+    if packed & (1 << 30) != 0 {
+        win |= 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    win
+}
+
 /// 是否 bulk 开关开启（默认开；`FINDX_BULK_READ=0/off/false` 关）。
 pub fn bulk_enabled() -> bool {
     !matches!(
@@ -239,5 +257,24 @@ mod tests {
         assert_eq!(drive_root(r"c:/x").as_deref(), Some("C:\\"));
         assert!(drive_root(r"\\server\share\a.txt").is_none());
         assert!(drive_root("/home/a").is_none());
+    }
+
+    #[test]
+    fn packed_attrs_maps_only_real_win32_hint_bits() {
+        // 0xaf00 / 0x2200 / 0xa00 都是索引打包格式（含 ext_hash），不能带出压缩/加密/稀疏位。
+        for packed in [0xaf00u32, 0x2200, 0xa00, 0xff00] {
+            let win = win_attrs_from_packed(packed);
+            assert_eq!(win & 0x0000_0e00, 0, "ext_hash 不得映射成 sparse/reparse/compressed");
+            assert_eq!(win & 0x0000_4000, 0, "ext_hash 不得映射成 encrypted");
+        }
+        // 0x4000d000 是带内部 REPARSE 位的真实样例（OneDrive 云目录），只应还原 reparse 位。
+        assert_eq!(win_attrs_from_packed(0x4000_d000) & 0x400, 0x400);
+        // 内部 reparse 位与低字节真实 Windows 位要保留；内部目录/删除位不能伪装成 READONLY/ARCHIVE。
+        let win = win_attrs_from_packed((1 << 30) | 0x0012 | 0x01 | 0x20);
+        assert_eq!(win & 0x400, 0x400);
+        assert_eq!(win & 0x2, 0x2);
+        assert_eq!(win & 0x1, 0);
+        assert_eq!(win & 0x20, 0);
+        assert_eq!(win_attrs_from_packed(0), 0);
     }
 }

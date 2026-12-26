@@ -43,11 +43,131 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|p| std::env::args().nth(p + 1))
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        // 旋转步长错开样本，避免后一轮吃到前一轮的文件缓存（HDD 冷读才是真实）。
-        let mut it = docs.into_iter().skip(shift % step.max(1)).step_by(step);
-        docs = (&mut it).take(n).collect();
+        let seed: Option<u64> = std::env::args()
+            .position(|a| a == "--seed")
+            .and_then(|p| std::env::args().nth(p + 1))
+            .and_then(|v| v.parse().ok());
+        if let Some(seed) = seed {
+            // 确定性随机抽样：不同 seed 得到互不重叠的冷样本，避免上轮文件缓存干扰。
+            fn hash_path(path: &str, seed: u64) -> u64 {
+                let mut h = seed ^ 0xcbf29ce484222325;
+                for &b in path.as_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                h
+            }
+            docs.sort_by_key(|i| hash_path(&i.path, seed));
+            docs.truncate(n);
+        } else {
+            // 旋转步长错开样本，避免后一轮吃到前一轮的文件缓存（HDD 冷读才是真实）。
+            let mut it = docs.into_iter().skip(shift % step.max(1)).step_by(step);
+            docs = (&mut it).take(n).collect();
+        }
+        let order: String = std::env::args()
+            .position(|a| a == "--order")
+            .and_then(|p| std::env::args().nth(p + 1))
+            .unwrap_or_else(|| "none".into());
+        if order != "none" {
+            if order == "path" {
+                findx2_content::sort_plan_for_locality(&mut docs);
+            } else {
+                use std::collections::HashMap;
+                let cache_dir = std::path::PathBuf::from(
+                    std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()),
+                )
+                .join("FindX");
+                let mut tables: HashMap<u8, HashMap<u64, u64>> = HashMap::new();
+                for letter in [b'C', b'D', b'E'] {
+                    let p = cache_dir.join(format!("lcn-cache-{}.bin", letter as char));
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        if bytes.len() > 16 && &bytes[0..8] == b"FXLNMAP1" {
+                            let cnt = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+                            if bytes.len() == 16 + cnt * 16 {
+                                let mut m = HashMap::with_capacity(cnt);
+                                for k in 0..cnt {
+                                    let off = 16 + k * 16;
+                                    let frn = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                                    let lcn = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+                                    m.insert(frn, lcn);
+                                }
+                                tables.insert(letter, m);
+                            }
+                        }
+                    }
+                }
+                let hit = docs
+                    .iter()
+                    .filter(|i| {
+                        let l = i.path.as_bytes().first().map(|c| c.to_ascii_uppercase()).unwrap_or(0);
+                        tables.get(&l).map(|m| m.contains_key(&i.frn)).unwrap_or(false)
+                    })
+                    .count();
+                println!(
+                    "[build] order={order} lcn_tables={:?} hit={}/{} ({:.1}%)",
+                    tables.iter().map(|(k, v)| (*k as char, v.len())).collect::<Vec<_>>(),
+                    hit,
+                    docs.len(),
+                    hit as f64 * 100.0 / docs.len().max(1) as f64
+                );
+                if order == "global" {
+                    let vol_of = |p: &str| p.as_bytes().first().map(|c| c.to_ascii_uppercase()).unwrap_or(0);
+                    docs.sort_by_key(|i| {
+                        let v = vol_of(&i.path);
+                        let lcn = tables.get(&v).and_then(|m| m.get(&i.frn)).copied();
+                        (v, lcn.unwrap_or(u64::MAX), i.path.clone())
+                    });
+                } else {
+                    findx2_content::sort_plan_by_lcn(&mut docs, &tables);
+                }
+            }
+        }
         let bytes: u64 = docs.iter().map(|i| i.size).sum();
         println!("\n[build] docs sample n={} bytes={:.1}MB", docs.len(), bytes as f64 / 1048576.0);
+        if std::env::args().any(|a| a == "--bulk-probe") {
+            let session = findx2_content::bulk::BulkSession::new();
+            let mut ok = 0usize;
+            let mut reasons: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            let mut ok_bytes = 0u64;
+            let t_probe = std::time::Instant::now();
+            for (idx, d) in docs.iter().enumerate() {
+                if idx < 5 {
+                    println!(
+                        "[build] probe sample path={} frn={} size={} attrs=0x{:x} mtime={}",
+                        d.path, d.frn, d.size, d.attrs, d.mtime
+                    );
+                }
+                let Some(root) = findx2_content::bulk::drive_root(&d.path) else {
+                    *reasons.entry("non_drive".into()).or_default() += 1;
+                    continue;
+                };
+                match session.fetch(
+                    &root,
+                    d.frn,
+                    &d.path,
+                    d.size,
+                    findx2_content::bulk::win_attrs_from_packed(d.attrs),
+                    d.mtime,
+                ) {
+                    findx2_content::bulk::BulkFetch::Read(b) => {
+                        ok += 1;
+                        ok_bytes += b.len() as u64;
+                    }
+                    findx2_content::bulk::BulkFetch::Fallback(r) => {
+                        *reasons.entry(r.to_string()).or_default() += 1;
+                    }
+                }
+            }
+            println!(
+                "[build] bulk_probe ok={}/{} bytes={:.1}MB elapsed={:.1}s reasons={:?}",
+                ok,
+                docs.len(),
+                ok_bytes as f64 / 1048576.0,
+                t_probe.elapsed().as_secs_f64(),
+                reasons
+            );
+        }
         let dir = std::path::PathBuf::from(&out);
         if dir.exists() { let _ = std::fs::remove_dir_all(&dir); }
         let threads = std::env::args()
@@ -59,6 +179,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::env::set_var("FINDX_EXTRACT_THREADS", n.to_string());
         }
         println!("\\n[build] threads={:?}", threads);
+        let auto = findx2_content::BuildConfig::auto();
+        println!(
+            "[build] auto_extract_threads={} batch={} queue={}",
+            auto.extract_threads,
+            auto.batch,
+            auto.queue
+        );
         let t = std::time::Instant::now();
         let mut bst = findx2_content::BuildStats::default();
         let docs_built =
@@ -98,6 +225,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(0) as f64
                 / 1048576.0
         );
+        let mut reasons: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for r in &bst.bulk_fallback_reasons {
+            *reasons.entry(r.as_str()).or_default() += 1;
+        }
+        if !reasons.is_empty() {
+            println!("[build] bulk_fallback_reasons(sample)={:?}", reasons);
+        }
     }
     if std::env::args().any(|a| a == "--dups") {
         use std::collections::HashMap;
