@@ -281,6 +281,45 @@ pub fn match_spans(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
     out
 }
 
+/// 直接对已持有文本生成全部匹配窗口（轻量索引内嵌压缩文本用，不再回读磁盘）。
+/// 语义与 `SnippetPool::all_windows_key` 一致：返回 `(窗口号, HTML)` 列表与总命中数。
+pub fn windows_for_text(
+    text: &str,
+    query_text: &str,
+    terms: &[String],
+    cap: usize,
+) -> Option<(Vec<(usize, String)>, usize)> {
+    if terms.is_empty() || cap == 0 {
+        return None;
+    }
+    let spans = match_spans(text, terms);
+    if spans.is_empty() {
+        if !query_text.is_ascii() {
+            return None;
+        }
+        let html = head_snippet(text)?;
+        return Some((vec![(0, html)], 1));
+    }
+    let total = spans.len();
+    let folded = text.to_ascii_lowercase();
+    let mut out = Vec::with_capacity(total.min(cap));
+    for (k, (pos, term_end)) in spans.iter().enumerate().take(cap) {
+        let term_len = term_end.saturating_sub(*pos).min(64);
+        let (start, mut end) = char_window(text, *pos, term_len);
+        end = end.min(text.len());
+        if start >= end {
+            continue;
+        }
+        if let Some(html) = render_window(text, &folded, start, end, terms) {
+            out.push((k, html));
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some((out, total))
+}
+
 /// 第 k 个匹配点的上下文窗口 HTML + 全文共多少个匹配点 + 实际使用的窗口号
 /// （k 越界时钳到最后一个；无匹配返回 None）。
 pub fn make_snippet_windowed(

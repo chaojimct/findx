@@ -94,7 +94,18 @@ pub fn build_aux_from_index(
             }
         }
     }
-    // 只读打开主库（不建 writer，不抢服务持有的写锁）。
+    if crate::light_store::is_light_dir(&main_cdir) {
+        // P2 轻量主库：文本直接存于压缩区（无需从 postings 重建 CJK 字序），
+        // 遍历有效文档后写入同一轻量引擎的拼音辅库。
+        return crate::light_store::build_pinyin_aux_from_light_main(
+            &main_cdir,
+            &ini_dir,
+            &full_dir,
+            false,
+            &mut progress,
+        );
+    }
+    // 旧 Tantivy 主库：只读打开主库（不建 writer，不抢服务持有的写锁）。
     let main_index = tantivy::Index::open_in_dir(&main_cdir)
         .map_err(|e| Error::Index(format!("打开主内容索引失败: {e}")))?;
     if crate::index::read_schema_version(&main_cdir) != Some(crate::SCHEMA_VERSION) {

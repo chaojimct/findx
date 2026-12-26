@@ -23,6 +23,7 @@ use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 use tantivy_jieba::JiebaTokenizer;
 
 use crate::{Error, Result};
+use findx2_core::ContentSearch;
 
 /// 内容 schema 版本。v2：body 去 STORED（体积杀手），snippet 改按需回读；
 /// 改字段必须 bump 并全量重建。
@@ -445,7 +446,7 @@ pub struct ContentDocFlags {
     pub partial: bool,
 }
 
-pub struct ContentIndex {
+pub struct TantivyContentIndex {
     index: Index,
     fields: ContentFields,
     reader: IndexReader,
@@ -456,6 +457,14 @@ pub struct ContentIndex {
     snippets: crate::snippet::SnippetPool,
     /// W5：DocText 压缩文本缓存（按 doc_id / 指纹共享）。
     doctext: Arc<crate::doctext::DocTextStore>,
+}
+
+/// 内容索引统一门面：P2 轻量引擎（多段 gram/mmap/压缩文本）与旧 Tantivy 引擎
+/// 共存。新目录默认建轻量引擎；已存在的旧 Tantivy 目录继续按旧引擎打开（可回退/
+/// 可迁移，重建后自动切到轻量引擎）。
+pub enum ContentIndex {
+    Light(crate::light_store::LightContentIndex),
+    Tantivy(TantivyContentIndex),
 }
 
 /// 内容索引目录定位：默认 `<index>.content/`（与 `.bin.v6/` 并列）。
@@ -492,6 +501,9 @@ pub fn doc_count_readonly(index_bin: &Path) -> Option<u64> {
     if !dir.join("meta.json").is_file() || read_schema_version(&dir) != Some(SCHEMA_VERSION) {
         return None;
     }
+    if crate::light_store::is_light_dir(&dir) {
+        return crate::light_store::manifest_live_docs(&dir);
+    }
     let index = tantivy::Index::open_in_dir(&dir).ok()?;
     let reader = index.reader().ok()?;
     Some(reader.searcher().num_docs() as u64)
@@ -508,8 +520,30 @@ pub fn open_if_exists(index_bin: &Path) -> Option<ContentIndex> {
     open_or_create(&dir).ok()
 }
 
+/// 强制使用旧 Tantivy 引擎（新建目录时回退用；默认新建目录走 P2 轻量引擎）。
+fn force_tantivy_engine() -> bool {
+    matches!(
+        std::env::var("FINDX_CONTENT_ENGINE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("tantivy") | Some("legacy") | Some("old")
+    )
+}
+
+/// 目录是否应走轻量引擎：已有 light_manifest 或尚无任何索引（且未强制旧引擎）。
+/// 已存在的旧 Tantivy 目录继续由旧引擎打开（读兼容 / 可回退，重建后切轻量）。
+fn should_use_light(dir: &Path, read_only: bool) -> bool {
+    if crate::light_store::is_light_dir(dir) {
+        return true;
+    }
+    if dir.join("meta.json").is_file() {
+        return false;
+    }
+    !read_only && !force_tantivy_engine()
+}
+
 pub fn open_or_create(dir: &Path) -> Result<ContentIndex> {
-    let (schema, fields) = build_schema();
     std::fs::create_dir_all(dir).map_err(|e| Error::Io(dir.display().to_string(), e))?;
     let existed = dir.join("meta.json").is_file();
     if existed && read_schema_version(dir) != Some(SCHEMA_VERSION) {
@@ -517,6 +551,12 @@ pub fn open_or_create(dir: &Path) -> Result<ContentIndex> {
             "内容索引 schema 版本不匹配（期望 v{SCHEMA_VERSION}），需重建"
         )));
     }
+    if should_use_light(dir, false) {
+        return Ok(ContentIndex::Light(
+            crate::light_store::LightContentIndex::open_or_create(dir)?,
+        ));
+    }
+    let (schema, fields) = build_schema();
     let index = Index::open_or_create(
         tantivy::directory::MmapDirectory::open(dir)
             .map_err(|e| Error::Index(format!("打开内容索引目录失败: {e}")))?,
@@ -541,17 +581,17 @@ pub fn open_or_create(dir: &Path) -> Result<ContentIndex> {
     let doctext = Arc::new(crate::doctext::DocTextStore::open(dir)?);
     let snippets = crate::snippet::SnippetPool::new();
     snippets.set_doctext(doctext.clone());
-    Ok(ContentIndex {
+    Ok(ContentIndex::Tantivy(TantivyContentIndex {
         index: index.clone(),
         fields,
         reader,
         writer,
         snippets,
         doctext,
-    })
+    }))
 }
 
-impl ContentIndex {
+impl TantivyContentIndex {
     /// upsert 语义：先删同 key 旧 doc 再加（tantivy doc 不可变）。
     /// `&self` 即可并发调用（writer 内部线程安全）；同一 key 的并发 upsert
     /// 由调用方保证不重叠（规划按批次串行，批内 key 唯一）。
@@ -1447,7 +1487,7 @@ impl ContentIndex {
     }
 }
 
-impl findx2_core::ContentSearch for ContentIndex {
+impl findx2_core::ContentSearch for TantivyContentIndex {
     fn search_content(
         &self,
         query: &str,
@@ -1466,6 +1506,241 @@ impl findx2_core::ContentSearch for ContentIndex {
                     .collect()
             })
             .map_err(|e| findx2_core::Error::Persist(format!("内容索引查询失败: {e}")))
+    }
+}
+
+impl ContentIndex {
+    pub fn is_light(&self) -> bool {
+        matches!(self, ContentIndex::Light(_))
+    }
+
+    /// 轻量引擎运行期统计；旧 Tantivy 引擎返回 None。
+    pub fn light_stats(&self) -> Option<crate::light_store::LightStats> {
+        match self {
+            ContentIndex::Light(l) => Some(l.stats()),
+            ContentIndex::Tantivy(_) => None,
+        }
+    }
+
+    pub fn index_doc(&self, meta: &DocMeta, body: &str) -> Result<()> {
+        match self {
+            ContentIndex::Light(l) => l.index_doc(meta, body),
+            ContentIndex::Tantivy(t) => t.index_doc(meta, body),
+        }
+    }
+
+    pub fn doctext_store(&self) -> &Arc<crate::doctext::DocTextStore> {
+        match self {
+            ContentIndex::Light(l) => l.doctext_store(),
+            ContentIndex::Tantivy(t) => t.doctext_store(),
+        }
+    }
+
+    pub fn gc_doctext(&self) -> Result<crate::doctext::DocTextGcStats> {
+        match self {
+            ContentIndex::Light(l) => l.gc_doctext(),
+            ContentIndex::Tantivy(t) => t.gc_doctext(),
+        }
+    }
+
+    pub fn delete_by_frn(&self, volume_id: &str, frn: u64) -> Result<()> {
+        match self {
+            ContentIndex::Light(l) => l.delete_by_frn(volume_id, frn),
+            ContentIndex::Tantivy(t) => t.delete_by_frn(volume_id, frn),
+        }
+    }
+
+    pub fn commit(&self) -> Result<()> {
+        match self {
+            ContentIndex::Light(l) => l.commit(),
+            ContentIndex::Tantivy(t) => t.commit(),
+        }
+    }
+
+    pub fn release_writer(&self) {
+        match self {
+            ContentIndex::Light(l) => l.release_writer(),
+            ContentIndex::Tantivy(t) => t.release_writer(),
+        }
+    }
+
+    pub fn reopen_writer(&self) -> Result<()> {
+        match self {
+            ContentIndex::Light(l) => l.reopen_writer(),
+            ContentIndex::Tantivy(t) => t.reopen_writer(),
+        }
+    }
+
+    pub fn segment_count(&self) -> usize {
+        match self {
+            ContentIndex::Light(l) => l.segment_count(),
+            ContentIndex::Tantivy(t) => t.segment_count(),
+        }
+    }
+
+    pub fn finish_chunk(&self) -> Result<()> {
+        match self {
+            ContentIndex::Light(l) => l.finish_chunk(),
+            ContentIndex::Tantivy(t) => t.finish_chunk(),
+        }
+    }
+
+    pub fn garbage_collect(&self) -> Result<()> {
+        match self {
+            ContentIndex::Light(l) => l.garbage_collect(),
+            ContentIndex::Tantivy(t) => t.garbage_collect(),
+        }
+    }
+
+    pub fn reload(&self) -> Result<()> {
+        match self {
+            ContentIndex::Light(l) => l.reload(),
+            ContentIndex::Tantivy(t) => t.reload(),
+        }
+    }
+
+    pub fn optimize(&self) -> Result<()> {
+        match self {
+            ContentIndex::Light(l) => l.optimize(),
+            ContentIndex::Tantivy(t) => t.optimize(),
+        }
+    }
+
+    pub fn num_docs(&self) -> u64 {
+        match self {
+            ContentIndex::Light(l) => l.num_docs(),
+            ContentIndex::Tantivy(t) => t.num_docs(),
+        }
+    }
+
+    pub fn search_ids(&self, query_text: &str, limit: usize) -> Result<Vec<(String, u64, f32)>> {
+        match self {
+            ContentIndex::Light(l) => l.search_ids(query_text, limit),
+            ContentIndex::Tantivy(t) => t.search_ids(query_text, limit),
+        }
+    }
+
+    pub fn search_ids_mode(
+        &self,
+        query_text: &str,
+        limit: usize,
+        mode: MatchMode,
+    ) -> Result<Vec<(String, u64, f32)>> {
+        match self {
+            ContentIndex::Light(l) => l.search_ids_mode(query_text, limit, mode),
+            ContentIndex::Tantivy(t) => t.search_ids_mode(query_text, limit, mode),
+        }
+    }
+
+    pub fn search_pinyin(
+        &self,
+        query_text: &str,
+        limit: usize,
+        for_full: bool,
+    ) -> Result<Vec<(String, u64, f32)>> {
+        match self {
+            ContentIndex::Light(l) => l.search_pinyin(query_text, limit, for_full),
+            ContentIndex::Tantivy(t) => t.search_pinyin(query_text, limit, for_full),
+        }
+    }
+
+    pub fn snippets_for_keys(
+        &self,
+        query_text: &str,
+        keys: &[u64],
+        cap: usize,
+    ) -> Result<std::collections::HashMap<u64, String>> {
+        match self {
+            ContentIndex::Light(l) => l.snippets_for_keys(query_text, keys, cap),
+            ContentIndex::Tantivy(t) => t.snippets_for_keys(query_text, keys, cap),
+        }
+    }
+
+    pub fn snippets_for_keys_windowed(
+        &self,
+        query_text: &str,
+        keys: &[u64],
+        cap: usize,
+        window_idx: usize,
+    ) -> Result<std::collections::HashMap<u64, (String, usize, usize)>> {
+        match self {
+            ContentIndex::Light(l) => {
+                l.snippets_for_keys_windowed(query_text, keys, cap, window_idx)
+            }
+            ContentIndex::Tantivy(t) => {
+                t.snippets_for_keys_windowed(query_text, keys, cap, window_idx)
+            }
+        }
+    }
+
+    pub fn flags_for_keys(
+        &self,
+        keys: &[u64],
+        cap: usize,
+    ) -> Result<std::collections::HashMap<u64, ContentDocFlags>> {
+        match self {
+            ContentIndex::Light(l) => l.flags_for_keys(keys, cap),
+            ContentIndex::Tantivy(t) => t.flags_for_keys(keys, cap),
+        }
+    }
+
+    pub fn all_windows_for_key(
+        &self,
+        query_text: &str,
+        key: u64,
+        cap: usize,
+    ) -> Result<Option<(Vec<(usize, String)>, usize)>> {
+        match self {
+            ContentIndex::Light(l) => l.all_windows_for_key(query_text, key, cap),
+            ContentIndex::Tantivy(t) => t.all_windows_for_key(query_text, key, cap),
+        }
+    }
+
+    pub fn full_text_for_key(
+        &self,
+        query_text: &str,
+        key: u64,
+        wire_cap: usize,
+    ) -> Result<Option<(String, Vec<(usize, usize)>, usize, bool)>> {
+        match self {
+            ContentIndex::Light(l) => l.full_text_for_key(query_text, key, wire_cap),
+            ContentIndex::Tantivy(t) => t.full_text_for_key(query_text, key, wire_cap),
+        }
+    }
+
+    pub fn search(&self, query_text: &str, limit: usize) -> Result<Vec<ContentHit>> {
+        match self {
+            ContentIndex::Light(l) => l.search(query_text, limit),
+            ContentIndex::Tantivy(t) => t.search(query_text, limit),
+        }
+    }
+
+    /// 拼音辅库回填：仅轻量主库支持遍历有效文档文本；旧 Tantivy 主库由
+    /// `pinyin_aux::build_aux_from_index` 走旧倒排扫描路径。
+    pub(crate) fn for_each_light_doc(
+        &self,
+        f: &mut dyn FnMut(&crate::light_store::DocMetaRecord, &str) -> Result<()>,
+    ) -> Result<u64> {
+        match self {
+            ContentIndex::Light(l) => l.for_each_active_doc(f),
+            ContentIndex::Tantivy(_) => Err(Error::Index(
+                "for_each_light_doc 只支持 light 主库".into(),
+            )),
+        }
+    }
+}
+
+impl findx2_core::ContentSearch for ContentIndex {
+    fn search_content(
+        &self,
+        query: &str,
+        limit: usize,
+        mode: findx2_core::ContentMatchMode,
+    ) -> std::result::Result<Vec<(String, u64)>, findx2_core::Error> {
+        match self {
+            ContentIndex::Light(l) => l.search_content(query, limit, mode),
+            ContentIndex::Tantivy(t) => t.search_content(query, limit, mode),
+        }
     }
 }
 
@@ -1785,8 +2060,15 @@ mod tests {
 /// 用于「边建边搜」：构建线程持有 writer，查询侧另开一个只读句柄 +
 /// `reload()` 就能看到**已提交**的段，不必等整轮建完，也不会互相阻塞。
 pub fn open_reader(dir: &Path) -> Result<ContentIndex> {
-    let (schema, fields) = build_schema();
     std::fs::create_dir_all(dir).map_err(|e| Error::Io(dir.display().to_string(), e))?;
+    if crate::light_store::is_light_dir(dir)
+        || (!dir.join("meta.json").is_file() && !force_tantivy_engine())
+    {
+        return Ok(ContentIndex::Light(
+            crate::light_store::LightContentIndex::open_reader(dir)?,
+        ));
+    }
+    let (schema, fields) = build_schema();
     let mmap = tantivy::directory::MmapDirectory::open(dir)
         .map_err(|e| Error::Index(format!("打开内容索引目录失败: {e}")))?;
     let index = Index::open_or_create(mmap, schema)?;
@@ -1800,12 +2082,12 @@ pub fn open_reader(dir: &Path) -> Result<ContentIndex> {
     let doctext = Arc::new(crate::doctext::DocTextStore::open(dir)?);
     let snippets = crate::snippet::SnippetPool::new();
     snippets.set_doctext(doctext.clone());
-    Ok(ContentIndex {
+    Ok(ContentIndex::Tantivy(TantivyContentIndex {
         index,
         fields,
         reader,
         writer: RwLock::new(None),
         snippets,
         doctext,
-    })
+    }))
 }

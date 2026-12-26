@@ -43,6 +43,7 @@ pub mod ifilter;
 pub mod ifilter_pool;
 pub mod index;
 pub mod light;
+pub mod light_store;
 pub mod ocr;
 pub mod office;
 pub mod office_media;

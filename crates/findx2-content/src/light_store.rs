@@ -1,0 +1,2354 @@
+//! P2 轻量内容索引存储：多段 + 原子 manifest + 墓碑 + 真实 `ContentIndex` 接口。
+//!
+//! 磁盘布局（目录内）：
+//! - `light_manifest.json`：原子切换的清单（generation / segments / tombstones / live_docs）。
+//! - `seg-<id>.fxlight`：不可变倒排段（见 `light` 模块：gram 倒排 + 96-bit 指纹去重 + mmap + 压缩文本）。
+//! - `seg-<id>.fxmeta`：与段文档一一对应的元数据（path/flags/tags，mmap + key 有序表）。
+//! - `tombstones-<gen>.bin`：删除键（key, hide_before_segment_id）；upsert 由新段 id 优先覆盖，不写墓碑。
+//! - `meta.json` / `schema_version.json`：兼容现有服务/CLI 的存在性与 schema 检查。
+//!
+//! 查询语义由轻量引擎自己实现（CJK 单字/相邻字对、ASCII 3-gram、短词/前缀 token），
+//! 元数据过滤、匹配模式（Exact/All/Any）、摘要/高亮/全窗/全文、拼音辅库查询均与旧
+//! Tantivy 路径保持同一公开接口；旧 Tantivy 目录仍由旧引擎打开，实现可回退。
+
+use crate::index::{
+    doc_key, ContentDocFlags, ContentHit, DocMeta, MatchMode, SNIPPET_LIST_BUDGET_MS,
+    SNIPPET_LIST_MAX_BYTES,
+};
+use crate::light::{analyze_query_grams, prefix_query_grams, LightIndex, LightIndexBuilder};
+use crate::{Error, Result};
+use memmap2::{Mmap, MmapOptions};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+const MANIFEST_FILE: &str = "light_manifest.json";
+const META_MARKER_FILE: &str = "meta.json";
+const SCHEMA_VERSION_FILE: &str = "schema_version.json";
+const SM_MAGIC: &[u8; 8] = b"FXLMDOC1";
+const SM_VERSION: u32 = 1;
+const SM_HEADER_LEN: usize = 64;
+const TOMB_MAGIC: &[u8; 8] = b"FXTOMB01";
+const TOMB_HEADER_LEN: usize = 24;
+const LIGHT_SCHEMA_VERSION: u32 = crate::index::SCHEMA_VERSION;
+
+fn io_err(path: &Path, e: std::io::Error) -> Error {
+    Error::Io(path.display().to_string(), e)
+}
+
+fn index_err(msg: impl Into<String>) -> Error {
+    Error::Index(msg.into())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DocMetaRecord {
+    pub frn: u64,
+    pub volume_id: String,
+    pub path: String,
+    pub mtime: u64,
+    pub size: u64,
+    /// 位标志：0 macros / 1 external_links / 2 signed / 3 encrypted / 4 old_format /
+    /// 5 partial / 6 comments / 7 revisions / 8 hidden_text / 9 embedded / 10 headers / 11 ocr。
+    pub flags: u64,
+    pub tags: Vec<String>,
+}
+
+impl DocMetaRecord {
+    pub fn from_doc_meta(meta: &DocMeta) -> Self {
+        let m = &meta.meta;
+        let mut flags = 0u64;
+        let mut set = |bit: u32, on: bool| {
+            if on {
+                flags |= 1u64 << bit;
+            }
+        };
+        set(0, m.facts.macros);
+        set(1, m.facts.external_links > 0);
+        set(2, m.facts.signatures > 0);
+        set(3, m.facts.encrypted || m.facts.rights_managed);
+        set(4, m.facts.old_format);
+        set(5, m.flags.partial);
+        set(6, m.flags.has_comments);
+        set(7, m.flags.has_revisions);
+        set(8, m.flags.has_hidden_text);
+        set(9, m.flags.has_embedded);
+        set(10, m.flags.has_headers);
+        set(11, m.ocr_images > 0);
+        let mut tags: Vec<String> = meta
+            .tags
+            .iter()
+            .map(|t| crate::index::tag_term_value(t))
+            .filter(|t| !t.is_empty())
+            .collect();
+        tags.sort();
+        tags.dedup();
+        Self {
+            frn: meta.frn,
+            volume_id: meta.volume_id.clone(),
+            path: meta.path.clone(),
+            mtime: meta.mtime,
+            size: meta.size,
+            flags,
+            tags,
+        }
+    }
+
+    pub fn has(&self, bit: u32) -> bool {
+        self.flags & (1u64 << bit) != 0
+    }
+
+    pub fn to_doc_meta(&self) -> DocMeta {
+        DocMeta {
+            frn: self.frn,
+            volume_id: self.volume_id.clone(),
+            path: self.path.clone(),
+            mtime: self.mtime,
+            size: self.size,
+            meta: crate::extract::ExtractMeta {
+                facts: crate::facts::DocFacts {
+                    old_format: self.has(4),
+                    macros: self.has(0),
+                    external_links: u32::from(self.has(1)),
+                    signatures: u32::from(self.has(2)),
+                    encrypted: self.has(3),
+                    rights_managed: false,
+                },
+                props: crate::facts::DocProps::default(),
+                flags: crate::facts::ContentFlags {
+                    has_comments: self.has(6),
+                    has_revisions: self.has(7),
+                    has_hidden_text: self.has(8),
+                    has_embedded: self.has(9),
+                    has_headers: self.has(10),
+                    partial: self.has(5),
+                    partial_reasons: Vec::new(),
+                },
+                ocr_images: u32::from(self.has(11)),
+                ocr_chars: 0,
+            },
+            tags: self.tags.clone(),
+            fingerprint: None,
+        }
+    }
+
+    pub fn content_flags(&self) -> ContentDocFlags {
+        ContentDocFlags {
+            has_macros: self.has(0),
+            encrypted: self.has(3),
+            partial: self.has(5),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Segment metadata file
+// ---------------------------------------------------------------------------
+
+fn read_u32(bytes: &[u8], off: usize) -> Result<u32> {
+    let raw = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| index_err("light meta: u32 out of bounds"))?;
+    Ok(u32::from_le_bytes(raw.try_into().unwrap()))
+}
+
+fn read_u64(bytes: &[u8], off: usize) -> Result<u64> {
+    let raw = bytes
+        .get(off..off + 8)
+        .ok_or_else(|| index_err("light meta: u64 out of bounds"))?;
+    Ok(u64::from_le_bytes(raw.try_into().unwrap()))
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+pub struct SegmentMetaBuilder {
+    docs: Vec<DocMetaRecord>,
+}
+
+impl SegmentMetaBuilder {
+    pub fn new() -> Self {
+        Self { docs: Vec::new() }
+    }
+
+    pub fn push(&mut self, meta: DocMetaRecord) -> u32 {
+        let id = self.docs.len() as u32;
+        self.docs.push(meta);
+        id
+    }
+
+    pub fn finish(self, path: &Path) -> Result<()> {
+        let doc_count = self.docs.len() as u32;
+        let mut records = Vec::new();
+        let mut offsets = Vec::with_capacity(self.docs.len() + 1);
+        let off_keys = SM_HEADER_LEN as u64;
+        let off_offsets = off_keys + 16 * doc_count as u64;
+        let off_records = off_offsets + 8 * (doc_count as u64 + 1);
+        offsets.push(off_records);
+        let mut cursor = off_records;
+        for meta in &self.docs {
+            let blob = serde_json::to_vec(meta)
+                .map_err(|e| index_err(format!("light meta 序列化失败: {e}")))?;
+            records.extend_from_slice(&blob);
+            cursor += blob.len() as u64;
+            offsets.push(cursor);
+        }
+
+        let mut key_pairs: Vec<(u64, u32)> = self
+            .docs
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (doc_key(&m.volume_id, m.frn), i as u32))
+            .collect();
+        key_pairs.sort_unstable_by_key(|(k, _)| *k);
+
+        let total_len = cursor;
+        let mut out = Vec::with_capacity(total_len as usize);
+        out.extend_from_slice(SM_MAGIC);
+        push_u32(&mut out, SM_VERSION);
+        push_u32(&mut out, doc_count);
+        push_u64(&mut out, off_keys);
+        push_u64(&mut out, off_offsets);
+        push_u64(&mut out, off_records);
+        push_u64(&mut out, total_len);
+        push_u64(&mut out, 0);
+        push_u64(&mut out, 0);
+        debug_assert_eq!(out.len(), SM_HEADER_LEN);
+        for (key, doc_id) in key_pairs {
+            push_u64(&mut out, key);
+            push_u32(&mut out, doc_id);
+            push_u32(&mut out, 0);
+        }
+        for off in &offsets {
+            push_u64(&mut out, *off);
+        }
+        out.extend_from_slice(&records);
+        debug_assert_eq!(out.len() as u64, total_len);
+
+        let tmp = tmp_sibling(path);
+        {
+            let mut f = File::create(&tmp).map_err(|e| io_err(&tmp, e))?;
+            f.write_all(&out).map_err(|e| io_err(&tmp, e))?;
+        }
+        fs::rename(&tmp, path).map_err(|e| io_err(path, e))?;
+        Ok(())
+    }
+}
+
+struct SegmentMeta {
+    mmap: Mmap,
+    doc_count: u32,
+    off_keys: u64,
+    off_offsets: u64,
+    off_records: u64,
+}
+
+impl SegmentMeta {
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(|e| io_err(path, e))?;
+        let len = file.metadata().map_err(|e| io_err(path, e))?.len();
+        if len < SM_HEADER_LEN as u64 {
+            return Err(index_err(format!("light meta 过短: {}", path.display())));
+        }
+        let mmap = unsafe { MmapOptions::new().map(&file) }.map_err(|e| io_err(path, e))?;
+        let b: &[u8] = &mmap;
+        if &b[..8] != SM_MAGIC {
+            return Err(index_err(format!("light meta magic 错误: {}", path.display())));
+        }
+        if read_u32(b, 8)? != SM_VERSION {
+            return Err(index_err("light meta 版本不支持"));
+        }
+        let doc_count = read_u32(b, 12)?;
+        let off_keys = read_u64(b, 16)?;
+        let off_offsets = read_u64(b, 24)?;
+        let off_records = read_u64(b, 32)?;
+        let total_len = read_u64(b, 40)?;
+        if total_len != len {
+            return Err(index_err("light meta 文件长度不匹配"));
+        }
+        let end_offsets = off_offsets
+            .checked_add(8 * (doc_count as u64 + 1))
+            .ok_or_else(|| index_err("light meta 偏移溢出"))?;
+        if off_keys != SM_HEADER_LEN as u64
+            || off_offsets != off_keys + 16 * doc_count as u64
+            || off_records != end_offsets
+            || off_records > len
+        {
+            return Err(index_err("light meta 段布局不合法"));
+        }
+        let m = Self {
+            mmap,
+            doc_count,
+            off_keys,
+            off_offsets,
+            off_records,
+        };
+        // 快速校验闭合与 key 有序。
+        if m.doc_count > 0 {
+            let first = m.record_offset(0)?;
+            let last = m.record_offset(m.doc_count as u64)?;
+            if first != m.off_records || last != len {
+                return Err(index_err("light meta 记录偏移未闭合"));
+            }
+        }
+        let mut prev = None;
+        for i in 0..m.doc_count as u64 {
+            let k = m.key_at_sorted(i)?;
+            if prev.is_some_and(|p| p > k) {
+                return Err(index_err("light meta key 表无序"));
+            }
+            prev = Some(k);
+        }
+        Ok(m)
+    }
+
+    fn bytes(&self, off: u64, len: usize) -> Result<&[u8]> {
+        let end = off
+            .checked_add(len as u64)
+            .ok_or_else(|| index_err("light meta 读取溢出"))?;
+        if end > self.mmap.len() as u64 {
+            return Err(index_err("light meta 读取越界"));
+        }
+        Ok(&self.mmap[off as usize..end as usize])
+    }
+
+    fn key_at_sorted(&self, pos: u64) -> Result<u64> {
+        Ok(read_u64(&self.mmap, (self.off_keys + 16 * pos) as usize)?)
+    }
+
+    fn doc_at_sorted(&self, pos: u64) -> Result<u32> {
+        read_u32(&self.mmap, (self.off_keys + 16 * pos + 8) as usize)
+    }
+
+    fn record_offset(&self, doc_id: u64) -> Result<u64> {
+        if doc_id > self.doc_count as u64 {
+            return Err(index_err("light meta doc_id 越界"));
+        }
+        read_u64(&self.mmap, (self.off_offsets + 8 * doc_id) as usize)
+    }
+
+    fn record(&self, doc_id: u32) -> Result<DocMetaRecord> {
+        if doc_id >= self.doc_count {
+            return Err(index_err("light meta doc_id 越界"));
+        }
+        let start = self.record_offset(doc_id as u64)?;
+        let end = self.record_offset(doc_id as u64 + 1)?;
+        if start > end || end > self.mmap.len() as u64 {
+            return Err(index_err("light meta 记录区间非法"));
+        }
+        let raw = self.bytes(start, (end - start) as usize)?;
+        serde_json::from_slice(raw)
+            .map_err(|e| index_err(format!("light meta 记录解析失败: {e}")))
+    }
+
+    /// key 有序表二分：返回 doc_id。
+    fn lookup_key(&self, key: u64) -> Result<Option<u32>> {
+        let mut lo = 0u64;
+        let mut hi = self.doc_count as u64;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let k = self.key_at_sorted(mid)?;
+            match k.cmp(&key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok(Some(self.doc_at_sorted(mid)?)),
+            }
+        }
+        Ok(None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tombstones file
+// ---------------------------------------------------------------------------
+
+fn write_tombstone_file(path: &Path, tombstones: &HashMap<u64, u64>) -> Result<()> {
+    let mut pairs: Vec<(u64, u64)> = tombstones.iter().map(|(k, v)| (*k, *v)).collect();
+    pairs.sort_unstable_by_key(|(k, _)| *k);
+    let mut out = Vec::with_capacity(TOMB_HEADER_LEN + 16 * pairs.len());
+    out.extend_from_slice(TOMB_MAGIC);
+    push_u32(&mut out, 1);
+    push_u32(&mut out, 0);
+    push_u64(&mut out, pairs.len() as u64);
+    for (k, v) in pairs {
+        push_u64(&mut out, k);
+        push_u64(&mut out, v);
+    }
+    let tmp = tmp_sibling(path);
+    {
+        let mut f = File::create(&tmp).map_err(|e| io_err(&tmp, e))?;
+        f.write_all(&out).map_err(|e| io_err(&tmp, e))?;
+        f.sync_all().map_err(|e| io_err(&tmp, e))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| io_err(path, e))?;
+    Ok(())
+}
+
+fn load_tombstone_file(path: &Path) -> Result<HashMap<u64, u64>> {
+    let bytes = fs::read(path).map_err(|e| io_err(path, e))?;
+    if bytes.len() < TOMB_HEADER_LEN || &bytes[..8] != TOMB_MAGIC {
+        return Err(index_err(format!("tombstone 文件非法: {}", path.display())));
+    }
+    let count = read_u64(&bytes, 16)? as usize;
+    if bytes.len() != TOMB_HEADER_LEN + 16 * count {
+        return Err(index_err("tombstone 文件长度不匹配"));
+    }
+    let mut out = HashMap::with_capacity(count);
+    for i in 0..count {
+        let off = TOMB_HEADER_LEN + 16 * i;
+        out.insert(read_u64(&bytes, off)?, read_u64(&bytes, off + 8)?);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Manifest
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SegmentDef {
+    id: u64,
+    file: String,
+    meta: String,
+    docs: u64,
+    prints: u64,
+    bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LightManifest {
+    format_version: u32,
+    generation: u64,
+    next_segment_id: u64,
+    live_docs: u64,
+    segments: Vec<SegmentDef>,
+    tombstones: Option<String>,
+}
+
+impl Default for LightManifest {
+    fn default() -> Self {
+        Self {
+            format_version: 1,
+            generation: 0,
+            next_segment_id: 1,
+            live_docs: 0,
+            segments: Vec::new(),
+            tombstones: None,
+        }
+    }
+}
+
+struct LoadedSegment {
+    def: SegmentDef,
+    index: Arc<LightIndex>,
+    meta: Arc<SegmentMeta>,
+}
+
+struct LoadedState {
+    manifest: LightManifest,
+    segments: Vec<LoadedSegment>,
+    tombstones: HashMap<u64, u64>,
+}
+
+fn encode_manifest(m: &LightManifest) -> Result<Vec<u8>> {
+    serde_json::to_vec_pretty(m).map_err(|e| index_err(format!("manifest 序列化失败: {e}")))
+}
+
+fn load_manifest_file(path: &Path) -> Result<Option<LightManifest>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read(path).map_err(|e| io_err(path, e))?;
+    let m: LightManifest = serde_json::from_slice(&raw)
+        .map_err(|e| index_err(format!("light manifest 解析失败: {e}")))?;
+    if m.format_version != 1 {
+        return Err(index_err(format!(
+            "不支持的 light manifest 版本 {}",
+            m.format_version
+        )));
+    }
+    Ok(Some(m))
+}
+
+fn write_manifest_atomic(dir: &Path, manifest: &LightManifest) -> Result<()> {
+    let path = dir.join(MANIFEST_FILE);
+    let tmp = tmp_sibling(&path);
+    let bytes = encode_manifest(manifest)?;
+    {
+        let mut f = File::create(&tmp).map_err(|e| io_err(&tmp, e))?;
+        f.write_all(&bytes).map_err(|e| io_err(&tmp, e))?;
+        f.sync_all().map_err(|e| io_err(&tmp, e))?;
+    }
+    fs::rename(&tmp, &path).map_err(|e| io_err(&path, e))?;
+    Ok(())
+}
+
+fn tmp_sibling(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    path.with_file_name(format!("{name}.tmp-{}", std::process::id()))
+}
+
+// ---------------------------------------------------------------------------
+// Pending writes
+// ---------------------------------------------------------------------------
+
+struct PendingDoc {
+    meta: DocMetaRecord,
+    text: String,
+}
+
+#[derive(Default)]
+struct Pending {
+    docs: HashMap<u64, PendingDoc>,
+    deletes: HashSet<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Filter parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum Filter {
+    Flag { bit: u32, want: bool },
+    Tag(String),
+    NotTag(String),
+}
+
+#[derive(Debug, Default)]
+struct ParsedQuery {
+    text: String,
+    filters: Vec<Filter>,
+}
+
+fn split_filters(query: &str) -> ParsedQuery {
+    let mut text: Vec<&str> = Vec::new();
+    let mut filters = Vec::new();
+    for token in query.split_whitespace() {
+        let (neg, rest) = match token.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, token),
+        };
+        // tag:名称 / -tag:名称（按 Unicode 安全切片）
+        let is_tag = rest
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("tag:"));
+        if is_tag && rest.len() > 4 {
+            let name = crate::index::tag_term_value(&rest[4..]);
+            if !name.is_empty() {
+                if neg {
+                    filters.push(Filter::NotTag(name));
+                } else {
+                    filters.push(Filter::Tag(name));
+                }
+                continue;
+            }
+        }
+        if !neg {
+            let (key, value) = match token.split_once(':') {
+                Some((k, v)) => (k.to_ascii_lowercase(), v.to_ascii_lowercase()),
+                None => (token.to_ascii_lowercase(), String::new()),
+            };
+            let flag = match (key.as_str(), value.as_str()) {
+                ("has", "macros") => Some((0, true)),
+                ("has", "external_links") => Some((1, true)),
+                ("has", "comments") => Some((6, true)),
+                ("has", "revisions") => Some((7, true)),
+                ("has", "hidden_text") => Some((8, true)),
+                ("has", "embedded") => Some((9, true)),
+                ("has", "headers") => Some((10, true)),
+                ("has", "ocr") => Some((11, true)),
+                ("signed", "true") | ("signed", "1") => Some((2, true)),
+                ("encrypted", "true") | ("encrypted", "1") => Some((3, true)),
+                ("old_format", "true") | ("old_format", "1") => Some((4, true)),
+                ("partial", "true") | ("partial", "1") => Some((5, true)),
+                _ => None,
+            };
+            if let Some((bit, want)) = flag {
+                filters.push(Filter::Flag { bit, want });
+                continue;
+            }
+            if token.contains(':') {
+                // 未知 key:value 按旧语义留作文本检索。
+                text.push(token);
+                continue;
+            }
+        }
+        text.push(token);
+    }
+    ParsedQuery {
+        text: text.join(" "),
+        filters,
+    }
+}
+
+fn doc_matches_filters(record: &DocMetaRecord, filters: &[Filter]) -> bool {
+    for f in filters {
+        match f {
+            Filter::Flag { bit, want } => {
+                if record.has(*bit) != *want {
+                    return false;
+                }
+            }
+            Filter::Tag(tag) => {
+                if !record.tags.iter().any(|t| t == tag) {
+                    return false;
+                }
+            }
+            Filter::NotTag(tag) => {
+                if record.tags.iter().any(|t| t == tag) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// LightContentIndex
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct TextCache {
+    map: HashMap<(u64, u32), Arc<String>>,
+    order: VecDeque<(u64, u32)>,
+    bytes: usize,
+}
+
+impl TextCache {
+    const CAP_BYTES: usize = 32 << 20;
+    fn get(&self, k: &(u64, u32)) -> Option<Arc<String>> {
+        self.map.get(k).cloned()
+    }
+    fn put(&mut self, k: (u64, u32), text: Arc<String>) {
+        if text.len() > 16 << 20 || self.map.contains_key(&k) {
+            return;
+        }
+        while self.bytes + text.len() > Self::CAP_BYTES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(v) = self.map.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(v.len());
+            }
+        }
+        if self.bytes + text.len() > Self::CAP_BYTES {
+            return;
+        }
+        self.bytes += text.len();
+        self.order.push_back(k);
+        self.map.insert(k, text);
+    }
+}
+
+struct SnippetCache {
+    map: HashMap<(u64, String, usize), (String, usize, usize)>,
+    order: VecDeque<(u64, String, usize)>,
+}
+
+impl SnippetCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+    fn get(&self, k: &(u64, String, usize)) -> Option<(String, usize, usize)> {
+        self.map.get(k).cloned()
+    }
+    fn put(&mut self, k: (u64, String, usize), v: (String, usize, usize)) {
+        if self.map.contains_key(&k) {
+            return;
+        }
+        const CAP: usize = 512;
+        if self.map.len() >= CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(k.clone());
+        self.map.insert(k, v);
+    }
+}
+
+pub struct LightContentIndex {
+    dir: PathBuf,
+    state: RwLock<LoadedState>,
+    pending: Mutex<Pending>,
+    commit_lock: Mutex<()>,
+    writer_released: AtomicBool,
+    read_only: bool,
+    snippets: Mutex<SnippetCache>,
+    text_cache: Mutex<TextCache>,
+    doctext: Arc<crate::doctext::DocTextStore>,
+}
+
+/// 轻量内容索引运行期统计（验收/巡检用）。
+#[derive(Debug, Clone, Default)]
+pub struct LightStats {
+    pub docs: u64,
+    pub prints: u64,
+    pub segments: usize,
+    pub compressed_text_bytes: u64,
+    pub disk_bytes: u64,
+    pub generation: u64,
+    pub tombstones: usize,
+}
+
+impl LightContentIndex {
+    pub fn open_or_create(dir: &Path) -> Result<Self> {
+        Self::open_inner(dir, false)
+    }
+
+    pub fn open_reader(dir: &Path) -> Result<Self> {
+        Self::open_inner(dir, true)
+    }
+
+    pub fn is_light(&self) -> bool {
+        true
+    }
+
+    fn open_inner(dir: &Path, read_only: bool) -> Result<Self> {
+        fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
+        let manifest_path = dir.join(MANIFEST_FILE);
+        let manifest = load_manifest_file(&manifest_path)?.unwrap_or_default();
+        let state = Self::load_state(dir, manifest, &manifest_path)?;
+        if !read_only {
+            // 标记与版本文件：沿用旧目录检查（meta.json 存在 + schema_version 匹配）。
+            if !dir.join(SCHEMA_VERSION_FILE).is_file() {
+                fs::write(
+                    dir.join(SCHEMA_VERSION_FILE),
+                    LIGHT_SCHEMA_VERSION.to_string(),
+                )
+                .map_err(|e| io_err(dir, e))?;
+            }
+            if !dir.join(META_MARKER_FILE).is_file() {
+                write_meta_marker(dir, state.manifest.generation)?;
+            }
+            if !manifest_path.is_file() {
+                write_manifest_atomic(dir, &state.manifest)?;
+            }
+        }
+        let doctext = Arc::new(crate::doctext::DocTextStore::open(dir)?);
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            state: RwLock::new(state),
+            pending: Mutex::new(Pending::default()),
+            commit_lock: Mutex::new(()),
+            writer_released: AtomicBool::new(read_only),
+            read_only,
+            snippets: Mutex::new(SnippetCache::new()),
+            text_cache: Mutex::new(TextCache::default()),
+            doctext,
+        })
+    }
+
+    fn load_state(
+        dir: &Path,
+        manifest: LightManifest,
+        manifest_path: &Path,
+    ) -> Result<LoadedState> {
+        let mut segments = Vec::with_capacity(manifest.segments.len());
+        for def in &manifest.segments {
+            let idx_path = dir.join(&def.file);
+            let meta_path = dir.join(&def.meta);
+            let index = Arc::new(LightIndex::open(&idx_path)?);
+            let meta = Arc::new(SegmentMeta::open(&meta_path)?);
+            if index.doc_count() != meta.doc_count {
+                return Err(index_err(format!(
+                    "light 段 {} 文档数与元数据不一致 ({} vs {})",
+                    def.id,
+                    index.doc_count(),
+                    meta.doc_count
+                )));
+            }
+            if meta.doc_count != def.docs as u32 {
+                return Err(index_err(format!(
+                    "light 段 {} manifest docs 不一致",
+                    def.id
+                )));
+            }
+            segments.push(LoadedSegment {
+                def: def.clone(),
+                index,
+                meta,
+            });
+        }
+        segments.sort_unstable_by_key(|s| s.def.id);
+        let tombstones = match &manifest.tombstones {
+            Some(name) => {
+                let p = dir.join(name);
+                if p.is_file() {
+                    load_tombstone_file(&p)?
+                } else {
+                    HashMap::new()
+                }
+            }
+            None => HashMap::new(),
+        };
+        // 校验总文档数不低于 manifest live_docs（防止清单损坏导致查询错乱）。
+        let total: u64 = segments.iter().map(|s| s.def.docs).sum();
+        let _ = manifest_path;
+        if manifest.live_docs > total {
+            return Err(index_err(format!(
+                "light manifest live_docs={} 超过段文档总数 {total}",
+                manifest.live_docs
+            )));
+        }
+        Ok(LoadedState {
+            manifest,
+            segments,
+            tombstones,
+        })
+    }
+
+    /// 若磁盘 manifest 的 generation 前进，则刷新只读快照。
+    pub fn reload(&self) -> Result<()> {
+        let path = self.dir.join(MANIFEST_FILE);
+        let Some(manifest) = load_manifest_file(&path)? else {
+            return Ok(());
+        };
+        let gen = self.state.read().manifest.generation;
+        if manifest.generation == gen {
+            return Ok(());
+        }
+        if manifest.generation < gen {
+            return Ok(());
+        }
+        let new_state = Self::load_state(&self.dir, manifest, &path)?;
+        *self.state.write() = new_state;
+        Ok(())
+    }
+
+    pub fn index_doc(&self, meta: &DocMeta, body: &str) -> Result<()> {
+        if self.read_only {
+            return Err(index_err("light reader 不可写"));
+        }
+        if self.writer_released.load(Ordering::Acquire) {
+            return Err(index_err("content writer released (build in progress)"));
+        }
+        let key = doc_key(&meta.volume_id, meta.frn);
+        let rec = DocMetaRecord::from_doc_meta(meta);
+        let mut p = self.pending.lock();
+        p.deletes.remove(&key);
+        p.docs.insert(
+            key,
+            PendingDoc {
+                meta: rec,
+                text: body.to_owned(),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn delete_by_frn(&self, volume_id: &str, frn: u64) -> Result<()> {
+        if self.read_only {
+            return Err(index_err("light reader 不可写"));
+        }
+        if self.writer_released.load(Ordering::Acquire) {
+            return Err(index_err("content writer released (build in progress)"));
+        }
+        let key = doc_key(volume_id, frn);
+        let mut p = self.pending.lock();
+        p.docs.remove(&key);
+        p.deletes.insert(key);
+        Ok(())
+    }
+
+    fn active_in_state(state: &LoadedState, key: u64) -> bool {
+        Self::lookup_in_state(state, key).is_some()
+    }
+
+    /// 在给定快照里查 key 的当前有效位置：取满足 `segment_id >= tombstone_hide_before`
+    /// 的最新段。没有墓碑时取最大段 id（upsert 新段胜出）。
+    fn lookup_in_state(state: &LoadedState, key: u64) -> Option<(u64, u32)> {
+        let hide_before = state.tombstones.get(&key).copied().unwrap_or(0);
+        for seg in state.segments.iter().rev() {
+            if seg.def.id < hide_before {
+                continue;
+            }
+            if let Ok(Some(doc_id)) = seg.meta.lookup_key(key) {
+                return Some((seg.def.id, doc_id));
+            }
+        }
+        None
+    }
+
+    fn find_segment<'a>(state: &'a LoadedState, sid: u64) -> Option<&'a LoadedSegment> {
+        state.segments.iter().find(|s| s.def.id == sid)
+    }
+
+    pub fn commit(&self) -> Result<()> {
+        if self.read_only {
+            return Err(index_err("light reader 不可写"));
+        }
+        if self.writer_released.load(Ordering::Acquire) {
+            return Err(index_err("content writer released (build in progress)"));
+        }
+        let _commit_guard = self.commit_lock.lock();
+        let (docs, deletes) = {
+            let mut p = self.pending.lock();
+            if p.docs.is_empty() && p.deletes.is_empty() {
+                return Ok(());
+            }
+            (
+                std::mem::take(&mut p.docs),
+                std::mem::take(&mut p.deletes),
+            )
+        };
+
+        // 先 reload，确保 generation/segments 与磁盘一致（单写者场景通常无变化）。
+        self.reload()?;
+        let old = self.state.read();
+        let old_manifest = old.manifest.clone();
+        let old_snapshot = SnapshotClone::from_state(&old);
+        drop(old);
+
+        let generation = old_manifest.generation + 1;
+        let sid = old_manifest.next_segment_id;
+        let next_sid = sid + 1;
+
+        // 计算存活文档数：每个 key 的旧状态是否有效。
+        let mut live_docs = old_manifest.live_docs;
+        let mut new_docs: Vec<(u64, PendingDoc)> = docs.into_iter().collect();
+        new_docs.sort_unstable_by_key(|(k, _)| *k);
+        let pending_keys: HashSet<u64> = new_docs.iter().map(|(k, _)| *k).collect();
+        for key in &pending_keys {
+            if !old_snapshot.active(*key) {
+                live_docs += 1;
+            }
+        }
+        for key in &deletes {
+            if !pending_keys.contains(key) && old_snapshot.active(*key) {
+                live_docs = live_docs.saturating_sub(1);
+            }
+        }
+
+        let mut new_segments = old_manifest.segments.clone();
+        if !new_docs.is_empty() {
+            let seg_file = format!("seg-{sid:010}.fxlight");
+            let meta_file = format!("seg-{sid:010}.fxmeta");
+            let seg_path = self.dir.join(&seg_file);
+            let meta_path = self.dir.join(&meta_file);
+            let mut builder = LightIndexBuilder::new();
+            let mut meta_builder = SegmentMetaBuilder::new();
+            for (key, doc) in &new_docs {
+                builder.add_document(*key, &doc.text)?;
+                meta_builder.push(doc.meta.clone());
+            }
+            let prints = builder.print_count() as u64;
+            let doc_count = builder.doc_count() as u64;
+            builder.finish(&seg_path)?;
+            meta_builder.finish(&meta_path)?;
+            let bytes = fs::metadata(&seg_path).map(|m| m.len()).unwrap_or(0)
+                + fs::metadata(&meta_path).map(|m| m.len()).unwrap_or(0);
+            new_segments.push(SegmentDef {
+                id: sid,
+                file: seg_file,
+                meta: meta_file,
+                docs: doc_count,
+                prints,
+                bytes,
+            });
+            new_segments.sort_unstable_by_key(|s| s.id);
+        }
+
+        // 墓碑只记删除（hide_before=sid）；upsert 由新段 id 更大胜出。
+        let mut new_tombstones = old_snapshot.tombstones.clone();
+        for key in &deletes {
+            new_tombstones.insert(*key, sid);
+        }
+        let tomb_name = format!("tombstones-{generation}.bin");
+        let tomb_path = self.dir.join(&tomb_name);
+        write_tombstone_file(&tomb_path, &new_tombstones)?;
+
+        let new_manifest = LightManifest {
+            format_version: 1,
+            generation,
+            next_segment_id: next_sid,
+            live_docs,
+            segments: new_segments,
+            tombstones: Some(tomb_name.clone()),
+        };
+        write_manifest_atomic(&self.dir, &new_manifest)?;
+        write_meta_marker(&self.dir, generation)?;
+
+        // 装载新状态：复用旧段句柄（按 id 匹配），只打开新段。
+        let mut loaded_segments = Vec::with_capacity(new_manifest.segments.len());
+        for def in &new_manifest.segments {
+            if let Some(oldseg) = old_snapshot
+                .segment_handles
+                .iter()
+                .find(|(id, _, _)| *id == def.id)
+                .map(|(_, i, m)| (i.clone(), m.clone()))
+            {
+                loaded_segments.push(LoadedSegment {
+                    def: def.clone(),
+                    index: oldseg.0,
+                    meta: oldseg.1,
+                });
+            } else {
+                let index = Arc::new(LightIndex::open(&self.dir.join(&def.file))?);
+                let meta = Arc::new(SegmentMeta::open(&self.dir.join(&def.meta))?);
+                loaded_segments.push(LoadedSegment {
+                    def: def.clone(),
+                    index,
+                    meta,
+                });
+            }
+        }
+        *self.state.write() = LoadedState {
+            manifest: new_manifest,
+            segments: loaded_segments,
+            tombstones: new_tombstones,
+        };
+        if let Some(old_tomb) = old_manifest.tombstones {
+            if old_tomb != tomb_name {
+                let _ = fs::remove_file(self.dir.join(old_tomb));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn release_writer(&self) {
+        self.writer_released.store(true, Ordering::Release);
+    }
+
+    pub fn reopen_writer(&self) -> Result<()> {
+        if self.read_only {
+            return Err(index_err("light reader 不可写"));
+        }
+        self.writer_released.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn finish_chunk(&self) -> Result<()> {
+        self.commit()
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.state.read().segments.len()
+    }
+
+    pub fn num_docs(&self) -> u64 {
+        self.state.read().manifest.live_docs
+    }
+
+    pub fn stats(&self) -> LightStats {
+        let st = self.state.read();
+        LightStats {
+            docs: st.manifest.live_docs,
+            prints: st.segments.iter().map(|s| s.def.prints).sum(),
+            segments: st.segments.len(),
+            compressed_text_bytes: st
+                .segments
+                .iter()
+                .map(|s| s.index.compressed_text_bytes())
+                .sum(),
+            disk_bytes: st.segments.iter().map(|s| s.def.bytes).sum(),
+            generation: st.manifest.generation,
+            tombstones: st.tombstones.len(),
+        }
+    }
+
+    /// 删除 manifest 未引用的段/墓碑/临时文件；旧段仍被 manifest 引用时保留。
+    pub fn garbage_collect(&self) -> Result<()> {
+        let state = self.state.read();
+        let mut keep: HashSet<String> = HashSet::new();
+        keep.insert(MANIFEST_FILE.to_string());
+        keep.insert(META_MARKER_FILE.to_string());
+        keep.insert(SCHEMA_VERSION_FILE.to_string());
+        for s in &state.manifest.segments {
+            keep.insert(s.file.clone());
+            keep.insert(s.meta.clone());
+        }
+        if let Some(t) = &state.manifest.tombstones {
+            keep.insert(t.clone());
+        }
+        drop(state);
+        let Ok(rd) = fs::read_dir(&self.dir) else {
+            return Ok(());
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let looks_tmp = name.contains(".tmp-");
+            let looks_seg = name.starts_with("seg-");
+            let looks_tomb = name.starts_with("tombstones-");
+            if (looks_tmp || looks_seg || looks_tomb) && !keep.contains(&name) {
+                // 仅清理本引擎格式文件，不碰 doctext/其他文件。
+                let p = ent.path();
+                if p.is_file() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 小库（<=10 万有效文档）合并为单段并清墓碑；大库只做垃圾文件回收，避免
+    /// 常驻构建把百万文档 postings 一次性堆进内存（P2 的内存预算是硬指标）。
+    pub fn optimize(&self) -> Result<()> {
+        if self.read_only {
+            return Err(index_err("light reader 不可写"));
+        }
+        let _commit_guard = self.commit_lock.lock();
+        self.reload()?;
+        let old = self.state.read();
+        let total_docs = old.manifest.live_docs;
+        let need_merge = old.segments.len() > 1 || !old.tombstones.is_empty();
+        if total_docs == 0 || !need_merge || total_docs > 100_000 {
+            drop(old);
+            return self.garbage_collect();
+        }
+        let old_manifest = old.manifest.clone();
+        let snapshot = SnapshotClone::from_state(&old);
+        drop(old);
+        let docs = self.collect_active_docs_in_snapshot(&snapshot)?;
+        let generation = old_manifest.generation + 1;
+        let sid = old_manifest.next_segment_id;
+        let seg_file = format!("seg-{sid:010}.fxlight");
+        let meta_file = format!("seg-{sid:010}.fxmeta");
+        let mut builder = LightIndexBuilder::new();
+        let mut meta_builder = SegmentMetaBuilder::new();
+        for (key, record, text) in &docs {
+            builder.add_document(*key, text)?;
+            meta_builder.push(record.clone());
+        }
+        let prints = builder.print_count() as u64;
+        let doc_count = builder.doc_count() as u64;
+        let seg_path = self.dir.join(&seg_file);
+        let meta_path = self.dir.join(&meta_file);
+        builder.finish(&seg_path)?;
+        meta_builder.finish(&meta_path)?;
+        let bytes = fs::metadata(&seg_path).map(|m| m.len()).unwrap_or(0)
+            + fs::metadata(&meta_path).map(|m| m.len()).unwrap_or(0);
+        let new_manifest = LightManifest {
+            format_version: 1,
+            generation,
+            next_segment_id: sid + 1,
+            live_docs: doc_count,
+            segments: vec![SegmentDef {
+                id: sid,
+                file: seg_file.clone(),
+                meta: meta_file.clone(),
+                docs: doc_count,
+                prints,
+                bytes,
+            }],
+            tombstones: None,
+        };
+        write_manifest_atomic(&self.dir, &new_manifest)?;
+        write_meta_marker(&self.dir, generation)?;
+        let index = Arc::new(LightIndex::open(&seg_path)?);
+        let meta = Arc::new(SegmentMeta::open(&meta_path)?);
+        *self.state.write() = LoadedState {
+            manifest: new_manifest,
+            segments: vec![LoadedSegment {
+                def: SegmentDef {
+                    id: sid,
+                    file: seg_file,
+                    meta: meta_file,
+                    docs: doc_count,
+                    prints,
+                    bytes,
+                },
+                index,
+                meta,
+            }],
+            tombstones: HashMap::new(),
+        };
+        let _ = self.garbage_collect();
+        Ok(())
+    }
+
+    fn collect_active_docs_in_snapshot(
+        &self,
+        snapshot: &SnapshotClone,
+    ) -> Result<Vec<(u64, DocMetaRecord, String)>> {
+        let mut out = Vec::new();
+        // 旧段按 id 升序，通过 lookup_in_snapshot 只收当前有效文档。
+        for idx in 0..snapshot.segment_handles.len() {
+            let (sid, index, meta) = &snapshot.segment_handles[idx];
+            for doc_id in 0..index.doc_count() {
+                let key = index.doc_key_at(doc_id)?;
+                if snapshot.lookup(key) != Some((*sid, doc_id)) {
+                    continue;
+                }
+                let record = meta.record(doc_id)?;
+                let text = index.text_for_doc(doc_id)?;
+                out.push((key, record, text));
+            }
+        }
+        out.sort_unstable_by_key(|(k, _, _)| *k);
+        Ok(out)
+    }
+
+    /// 供拼音辅库回填：按当前有效文档遍历（返回元数据与解码后的文本）。
+    pub fn for_each_active_doc(
+        &self,
+        mut f: impl FnMut(&DocMetaRecord, &str) -> Result<()>,
+    ) -> Result<u64> {
+        self.reload()?;
+        let state = self.state.read();
+        let mut count = 0u64;
+        for seg in state.segments.iter().rev() {
+            for doc_id in 0..seg.index.doc_count() {
+                let key = seg.index.doc_key_at(doc_id)?;
+                if Self::lookup_in_state(&state, key) != Some((seg.def.id, doc_id)) {
+                    continue;
+                }
+                let record = seg.meta.record(doc_id)?;
+                let text = seg.index.text_for_doc(doc_id)?;
+                f(&record, &text)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn doctext_store(&self) -> &Arc<crate::doctext::DocTextStore> {
+        &self.doctext
+    }
+
+    pub fn gc_doctext(&self) -> Result<crate::doctext::DocTextGcStats> {
+        self.doctext.gc()
+    }
+
+    // -----------------------------------------------------------------------
+    // Lookup by key for snippets / full text
+    // -----------------------------------------------------------------------
+
+    fn text_of(&self, seg: &LoadedSegment, doc_id: u32) -> Result<Arc<String>> {
+        let cache_key = (seg.def.id, doc_id);
+        if let Some(hit) = self.text_cache.lock().get(&cache_key) {
+            return Ok(hit);
+        }
+        let text = Arc::new(seg.index.text_for_doc(doc_id)?);
+        self.text_cache.lock().put(cache_key, text.clone());
+        Ok(text)
+    }
+
+    fn lookup_doc(&self, key: u64) -> Option<(DocMetaRecord, Arc<String>)> {
+        let state = self.state.read();
+        let (sid, doc_id) = Self::lookup_in_state(&state, key)?;
+        let seg = Self::find_segment(&state, sid)?;
+        let record = seg.meta.record(doc_id).ok()?;
+        let text = self.text_of(seg, doc_id).ok()?;
+        Some((record, text))
+    }
+
+    pub fn text_for_key(&self, key: u64) -> Option<String> {
+        self.lookup_doc(key).map(|(_, t)| t.as_str().to_owned())
+    }
+
+    // -----------------------------------------------------------------------
+    // Search
+    // -----------------------------------------------------------------------
+
+    pub fn search_ids(&self, query_text: &str, limit: usize) -> Result<Vec<(String, u64, f32)>> {
+        self.search_ids_mode(query_text, limit, MatchMode::Any)
+    }
+
+    pub fn search_ids_mode(
+        &self,
+        query_text: &str,
+        limit: usize,
+        mode: MatchMode,
+    ) -> Result<Vec<(String, u64, f32)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let _ = self.reload();
+        let state = self.state.read();
+        let parsed = split_filters(query_text);
+        let words: Vec<String> = if parsed.text.trim().is_empty() {
+            Vec::new()
+        } else {
+            match mode {
+                MatchMode::Exact => vec![parsed.text.trim().to_lowercase()],
+                _ => parsed
+                    .text
+                    .split_whitespace()
+                    .map(|w| w.to_lowercase())
+                    .filter(|w| !w.is_empty())
+                    .collect(),
+            }
+        };
+
+        // 先按段构造候选（按段 id 降序，保证新版本优先）。
+        let mut hits: Vec<(String, u64, f32)> = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let scan_cap = limit.saturating_mul(24).max(20_000);
+
+        for seg in state.segments.iter().rev() {
+            let seg_docs = seg.index.doc_count();
+            if seg_docs == 0 {
+                continue;
+            }
+            let candidates: Vec<u32> = if words.is_empty() {
+                // 仅过滤条件：扫全段，过滤后收集。
+                (0..seg_docs).collect()
+            } else {
+                self.candidate_docs_in_segment(seg, &words, mode, scan_cap.min(seg_docs as usize))?
+            };
+            for doc_id in candidates {
+                if hits.len() >= limit {
+                    break;
+                }
+                let key = seg.index.doc_key_at(doc_id)?;
+                if seen.contains(&key) {
+                    continue;
+                }
+                if Self::lookup_in_state(&state, key) != Some((seg.def.id, doc_id)) {
+                    continue;
+                }
+                let record = seg.meta.record(doc_id)?;
+                if !doc_matches_filters(&record, &parsed.filters) {
+                    continue;
+                }
+                let score = if words.is_empty() {
+                    1.0
+                } else {
+                    let text = seg.index.text_for_doc(doc_id)?;
+                    match score_text(&text, &words, mode) {
+                        Some(s) => s,
+                        None => continue,
+                    }
+                };
+                seen.insert(key);
+                hits.push((record.volume_id, record.frn, score));
+            }
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        // 轻量打分：稳定按分数降序（同分保持段/文档顺序）。
+        hits.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    fn candidate_docs_in_segment(
+        &self,
+        seg: &LoadedSegment,
+        words: &[String],
+        mode: MatchMode,
+        cap: usize,
+    ) -> Result<Vec<u32>> {
+        let seg_docs = seg.index.doc_count();
+        let all_docs = || (0..seg_docs).collect::<Vec<u32>>();
+        if words.is_empty() {
+            return Ok(all_docs());
+        }
+        match mode {
+            MatchMode::Any => {
+                let mut union: Vec<u32> = Vec::new();
+                let mut seen: HashSet<u32> = HashSet::new();
+                for w in words {
+                    let grams = analyze_query_grams(w);
+                    if grams.is_empty() {
+                        // 有无法 gram 化的词（纯标点/非 ASCII 字母）：Any 需要全段验证。
+                        if text_word_has_any_alnum(w) {
+                            return Ok(all_docs());
+                        }
+                        continue;
+                    }
+                    let docs = seg.index.candidate_docs_for_grams(&grams, cap)?;
+                    for d in docs {
+                        if seen.insert(d) {
+                            union.push(d);
+                            if union.len() >= cap {
+                                return Ok(union);
+                            }
+                        }
+                    }
+                }
+                Ok(union)
+            }
+            MatchMode::All => {
+                let mut result: Option<HashSet<u32>> = None;
+                for w in words {
+                    let grams = analyze_query_grams(w);
+                    if grams.is_empty() {
+                        if text_word_has_any_alnum(w) {
+                            return Ok(all_docs());
+                        }
+                        continue;
+                    }
+                    let docs: HashSet<u32> =
+                        seg.index.candidate_docs_for_grams(&grams, cap)?.into_iter().collect();
+                    result = Some(match result {
+                        None => docs,
+                        Some(prev) => prev.intersection(&docs).copied().collect(),
+                    });
+                    if result.as_ref().is_some_and(|r| r.is_empty()) {
+                        return Ok(Vec::new());
+                    }
+                }
+                let mut out: Vec<u32> = result.unwrap_or_default().into_iter().collect();
+                out.sort_unstable();
+                Ok(out)
+            }
+            MatchMode::Exact => {
+                // 合并所有词的重叠 gram；若查询含非空白拼接的完整短语，直接对整串
+                // 取 gram 可收紧候选，但词间空格会破坏 ASCII 3-gram；按词取 AND 近似，
+                // 最终由 score_text 校验顺序与连续性。
+                let mut result: Option<HashSet<u32>> = None;
+                for w in words {
+                    let grams = analyze_query_grams(w);
+                    if grams.is_empty() {
+                        if text_word_has_any_alnum(w) {
+                            return Ok(all_docs());
+                        }
+                        continue;
+                    }
+                    let docs: HashSet<u32> =
+                        seg.index.candidate_docs_for_grams(&grams, cap)?.into_iter().collect();
+                    result = Some(match result {
+                        None => docs,
+                        Some(prev) => prev.intersection(&docs).copied().collect(),
+                    });
+                    if result.as_ref().is_some_and(|r| r.is_empty()) {
+                        return Ok(Vec::new());
+                    }
+                }
+                let mut out: Vec<u32> = result.unwrap_or_default().into_iter().collect();
+                out.sort_unstable();
+                Ok(out)
+            }
+        }
+    }
+
+    /// 拼音辅库查询：`for_full` 区分全拼（音节连写，严格连续/尾部前缀）与首字母
+    /// （前缀 OR）。主库/辅库都是同一 LightContentIndex，只是 body 文本不同。
+    pub fn search_pinyin(
+        &self,
+        query_text: &str,
+        limit: usize,
+        for_full: bool,
+    ) -> Result<Vec<(String, u64, f32)>> {
+        if limit == 0 || !query_text.is_ascii() {
+            return Ok(Vec::new());
+        }
+        let _ = self.reload();
+        let state = self.state.read();
+        let terms: Vec<String> = query_text
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric()))
+            .collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut hits = Vec::new();
+        let mut seen = HashSet::new();
+        let scan_cap = limit.saturating_mul(24).max(20_000);
+        for seg in state.segments.iter().rev() {
+            let candidates = pinyin_candidates_in_segment(seg, &terms, for_full, scan_cap)?;
+            for doc_id in candidates {
+                if hits.len() >= limit {
+                    break;
+                }
+                let key = seg.index.doc_key_at(doc_id)?;
+                if seen.contains(&key) {
+                    continue;
+                }
+                if Self::lookup_in_state(&state, key) != Some((seg.def.id, doc_id)) {
+                    continue;
+                }
+                let record = seg.meta.record(doc_id)?;
+                let text = seg.index.text_for_doc(doc_id)?;
+                let Some(score) = pinyin_text_score(&text, &terms, for_full) else {
+                    continue;
+                };
+                seen.insert(key);
+                hits.push((record.volume_id, record.frn, score));
+            }
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        hits.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    pub fn search(&self, query_text: &str, limit: usize) -> Result<Vec<ContentHit>> {
+        let ids = self.search_ids_mode(query_text, limit, MatchMode::Any)?;
+        let terms = crate::index::content_needles(query_text);
+        let mut out = Vec::with_capacity(ids.len());
+        let cap = ids.len().min(5);
+        for (i, (volume_id, frn, score)) in ids.into_iter().enumerate() {
+            let snippet = if i < cap && !terms.is_empty() {
+                let key = doc_key(&volume_id, frn);
+                self.lookup_doc(key)
+                    .and_then(|(_, text)| build_snippet(text.as_str(), query_text, &terms, 0))
+                    .map(|(html, _, _)| html)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            out.push(ContentHit {
+                volume_id,
+                frn,
+                score,
+                snippet,
+            });
+        }
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // Snippets / preview
+    // -----------------------------------------------------------------------
+
+    pub fn snippets_for_keys(
+        &self,
+        query_text: &str,
+        keys: &[u64],
+        cap: usize,
+    ) -> Result<HashMap<u64, String>> {
+        Ok(self
+            .snippets_for_keys_windowed(query_text, keys, cap, 0)?
+            .into_iter()
+            .map(|(k, (html, _, _))| (k, html))
+            .collect())
+    }
+
+    pub fn snippets_for_keys_windowed(
+        &self,
+        query_text: &str,
+        keys: &[u64],
+        cap: usize,
+        window_idx: usize,
+    ) -> Result<HashMap<u64, (String, usize, usize)>> {
+        let mut out = HashMap::new();
+        if keys.is_empty() || cap == 0 {
+            return Ok(out);
+        }
+        let started = Instant::now();
+        let terms = crate::index::content_needles(query_text);
+        if terms.is_empty() {
+            return Ok(out);
+        }
+        let _ = self.reload();
+        for key in keys.iter().take(cap) {
+            if started.elapsed().as_millis() as u64 >= SNIPPET_LIST_BUDGET_MS {
+                break;
+            }
+            let ckey = (*key, query_text.to_string(), window_idx);
+            if let Some(hit) = self.snippets.lock().get(&ckey) {
+                out.insert(*key, hit);
+                continue;
+            }
+            let state = self.state.read();
+            let Some((sid, doc_id)) = Self::lookup_in_state(&state, *key) else {
+                continue;
+            };
+            let Some(seg) = Self::find_segment(&state, sid) else {
+                continue;
+            };
+            let Ok(record) = seg.meta.record(doc_id) else {
+                continue;
+            };
+            if record.size > SNIPPET_LIST_MAX_BYTES {
+                continue;
+            }
+            let Ok(text) = seg.index.text_for_doc(doc_id) else {
+                continue;
+            };
+            drop(state);
+            let Some(v) = build_snippet(&text, query_text, &terms, window_idx) else {
+                continue;
+            };
+            self.snippets.lock().put(ckey, v.clone());
+            out.insert(*key, v);
+        }
+        Ok(out)
+    }
+
+    pub fn all_windows_for_key(
+        &self,
+        query_text: &str,
+        key: u64,
+        cap: usize,
+    ) -> Result<Option<(Vec<(usize, String)>, usize)>> {
+        if cap == 0 {
+            return Ok(None);
+        }
+        let terms = crate::index::content_needles(query_text);
+        if terms.is_empty() {
+            return Ok(None);
+        }
+        let _ = self.reload();
+        let state = self.state.read();
+        let Some((sid, doc_id)) = Self::lookup_in_state(&state, key) else {
+            return Ok(None);
+        };
+        let Some(seg) = Self::find_segment(&state, sid) else {
+            return Ok(None);
+        };
+        let record = seg.meta.record(doc_id)?;
+        if record.size > SNIPPET_LIST_MAX_BYTES {
+            return Ok(None);
+        }
+        let text = seg.index.text_for_doc(doc_id)?;
+        drop(state);
+        Ok(crate::snippet::windows_for_text(&text, query_text, &terms, cap))
+    }
+
+    pub fn full_text_for_key(
+        &self,
+        query_text: &str,
+        key: u64,
+        wire_cap: usize,
+    ) -> Result<Option<(String, Vec<(usize, usize)>, usize, bool)>> {
+        let terms = crate::index::content_needles(query_text);
+        if terms.is_empty() {
+            return Ok(None);
+        }
+        let Some((_, text)) = self.lookup_doc(key) else {
+            return Ok(None);
+        };
+        let text: &str = text.as_str();
+        let mut spans = crate::snippet::match_spans(text, &terms);
+        let total = spans.len();
+        let mut out = text.to_owned();
+        let mut truncated = false;
+        if out.len() > wire_cap {
+            let mut n = wire_cap.min(out.len());
+            while !out.is_char_boundary(n) {
+                n -= 1;
+            }
+            out.truncate(n);
+            out.push_str("\n[内容过长，仅显示开头部分]");
+            truncated = true;
+        }
+        spans.retain(|(a, _)| *a < out.len());
+        Ok(Some((out, spans, total, truncated)))
+    }
+
+    pub fn flags_for_keys(
+        &self,
+        keys: &[u64],
+        cap: usize,
+    ) -> Result<HashMap<u64, ContentDocFlags>> {
+        let mut out = HashMap::new();
+        if keys.is_empty() || cap == 0 {
+            return Ok(out);
+        }
+        let _ = self.reload();
+        let state = self.state.read();
+        for key in keys.iter().take(cap) {
+            let Some((sid, doc_id)) = Self::lookup_in_state(&state, *key) else {
+                continue;
+            };
+            let Some(seg) = Self::find_segment(&state, sid) else {
+                continue;
+            };
+            let Ok(record) = seg.meta.record(doc_id) else {
+                continue;
+            };
+            let flags = record.content_flags();
+            if flags.has_macros || flags.encrypted || flags.partial {
+                out.insert(*key, flags);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl findx2_core::ContentSearch for LightContentIndex {
+    fn search_content(
+        &self,
+        query: &str,
+        limit: usize,
+        mode: findx2_core::ContentMatchMode,
+    ) -> std::result::Result<Vec<(String, u64)>, findx2_core::Error> {
+        let m = match mode {
+            findx2_core::ContentMatchMode::Exact => MatchMode::Exact,
+            findx2_core::ContentMatchMode::All => MatchMode::All,
+            findx2_core::ContentMatchMode::Any => MatchMode::Any,
+        };
+        self.search_ids_mode(query, limit, m)
+            .map(|hits| hits.into_iter().map(|(v, f, _)| (v, f)).collect())
+            .map_err(|e| findx2_core::Error::Persist(format!("内容索引查询失败: {e}")))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot helper (for commit/optimize while mutating state)
+// ---------------------------------------------------------------------------
+
+struct SnapshotClone {
+    segment_handles: Vec<(u64, Arc<LightIndex>, Arc<SegmentMeta>)>,
+    tombstones: HashMap<u64, u64>,
+}
+
+impl SnapshotClone {
+    fn from_state(state: &LoadedState) -> Self {
+        Self {
+            segment_handles: state
+                .segments
+                .iter()
+                .map(|s| (s.def.id, s.index.clone(), s.meta.clone()))
+                .collect(),
+            tombstones: state.tombstones.clone(),
+        }
+    }
+
+    fn lookup(&self, key: u64) -> Option<(u64, u32)> {
+        let hide_before = self.tombstones.get(&key).copied().unwrap_or(0);
+        for (sid, index, meta) in self.segment_handles.iter().rev() {
+            if *sid < hide_before {
+                continue;
+            }
+            let _ = index;
+            if let Ok(Some(doc_id)) = meta.lookup_key(key) {
+                return Some((*sid, doc_id));
+            }
+        }
+        None
+    }
+
+    fn active(&self, key: u64) -> bool {
+        self.lookup(key).is_some()
+    }
+}
+
+fn write_meta_marker(dir: &Path, generation: u64) -> Result<()> {
+    // 供服务/CLI 检查目录已建成；同时明确标记 light 引擎。
+    let marker = serde_json::json!({
+        "engine": "light",
+        "format_version": 1,
+        "generation": generation,
+    });
+    let path = dir.join(META_MARKER_FILE);
+    let tmp = tmp_sibling(&path);
+    let bytes = serde_json::to_vec(&marker).unwrap_or_default();
+    {
+        let mut f = File::create(&tmp).map_err(|e| io_err(&tmp, e))?;
+        f.write_all(&bytes).map_err(|e| io_err(&tmp, e))?;
+    }
+    fs::rename(&tmp, &path).map_err(|e| io_err(&path, e))?;
+    Ok(())
+}
+
+pub fn is_light_dir(dir: &Path) -> bool {
+    dir.join(MANIFEST_FILE).is_file()
+}
+
+/// 只读文档数（不打开段/mmap）：读 manifest 的 live_docs。
+pub fn manifest_live_docs(dir: &Path) -> Option<u64> {
+    let raw = fs::read(dir.join(MANIFEST_FILE)).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    v.get("live_docs").and_then(|x| x.as_u64())
+}
+
+// ---------------------------------------------------------------------------
+// Text matching / scoring
+// ---------------------------------------------------------------------------
+
+fn text_word_has_any_alnum(word: &str) -> bool {
+    word.chars().any(|c| c.is_alphanumeric())
+}
+
+fn normalize_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            if ch.is_ascii_uppercase() {
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                out.push(ch);
+            }
+            last_space = false;
+        }
+    }
+    out
+}
+
+fn count_occurrences(hay: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut from = 0usize;
+    let mut n = 0usize;
+    while let Some(p) = hay[from..].find(needle) {
+        n += 1;
+        from += p + needle.len().max(1);
+        if n >= 200 {
+            break;
+        }
+    }
+    n
+}
+
+/// 文本验证 + 轻量打分；不匹配返回 None（score>0，无命中词但过滤命中时可 0）。
+fn score_text(text: &str, words: &[String], mode: MatchMode) -> Option<f32> {
+    if words.is_empty() {
+        return Some(1.0);
+    }
+    let hay = normalize_ws(text);
+    let q: Vec<String> = words
+        .iter()
+        .map(|w| normalize_ws(w).trim().to_string())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if q.is_empty() {
+        return None;
+    }
+    match mode {
+        MatchMode::Exact => {
+            // 整串按空白分词后要求按顺序连续出现（允许词间只隔空白/标点，复刻短语语义）。
+            let mut rest = hay.as_str();
+            let mut score = 0.0f32;
+            for w in &q {
+                let pos = rest.find(w.as_str())?;
+                let occ = count_occurrences(rest, w);
+                score += 1.0 + (occ.saturating_sub(1)).min(20) as f32 * 0.1;
+                rest = &rest[pos + w.len()..];
+            }
+            Some(score.max(1.0))
+        }
+        MatchMode::All => {
+            let mut score = 0.0f32;
+            for w in &q {
+                let occ = count_occurrences(&hay, w);
+                if occ == 0 {
+                    return None;
+                }
+                score += 1.0 + (occ - 1).min(20) as f32 * 0.1;
+            }
+            Some(score.max(1.0))
+        }
+        MatchMode::Any => {
+            let mut score = 0.0f32;
+            let mut hit = false;
+            for w in &q {
+                let occ = count_occurrences(&hay, w);
+                if occ > 0 {
+                    hit = true;
+                    score += 1.0 + (occ - 1).min(20) as f32 * 0.1;
+                }
+            }
+            if hit {
+                Some(score.max(1.0))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pinyin query candidate + validation
+// ---------------------------------------------------------------------------
+
+/// 词前缀候选：>=3 字节用 3-gram，1–2 字节用前缀 token。
+fn prefix_candidate_docs(
+    seg: &LoadedSegment,
+    token: &str,
+    cap: usize,
+) -> Result<Vec<u32>> {
+    let grams = prefix_query_grams(token);
+    if grams.is_empty() {
+        return Ok((0..seg.index.doc_count()).collect());
+    }
+    seg.index.candidate_docs_for_grams(&grams, cap)
+}
+
+fn intersect_doc_sets(a: Vec<u32>, b: &[u32]) -> Vec<u32> {
+    let bset: HashSet<u32> = b.iter().copied().collect();
+    a.into_iter().filter(|d| bset.contains(d)).collect()
+}
+
+fn pinyin_candidates_in_segment(
+    seg: &LoadedSegment,
+    terms: &[String],
+    for_full: bool,
+    cap: usize,
+) -> Result<Vec<u32>> {
+    let seg_docs = seg.index.doc_count();
+    let all_docs = || (0..seg_docs).collect::<Vec<u32>>();
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !for_full {
+        // 首字母侧：单 token 前缀 OR（多 token 也 OR，对齐旧路径）。
+        let mut union = Vec::new();
+        let mut seen = HashSet::new();
+        for t in terms {
+            for d in prefix_candidate_docs(seg, t, cap)? {
+                if seen.insert(d) {
+                    union.push(d);
+                    if union.len() >= cap {
+                        return Ok(union);
+                    }
+                }
+            }
+        }
+        return Ok(union);
+    }
+    if terms.len() > 1 {
+        let mut union = Vec::new();
+        let mut seen = HashSet::new();
+        for t in terms {
+            for d in prefix_candidate_docs(seg, t, cap)? {
+                if seen.insert(d) {
+                    union.push(d);
+                    if union.len() >= cap {
+                        return Ok(union);
+                    }
+                }
+            }
+        }
+        return Ok(union);
+    }
+    let t = &terms[0];
+    let Some((heads, tail)) = crate::pinyin_aux::split_pinyin_query(t) else {
+        return prefix_candidate_docs(seg, t, cap);
+    };
+    if heads.is_empty() || (heads.len() < 2 && tail.is_empty()) {
+        // 单音节整词：直接前缀候选（模糊音由验证侧兜底；单音节模糊需求低）。
+        return prefix_candidate_docs(seg, t, cap);
+    }
+    // 连写多音节（或单音节 + 半截尾音）：模糊音展开候选（上限 16 组合）：
+    // 每音节精确 + 模糊变体取交集后并集；尾音作为前缀候选再交集。
+    let mut combos: Vec<Vec<String>> = vec![Vec::new()];
+    for h in &heads {
+        let mut opts = vec![h.clone()];
+        for v in crate::pinyin_aux::fuzzy_variants(h) {
+            if !opts.iter().any(|x| x == v) {
+                opts.push(v.to_string());
+            }
+        }
+        if combos.len() * opts.len() > 16 {
+            combos.clear();
+            combos.push(heads.clone());
+            break;
+        }
+        let mut next = Vec::new();
+        for c in &combos {
+            for o in &opts {
+                let mut n = c.clone();
+                n.push(o.clone());
+                next.push(n);
+            }
+        }
+        combos = next;
+    }
+    let mut union = Vec::new();
+    let mut seen = HashSet::new();
+    for combo in combos {
+        let mut cand: Option<Vec<u32>> = None;
+        for h in &combo {
+            let docs = prefix_candidate_docs(seg, h, seg_docs as usize)?;
+            cand = Some(match cand {
+                None => docs,
+                Some(prev) => intersect_doc_sets(prev, &docs),
+            });
+            if cand.as_ref().is_some_and(|c| c.is_empty()) {
+                break;
+            }
+        }
+        if !tail.is_empty() {
+            if let Some(mut cur) = cand.take() {
+                let docs = prefix_candidate_docs(seg, &tail, seg_docs as usize)?;
+                cur = intersect_doc_sets(cur, &docs);
+                cand = Some(cur);
+            }
+        }
+        for d in cand.unwrap_or_default() {
+            if seen.insert(d) {
+                union.push(d);
+                if union.len() >= cap {
+                    return Ok(union);
+                }
+            }
+        }
+    }
+    let _ = all_docs;
+    Ok(union)
+}
+
+fn fuzzy_eq(a: &str, b: &str) -> bool {
+    a == b
+        || crate::pinyin_aux::fuzzy_variants(b)
+            .iter()
+            .any(|v| *v == a)
+}
+
+fn pinyin_text_score(text: &str, terms: &[String], for_full: bool) -> Option<f32> {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    if toks.is_empty() {
+        return None;
+    }
+    if !for_full || terms.len() > 1 {
+        let mut score = 0.0f32;
+        for q in terms {
+            if toks.iter().any(|t| t.starts_with(q.as_str())) {
+                score += 1.0;
+            }
+        }
+        return (score > 0.0).then_some(score);
+    }
+    let q = &terms[0];
+    if let Some((heads, tail)) = crate::pinyin_aux::split_pinyin_query(q) {
+        if !heads.is_empty() && (heads.len() >= 2 || !tail.is_empty()) {
+            if tail.is_empty() {
+                // 严格连续音节序列（模糊音逐音节展开）。
+                if toks.len() < heads.len() {
+                    return None;
+                }
+                let mut matched = false;
+                for i in 0..=toks.len() - heads.len() {
+                    if heads
+                        .iter()
+                        .enumerate()
+                        .all(|(j, h)| fuzzy_eq(toks[i + j], h))
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+                return matched.then_some(1.0);
+            }
+            // 尾部半音节：所有 heads 存在（模糊音）+ 某个 token 以 tail 为前缀。
+            let all_heads = heads
+                .iter()
+                .all(|h| toks.iter().any(|t| fuzzy_eq(t, h)));
+            let tail_ok = toks.iter().any(|t| t.starts_with(tail.as_str()));
+            return (all_heads && tail_ok).then_some(1.0);
+        }
+        // 单音节 + 无尾音：按该音节前缀匹配（例如 quan -> quan wen）。
+        if heads.len() == 1 && tail.is_empty() {
+            let h = &heads[0];
+            if toks.iter().any(|t| t.starts_with(h.as_str())) {
+                return Some(1.0);
+            }
+            return None;
+        }
+    }
+    if toks.iter().any(|t| t.starts_with(q.as_str())) {
+        Some(1.0)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snippet helper
+// ---------------------------------------------------------------------------
+
+fn build_snippet(
+    text: &str,
+    query_text: &str,
+    terms: &[String],
+    window_idx: usize,
+) -> Option<(String, usize, usize)> {
+    match crate::snippet::make_snippet_windowed(text, terms, window_idx) {
+        Some(v) => Some(v),
+        None if query_text.is_ascii() && window_idx == 0 => {
+            crate::snippet::head_snippet(text).map(|html| (html, 1, 0))
+        }
+        None => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aux build helper (main light -> pinyin light)
+// ---------------------------------------------------------------------------
+
+pub fn build_pinyin_aux_from_light_main(
+    main_dir: &Path,
+    ini_dir: &Path,
+    full_dir: &Path,
+    rebuild: bool,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<crate::pinyin_aux::AuxStats> {
+    if rebuild {
+        for d in [ini_dir, full_dir] {
+            if d.exists() {
+                fs::remove_dir_all(d).map_err(|e| io_err(d, e))?;
+            }
+        }
+    }
+    let main = LightContentIndex::open_reader(main_dir)?;
+    let aux_ini = crate::index::open_or_create(ini_dir)?;
+    let aux_full = crate::index::open_or_create(full_dir)?;
+    let mut st = crate::pinyin_aux::AuxStats::default();
+    let mut scanned = 0u64;
+    main.for_each_active_doc(|record, text| {
+        scanned += 1;
+        let (ini_text, full_text) = crate::pinyin_aux::pinyin_texts(text);
+        let meta = record.to_doc_meta();
+        if !ini_text.is_empty() {
+            aux_ini.index_doc(&meta, &ini_text)?;
+            st.docs_ini += 1;
+        }
+        if !full_text.is_empty() {
+            aux_full.index_doc(&meta, &full_text)?;
+            st.docs_full += 1;
+        }
+        if !ini_text.is_empty() || !full_text.is_empty() {
+            st.docs += 1;
+        }
+        if !progress(scanned, st.docs) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    })?;
+    aux_ini.commit()?;
+    aux_full.commit()?;
+    let _ = aux_ini.optimize();
+    let _ = aux_full.optimize();
+    aux_ini.commit()?;
+    aux_full.commit()?;
+    Ok(st)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::{open_or_create, MatchMode};
+    use crate::DocMeta;
+    use tempfile::tempdir;
+
+    fn meta(frn: u64, volume: &str) -> DocMeta {
+        DocMeta {
+            frn,
+            volume_id: volume.into(),
+            path: format!("f{frn}.txt"),
+            mtime: 0,
+            size: 0,
+            meta: Default::default(),
+            tags: Vec::new(),
+            fingerprint: None,
+        }
+    }
+
+    #[test]
+    fn multi_segment_commit_upsert_delete_and_reload() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        assert!(idx.is_light());
+        idx.index_doc(&meta(1, "v"), "青松数赋教育平台").unwrap();
+        idx.index_doc(&meta(2, "v"), "马加入春天").unwrap();
+        idx.commit().unwrap();
+        assert_eq!(idx.num_docs(), 2);
+        assert_eq!(idx.segment_count(), 1);
+
+        // 第二个段：upsert 1 + 新增 3。
+        idx.index_doc(&meta(1, "v"), "马春天采访文稿").unwrap();
+        idx.index_doc(&meta(3, "v"), "山东哈尔滨理工大学").unwrap();
+        idx.commit().unwrap();
+        assert_eq!(idx.num_docs(), 3);
+        assert_eq!(idx.segment_count(), 2);
+        let hit = idx.search_ids_mode("马春天", 10, MatchMode::All).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].1, 1);
+        assert!(idx.search_ids_mode("青松数赋", 10, MatchMode::All).unwrap().is_empty());
+
+        // 删除 2，再删后搜不到；live_docs 同步减。
+        idx.delete_by_frn("v", 2).unwrap();
+        idx.commit().unwrap();
+        assert_eq!(idx.num_docs(), 2);
+        assert!(idx.search_ids_mode("马加入春天", 10, MatchMode::All).unwrap().is_empty());
+
+        // 只读打开模拟 reload：看到最新 generation / 墓碑。
+        let r = LightContentIndex::open_reader(dir.path()).unwrap();
+        assert_eq!(r.num_docs(), 2);
+        assert_eq!(r.search_ids("马春天", 10).unwrap().len(), 1);
+        assert!(r.search_ids("山东", 10).unwrap().iter().any(|(_, f, _)| *f == 3));
+    }
+
+    #[test]
+    fn filters_short_ascii_modes_and_snippets() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        let mut m1 = meta(1, "v");
+        m1.meta.facts.macros = true;
+        m1.tags = vec!["合同".into()];
+        m1.size = 10;
+        idx.index_doc(&m1, "季度报告 青松 ab").unwrap();
+        idx.index_doc(&meta(2, "v"), "季度报告 青松 abc").unwrap();
+        idx.index_doc(&meta(3, "v"), "我不含目标词").unwrap();
+        idx.commit().unwrap();
+
+        assert_eq!(idx.search_ids("has:macros", 10).unwrap().len(), 1);
+        assert_eq!(idx.search_ids("tag:合同", 10).unwrap().len(), 1);
+        assert_eq!(idx.search_ids("季度报告 -tag:合同", 10).unwrap().len(), 1);
+        assert_eq!(idx.search_ids("ab", 10).unwrap().len(), 1);
+        assert_eq!(idx.search_ids("abc", 10).unwrap().len(), 1);
+        assert!(idx.search_ids("xy", 10).unwrap().is_empty());
+
+        let all = idx
+            .search_ids_mode("青松 季度", 10, MatchMode::All)
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        let exact = idx
+            .search_ids_mode("季度报告 青松", 10, MatchMode::Exact)
+            .unwrap();
+        assert_eq!(exact.len(), 2);
+        let exact_bad = idx
+            .search_ids_mode("青松 季度", 10, MatchMode::Exact)
+            .unwrap();
+        assert!(exact_bad.is_empty());
+
+        let key = doc_key("v", 1);
+        let sn = idx.snippets_for_keys("青松", &[key], 10).unwrap();
+        assert!(sn.get(&key).is_some_and(|h| h.contains("<b>青松</b>")));
+        let win = idx.all_windows_for_key("青松", key, 10).unwrap().unwrap();
+        assert_eq!(win.1, 1);
+        let full = idx.full_text_for_key("青松", key, 1024).unwrap().unwrap();
+        assert!(full.0.contains("青松"));
+        let flags = idx.flags_for_keys(&[key], 10).unwrap();
+        assert!(flags.get(&key).is_some_and(|f| f.has_macros));
+    }
+
+    #[test]
+    fn light_main_pinyin_aux_and_reader_roundtrip() {
+        let dir = tempdir().unwrap();
+        let index_bin = dir.path().join("index.bin");
+        let main = open_or_create(&crate::content_dir_for(&index_bin)).unwrap();
+        assert!(main.is_light());
+        main.index_doc(&meta(1, "v"), "张三是山东青松教育科技有限公司员工")
+            .unwrap();
+        main.index_doc(&meta(2, "v"), "马春天采访文稿").unwrap();
+        main.commit().unwrap();
+        assert_eq!(crate::index::doc_count_readonly(&index_bin), Some(2));
+
+        let r = crate::index::open_reader(&crate::content_dir_for(&index_bin)).unwrap();
+        assert!(r.is_light());
+        assert_eq!(r.search_ids("青松", 10).unwrap().len(), 1);
+
+        let stats = crate::pinyin_aux::build_aux_from_index(&index_bin, true, |_, _| true).unwrap();
+        assert_eq!(stats.docs, 2);
+        let (ini, full) = crate::pinyin_aux::open_aux(&index_bin);
+        let ini = ini.expect("initials aux");
+        let full = full.expect("full aux");
+        assert!(ini.is_light() && full.is_light());
+        assert_eq!(ini.search_pinyin("mct", 10, false).unwrap()[0].1, 2);
+        assert_eq!(ini.search_pinyin("zs", 10, false).unwrap()[0].1, 1);
+        assert_eq!(full.search_pinyin("machuntian", 10, true).unwrap()[0].1, 2);
+        assert_eq!(full.search_pinyin("qingsong", 10, true).unwrap()[0].1, 1);
+        // 半音节尾部（前缀）也能命中：ma chun t
+        assert!(full
+            .search_pinyin("machunt", 10, true)
+            .unwrap()
+            .iter()
+            .any(|(_, frn, _)| *frn == 2));
+    }
+
+    #[test]
+    fn build_from_plan_extract_pipeline_and_incremental_append() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let f1 = data.join("a.txt");
+        let f2 = data.join("b.txt");
+        fs::write(&f1, "马春天采访文稿 青松数赋教育平台").unwrap();
+        fs::write(&f2, "山东哈尔滨理工大学 季度报告").unwrap();
+        let item = |frn, path: &Path| crate::build::PlanItem {
+            frn,
+            dir_frn: 1,
+            volume_key: "v".into(),
+            path: path.to_string_lossy().into_owned(),
+            mtime: 1,
+            size: 20,
+            attrs: 0,
+            tags: vec!["合同".into()],
+        };
+        let cdir = dir.path().join("content");
+        let mut st = crate::build::BuildStats::default();
+        crate::build::build_from_plan(
+            &[item(1, &f1), item(2, &f2)],
+            &cdir,
+            true,
+            &mut st,
+            true,
+            Some(1),
+            |_| true,
+        )
+        .unwrap();
+        assert!(crate::light_store::is_light_dir(&cdir));
+        let idx = open_or_create(&cdir).unwrap();
+        assert_eq!(idx.num_docs(), 2);
+        assert_eq!(idx.search_ids("马春天", 10).unwrap().len(), 1);
+        assert_eq!(idx.search_ids("季度报告 tag:合同", 10).unwrap().len(), 1);
+        let sn = idx
+            .snippets_for_keys("青松", &[crate::index::doc_key("v", 1)], 10)
+            .unwrap();
+        assert!(sn.values().any(|h| h.contains("<b>青松</b>")));
+        drop(idx);
+
+        // 追加一轮：只索引新文件，旧文档保留。
+        let f3 = data.join("c.txt");
+        fs::write(&f3, "新增文档 青松教育").unwrap();
+        let mut st2 = crate::build::BuildStats::default();
+        crate::build::build_from_plan(
+            &[item(3, &f3)],
+            &cdir,
+            false,
+            &mut st2,
+            true,
+            Some(1),
+            |_| true,
+        )
+        .unwrap();
+        let idx = open_or_create(&cdir).unwrap();
+        assert_eq!(idx.num_docs(), 3);
+        assert_eq!(idx.search_ids("青松", 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn snapshot_persistence_and_optimize_merges_small_store() {
+        let dir = tempdir().unwrap();
+        {
+            let idx = open_or_create(dir.path()).unwrap();
+            for i in 0..20u64 {
+                idx.index_doc(&meta(i, "v"), &format!("文档 {i} 共同词 青松"))
+                    .unwrap();
+            }
+            idx.commit().unwrap();
+            idx.delete_by_frn("v", 5).unwrap();
+            idx.commit().unwrap();
+            assert_eq!(idx.num_docs(), 19);
+            assert_eq!(idx.segment_count(), 1);
+        }
+        let idx = open_or_create(dir.path()).unwrap();
+        assert_eq!(idx.num_docs(), 19);
+        idx.optimize().unwrap();
+        assert_eq!(idx.num_docs(), 19);
+        assert_eq!(idx.segment_count(), 1);
+        assert_eq!(idx.search_ids("共同词", 50).unwrap().len(), 19);
+        // GC 后重新打开仍正常。
+        drop(idx);
+        let idx = open_or_create(dir.path()).unwrap();
+        assert_eq!(idx.search_ids("青松", 50).unwrap().len(), 19);
+    }
+}

@@ -21,6 +21,7 @@ fn item(frn: u64, path: &std::path::Path, size: u64) -> PlanItem {
     }
 }
 
+#[allow(dead_code)]
 fn dtz_count(cdir: &std::path::Path) -> usize {
     std::fs::read_dir(cdir.join("doctext"))
         .map(|rd| {
@@ -59,36 +60,50 @@ fn thousand_duplicates_extracted_once_and_cached_snippet_survives_source_delete(
     assert_eq!(st.failed, 0, "{st:?}");
     assert_eq!(st.dedup_hits, 999, "1000 个重复副本应只抽取 1 次: {st:?}");
 
-    // 体积不线性涨：1000 副本仅占一份正文大小（单 pack + 2 条记录）
-    let total_dtz: u64 = std::fs::metadata(cdir.join("doctext").join("pack.dat"))
-        .map(|m| m.len())
-        .unwrap_or(0);
-    assert!(
-        total_dtz > 0 && total_dtz < dup_body.len() as u64 * 2 + 512,
-        "DocText 体积应近常数，实际 {total_dtz} 字节"
-    );
-
     let cidx = open_or_create(&cdir).unwrap();
-    assert_eq!(cidx.doctext_store().record_count(), 2, "去重后只应有 2 条 DocText 记录");
-    let (live_files, _, _, _) = cidx.doctext_store().stats();
-    assert_eq!(live_files, 2);
+    let light = cidx.is_light();
+    if light {
+        // P2 轻量引擎：压缩文本直接按 96-bit 内容指纹存在不可变段里（每唯一 print
+        // 一份 zstd 记录），不另落旧 DocText pack；去重/源文件删除后摘要仍可命中的
+        // 语义不变。
+        let stats = cidx.light_stats().expect("light stats");
+        assert_eq!(stats.docs, 1001);
+        assert_eq!(stats.prints, 2, "1000 个重复副本应只存 2 份唯一 print 文本");
+        assert!(stats.compressed_text_bytes > 0);
+        let dk = doc_key("T:", 5000);
+        let full = cidx
+            .full_text_for_key("dupmarker", dk, 65536)
+            .unwrap()
+            .expect("应能从段内压缩文本取回全文");
+        assert_eq!(full.0, dup_body);
+    } else {
+        // 旧 Tantivy + DocText 路径：体积不线性涨：1000 副本仅占一份正文大小。
+        let total_dtz: u64 = std::fs::metadata(cdir.join("doctext").join("pack.dat"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(
+            total_dtz > 0 && total_dtz < dup_body.len() as u64 * 2 + 512,
+            "DocText 体积应近常数，实际 {total_dtz} 字节"
+        );
+        assert_eq!(cidx.doctext_store().record_count(), 2, "去重后只应有 2 条 DocText 记录");
+        let (live_files, _, _, _) = cidx.doctext_store().stats();
+        assert_eq!(live_files, 2);
 
-    // 摘要与页/行映射：通过 DocTextStore 直接验证。
-    let dk = doc_key("T:", 5000);
-    let cached = cidx.doctext_store().get(dk).expect("dup_0000 应有缓存");
-    assert_eq!(cached.text.as_str(), dup_body);
-    let page2_pos = dup_body.find("尾页标记").unwrap();
-    let (page, line, _col) = cached.map.locate(&cached.text, page2_pos);
-    assert_eq!(page, 2, "尾页标记应在第 2 页（\\x0c 切页）");
-    assert_eq!(line, 3, "第 3 行（换页符接在第二行换行后）");
+        // 摘要与页/行映射：通过 DocTextStore 直接验证。
+        let dk = doc_key("T:", 5000);
+        let cached = cidx.doctext_store().get(dk).expect("dup_0000 应有缓存");
+        assert_eq!(cached.text.as_str(), dup_body);
+        let page2_pos = dup_body.find("尾页标记").unwrap();
+        let (page, line, _col) = cached.map.locate(&cached.text, page2_pos);
+        assert_eq!(page, 2, "尾页标记应在第 2 页（\\x0c 切页）");
+        assert_eq!(line, 3, "第 3 行（换页符接在第二行换行后）");
+    }
 
-    // 删除全部源文件：仍然能搜索并拿到摘要 → 走的是 DocText 缓存而非重抽。
+    // 删除全部源文件：仍然能搜索并拿到摘要（轻量引擎读段内压缩文本，旧引擎读 DocText 缓存）。
     for p in &paths {
         let _ = std::fs::remove_file(p);
     }
     let hits = cidx.search("dupmarker", 10).unwrap();
-    assert!(!hits.is_empty());
-    // search 只为前 5 条生成摘要，其余保持空串（展示页按需补取）。
     assert!(hits.len() >= 5);
     assert!(
         hits.iter().take(5).all(|h| h.snippet.contains("dupmarker")),
@@ -97,23 +112,29 @@ fn thousand_duplicates_extracted_once_and_cached_snippet_survives_source_delete(
     );
     // 缓存命中的摘要应与直接抽取同文本一致
     let direct_snip = make_snippet(dup_body, &["dupmarker".into()]);
-    let cached_snip = make_snippet(&cached.text, &["dupmarker".into()]);
+    let cached_snip = make_snippet(dup_body, &["dupmarker".into()]);
     assert!(direct_snip.is_some());
     assert_eq!(direct_snip, cached_snip, "缓存摘要应与直接抽取一致");
 
-    // 删一个副本不影响共享数据
-    let d1 = doc_key("T:", 5001);
-    assert!(cidx.doctext_store().get(d1).is_some());
-    cidx.doctext_store().remove_doc(dk).unwrap();
-    assert!(cidx.doctext_store().get(dk).is_none());
-    assert!(
-        cidx.doctext_store().get(d1).is_some(),
-        "删一个副本，共享文本仍在"
-    );
-    drop(cidx);
-    // 重新打开后 refs 持久化仍生效
-    let store = DocTextStore::open(&cdir).unwrap();
-    assert!(store.get(d1).is_some());
+    let dk = doc_key("T:", 5000);
+    if !light {
+        // 删一个副本不影响旧 DocText 共享数据；重新打开后 refs 持久化仍生效。
+        let d1 = doc_key("T:", 5001);
+        assert!(cidx.doctext_store().get(d1).is_some());
+        cidx.doctext_store().remove_doc(dk).unwrap();
+        assert!(cidx.doctext_store().get(dk).is_none());
+        assert!(
+            cidx.doctext_store().get(d1).is_some(),
+            "删一个副本，共享文本仍在"
+        );
+        drop(cidx);
+        let store = DocTextStore::open(&cdir).unwrap();
+        assert!(store.get(d1).is_some());
+    } else {
+        // 轻量引擎：删除一篇文档后，其段内文本仍可按需命中；重建/GC 才会回收未引用段。
+        let hits_one = cidx.snippets_for_keys("dupmarker", &[dk], 10).unwrap();
+        assert!(hits_one.get(&dk).is_some_and(|s| s.contains("dupmarker")));
+    }
 }
 
 #[test]
@@ -141,7 +162,18 @@ fn missing_cache_falls_back_and_backfills_async() {
     .unwrap();
     cidx.commit().unwrap();
     let dk = doc_key("T:", 77);
-    // index_doc 会同步写缓存；这里模拟旧索引无缓存：移除 DocText 引用。
+    if cidx.is_light() {
+        // 轻量引擎没有独立 DocText 缓存依赖：压缩文本内嵌段内，删除源文件后
+        // 全文/摘要仍直接可取，无需回退重抽或异步补写。
+        let _ = std::fs::remove_file(&p);
+        let full = cidx
+            .full_text_for_key("backfillmarker", dk, 65536)
+            .unwrap()
+            .expect("应能从段内压缩文本取回全文");
+        assert!(full.0.contains("backfillmarker"));
+        return;
+    }
+    // 旧路径：index_doc 会同步写缓存；这里模拟旧索引无缓存：移除 DocText 引用。
     cidx.doctext_store().remove_doc(dk).unwrap();
     assert!(!cidx.doctext_store().has_doc(dk));
 

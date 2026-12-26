@@ -1073,8 +1073,14 @@ impl ContentBuilder {
     /// 中途 commit 的时机：够多篇，或者够久且确实有新东西。
     fn should_commit(&self) -> bool {
         let n = self.since_commit.get();
-        n >= COMMIT_DOCS
-            || (n > 0 && self.last_commit.get().elapsed().as_secs() >= COMMIT_SECS)
+        // P2 轻量引擎：每 5 万篇落一个不可变段（commit 仅写段+manifest，毫秒级），
+        // 既保证构建常驻内存受控，也让段数固定在 ~21 个（107 万篇）。
+        let (docs_limit, secs_limit) = if self.cidx.is_light() {
+            (50_000u64, 30u64)
+        } else {
+            (COMMIT_DOCS, COMMIT_SECS)
+        };
+        n >= docs_limit || (n > 0 && self.last_commit.get().elapsed().as_secs() >= secs_limit)
     }
 
     /// 跑一片：抽取 + 入库。**不** commit、**不**等段合并、**不**关 writer，
@@ -1533,6 +1539,14 @@ impl ContentBuilder {
                             fatal = Some(e);
                             cancel.store(true, Ordering::Relaxed);
                             break;
+                        }
+                        // 轻量引擎：段已落盘（文本去重由段内 96-bit print 完成），清空
+                        // 跨批去重表，避免百万文档构建期间常驻上百万条 DedupeSlot。
+                        if cidx.is_light() {
+                            self.dedupe
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clear();
                         }
                     }
                 }

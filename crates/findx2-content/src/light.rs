@@ -62,8 +62,66 @@ fn decode_text_record(record: &[u8]) -> Result<String> {
 const TAG_CJK: u64 = 1 << 62;
 const TAG_CJK_PAIR: u64 = 2 << 62;
 const TAG_ASCII: u64 = 3 << 62;
+/// 1–2 字节 ASCII 整词（短查询兜底；与 3-gram 分开，避免短词退化成全库扫描）。
+const TAG_ASCII_SHORT: u64 = 4 << 62;
+/// 1–2 字节 ASCII 前缀（拼音辅库前缀查询用；主库短查询不走这里）。
+const TAG_ASCII_PREFIX: u64 = 5 << 62;
 const CP_BITS: u32 = 21;
 const CP_MASK: u64 = (1 << CP_BITS) - 1;
+
+/// 短 ASCII 前缀 token：拼音辅库对 `ma`/`mct` 这类查询做词前缀匹配。
+pub fn ascii_prefix_token(word: &str) -> Option<u64> {
+    let bytes = word.as_bytes();
+    if bytes.is_empty() || bytes.len() > 2 || !bytes.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    // 逐字节左移拼入低 16 位（1 字节: b0；2 字节: b0<<8 | b1）。
+    let mut raw = 0u64;
+    for b in bytes {
+        raw = (raw << 8) | *b as u64;
+    }
+    Some(TAG_ASCII_PREFIX | ((bytes.len() as u64) << 16) | raw)
+}
+
+fn ascii_short_token(bytes: &[u8]) -> u64 {
+    let mut raw = 0u64;
+    for b in bytes {
+        raw = (raw << 8) | *b as u64;
+    }
+    TAG_ASCII_SHORT | ((bytes.len() as u64) << 16) | raw
+}
+
+fn ascii_raw_token(tag: u64, bytes: &[u8]) -> u64 {
+    let mut raw = 0u64;
+    for b in bytes {
+        raw = (raw << 8) | *b as u64;
+    }
+    tag | ((bytes.len() as u64) << 16) | raw
+}
+
+fn ascii_prefix_tokens(out: &mut Vec<u64>, bytes: &[u8]) {
+    // 仅对字母数字片段生成前缀 token；标点/空格不进入短查询 token（与旧分词器
+    // 丢弃标点的行为对齐），它们只在长度 >=3 时参与 3-gram。
+    let alnum = |b: &u8| (*b as char).is_ascii_alphanumeric();
+    if bytes.is_empty() || !alnum(&bytes[0]) {
+        return;
+    }
+    out.push(ascii_raw_token(TAG_ASCII_PREFIX, &bytes[..1]));
+    if bytes.len() >= 2 && alnum(&bytes[1]) {
+        out.push(ascii_raw_token(TAG_ASCII_PREFIX, &bytes[..2]));
+    }
+}
+
+/// 拼音辅库前缀查询 gram：>=3 字节走 3-gram（会命中包含该前缀的词），
+/// 1–2 字节走专用前缀 token。
+pub fn prefix_query_grams(word: &str) -> Vec<u64> {
+    let lower = word.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if bytes.len() < 3 {
+        return ascii_prefix_token(&lower).into_iter().collect();
+    }
+    analyze_query_grams(&lower)
+}
 
 /// 内容指纹（SHA-256 前 12 字节 = 96 bit）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,7 +156,30 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
-fn flush_ascii(buf: &mut Vec<u8>, out: &mut Vec<u64>) {
+fn flush_ascii(buf: &mut Vec<u8>, out: &mut Vec<u64>, include_short_tokens: bool) {
+    if buf.is_empty() {
+        return;
+    }
+    if include_short_tokens {
+        // 建库侧：按字母数字单词补短词/前缀 token（空白与标点把单词切开；
+        // 它们本身只在长度 >=3 时参与 3-gram）。
+        let mut i = 0usize;
+        while i < buf.len() {
+            if !(buf[i] as char).is_ascii_alphanumeric() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < buf.len() && (buf[i] as char).is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let word = &buf[start..i];
+            ascii_prefix_tokens(out, word);
+            if word.len() < 3 {
+                out.push(ascii_short_token(word));
+            }
+        }
+    }
     if buf.len() >= 3 {
         for w in buf.windows(3) {
             let key = ((w[0] as u64) << 16) | ((w[1] as u64) << 8) | (w[2] as u64);
@@ -108,15 +189,14 @@ fn flush_ascii(buf: &mut Vec<u8>, out: &mut Vec<u64>) {
     buf.clear();
 }
 
-/// 从文本提取轻量 gram 集合（已排序去重）。
-pub fn analyze_grams(text: &str) -> Vec<u64> {
+fn analyze_grams_inner(text: &str, include_short_tokens: bool) -> Vec<u64> {
     let mut out = Vec::new();
     let mut ascii = Vec::new();
     let mut prev_cjk: Option<u64> = None;
 
     for ch in text.chars() {
         if is_cjk(ch) {
-            flush_ascii(&mut ascii, &mut out);
+            flush_ascii(&mut ascii, &mut out, include_short_tokens);
             let cp = ch as u64;
             out.push(TAG_CJK | cp);
             if let Some(prev) = prev_cjk {
@@ -142,15 +222,37 @@ pub fn analyze_grams(text: &str) -> Vec<u64> {
             }
         } else {
             // 非 ASCII、非 CJK 的字母（带重音、西里尔等）不作 gram，作为分段边界。
-            flush_ascii(&mut ascii, &mut out);
+            flush_ascii(&mut ascii, &mut out, include_short_tokens);
             prev_cjk = None;
         }
     }
-    flush_ascii(&mut ascii, &mut out);
+    flush_ascii(&mut ascii, &mut out, include_short_tokens);
 
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// 建库侧 gram：CJK 单字/相邻字对、ASCII 3-gram + 短词/前缀 token。
+pub fn analyze_grams(text: &str) -> Vec<u64> {
+    analyze_grams_inner(text, true)
+}
+
+/// 查询侧 gram：整串只有 1–2 字节 ASCII 单词时走短词 token（Tantivy 整词语义），
+/// 其余情况只用 CJK 单字/字对与 ASCII 3-gram（保留「lo wo」命中「hello world」
+/// 这类旧原型短语/子串语义）。前缀 token 只服务拼音辅库的 `prefix_query_grams`。
+pub fn analyze_query_grams(text: &str) -> Vec<u64> {
+    let trimmed = text.trim();
+    if trimmed.len() <= 2
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric())
+        && !trimmed.is_empty()
+    {
+        let lower = trimmed.to_ascii_lowercase();
+        return vec![ascii_short_token(lower.as_bytes())];
+    }
+    analyze_grams_inner(text, false)
 }
 
 fn read_u32(bytes: &[u8], off: usize) -> Result<u32> {
@@ -335,8 +437,9 @@ impl LightIndexBuilder {
             let mut file = File::create(&tmp).map_err(|e| Error::Io(tmp.display().to_string(), e))?;
             file.write_all(&out)
                 .map_err(|e| Error::Io(tmp.display().to_string(), e))?;
-            file.sync_all()
-                .map_err(|e| Error::Io(tmp.display().to_string(), e))?;
+            // 不在每次 commit 做 FlushFileBuffers：rename 已保证读者看到的原子性，
+            // 崩溃后未刷盘段只需回退到旧 manifest/重建，避免百万级重建被磁盘
+            // fsync 拖到分钟级。收尾（optimize/manifest）负责最终清单落盘。
         }
         fs::rename(&tmp, path).map_err(|e| Error::Io(path.display().to_string(), e))?;
         Ok(())
@@ -607,82 +710,98 @@ impl LightIndex {
         Ok(u32::from_le_bytes(raw.try_into().unwrap()))
     }
 
-    /// 所有 query gram 都必须出现在文档中（All 语义）；返回 doc_key 列表。
-    pub fn search_all(&self, query: &str, limit: usize) -> Result<Vec<u64>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let grams = analyze_grams(query);
+    pub fn doc_key_at(&self, doc_id: u32) -> Result<u64> {
+        self.doc_key(doc_id)
+    }
+
+    pub fn doc_print_id(&self, doc_id: u32) -> Result<u32> {
+        self.doc_print(doc_id)
+    }
+
+    fn intersect_prints(&self, grams: &[u64]) -> Result<Vec<u32>> {
         if grams.is_empty() {
             return Ok(Vec::new());
         }
-
         let mut ranges = Vec::with_capacity(grams.len());
-        for gram in grams {
+        for &gram in grams {
             match self.posting_range(gram)? {
                 Some((start, end)) if end > start => ranges.push((start, end)),
                 _ => return Ok(Vec::new()),
             }
         }
         ranges.sort_by_key(|(start, end)| end - start);
-
-        let (mut cur_start, mut cur_end) = ranges[0];
-        if ranges.len() > 1 {
-            // 从最短 posting 开始，逐个和其他 posting 求交集；用游标读取避免为每条 posting 分配 Vec。
-            let mut candidates = Vec::new();
-            for pos in cur_start..cur_end {
-                candidates.push(self.posting_at(pos)?);
-            }
-            for &(other_start, other_end) in &ranges[1..] {
-                if candidates.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let mut next = Vec::with_capacity(candidates.len().min((other_end - other_start) as usize));
-                let mut j = other_start;
-                let mut j_val = if j < other_end { Some(self.posting_at(j)?) } else { None };
-                for &c in &candidates {
-                    while let Some(v) = j_val {
-                        if v < c {
-                            j += 1;
-                            j_val = if j < other_end { Some(self.posting_at(j)?) } else { None };
-                        } else {
-                            break;
-                        }
-                    }
-                    if j_val == Some(c) {
-                        next.push(c);
-                    }
-                }
-                candidates = next;
-            }
-            let mut out = Vec::new();
-            for print_id in candidates {
-                let (ps, pe) = self.print_doc_range(print_id)?;
-                for pos in ps..pe {
-                    let doc_id = self.print_doc_at(pos)?;
-                    out.push(self.doc_key(doc_id)?);
-                    if out.len() >= limit {
-                        return Ok(out);
-                    }
-                }
-            }
-            return Ok(out);
-        }
-
-        // 单个 gram：直接展开 print→docs。
-        let mut out = Vec::new();
+        let (cur_start, cur_end) = ranges[0];
+        let mut candidates = Vec::with_capacity((cur_end - cur_start).min(4096) as usize);
         for pos in cur_start..cur_end {
-            let print_id = self.posting_at(pos)?;
+            candidates.push(self.posting_at(pos)?);
+        }
+        for &(other_start, other_end) in &ranges[1..] {
+            if candidates.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut next =
+                Vec::with_capacity(candidates.len().min((other_end - other_start) as usize));
+            let mut j = other_start;
+            let mut j_val = if j < other_end {
+                Some(self.posting_at(j)?)
+            } else {
+                None
+            };
+            for &c in &candidates {
+                while let Some(v) = j_val {
+                    if v < c {
+                        j += 1;
+                        j_val = if j < other_end {
+                            Some(self.posting_at(j)?)
+                        } else {
+                            None
+                        };
+                    } else {
+                        break;
+                    }
+                }
+                if j_val == Some(c) {
+                    next.push(c);
+                }
+            }
+            candidates = next;
+        }
+        Ok(candidates)
+    }
+
+    /// 满足全部 gram（AND）的候选 print 所对应的 doc_id（段内局部 doc id）。
+    pub fn candidate_docs_for_grams(&self, grams: &[u64], limit: usize) -> Result<Vec<u32>> {
+        if limit == 0 || grams.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prints = self.intersect_prints(grams)?;
+        let mut out = Vec::new();
+        for print_id in prints {
             let (ps, pe) = self.print_doc_range(print_id)?;
-            for p in ps..pe {
-                let doc_id = self.print_doc_at(p)?;
-                out.push(self.doc_key(doc_id)?);
+            for pos in ps..pe {
+                out.push(self.print_doc_at(pos)?);
                 if out.len() >= limit {
                     return Ok(out);
                 }
             }
         }
-        let _ = (&mut cur_start, &mut cur_end);
+        Ok(out)
+    }
+
+    /// 所有 query gram 都必须出现在文档中（All 语义）；返回 doc_key 列表。
+    pub fn search_all(&self, query: &str, limit: usize) -> Result<Vec<u64>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let grams = analyze_query_grams(query);
+        if grams.is_empty() {
+            return Ok(Vec::new());
+        }
+        let docs = self.candidate_docs_for_grams(&grams, limit)?;
+        let mut out = Vec::with_capacity(docs.len());
+        for doc_id in docs {
+            out.push(self.doc_key(doc_id)?);
+        }
         Ok(out)
     }
 }
