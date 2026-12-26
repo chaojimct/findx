@@ -1723,52 +1723,118 @@ impl IndexStore {
     ///
     /// 父目录被打掉的目录必须连带丢弃，否则 `dir_idx` 会指向一个已不存在的目录，
     /// 路径解析会退化成空串（比丢弃更糟：搜索结果路径丢失且难排查）。
+    ///
+    /// 旧实现每轮全表扫描 2.3M 目录并用二分查 `frn_to_entry`，父下标落在子之后时
+    /// 要反复扫最多 64 轮；映射后备下每轮都是随机缺页，实压缩数分钟。这里改成
+    /// 只查一次自身墓碑位，再用迭代记忆化沿父链求可达性（O(dirs + dirs·log entries)）。
     fn directory_retention(&self) -> (Vec<bool>, Vec<u32>) {
-        let mut dir_map: Vec<u32> = vec![u32::MAX; self.dirs.len()];
-        let mut dir_alive: Vec<bool> = vec![false; self.dirs.len()];
-        // 迭代到不动点：父链最长 N 层，但每轮至少定死一批，实际两三轮就收敛。
-        for _ in 0..self.dirs.len().min(64) {
-            let mut changed = false;
-            for i in 0..self.dirs.len() {
-                if dir_alive[i] {
-                    continue;
+        let n = self.dirs.len();
+        // `FrnIdxMap::get(&frn)` 为兼顾同 FRN 跨卷冲突，每次都要线性扫整个 overlay；
+        // 2.3M 目录 × overlay 规模是分钟级。这里先把 overlay 按 FRN 聚合一次，
+        // sorted 段仍走二分并跳过被 overlay 覆盖的卷槽，语义与 `get` 完全一致。
+        let mut overlay_by_frn: FxHashMap<u64, Option<u32>> = FxHashMap::default();
+        for (&(frn, _slot), &idx) in &self.frn_to_entry.overlay {
+            let slot = overlay_by_frn.entry(frn).or_insert(Some(idx));
+            if let Some(prev) = *slot {
+                if prev != idx {
+                    *slot = None;
                 }
-                let d = &self.dirs[i];
-                // 与条目同口径：目录要么是它自己的墓碑位，要么父链断掉
-                let self_ok = match self.frn_to_entry.get(&d.frn) {
-                    Some(&ei) => !self.entries[ei as usize].is_deleted(),
-                    None => {
-                        // 历史 v2/v3 布局的目录没有条目，保持存活（原语义）。
-                        // 例外：自父且有真名的目录是 2.4.x 首扫描期的下标巧合根
-                        // （dirs[0] 的 parent_idx==0 恰等于自身下标，实测无条目）——
-                        // 它没有卷归属，全卷摘除杀不掉，一路幸存让最终库
-                        // roots=4≠volumes=3、usage 永远挂不上。视为可摘除。
-                        !(d.parent_idx as usize == i && d.name_len != 0)
-                    }
-                };
-                if !self_ok {
-                    continue;
-                }
-                let parent_ok = d.parent_idx == 0
-                    || d.parent_idx as usize == i
-                    || ((d.parent_idx as usize) < self.dirs.len()
-                        && dir_alive[d.parent_idx as usize]);
-                // 注：parent_idx==i（自父）是新格式每卷的合成根目录——链在此终结，
-                // 与 legacy 的 parent_idx==0 哨兵同级。旧判定只认 0，自父根会被
-                // 判死并连带整卷条目被丢（多卷库任何一次 remove_volume_entries 都会
-                // 把其他新格式卷的数据摧毁；legacy 升级流程实测命中）。
-                if parent_ok {
-                    dir_alive[i] = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
             }
         }
+        let lookup = |frn: u64| -> Option<u32> {
+            let mut found: Option<u32> = None;
+            if let Some(v) = overlay_by_frn.get(&frn) {
+                match *v {
+                    None => return None,
+                    Some(x) => found = Some(x),
+                }
+            }
+            let sorted = &self.frn_to_entry.sorted;
+            let i = sorted.partition_point(|s| s.frn < frn);
+            let mut j = i;
+            while j < sorted.len() && sorted[j].frn == frn {
+                let s = &sorted[j];
+                if self.frn_to_entry.overlay.contains_key(&(frn, s.volume_slot)) {
+                    j += 1;
+                    continue;
+                }
+                if let Some(prev) = found {
+                    if prev != s.idx {
+                        return None;
+                    }
+                } else {
+                    found = Some(s.idx);
+                }
+                j += 1;
+            }
+            found
+        };
+        let mut self_ok = vec![false; n];
+        for (i, d) in self.dirs.iter().enumerate() {
+            self_ok[i] = match lookup(d.frn) {
+                Some(ei) => self.entries.get(ei as usize).is_some_and(|e| !e.is_deleted()),
+                None => {
+                    // 历史 v2/v3 布局的目录没有条目，保持存活（原语义）。
+                    // 例外：自父且有真名的目录是 2.4.x 首扫描期的下标巧合根
+                    // （dirs[0] 的 parent_idx==0 恰等于自身下标，实测无条目）——
+                    // 它没有卷归属，全卷摘除杀不掉，一路幸存让最终库
+                    // roots=4≠volumes=3、usage 永远挂不上。视为可摘除。
+                    !(d.parent_idx as usize == i && d.name_len != 0)
+                }
+            };
+        }
+        // state: 0 未访问，1 当前路径中，2 保留，3 丢弃。
+        let mut state = vec![0u8; n];
+        let mut path: Vec<usize> = Vec::new();
+        for start in 0..n {
+            if state[start] != 0 {
+                continue;
+            }
+            path.clear();
+            let mut cur = start;
+            let alive = loop {
+                match state[cur] {
+                    2 => break true,
+                    3 => break false,
+                    1 => break false, // 父链成环且无自父根：环上全部丢弃
+                    _ => {}
+                }
+                if !self_ok[cur] {
+                    state[cur] = 3;
+                    break false;
+                }
+                let d = &self.dirs[cur];
+                let parent = d.parent_idx as usize;
+                if parent >= n {
+                    state[cur] = 3;
+                    break false;
+                }
+                if d.parent_idx == 0 || parent == cur {
+                    state[cur] = 2;
+                    break true;
+                }
+                state[cur] = 1;
+                path.push(cur);
+                cur = parent;
+            };
+            if alive {
+                for &p in &path {
+                    state[p] = 2;
+                }
+            } else {
+                for &p in &path {
+                    if state[p] == 1 {
+                        state[p] = 3;
+                    }
+                }
+            }
+        }
+        let mut dir_map: Vec<u32> = vec![u32::MAX; n];
+        let mut dir_alive: Vec<bool> = vec![false; n];
         let mut n_dirs_kept = 0u32;
-        for i in 0..self.dirs.len() {
-            if dir_alive[i] {
+        for i in 0..n {
+            if state[i] == 2 {
+                dir_alive[i] = true;
                 dir_map[i] = n_dirs_kept;
                 n_dirs_kept += 1;
             }
@@ -1831,10 +1897,15 @@ impl IndexStore {
             entry_map[old_i as usize] = new_i as u32;
         }
 
-        // —— 4. 重写 entries / frns ——
+        // —— 4. 重写 entries / frns / allocated ——
         let n_new = keep_entries.len();
         let mut new_entries: Vec<FileEntry> = Vec::with_capacity(n_new);
         let mut new_frns: Vec<u64> = Vec::with_capacity(n_new);
+        let mut new_allocated: Vec<u64> = if self.allocated.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(n_new)
+        };
         for &old_i in &keep_entries {
             let oi = old_i as usize;
             let mut e = self.entries[oi];
@@ -1843,6 +1914,13 @@ impl IndexStore {
             }
             new_entries.push(e);
             new_frns.push(self.frns.get(oi).copied().unwrap_or(0));
+        }
+        // allocated 列与 entries 按下标对齐，压缩重排必须同步搬运，否则压缩后
+        // 物理占用会错位到别的文件（占用页/磁盘清理/大小排序全部算错）。
+        if !self.allocated.is_empty() {
+            for &old_i in &keep_entries {
+                new_allocated.push(self.allocated.get(old_i as usize));
+            }
         }
 
         // —— 5. 重写 dirs ——
@@ -1941,6 +2019,11 @@ impl IndexStore {
         // —— 10. 落到 self ——
         self.entries = new_entries.into();
         self.frns = new_frns.into();
+        if !new_allocated.is_empty() {
+            self.allocated = crate::AllocCol::from_vec(new_allocated);
+        } else if !self.allocated.is_empty() {
+            self.allocated = crate::AllocCol::new();
+        }
         self.dirs = new_dirs.into();
         self.dir_path_ranges = new_dir_path_ranges.into();
         self.dir_index = dir_index;
@@ -3943,6 +4026,41 @@ mod allocated_propagation_tests {
         let (idx, e) = store.entries.iter().enumerate().find(|(_, e)| !e.is_dir_entry()).unwrap();
         assert_eq!(e.size, 2560);
         assert_eq!(store.allocated.get(idx), 4096, "索引原样承载扫描层的簇对齐结果");
+    }
+
+    /// 压缩重排条目下标时，`allocated` 列必须跟着同一次重排走，否则物理占用
+    /// 会挪到别的文件上（占用页/磁盘清理/排序全部失真）。
+    #[test]
+    fn compaction_remaps_allocated_column_with_entries() {
+        let dirs = vec![dir_raw(100, 0, "root")];
+        let files = vec![
+            raw(1, 100, "dead.txt", 10, 4096),
+            raw(2, 100, "keep-a.txt", 20, 8192),
+            raw(3, 100, "keep-b.txt", 30, 12288),
+        ];
+        let mut store = IndexBuilder::new(b'C', 1, 2, 3)
+            .build_from_raw(files, dirs, true)
+            .unwrap();
+        let find = |s: &IndexStore, name: &[u8]| {
+            s.entries
+                .iter()
+                .enumerate()
+                .find(|(_, e)| s.name_bytes(e) == name)
+                .map(|(i, _)| i)
+        };
+        let dead = find(&store, b"dead.txt").expect("dead file entry");
+        store.delete_entry(dead as u32);
+        let removed = store.compact_tombstones();
+        assert_eq!(removed, 1);
+        assert_eq!(store.allocated.len(), store.entries.len(), "allocated 与 entries 必须等长");
+        for (name, size, allocated) in [
+            (&b"keep-a.txt"[..], 20u64, 8192u64),
+            (&b"keep-b.txt"[..], 30u64, 12288u64),
+        ] {
+            let idx = find(&store, name).expect("surviving entry");
+            assert_eq!(store.entries[idx].size, size);
+            assert_eq!(store.allocated.get(idx), allocated, "物理占用跟随原条目重排");
+        }
     }
 }
 
