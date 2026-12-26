@@ -2418,7 +2418,9 @@ fn run_build(
         // 阶段收尾：本阶段的积压大文件先补建，避免跨阶段堆积。
         if result.is_ok() && !large_backlog.is_empty() {
             let mut batch: Vec<_> = large_backlog.drain(..).collect();
-            batch.sort_by_key(|i| i.size);
+            // LPT：大文件先启动。按 size 升序会把 38GB 的巨型 PDF/PPTX 留到最后，
+            // 收尾阶段只剩少数线程工作，全量构建被长尾拖成单线程等待。
+            batch.sort_by_key(|i| std::cmp::Reverse(i.size));
             if let Some(b) = builder.as_ref() {
                 if let Err(e) = run(b, &batch, None, &mut st) {
                     result = Err(e);

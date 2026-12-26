@@ -943,10 +943,13 @@ impl LightContentIndex {
             let meta_file = format!("seg-{sid:010}.fxmeta");
             let seg_path = self.dir.join(&seg_file);
             let meta_path = self.dir.join(&meta_file);
-            let mut builder = LightIndexBuilder::new();
+            let doc_refs: Vec<(u64, &str)> = new_docs
+                .iter()
+                .map(|(key, doc)| (*key, doc.text.as_str()))
+                .collect();
+            let builder = LightIndexBuilder::build_parallel(&doc_refs)?;
             let mut meta_builder = SegmentMetaBuilder::new();
-            for (key, doc) in &new_docs {
-                builder.add_document(*key, &doc.text)?;
+            for (_, doc) in &new_docs {
                 meta_builder.push(doc.meta.clone());
             }
             let prints = builder.print_count() as u64;

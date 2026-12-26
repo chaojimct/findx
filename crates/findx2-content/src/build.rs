@@ -1205,11 +1205,16 @@ impl ContentBuilder {
                 }
                 // S4：交互搜索活跃时在批边界让路（最多 150 ms），搜索静默后自动继续。
                 crate::guard::yield_to_search(150);
-                let extracted: Vec<ExtractOutcome> =
+                // LPT 调度：当前批按文件大小降序投入 rayon，大文件/大 PDF 先跑，
+            // 避免 1024 篇一批里最后一篇巨型文档拖住整批 barrier 形成长尾。
+            let mut cost_order: Vec<usize> = (0..batch.len()).collect();
+            cost_order.sort_unstable_by(|&a, &b| batch[b].size.cmp(&batch[a].size));
+            let extracted: Vec<ExtractOutcome> =
                     extract_pool.install(|| {
-                        batch
+                        cost_order
                             .par_iter()
-                            .map(|item| {
+                            .map(|&idx| {
+                                let item = &batch[idx];
                                 let path = Path::new(&item.path);
                                 // 用索引里的 size/attrs 判定，免掉这次 stat：
                                 // 冷盘上 metadata() 13–18ms/篇，10 万篇就是 1800s

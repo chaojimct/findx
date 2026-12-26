@@ -65,6 +65,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             findx2_content::build_from_plan(&docs, &dir, true, &mut bst, true, threads, |_| true)?;
         let secs = t.elapsed().as_secs_f64();
         println!(
+            "[build] stages: extract(thread-sum)={:.1}s stat={:.1}s send(wait-index)={:.1}s index={:.1}s commit={:.1}s open={:.2}s finish={:.2}s tail={:.2}s dedup_hits={} bulk_reads={} bulk_MB={:.1} bulk_fallbacks={}",
+            bst.extract_us as f64 / 1e6,
+            bst.stat_us as f64 / 1e6,
+            bst.send_us as f64 / 1e6,
+            bst.index_us as f64 / 1e6,
+            bst.commit_us as f64 / 1e6,
+            bst.open_us as f64 / 1e6,
+            bst.finish_us as f64 / 1e6,
+            bst.tail_us as f64 / 1e6,
+            bst.dedup_hits,
+            bst.bulk_reads,
+            bst.bulk_bytes as f64 / 1048576.0,
+            bst.bulk_fallbacks,
+        );
+        println!(
             "[build] {:.1}s = {:.1} docs/s; extracted={} skipped={} failed={} docs={} textMB={:.1} idxMB={:.1}",
             secs,
             docs.len() as f64 / secs,
