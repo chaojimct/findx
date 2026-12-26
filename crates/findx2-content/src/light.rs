@@ -1,0 +1,644 @@
+//! P2 轻量全文索引格式原型。
+//!
+//! 目标是把内容索引从 Tantivy 的完整倒排/位置体系里拆出来，先用一条可测试的最小链路
+//! 验证 WinShun 风格的核心取舍：
+//! - CJK 单字 + 相邻字对 gram；
+//! - ASCII 字母小写化、空白折叠后取 3-gram（空格/标点参与）；
+//! - 96-bit 内容指纹去重：相同文本只存一份 print，倒排中只出现一次 print id；
+//! - 不可变段文件 + mmap 只读打开，查询走 binary search + posting 交集。
+//!
+//! 本模块目前是 P2-1 的独立原型段，不改变现有 Tantivy 服务路径；后续工作包再接入
+//! 构建管线、DocText 与查询 IPC。短于 3 个 ASCII 字符且无 CJK 的查询在原型中返回空，
+//! 由旧路径兜底（接入时补齐）。
+
+use crate::{Error, Result};
+use memmap2::{Mmap, MmapOptions};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+
+const MAGIC: &[u8; 8] = b"FXLIGHT1";
+const VERSION: u32 = 1;
+const HEADER_LEN: usize = 112;
+
+const TAG_CJK: u64 = 1 << 62;
+const TAG_CJK_PAIR: u64 = 2 << 62;
+const TAG_ASCII: u64 = 3 << 62;
+const CP_BITS: u32 = 21;
+const CP_MASK: u64 = (1 << CP_BITS) - 1;
+
+/// 内容指纹（SHA-256 前 12 字节 = 96 bit）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ContentPrint([u8; 12]);
+
+impl ContentPrint {
+    pub fn of_text(text: &str) -> Self {
+        let digest = Sha256::digest(text.as_bytes());
+        let mut bytes = [0u8; 12];
+        bytes.copy_from_slice(&digest[..12]);
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 12] {
+        &self.0
+    }
+}
+
+fn is_cjk(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x1100..=0x11FF
+            | 0x3040..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7AF
+            | 0xD7B0..=0xD7FF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn flush_ascii(buf: &mut Vec<u8>, out: &mut Vec<u64>) {
+    if buf.len() >= 3 {
+        for w in buf.windows(3) {
+            let key = ((w[0] as u64) << 16) | ((w[1] as u64) << 8) | (w[2] as u64);
+            out.push(TAG_ASCII | key);
+        }
+    }
+    buf.clear();
+}
+
+/// 从文本提取轻量 gram 集合（已排序去重）。
+pub fn analyze_grams(text: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut ascii = Vec::new();
+    let mut prev_cjk: Option<u64> = None;
+
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            flush_ascii(&mut ascii, &mut out);
+            let cp = ch as u64;
+            out.push(TAG_CJK | cp);
+            if let Some(prev) = prev_cjk {
+                out.push(TAG_CJK_PAIR | (prev << CP_BITS) | cp);
+            }
+            prev_cjk = Some(cp);
+        } else if ch.is_ascii() {
+            prev_cjk = None;
+            let byte = if ch.is_ascii_whitespace() {
+                b' '
+            } else if ch.is_ascii_uppercase() {
+                ch as u8 + 32
+            } else {
+                ch as u8
+            };
+            if byte == b' ' {
+                // 任意连续空白折叠成一个空格；空格本身参与 3-gram。
+                if ascii.last().copied() != Some(b' ') {
+                    ascii.push(b' ');
+                }
+            } else {
+                ascii.push(byte);
+            }
+        } else {
+            // 非 ASCII、非 CJK 的字母（带重音、西里尔等）不作 gram，作为分段边界。
+            flush_ascii(&mut ascii, &mut out);
+            prev_cjk = None;
+        }
+    }
+    flush_ascii(&mut ascii, &mut out);
+
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn read_u32(bytes: &[u8], off: usize) -> Result<u32> {
+    let raw = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| Error::Index("light: u32 out of bounds".into()))?;
+    Ok(u32::from_le_bytes(raw.try_into().unwrap()))
+}
+
+fn read_u64(bytes: &[u8], off: usize) -> Result<u64> {
+    let raw = bytes
+        .get(off..off + 8)
+        .ok_or_else(|| Error::Index("light: u64 out of bounds".into()))?;
+    Ok(u64::from_le_bytes(raw.try_into().unwrap()))
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// 构建一个不可变轻量段。
+#[derive(Default)]
+pub struct LightIndexBuilder {
+    prints: Vec<ContentPrint>,
+    print_ids: HashMap<ContentPrint, u32>,
+    doc_keys: Vec<u64>,
+    doc_prints: Vec<u32>,
+    postings: BTreeMap<u64, Vec<u32>>,
+}
+
+impl LightIndexBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn doc_count(&self) -> u32 {
+        self.doc_keys.len() as u32
+    }
+
+    pub fn print_count(&self) -> u32 {
+        self.prints.len() as u32
+    }
+
+    /// 加入一篇文档；返回该文档映射到的 print id。相同 96-bit 内容指纹共享同一 print。
+    pub fn add_document(&mut self, doc_key: u64, text: &str) -> u32 {
+        let print = ContentPrint::of_text(text);
+        let (print_id, is_new) = match self.print_ids.get(&print).copied() {
+            Some(id) => (id, false),
+            None => {
+                let id = self.prints.len() as u32;
+                self.prints.push(print);
+                self.print_ids.insert(print, id);
+                (id, true)
+            }
+        };
+
+        self.doc_keys.push(doc_key);
+        self.doc_prints.push(print_id);
+
+        if is_new {
+            for gram in analyze_grams(text) {
+                let list = self.postings.entry(gram).or_default();
+                // 同一 print 的 doc 可能重复出现；倒排只记录 print 一次。
+                if list.last().copied() != Some(print_id) {
+                    list.push(print_id);
+                }
+            }
+        }
+        print_id
+    }
+
+    pub fn finish(self, path: &Path) -> Result<()> {
+        let print_count = self.prints.len() as u32;
+        let doc_count = self.doc_keys.len() as u32;
+        let gram_count = self.postings.len() as u32;
+
+        let mut print_doc_lists = vec![Vec::<u32>::new(); self.prints.len()];
+        for (doc_id, &print_id) in self.doc_prints.iter().enumerate() {
+            print_doc_lists[print_id as usize].push(doc_id as u32);
+        }
+        let mut print_offsets = Vec::with_capacity(self.prints.len() + 1);
+        let mut print_docs = Vec::new();
+        print_offsets.push(0u64);
+        for list in print_doc_lists {
+            print_docs.extend_from_slice(&list);
+            print_offsets.push(print_docs.len() as u64);
+        }
+
+        let mut gram_keys = Vec::with_capacity(self.postings.len());
+        let mut gram_offsets = Vec::with_capacity(self.postings.len() + 1);
+        let mut postings = Vec::new();
+        gram_offsets.push(0u64);
+        for (gram, list) in self.postings {
+            gram_keys.push(gram);
+            postings.extend_from_slice(&list);
+            gram_offsets.push(postings.len() as u64);
+        }
+        let postings_count = postings.len() as u64;
+
+        let off_doc_keys = HEADER_LEN as u64;
+        let off_doc_prints = off_doc_keys + 8 * doc_count as u64;
+        let off_prints = off_doc_prints + 4 * doc_count as u64;
+        let off_print_offsets = off_prints + 12 * print_count as u64;
+        let off_print_docs = off_print_offsets + 8 * (print_count as u64 + 1);
+        let off_gram_keys = off_print_docs + 4 * doc_count as u64;
+        let off_gram_offsets = off_gram_keys + 8 * gram_count as u64;
+        let off_postings = off_gram_offsets + 8 * (gram_count as u64 + 1);
+        let total_len = off_postings + 4 * postings_count;
+
+        let mut out = Vec::with_capacity(total_len as usize);
+        out.extend_from_slice(MAGIC);
+        push_u32(&mut out, VERSION);
+        push_u32(&mut out, 0); // flags
+        push_u32(&mut out, print_count);
+        push_u32(&mut out, doc_count);
+        push_u32(&mut out, gram_count);
+        push_u32(&mut out, 0); // reserved
+        push_u64(&mut out, postings_count);
+        push_u64(&mut out, off_doc_keys);
+        push_u64(&mut out, off_doc_prints);
+        push_u64(&mut out, off_prints);
+        push_u64(&mut out, off_print_offsets);
+        push_u64(&mut out, off_print_docs);
+        push_u64(&mut out, off_gram_keys);
+        push_u64(&mut out, off_gram_offsets);
+        push_u64(&mut out, off_postings);
+        push_u64(&mut out, total_len);
+        debug_assert_eq!(out.len(), HEADER_LEN);
+
+        for key in &self.doc_keys {
+            push_u64(&mut out, *key);
+        }
+        for print_id in &self.doc_prints {
+            push_u32(&mut out, *print_id);
+        }
+        for print in &self.prints {
+            out.extend_from_slice(print.as_bytes());
+        }
+        for offset in &print_offsets {
+            push_u64(&mut out, *offset);
+        }
+        for doc_id in &print_docs {
+            push_u32(&mut out, *doc_id);
+        }
+        for gram in &gram_keys {
+            push_u64(&mut out, *gram);
+        }
+        for offset in &gram_offsets {
+            push_u64(&mut out, *offset);
+        }
+        for print_id in &postings {
+            push_u32(&mut out, *print_id);
+        }
+        debug_assert_eq!(out.len() as u64, total_len);
+
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        {
+            let mut file = File::create(&tmp).map_err(|e| Error::Io(tmp.display().to_string(), e))?;
+            file.write_all(&out)
+                .map_err(|e| Error::Io(tmp.display().to_string(), e))?;
+            file.sync_all()
+                .map_err(|e| Error::Io(tmp.display().to_string(), e))?;
+        }
+        fs::rename(&tmp, path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+        Ok(())
+    }
+}
+
+/// 只读 mmap 打开的轻量段。
+pub struct LightIndex {
+    mmap: Mmap,
+    print_count: u32,
+    doc_count: u32,
+    gram_count: u32,
+    postings_count: u64,
+    off_doc_keys: u64,
+    off_doc_prints: u64,
+    off_prints: u64,
+    off_print_offsets: u64,
+    off_print_docs: u64,
+    off_gram_keys: u64,
+    off_gram_offsets: u64,
+    off_postings: u64,
+}
+
+impl std::fmt::Debug for LightIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LightIndex")
+            .field("print_count", &self.print_count)
+            .field("doc_count", &self.doc_count)
+            .field("gram_count", &self.gram_count)
+            .finish()
+    }
+}
+
+impl LightIndex {
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+        let len = file
+            .metadata()
+            .map_err(|e| Error::Io(path.display().to_string(), e))?
+            .len();
+        if len < HEADER_LEN as u64 {
+            return Err(Error::Index("light: 段文件过短".into()));
+        }
+        let mmap = unsafe { MmapOptions::new().map(&file) }
+            .map_err(|e| Error::Io(path.display().to_string(), e))?;
+        let bytes: &[u8] = &mmap;
+        if &bytes[..8] != MAGIC {
+            return Err(Error::Index("light: magic 不匹配".into()));
+        }
+        let version = read_u32(bytes, 8)?;
+        if version != VERSION {
+            return Err(Error::Index(format!("light: 不支持的 version {version}")));
+        }
+        let print_count = read_u32(bytes, 16)?;
+        let doc_count = read_u32(bytes, 20)?;
+        let gram_count = read_u32(bytes, 24)?;
+        let postings_count = read_u64(bytes, 32)?;
+        let off_doc_keys = read_u64(bytes, 40)?;
+        let off_doc_prints = read_u64(bytes, 48)?;
+        let off_prints = read_u64(bytes, 56)?;
+        let off_print_offsets = read_u64(bytes, 64)?;
+        let off_print_docs = read_u64(bytes, 72)?;
+        let off_gram_keys = read_u64(bytes, 80)?;
+        let off_gram_offsets = read_u64(bytes, 88)?;
+        let off_postings = read_u64(bytes, 96)?;
+        let total_len = read_u64(bytes, 104)?;
+        if total_len != len {
+            return Err(Error::Index(format!(
+                "light: 文件长度不匹配 header={total_len} actual={len}"
+            )));
+        }
+
+        let index = Self {
+            mmap,
+            print_count,
+            doc_count,
+            gram_count,
+            postings_count,
+            off_doc_keys,
+            off_doc_prints,
+            off_prints,
+            off_print_offsets,
+            off_print_docs,
+            off_gram_keys,
+            off_gram_offsets,
+            off_postings,
+        };
+        index.validate_sections()?;
+        Ok(index)
+    }
+
+    pub fn doc_count(&self) -> u32 {
+        self.doc_count
+    }
+
+    pub fn print_count(&self) -> u32 {
+        self.print_count
+    }
+
+    pub fn gram_count(&self) -> u32 {
+        self.gram_count
+    }
+
+    pub fn postings_count(&self) -> u64 {
+        self.postings_count
+    }
+
+    fn validate_sections(&self) -> Result<()> {
+        let expected = self
+            .off_postings
+            .checked_add(self.postings_count.checked_mul(4).ok_or_else(|| Error::Index("light: postings 溢出".into()))?)
+            .ok_or_else(|| Error::Index("light: 段偏移溢出".into()))?;
+        if expected != self.mmap.len() as u64 {
+            return Err(Error::Index("light: 段布局长度不一致".into()));
+        }
+        // 首个和最后一个 offset 必须闭合，防止截断/越界段进入查询。
+        let print_end = self.u64_at(self.off_print_offsets + 8 * self.print_count as u64)?;
+        if print_end != self.doc_count as u64 {
+            return Err(Error::Index("light: print_offsets 闭合失败".into()));
+        }
+        let gram_end = self.u64_at(self.off_gram_offsets + 8 * self.gram_count as u64)?;
+        if gram_end != self.postings_count {
+            return Err(Error::Index("light: gram_offsets 闭合失败".into()));
+        }
+        if self.off_doc_keys < HEADER_LEN as u64 || self.off_gram_keys + 8 * self.gram_count as u64 > self.mmap.len() as u64 {
+            return Err(Error::Index("light: 段偏移非法".into()));
+        }
+        Ok(())
+    }
+
+    fn bytes_at(&self, off: u64, len: usize) -> Result<&[u8]> {
+        let end = off
+            .checked_add(len as u64)
+            .ok_or_else(|| Error::Index("light: 读取偏移溢出".into()))?;
+        if end > self.mmap.len() as u64 {
+            return Err(Error::Index("light: 读取越界".into()));
+        }
+        Ok(&self.mmap[off as usize..end as usize])
+    }
+
+    fn u64_at(&self, off: u64) -> Result<u64> {
+        let raw = self.bytes_at(off, 8)?;
+        Ok(u64::from_le_bytes(raw.try_into().unwrap()))
+    }
+
+    fn doc_key(&self, doc_id: u32) -> Result<u64> {
+        if doc_id >= self.doc_count {
+            return Err(Error::Index("light: doc_id 越界".into()));
+        }
+        self.u64_at(self.off_doc_keys + 8 * doc_id as u64)
+    }
+
+    fn doc_print(&self, doc_id: u32) -> Result<u32> {
+        if doc_id >= self.doc_count {
+            return Err(Error::Index("light: doc_id 越界".into()));
+        }
+        let raw = self.bytes_at(self.off_doc_prints + 4 * doc_id as u64, 4)?;
+        Ok(u32::from_le_bytes(raw.try_into().unwrap()))
+    }
+
+    pub fn print_for_doc(&self, doc_id: u32) -> Result<ContentPrint> {
+        let print_id = self.doc_print(doc_id)?;
+        if print_id >= self.print_count {
+            return Err(Error::Index("light: print_id 越界".into()));
+        }
+        let raw = self.bytes_at(self.off_prints + 12 * print_id as u64, 12)?;
+        let mut out = [0u8; 12];
+        out.copy_from_slice(raw);
+        Ok(ContentPrint(out))
+    }
+
+    fn print_doc_range(&self, print_id: u32) -> Result<(u64, u64)> {
+        if print_id >= self.print_count {
+            return Err(Error::Index("light: print_id 越界".into()));
+        }
+        let start = self.u64_at(self.off_print_offsets + 8 * print_id as u64)?;
+        let end = self.u64_at(self.off_print_offsets + 8 * (print_id as u64 + 1))?;
+        if start > end || end > self.doc_count as u64 {
+            return Err(Error::Index("light: print_docs 区间非法".into()));
+        }
+        Ok((start, end))
+    }
+
+    fn print_doc_at(&self, index_in_flat: u64) -> Result<u32> {
+        let raw = self.bytes_at(self.off_print_docs + 4 * index_in_flat, 4)?;
+        Ok(u32::from_le_bytes(raw.try_into().unwrap()))
+    }
+
+    fn posting_range(&self, gram: u64) -> Result<Option<(u64, u64)>> {
+        let mut lo = 0usize;
+        let mut hi = self.gram_count as usize;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let key = self.u64_at(self.off_gram_keys + 8 * mid as u64)?;
+            if key < gram {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo >= self.gram_count as usize {
+            return Ok(None);
+        }
+        if self.u64_at(self.off_gram_keys + 8 * lo as u64)? != gram {
+            return Ok(None);
+        }
+        let start = self.u64_at(self.off_gram_offsets + 8 * lo as u64)?;
+        let end = self.u64_at(self.off_gram_offsets + 8 * (lo as u64 + 1))?;
+        if start > end || end > self.postings_count {
+            return Err(Error::Index("light: posting 区间非法".into()));
+        }
+        Ok(Some((start, end)))
+    }
+
+    fn posting_at(&self, pos: u64) -> Result<u32> {
+        let raw = self.bytes_at(self.off_postings + 4 * pos, 4)?;
+        Ok(u32::from_le_bytes(raw.try_into().unwrap()))
+    }
+
+    /// 所有 query gram 都必须出现在文档中（All 语义）；返回 doc_key 列表。
+    pub fn search_all(&self, query: &str, limit: usize) -> Result<Vec<u64>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let grams = analyze_grams(query);
+        if grams.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut ranges = Vec::with_capacity(grams.len());
+        for gram in grams {
+            match self.posting_range(gram)? {
+                Some((start, end)) if end > start => ranges.push((start, end)),
+                _ => return Ok(Vec::new()),
+            }
+        }
+        ranges.sort_by_key(|(start, end)| end - start);
+
+        let (mut cur_start, mut cur_end) = ranges[0];
+        if ranges.len() > 1 {
+            // 从最短 posting 开始，逐个和其他 posting 求交集；用游标读取避免为每条 posting 分配 Vec。
+            let mut candidates = Vec::new();
+            for pos in cur_start..cur_end {
+                candidates.push(self.posting_at(pos)?);
+            }
+            for &(other_start, other_end) in &ranges[1..] {
+                if candidates.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut next = Vec::with_capacity(candidates.len().min((other_end - other_start) as usize));
+                let mut j = other_start;
+                let mut j_val = if j < other_end { Some(self.posting_at(j)?) } else { None };
+                for &c in &candidates {
+                    while let Some(v) = j_val {
+                        if v < c {
+                            j += 1;
+                            j_val = if j < other_end { Some(self.posting_at(j)?) } else { None };
+                        } else {
+                            break;
+                        }
+                    }
+                    if j_val == Some(c) {
+                        next.push(c);
+                    }
+                }
+                candidates = next;
+            }
+            let mut out = Vec::new();
+            for print_id in candidates {
+                let (ps, pe) = self.print_doc_range(print_id)?;
+                for pos in ps..pe {
+                    let doc_id = self.print_doc_at(pos)?;
+                    out.push(self.doc_key(doc_id)?);
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
+        // 单个 gram：直接展开 print→docs。
+        let mut out = Vec::new();
+        for pos in cur_start..cur_end {
+            let print_id = self.posting_at(pos)?;
+            let (ps, pe) = self.print_doc_range(print_id)?;
+            for p in ps..pe {
+                let doc_id = self.print_doc_at(p)?;
+                out.push(self.doc_key(doc_id)?);
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+        let _ = (&mut cur_start, &mut cur_end);
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn analyzes_cjk_single_and_pairs() {
+        let grams = analyze_grams("青松数赋");
+        assert!(grams.contains(&(TAG_CJK | ('青' as u64))));
+        assert!(grams.contains(&(TAG_CJK_PAIR | (('青' as u64) << CP_BITS) | ('松' as u64))));
+        assert!(grams.contains(&(TAG_CJK_PAIR | (('数' as u64) << CP_BITS) | ('赋' as u64))));
+        let joined = analyze_grams("青松，数赋");
+        assert!(!joined.contains(&(TAG_CJK_PAIR | (('松' as u64) << CP_BITS) | ('数' as u64))));
+    }
+
+    #[test]
+    fn roundtrip_cjk_ascii_dedup_and_mmap() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.fxlight");
+        let mut builder = LightIndexBuilder::new();
+        builder.add_document(11, "青松数赋教育平台");
+        builder.add_document(12, "青松教育数字化平台");
+        builder.add_document(13, "青松数赋教育平台");
+        builder.add_document(21, "Hello   World");
+        builder.add_document(22, "hello world");
+        builder.add_document(23, "other text");
+        assert_eq!(builder.doc_count(), 6);
+        assert_eq!(builder.print_count(), 5); // 11/13 文本完全一致共享 print；大小写/空白差异保留独立指纹
+        builder.finish(&path).unwrap();
+
+        let index = LightIndex::open(&path).unwrap();
+        assert_eq!(index.doc_count(), 6);
+        assert_eq!(index.print_count(), 5);
+        assert_eq!(index.search_all("青松数赋", 10).unwrap(), vec![11, 13]);
+        // 连续短语的 CJK 字对要求连续出现："青松数赋教育平台" 不含「松教」字对。
+        assert_eq!(index.search_all("青松教育", 10).unwrap(), vec![12]);
+        // 空格把短语拆成两个 CJK 段，不再产生跨段字对。
+        let mut split_hits = index.search_all("青松 教育", 10).unwrap();
+        split_hits.sort_unstable();
+        assert_eq!(split_hits, vec![11, 12, 13]);
+        assert!(index.search_all("岛", 10).unwrap().is_empty());
+        assert!(index.search_all("WORLD", 10).unwrap().contains(&21));
+        assert!(index.search_all("lo wo", 10).unwrap().contains(&22));
+        assert!(index.search_all("xyz", 10).unwrap().is_empty());
+        assert_eq!(index.print_for_doc(0).unwrap(), index.print_for_doc(2).unwrap());
+    }
+
+    #[test]
+    fn rejects_truncated_and_bad_magic() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.fxlight");
+        let mut builder = LightIndexBuilder::new();
+        builder.add_document(1, "hello world");
+        builder.finish(&path).unwrap();
+        let bad = dir.path().join("bad.fxlight");
+        fs::write(&bad, b"not-an-index").unwrap();
+        assert!(LightIndex::open(&bad).is_err());
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..HEADER_LEN + 3]).unwrap();
+        assert!(LightIndex::open(&path).is_err());
+    }
+}
