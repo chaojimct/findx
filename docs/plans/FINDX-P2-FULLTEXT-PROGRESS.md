@@ -26,7 +26,7 @@
   - 拼音辅库：`pinyin_aux::build_aux_from_index` 支持轻量主库直接遍历有效文档文本回填，首字母/全拼/前缀/半截尾音/模糊音/连续音节校验在新引擎查询侧实现（`pinyin_walk` 全绿；同一轻量引擎，不再建 Tantivy 辅库）。
   - 迁移/回退：旧 Tantivy 目录无需转换即可继续打开；重建（删除/替换目录或 service rebuild）自动切到轻量引擎；需要回退时保留的旧目录可直接由旧引擎打开。
   - 旧索引/旧引擎路径保留，`w5_doctext_fingerprint` 按引擎分支验收；`doctext_store()` 在轻量引擎下为空壳缓存（新引擎摘要不再依赖它）。
-- [ ] **P2-4 验收与上线（进行中，约 70%）**：
+- [ ] **P2-4 验收与上线（进行中，约 90%）**：
   - [x] 正确性：`findx2-content --lib` **115 passed / 0 failed / 1 ignored**；集成测试 `m0_roundtrip(1)`、`engine_seam(1)`、`full_pipeline(2)`、`pinyin_walk(1)`、`cancel(1)`、`w4_bulk(2 passed/1 ignored)`、`w5_doctext_fingerprint(3)` 全绿；`findx2-service` `content_index::` **13 passed**；`cargo check -p findx2-service` 0 errors。`verify-content` fixture（full_pipeline）通过。
   - [x] 引擎性能（合成基准 `crates/findx2-content/examples/p2_light_bench.rs`，release，冷启）：
     - 100 万篇 / 533MB 文本：**82.99s**（12,050 docs/s，commit 76.4s），20 段，打印 100 万，压缩文本 392.9MB，磁盘 1422.9MB（1.4GB）；进程峰值 **WorkingSet 241.5MB / Private 255.5MB**；`open_reader` 12ms；查询命中 1000 条时 6.3–12.1ms，唯一词 0.29ms。
@@ -78,7 +78,25 @@
   - LCN 缓存 TTL 7 天→30 天（本机缓存已 11.65 天，原会过期退回路径序）。
   - 断点新增 `ordered` 标记：旧断点 `start` 为原始条目下标、与全局物理序不兼容时丢弃并重新按物理序规划，避免错位跳过文档；不存在旧断点时不生效。
 - [x] **测试**：`cargo test -p findx2-content --lib` **120 passed / 0 failed / 1 ignored**；`cargo test -p findx2-service --bin findx2-service resume` 2 passed；`cargo check -p findx2-service --tests` 通过。
-- [ ] 本轮 `D:\build\findx2-target\release\findx2-service.exe` 重建早于整轮全局物理序改动（仅含 bulk 属性/内存分档/LCN TTL/保序），全局物理序版本需下次重新构建；未部署、未改生产索引、未重启服务。
+- [x] 上一轮记录的 release 二进制早于整轮全局物理序改动；已在下方“真实物理窗口基准”一节完成重建（含全局物理序 + 并行规划），未部署、未改生产索引、未重启服务。
 - [ ] 仍待完成：提权/RawVolume 实测整轮全局物理序与保序收益；真实达百万级样本或全量 107 万端到端墙钟与峰值内存实测（非管理员 FileId 模式 1000 篇真实代码约 19s/52 docs/s，当前受 HDD 随机读物理限制）；UAC 部署迁移验收。
 
-- 当前整体：**P2 约 96%**（P2-1/2/3 完成，P2-4 验收上线约 88%）。
+- 当前整体：**P2 约 96%**（P2-1/2/3 完成，P2-4 验收上线约 90%）。
+## 2026-12-27 真实物理窗口基准、整轮 LCN 规划实测与并行化
+
+- [x] **基准新增 `--dense N --dense-at 0..1000` 物理窗口采样**（`crates/findx2-content/examples/content_bench_plan.rs`）：
+  - 随机 `--seed` 只取 1/1000 文件，LCN 之间是巨大空洞，无法反映全量候选的盘上密度。`--dense` 按 `--vol` 过滤后把全部候选按 `(volume, LCN)` 排序，再取连续窗口，近似全量重建真实顺序读密度。
+  - 新增 `--plan-order` 只读模式：直接在真实生产 `index.bin` + LCN 缓存上执行服务侧的 `plan_order_from_store` 与 `sort_order_entries_by_lcn`，输出候选数、LCN 命中、阶段/卷分布、排序校验和耗时。
+- [x] **真实物理窗口冷读实测（非管理员 FileId 模式，2026-12-27）**：
+  - D: 稠密窗口 1000 篇 / 33.9MB，LCN 命中 1000/1000（100%），bulk_reads=995、fallback 仅 1（over_limit），抽取线程累计 71.8s，墙钟 **9.4s = 106.5 docs/s**，text 33.9MB、idx 7.1MB。
+  - 对照：D: 稀疏随机样本 1000 篇 / 11.9MB（seed113，全局物理序 + 保序），LCN 命中 848/1000，墙钟 **21.7s = 46.0 docs/s**，线程累计 167.8s。稠密物理窗口即使字节数 2.8× 仍快 2.3×（3.6MB/s vs 0.55MB/s）。
+  - 微文件稠密窗口（at350，0.3MB/1000 篇）单线程 5.6s = 179.3 docs/s（约 5.5ms/篇）；说明即使 100% LCN 命中、数据接近 0 字节，逐文件 `OpenFileById` + 元数据/ACL/句柄读取开销仍在 ~5ms/篇量级。按 1.16M 篇折算仅打开成本就 ~108 分钟，**要冲击全量 ≤3 分钟，必须绕过逐文件 handle 打开（走 $MFT/记录 + 批量 raw extent 直读，WinShun 同路线），否则单靠排序/并发无法达成**。
+  - 尝试过后台顺序预取（单线程先 bulk 读再交给并行抽取）：稀疏样本 1000 篇实测 29.3s/34.1 docs/s，慢于原并发 21.7s/46 docs/s（串行放大 MFT/数据随机读等待），已回退未保留；结论：在逐文件 OpenFileById 架构内加预取无收益。
+- [x] **整轮全局物理序真实索引实测 + 并行化**：
+  - 串行基线（真实生产索引只读，`--plan-order`）：entries=13,629,971；candidates=1,285,699；LCN 命中 1,069,420（83.2%，缓存 12/15 已 11.65 天，16.8% 新条目未命中）；phase0 123,457（命中 104,045；C 71,026 / D 40,446 / E 11,985），phase1 1,162,242（命中 965,375；C 378,501 / D 622,543 / E 161,198）；规划 **16.05s** + 排序 0.07s = 16.12s。
+  - `plan_order_from_store` 改为按 64K 条目分块 rayon 并行扫描（每块本地 BuildStats，候选筛选逻辑不变）：同机同索引复测 **plan=1.74s + sort=0.07s = 1.81s（9.2×）**，候选数、LCN 命中、阶段/卷分布与串行基线逐项一致，`sorted=true`。
+  - 全量重建固定规划成本因此从 ~16s 降到 ~1.8s；服务 release 二进制已重建包含全局物理序 + 并行规划（`D:\build\findx2-target\release\findx2-service.exe`，60,694,528 字节，2026-12-27 05:13:18），仍未部署。
+- [x] **测试**：`cargo test -p findx2-content --lib` **120 passed / 0 failed / 1 ignored**；`cargo test -p findx2-service --bin findx2-service resume` **2 passed**（126 filtered）；`cargo build --release --bin findx2-service` 与 bench 示例均成功。
+- [ ] 仍未完成：真实 107 万/1.16M 篇全量端到端 ≤3 分钟未达成/未实测；当前明确瓶颈是逐文件 `OpenFileById`/元数据 I/O（~5ms/篇顺序/9.4ms/篇 8 并发）与 HDD 83.5 万文件 50GB 读量，下一步需做 $MFT 记录级批量数据 extent 读取或与用户确认验收口径（是否包含 44.9GB 富文档/27GB PDF 抽取；仅 phase1 代码文本 28.25GB 也仍受逐文件打开限制）。LCN 缓存命中 83.2% 也需在重建前刷新（一次全卷 MFT 扫描成本高，应作为准备步骤而非每轮）。生产部署/UAC 验收仍未做。
+
+- 当前整体：**P2 约 96%**（P2-1/2/3 完成，P2-4 验收上线约 90%）。

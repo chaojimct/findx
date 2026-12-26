@@ -1,5 +1,39 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+
+fn vol_of_path(p: &str) -> u8 {
+    p.as_bytes()
+        .first()
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or(0)
+}
+
+fn load_lcn_tables() -> HashMap<u8, HashMap<u64, u64>> {
+    let cache_dir = std::path::PathBuf::from(
+        std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()),
+    )
+    .join("FindX");
+    let mut tables: HashMap<u8, HashMap<u64, u64>> = HashMap::new();
+    for letter in [b'C', b'D', b'E'] {
+        let p = cache_dir.join(format!("lcn-cache-{}.bin", letter as char));
+        if let Ok(bytes) = std::fs::read(&p) {
+            if bytes.len() > 16 && &bytes[0..8] == b"FXLNMAP1" {
+                let cnt = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+                if bytes.len() == 16 + cnt * 16 {
+                    let mut m = HashMap::with_capacity(cnt);
+                    for k in 0..cnt {
+                        let off = 16 + k * 16;
+                        let frn = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                        let lcn = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+                        m.insert(frn, lcn);
+                    }
+                    tables.insert(letter, m);
+                }
+            }
+        }
+    }
+    tables
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -13,6 +47,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     store.set_policy(policy).map_err(findx2_core::Error::Platform)?;
     let vols = findx2_content::build_vols(&store);
     let compiled = findx2_content::compiled_policy_for_store(&store);
+    if std::env::args().any(|a| a == "--plan-order") {
+        // 直接跑服务侧重建使用的两段函数：plan_order_from_store + sort_order_entries_by_lcn。
+        // 只读生产 index.bin 与 LCN 缓存，验证整轮全局物理序在 13.6M 条目真实索引上的
+        // 候选规模、阶段分布、命中率、排序前后结果与耗时。
+        let tables = load_lcn_tables();
+        let t_plan = std::time::Instant::now();
+        let desc = findx2_content::plan_order_from_store(
+            &store,
+            &vols,
+            0,
+            store.entries.len(),
+            &compiled,
+            &tables,
+        );
+        let plan_secs = t_plan.elapsed().as_secs_f64();
+        let total = desc.len();
+        let raw_hits = desc
+            .iter()
+            .filter(|e| e.lcn.is_some())
+            .count();
+        let mut p0 = Vec::new();
+        let mut p1 = Vec::new();
+        for e in desc {
+            if e.phase == 0 {
+                p0.push(e);
+            } else {
+                p1.push(e);
+            }
+        }
+        let t_sort = std::time::Instant::now();
+        findx2_content::sort_order_entries_by_lcn(&mut p0);
+        findx2_content::sort_order_entries_by_lcn(&mut p1);
+        let sort_secs = t_sort.elapsed().as_secs_f64();
+        let phase_stats = |v: &[findx2_content::PlanOrderEntry]| {
+            let hits = v.iter().filter(|e| e.lcn.is_some()).count();
+            let mut vols: BTreeMap<char, usize> = BTreeMap::new();
+            for e in v {
+                *vols.entry(e.volume as char).or_default() += 1;
+            }
+            let strictly_sorted = v.windows(2).all(|w| {
+                (w[0].volume, w[0].lcn.unwrap_or(u64::MAX), w[0].idx)
+                    <= (w[1].volume, w[1].lcn.unwrap_or(u64::MAX), w[1].idx)
+            });
+            (v.len(), hits, vols, strictly_sorted)
+        };
+        let (n0, h0, v0, s0) = phase_stats(&p0);
+        let (n1, h1, v1, s1) = phase_stats(&p1);
+        println!(
+            "[plan-order] entries={} candidates={} lcn_hits={} ({:.1}%) plan={:.2}s sort={:.2}s total={:.2}s",
+            store.entries.len(),
+            total,
+            raw_hits,
+            raw_hits as f64 * 100.0 / total.max(1) as f64,
+            plan_secs,
+            sort_secs,
+            plan_secs + sort_secs,
+        );
+        println!(
+            "[plan-order] phase0={} hits={} vols={:?} sorted={} | phase1={} hits={} vols={:?} sorted={}",
+            n0, h0, v0, s0, n1, h1, v1, s1
+        );
+        println!(
+            "[plan-order] tables={:?}",
+            tables
+                .iter()
+                .map(|(k, m)| (*k as char, m.len()))
+                .collect::<Vec<_>>()
+        );
+        return Ok(());
+    }
     let mut st = findx2_content::BuildStats::default();
     let items = findx2_content::plan_range_from_store(&store, &vols, 0, store.entries.len(), &mut st, &compiled);
 
@@ -37,6 +141,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .cloned()
             .collect();
         println!("[build] vol_filter={:?} matching={}", vol_filter, docs.len());
+        let dense_n: Option<usize> = std::env::args()
+            .position(|a| a == "--dense")
+            .and_then(|p| std::env::args().nth(p + 1))
+            .and_then(|v| v.parse().ok());
+        if let Some(dense_n) = dense_n.filter(|&v| v > 0) {
+            // 稠密物理窗口：真实全量重建候选占磁盘文件的大头，相邻候选的 LCN
+            // 接近连续；随机抽样（seed）只取千分之一，LCN 之间仍是巨大空洞，
+            // 无法反映全量重建的顺序读收益。这里按整卷 LCN 排序后取连续窗口，
+            // 可在非管理员 FileId 模式下近似测真实全量密度下的冷读吞吐。
+            let tables = load_lcn_tables();
+            docs.sort_by_cached_key(|i| {
+                let v = vol_of_path(&i.path);
+                let lcn = tables
+                    .get(&v)
+                    .and_then(|m| m.get(&i.frn))
+                    .copied()
+                    .unwrap_or(u64::MAX);
+                (v, lcn)
+            });
+            let at: usize = std::env::args()
+                .position(|a| a == "--dense-at")
+                .and_then(|p| std::env::args().nth(p + 1))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(500)
+                .min(1000);
+            let max_start = docs.len().saturating_sub(dense_n);
+            let start = max_start * at / 1000;
+            let end = (start + dense_n).min(docs.len());
+            let first_key = docs.get(start).map(|i| {
+                let v = vol_of_path(&i.path);
+                (v, tables.get(&v).and_then(|m| m.get(&i.frn)).copied())
+            });
+            let last_key = docs.get(end.saturating_sub(1)).map(|i| {
+                let v = vol_of_path(&i.path);
+                (v, tables.get(&v).and_then(|m| m.get(&i.frn)).copied())
+            });
+            println!(
+                "[build] dense_window n={} at={} start={}..{} max_start={} first={:?} last={:?}",
+                end - start,
+                at,
+                start,
+                end,
+                max_start,
+                first_key,
+                last_key
+            );
+            docs = docs.into_iter().skip(start).take(dense_n).collect();
+        }
         let step = (docs.len() / n).max(1);
         let shift: usize = std::env::args()
             .position(|a| a == "--shift")
@@ -47,7 +199,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .position(|a| a == "--seed")
             .and_then(|p| std::env::args().nth(p + 1))
             .and_then(|v| v.parse().ok());
-        if let Some(seed) = seed {
+        if dense_n.is_some() {
+            // 已按物理窗口选好样本，不再随机抽样。
+        } else if let Some(seed) = seed {
             // 确定性随机抽样：不同 seed 得到互不重叠的冷样本，避免上轮文件缓存干扰。
             fn hash_path(path: &str, seed: u64) -> u64 {
                 let mut h = seed ^ 0xcbf29ce484222325;
@@ -72,34 +226,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if order == "path" {
                 findx2_content::sort_plan_for_locality(&mut docs);
             } else {
-                use std::collections::HashMap;
-                let cache_dir = std::path::PathBuf::from(
-                    std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()),
-                )
-                .join("FindX");
-                let mut tables: HashMap<u8, HashMap<u64, u64>> = HashMap::new();
-                for letter in [b'C', b'D', b'E'] {
-                    let p = cache_dir.join(format!("lcn-cache-{}.bin", letter as char));
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        if bytes.len() > 16 && &bytes[0..8] == b"FXLNMAP1" {
-                            let cnt = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
-                            if bytes.len() == 16 + cnt * 16 {
-                                let mut m = HashMap::with_capacity(cnt);
-                                for k in 0..cnt {
-                                    let off = 16 + k * 16;
-                                    let frn = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-                                    let lcn = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
-                                    m.insert(frn, lcn);
-                                }
-                                tables.insert(letter, m);
-                            }
-                        }
-                    }
-                }
+                let tables = load_lcn_tables();
                 let hit = docs
                     .iter()
                     .filter(|i| {
-                        let l = i.path.as_bytes().first().map(|c| c.to_ascii_uppercase()).unwrap_or(0);
+                        let l = vol_of_path(&i.path);
                         tables.get(&l).map(|m| m.contains_key(&i.frn)).unwrap_or(false)
                     })
                     .count();
@@ -111,9 +242,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     hit as f64 * 100.0 / docs.len().max(1) as f64
                 );
                 if order == "global" {
-                    let vol_of = |p: &str| p.as_bytes().first().map(|c| c.to_ascii_uppercase()).unwrap_or(0);
                     docs.sort_by_key(|i| {
-                        let v = vol_of(&i.path);
+                        let v = vol_of_path(&i.path);
                         let lcn = tables.get(&v).and_then(|m| m.get(&i.frn)).copied();
                         (v, lcn.unwrap_or(u64::MAX), i.path.clone())
                     });

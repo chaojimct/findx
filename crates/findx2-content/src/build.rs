@@ -1029,27 +1029,51 @@ pub fn plan_order_from_store(
     lcn_tables: &std::collections::HashMap<u8, std::collections::HashMap<u64, u64>>,
 ) -> Vec<PlanOrderEntry> {
     let tag_map = doc_tags_snapshot();
-    let mut st = BuildStats::default();
+    let end = end.min(store.entries.len());
+    let start = start.min(end);
+    // 全量 13.6M 条目逐条拼路径/过低配策略在单核上约 16s（实测），而抽取前的规划
+    // 完全只读、彼此独立；按 64K 条目切块交给 rayon，既保持块内顺序稳定，又把
+    // 这段固定成本压到多核并行。每个块用本地 BuildStats/pdf 计数，诊断计数以块
+    // 为单位上限 200，不影响候选集合。
+    const ORDER_SCAN_CHUNK: usize = 64 * 1024;
+    let ranges: Vec<(usize, usize)> = (start..end)
+        .step_by(ORDER_SCAN_CHUNK)
+        .map(|s| (s, (s + ORDER_SCAN_CHUNK).min(end)))
+        .collect();
+    let parts: Vec<Vec<PlanOrderEntry>> = ranges
+        .into_par_iter()
+        .map(|(s, e)| {
+            let mut st = BuildStats::default();
+            let mut pdf_n = 0u32;
+            let mut out = Vec::new();
+            for idx in s..e {
+                if let Some(it) =
+                    plan_one_from_store(store, vols, idx, &tag_map, policy, &mut st, &mut pdf_n, false)
+                {
+                    let volume = it
+                        .path
+                        .as_bytes()
+                        .first()
+                        .map(|c| c.to_ascii_uppercase())
+                        .unwrap_or(0);
+                    let lcn = lcn_tables
+                        .get(&volume)
+                        .and_then(|m| m.get(&it.frn))
+                        .copied();
+                    out.push(PlanOrderEntry {
+                        idx,
+                        phase: plan_class(&it.path),
+                        volume,
+                        lcn,
+                    });
+                }
+            }
+            out
+        })
+        .collect();
     let mut out = Vec::new();
-    let mut pdf_n = 0u32;
-    for idx in start.min(store.entries.len())..end.min(store.entries.len()) {
-        if let Some(it) =
-            plan_one_from_store(store, vols, idx, &tag_map, policy, &mut st, &mut pdf_n, false)
-        {
-            let volume = it
-                .path
-                .as_bytes()
-                .first()
-                .map(|c| c.to_ascii_uppercase())
-                .unwrap_or(0);
-            let lcn = lcn_tables.get(&volume).and_then(|m| m.get(&it.frn)).copied();
-            out.push(PlanOrderEntry {
-                idx,
-                phase: plan_class(&it.path),
-                volume,
-                lcn,
-            });
-        }
+    for mut part in parts {
+        out.append(&mut part);
     }
     out
 }
