@@ -1133,10 +1133,13 @@ impl LightContentIndex {
         let sid = old_manifest.next_segment_id;
         let seg_file = format!("seg-{sid:010}.fxlight");
         let meta_file = format!("seg-{sid:010}.fxmeta");
-        let mut builder = LightIndexBuilder::new();
+        let doc_refs: Vec<(u64, &str)> = docs
+            .iter()
+            .map(|(key, _, text)| (*key, text.as_str()))
+            .collect();
+        let builder = LightIndexBuilder::build_parallel(&doc_refs)?;
         let mut meta_builder = SegmentMetaBuilder::new();
-        for (key, record, text) in &docs {
-            builder.add_document(*key, text)?;
+        for (_, record, _) in &docs {
             meta_builder.push(record.clone());
         }
         let prints = builder.print_count() as u64;

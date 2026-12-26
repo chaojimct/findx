@@ -466,37 +466,41 @@ impl<'a> PostingDecoder<'a> {
 }
 
 #[inline]
-fn extend_u32_slice_le(out: &mut Vec<u8>, values: &[u32]) {
+fn write_u32_slice_le<W: Write + ?Sized>(out: &mut W, values: &[u32]) -> std::io::Result<()> {
     #[cfg(target_endian = "little")]
     {
-        // u32 切片只读、无 padding；小端平台内存布局与段格式一致。
+        // u32 切片只读、无 padding；小端平台内存布局与段格式一致，直接一次写出。
         let bytes = unsafe {
             std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
         };
-        out.extend_from_slice(bytes);
+        out.write_all(bytes)
     }
     #[cfg(not(target_endian = "little"))]
     {
+        let mut buf = Vec::with_capacity(values.len() * 4);
         for value in values {
-            out.extend_from_slice(&value.to_le_bytes());
+            buf.extend_from_slice(&value.to_le_bytes());
         }
+        out.write_all(&buf)
     }
 }
 
 #[inline]
-fn extend_u64_slice_le(out: &mut Vec<u8>, values: &[u64]) {
+fn write_u64_slice_le<W: Write + ?Sized>(out: &mut W, values: &[u64]) -> std::io::Result<()> {
     #[cfg(target_endian = "little")]
     {
         let bytes = unsafe {
             std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
         };
-        out.extend_from_slice(bytes);
+        out.write_all(bytes)
     }
     #[cfg(not(target_endian = "little"))]
     {
+        let mut buf = Vec::with_capacity(values.len() * 8);
         for value in values {
-            out.extend_from_slice(&value.to_le_bytes());
+            buf.extend_from_slice(&value.to_le_bytes());
         }
+        out.write_all(&buf)
     }
 }
 
@@ -544,6 +548,39 @@ impl Hasher for FastHasher {
 
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
+/// 构建期 postings 按 gram 哈希分 16 个分片：局部构建与并行合并都按分片并行，
+/// 避免 8 路局部倒排合并回主线程时成为单线程瓶颈。
+const POSTING_SHARDS: usize = 16;
+
+struct PostingShards(Vec<FastMap<u64, Vec<u32>>>);
+
+impl Default for PostingShards {
+    fn default() -> Self {
+        Self((0..POSTING_SHARDS).map(|_| FastMap::default()).collect())
+    }
+}
+
+impl PostingShards {
+    #[inline]
+    fn shard_for(gram: u64) -> usize {
+        // 混合高位 tag 与低位编码后再取模，确保 CJK/ASCII 各类 gram 均匀分布。
+        ((gram.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize) & (POSTING_SHARDS - 1)
+    }
+
+    #[inline]
+    fn list_for(&mut self, gram: u64) -> &mut Vec<u32> {
+        self.0[Self::shard_for(gram)].entry(gram).or_default()
+    }
+
+    fn len(&self) -> usize {
+        self.0.iter().map(|shard| shard.len()).sum()
+    }
+
+    fn into_shards(self) -> Vec<FastMap<u64, Vec<u32>>> {
+        self.0
+    }
+}
+
 /// 构建一个不可变轻量段。
 #[derive(Default)]
 pub struct LightIndexBuilder {
@@ -551,7 +588,7 @@ pub struct LightIndexBuilder {
     print_ids: FastMap<ContentPrint, u32>,
     doc_keys: Vec<u64>,
     doc_prints: Vec<u32>,
-    postings: FastMap<u64, Vec<u32>>,
+    postings: PostingShards,
     /// 每个唯一 print 一份压缩文本记录（raw_len + crc32 + zstd）。
     print_texts: Vec<Vec<u8>>,
 }
@@ -588,7 +625,7 @@ impl LightIndexBuilder {
 
         if is_new {
             for gram in analyze_grams(text) {
-                let list = self.postings.entry(gram).or_default();
+                let list = self.postings.list_for(gram);
                 // 同一 print 的 doc 可能重复出现；倒排只记录 print 一次。
                 if list.last().copied() != Some(print_id) {
                     list.push(print_id);
@@ -606,9 +643,10 @@ impl LightIndexBuilder {
     /// `add_document` 完全一致（单测按输出字节比对）。倒排表在 `finish` 写出前
     /// 统一排序去重，保证二分查询对 posting 单调性的要求。
     pub fn build_parallel(docs: &[(u64, &str)]) -> Result<Self> {
-        // 实测 8 路最优：局部倒排键集合在 8 路后已接近饱和，再增 worker 只放大
-        // 合并时的 map 查找与内存开销（200k 合成 8 路 6.32s vs 16 路 6.96s）。
-        let workers = rayon::current_num_threads().clamp(1, 8);
+        // 16 路局部构建 + 16 个 postings 分片并行归并：相比 8 路，局部构建再降约
+        // 1/4，同时保留 4 个逻辑核给服务/抽取 IO；20 路收益很小（4.64s vs 4.73s）且
+        // 更容易和前台/抽取线程抢 CPU，默认封顶 16。
+        let workers = rayon::current_num_threads().clamp(1, 16);
         if docs.len() < 256 || workers <= 1 {
             let mut b = Self::new();
             for &(key, text) in docs {
@@ -627,58 +665,80 @@ impl LightIndexBuilder {
                 Ok(b)
             })
             .collect();
+        // 先按局部顺序合并 print/文本映射（保证全局 print id 与串行完全一致），
+        // 再把各局部 postings 按分片并行合并；输出在 finish 还会按 gram 排序编码。
         let mut out = Self::new();
-        for local in locals {
-            out.merge(local?)?;
+        let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(locals.len());
+        let mut shards_to_merge: Vec<Vec<(usize, FastMap<u64, Vec<u32>>)>> = (0..POSTING_SHARDS)
+            .map(|_| Vec::with_capacity(locals.len()))
+            .collect();
+        for (local_idx, local) in locals.into_iter().enumerate() {
+            let local = local?;
+            let LightIndexBuilder {
+                prints,
+                doc_keys,
+                doc_prints,
+                postings,
+                print_texts,
+                ..
+            } = local;
+            let mut text_iter = print_texts.into_iter();
+            let mut remap = Vec::with_capacity(prints.len());
+            for print in prints {
+                let blob = text_iter.next();
+                if let Some(&gid) = out.print_ids.get(&print) {
+                    remap.push(gid);
+                } else {
+                    let gid = out.prints.len() as u32;
+                    out.prints.push(print);
+                    out.print_ids.insert(print, gid);
+                    if let Some(b) = blob {
+                        out.print_texts.push(b);
+                    }
+                    remap.push(gid);
+                }
+            }
+            out.doc_keys.extend(doc_keys);
+            out.doc_prints
+                .extend(doc_prints.into_iter().map(|p| remap[p as usize]));
+            remaps.push(remap);
+            for (shard_idx, shard_map) in postings.into_shards().into_iter().enumerate() {
+                if !shard_map.is_empty() {
+                    shards_to_merge[shard_idx].push((local_idx, shard_map));
+                }
+            }
         }
+        let merged_shards: Vec<FastMap<u64, Vec<u32>>> = shards_to_merge
+            .into_par_iter()
+            .map(|inputs| {
+                let mut merged: FastMap<u64, Vec<u32>> = FastMap::default();
+                for (local_idx, map) in inputs {
+                    let remap = &remaps[local_idx];
+                    for (gram, list) in map {
+                        let dst = merged.entry(gram).or_default();
+                        for p in list {
+                            let gid = remap[p as usize];
+                            if dst.last().copied() != Some(gid) {
+                                dst.push(gid);
+                            }
+                        }
+                    }
+                }
+                merged
+            })
+            .collect();
+        out.postings = PostingShards(merged_shards);
         Ok(out)
-    }
-
-    /// 合并同批并行的局部 builder；调用方保证 `other` 对应更靠后的连续文档分片。
-    fn merge(&mut self, other: LightIndexBuilder) -> Result<()> {
-        let LightIndexBuilder {
-            prints,
-            doc_keys,
-            doc_prints,
-            postings,
-            print_texts,
-            ..
-        } = other;
-        let mut text_iter = print_texts.into_iter();
-        let mut remap = Vec::with_capacity(prints.len());
-        for print in prints {
-            let blob = text_iter.next();
-            if let Some(&gid) = self.print_ids.get(&print) {
-                remap.push(gid);
-            } else {
-                let gid = self.prints.len() as u32;
-                self.prints.push(print);
-                self.print_ids.insert(print, gid);
-                if let Some(b) = blob {
-                    self.print_texts.push(b);
-                }
-                remap.push(gid);
-            }
-        }
-        self.doc_keys.extend(doc_keys);
-        self.doc_prints
-            .extend(doc_prints.into_iter().map(|p| remap[p as usize]));
-        for (gram, list) in postings {
-            let dst = self.postings.entry(gram).or_default();
-            for p in list {
-                let gid = remap[p as usize];
-                if dst.last().copied() != Some(gid) {
-                    dst.push(gid);
-                }
-            }
-        }
-        Ok(())
     }
 
     pub fn finish(self, path: &Path) -> Result<()> {
         let print_count = self.prints.len() as u32;
         let doc_count = self.doc_keys.len() as u32;
         let gram_count = self.postings.len() as u32;
+        let mut posting_pairs: Vec<(u64, Vec<u32>)> = Vec::with_capacity(gram_count as usize);
+        for shard in self.postings.into_shards() {
+            posting_pairs.extend(shard);
+        }
 
         // 两趟 CSR 构造 print -> doc_ids，避免为每个 print 建一个 Vec（5 万篇段上
         // 会多出数万次小分配）。
@@ -705,33 +765,56 @@ impl LightIndexBuilder {
         // HashMap 迭代无序：写出前按 gram 排序；并行合并可能让局部 posting
         // 段之间的 print id 不单调，出现逆序时再排序去重（串行/无跨分片重复的
         // 并行段已经单调，可跳过排序，查询仍依赖单调性）。
-        let mut posting_pairs: Vec<(u64, Vec<u32>)> = self.postings.into_iter().collect();
         posting_pairs.sort_unstable_by_key(|(gram, _)| *gram);
-        let mut gram_keys = Vec::with_capacity(posting_pairs.len());
-        let mut gram_offsets = Vec::with_capacity(posting_pairs.len() + 1);
-        // postings 按 gram 顺序编码为 delta-varint 字节流；gram_offsets 记录字节偏移。
-        // 1M 合成库此前原始 u32 postings 约 905MB，连续 print/delta 可压到约 1/3 以下。
-        let mut encoded_postings = Vec::new();
-        let mut postings_count = 0u64;
-        gram_offsets.push(0u64);
-        for (gram, mut list) in posting_pairs {
+        // 先把每条 posting 列表整理成严格递增（并行合并可能让局部段之间出现逆序）；
+        // 再按 gram 分片并行编码成 delta-varint，保持输出字节顺序与串行一致。
+        posting_pairs.par_iter_mut().for_each(|(_, list)| {
             let monotonic = list.windows(2).all(|w| w[0] < w[1]);
             if !monotonic {
                 list.sort_unstable();
                 list.dedup();
             }
             debug_assert!(list.windows(2).all(|w| w[0] < w[1]));
-            gram_keys.push(gram);
-            let mut prev = 0u32;
-            for (i, &value) in list.iter().enumerate() {
-                let delta = if i == 0 { value } else { value - prev - 1 };
-                encode_varint_u32(delta, &mut encoded_postings);
-                prev = value;
+        });
+        let encode_workers = rayon::current_num_threads().clamp(1, 8);
+        let encode_chunk = posting_pairs.len().div_ceil(encode_workers).max(1);
+        let encoded_chunks: Vec<(Vec<u64>, Vec<u64>, Vec<u8>, u64)> = posting_pairs
+            .par_chunks(encode_chunk)
+            .map(|chunk| {
+                let mut keys = Vec::with_capacity(chunk.len());
+                let mut offsets = Vec::with_capacity(chunk.len() + 1);
+                offsets.push(0u64);
+                let mut entries = 0u64;
+                let mut bytes = Vec::new();
+                for (gram, list) in chunk {
+                    keys.push(*gram);
+                    let mut prev = 0u32;
+                    for (i, &value) in list.iter().enumerate() {
+                        let delta = if i == 0 { value } else { value - prev - 1 };
+                        encode_varint_u32(delta, &mut bytes);
+                        prev = value;
+                    }
+                    entries += list.len() as u64;
+                    offsets.push(bytes.len() as u64);
+                }
+                (keys, offsets, bytes, entries)
+            })
+            .collect();
+        let mut gram_keys = Vec::with_capacity(posting_pairs.len());
+        let mut gram_offsets = Vec::with_capacity(posting_pairs.len() + 1);
+        gram_offsets.push(0u64);
+        let mut postings_count = 0u64;
+        let mut postings_bytes = 0u64;
+        for (keys, offsets, bytes, entries) in &encoded_chunks {
+            let base = postings_bytes;
+            gram_keys.extend_from_slice(keys);
+            for &offset in &offsets[1..] {
+                gram_offsets.push(base + offset);
             }
-            postings_count += list.len() as u64;
-            gram_offsets.push(encoded_postings.len() as u64);
+            postings_bytes += bytes.len() as u64;
+            postings_count += *entries;
         }
-        let postings_bytes = encoded_postings.len() as u64;
+        drop(posting_pairs);
 
         let off_doc_keys = HEADER_LEN as u64;
         let off_doc_prints = off_doc_keys + 8 * doc_count as u64;
@@ -751,52 +834,57 @@ impl LightIndexBuilder {
             text_offsets.push(cursor);
         }
         let total_len = cursor;
+        debug_assert_eq!(gram_offsets.len(), gram_keys.len() + 1);
+        debug_assert_eq!(gram_offsets.last().copied().unwrap_or(0), postings_bytes);
+        debug_assert_eq!(gram_offsets.len(), gram_count as usize + 1);
 
-        let mut out = Vec::with_capacity(total_len as usize);
-        out.extend_from_slice(MAGIC);
-        push_u32(&mut out, VERSION);
-        push_u32(&mut out, 0); // flags
-        push_u32(&mut out, print_count);
-        push_u32(&mut out, doc_count);
-        push_u32(&mut out, gram_count);
-        push_u32(&mut out, 0); // reserved
-        push_u64(&mut out, postings_count);
-        push_u64(&mut out, off_doc_keys);
-        push_u64(&mut out, off_doc_prints);
-        push_u64(&mut out, off_prints);
-        push_u64(&mut out, off_print_offsets);
-        push_u64(&mut out, off_print_docs);
-        push_u64(&mut out, off_gram_keys);
-        push_u64(&mut out, off_gram_offsets);
-        push_u64(&mut out, off_postings);
-        push_u64(&mut out, total_len);
-        push_u64(&mut out, off_text_offsets);
-        push_u64(&mut out, off_text_data);
-        debug_assert_eq!(out.len(), HEADER_LEN);
-
-        // 小端序编码的整块拷贝：doc_keys/prints/postings 等数组直接按字节切片一次
-        // memcpy；postings 已是压缩后的 varint 字节流，同样整块写出。
-        extend_u64_slice_le(&mut out, &self.doc_keys);
-        extend_u32_slice_le(&mut out, &self.doc_prints);
-        for print in &self.prints {
-            out.extend_from_slice(print.as_bytes());
-        }
-        extend_u64_slice_le(&mut out, &print_offsets);
-        extend_u32_slice_le(&mut out, &print_docs);
-        extend_u64_slice_le(&mut out, &gram_keys);
-        extend_u64_slice_le(&mut out, &gram_offsets);
-        out.extend_from_slice(&encoded_postings);
-        extend_u64_slice_le(&mut out, &text_offsets);
-        for blob in &self.print_texts {
-            out.extend_from_slice(blob);
-        }
-        debug_assert_eq!(out.len() as u64, total_len);
+        let mut header = Vec::with_capacity(HEADER_LEN);
+        header.extend_from_slice(MAGIC);
+        push_u32(&mut header, VERSION);
+        push_u32(&mut header, 0); // flags
+        push_u32(&mut header, print_count);
+        push_u32(&mut header, doc_count);
+        push_u32(&mut header, gram_count);
+        push_u32(&mut header, 0); // reserved
+        push_u64(&mut header, postings_count);
+        push_u64(&mut header, off_doc_keys);
+        push_u64(&mut header, off_doc_prints);
+        push_u64(&mut header, off_prints);
+        push_u64(&mut header, off_print_offsets);
+        push_u64(&mut header, off_print_docs);
+        push_u64(&mut header, off_gram_keys);
+        push_u64(&mut header, off_gram_offsets);
+        push_u64(&mut header, off_postings);
+        push_u64(&mut header, total_len);
+        push_u64(&mut header, off_text_offsets);
+        push_u64(&mut header, off_text_data);
+        debug_assert_eq!(header.len(), HEADER_LEN);
 
         let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
         {
-            let mut file = File::create(&tmp).map_err(|e| Error::Io(tmp.display().to_string(), e))?;
-            file.write_all(&out)
-                .map_err(|e| Error::Io(tmp.display().to_string(), e))?;
+            let file = File::create(&tmp).map_err(|e| Error::Io(tmp.display().to_string(), e))?;
+            // 直接流式写段文件：不再额外拼一份整个段大小的 Vec（百万级真实段可达
+            // 几十到上百 MB），同时用 1MiB 缓冲承接大量小 print/文本记录。
+            let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+            let io_err = |e: std::io::Error| Error::Io(tmp.display().to_string(), e);
+            writer.write_all(&header).map_err(io_err)?;
+            write_u64_slice_le(&mut writer, &self.doc_keys).map_err(io_err)?;
+            write_u32_slice_le(&mut writer, &self.doc_prints).map_err(io_err)?;
+            for print in &self.prints {
+                writer.write_all(print.as_bytes()).map_err(io_err)?;
+            }
+            write_u64_slice_le(&mut writer, &print_offsets).map_err(io_err)?;
+            write_u32_slice_le(&mut writer, &print_docs).map_err(io_err)?;
+            write_u64_slice_le(&mut writer, &gram_keys).map_err(io_err)?;
+            write_u64_slice_le(&mut writer, &gram_offsets).map_err(io_err)?;
+            for (_, _, bytes, _) in &encoded_chunks {
+                writer.write_all(bytes).map_err(io_err)?;
+            }
+            write_u64_slice_le(&mut writer, &text_offsets).map_err(io_err)?;
+            for blob in &self.print_texts {
+                writer.write_all(blob).map_err(io_err)?;
+            }
+            writer.flush().map_err(io_err)?;
             // 不在每次 commit 做 FlushFileBuffers：rename 已保证读者看到的原子性，
             // 崩溃后未刷盘段只需回退到旧 manifest/重建，避免百万级重建被磁盘
             // fsync 拖到分钟级。收尾（optimize/manifest）负责最终清单落盘。
