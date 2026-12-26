@@ -129,7 +129,14 @@ pub(crate) fn process_request_with_caller(
     req: IpcRequest,
     caller: Option<&crate::caller_access::CallerToken>,
 ) -> IpcResponse {
-    crate::idle_trim::touch();
+    // 状态轮询不算“使用中”：GUI 会每隔几秒查 Status，如果这也会 touch，
+    // idle_trim 永远不会触发，mmap 索引页会一直挂在进程工作集里（Argus 看起来 1GB+）。
+    if !matches!(
+        req_kind_label(&req),
+        "Status" | "Ping" | "UsageCapabilities" | "PolicyGet"
+    ) {
+        crate::idle_trim::touch();
+    }
     let engine = slot.read().ok().and_then(|g| g.clone());
     match (req, engine) {
         (IpcRequest::PrepareStop{..}|IpcRequest::CommitStop{..}|IpcRequest::CancelStop{..}|IpcRequest::CheckpointIdentity{..},_)=>IpcResponse::Error{message:"requires authenticated elevated Windows pipe transport".into()},
