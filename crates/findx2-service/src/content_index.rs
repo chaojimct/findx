@@ -1795,6 +1795,108 @@ fn lcn_map_cached(
     }
 }
 
+fn mft_data_cache_path(letter: u8) -> Option<std::path::PathBuf> {
+    let dir = match std::env::var_os("FINDX_MFT_DATA_CACHE_DIR") {
+        Some(d) if !d.is_empty() => std::path::PathBuf::from(d),
+        _ => std::path::Path::new(&std::env::var_os("ProgramData")?).join("FindX"),
+    };
+    Some(dir.join(format!("mft-data-{}.bin", letter as char)))
+}
+
+fn mft_data_cache_reusable(letter: u8, root: &str, path: &Path) -> bool {
+    let Ok(md) = std::fs::metadata(path) else {
+        return false;
+    };
+    let fresh = md
+        .modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map(|d| d.as_secs() < 30 * 86400)
+        .unwrap_or(false);
+    if !fresh {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(cache) = findx2_windows::decode_mft_data_cache(&bytes) else {
+        return false;
+    };
+    if cache.is_empty() {
+        return false;
+    }
+    let Ok((id, first, next)) = findx2_windows::query_journal_state(root) else {
+        return false;
+    };
+    let (cid, cnext) = cache.usn_watermark();
+    let _ = letter;
+    // 之后的写入由 BulkReader 加载时读取 USN 增量按 FRN 标脏回退，无需整表重扫。
+    cid != 0
+        && cid == id
+        && cnext <= next.max(0) as u64
+        && cnext >= first.max(0) as u64
+}
+
+/// 在整轮构建开始前，为每个卷的候选 FRN 准备 `$MFT` 记录级 `$DATA` 缓存。
+/// 需管理员/SYSTEM（生产服务是 LocalSystem）；失败只记日志并继续旧路径。
+fn ensure_mft_data_cache(
+    letter: u8,
+    p0: &[findx2_content::PlanOrderEntry],
+    p1: &[findx2_content::PlanOrderEntry],
+) {
+    #[cfg(not(windows))]
+    {
+        let _ = (letter, p0, p1);
+    }
+    #[cfg(windows)]
+    {
+        if matches!(
+            std::env::var("FINDX_MFT_RAW").as_deref().map(str::trim),
+            Ok("0") | Ok("off") | Ok("false") | Ok("OFF") | Ok("FALSE")
+        ) || std::env::var("FINDX_NO_MFT_DATA_CACHE").is_ok()
+        {
+            return;
+        }
+        let root = format!("{}:\\", letter as char);
+        let path = match mft_data_cache_path(letter) {
+            Some(p) => p,
+            None => return,
+        };
+        let force = std::env::var("FINDX_MFT_DATA_FORCE").is_ok();
+        if !force && mft_data_cache_reusable(letter, &root, &path) {
+            append_content_timing(&format!(
+                "[{}] MFT DATA 缓存 {}: 复用（USN 水位一致）\n",
+                chrono::Local::now().format("%H:%M:%S%.3f"),
+                path.display(),
+            ));
+            return;
+        }
+        let mut wanted: HashSet<u64> = HashSet::with_capacity(p0.len() / 2 + p1.len() / 2);
+        for e in p0.iter().chain(p1.iter()) {
+            if e.volume == letter && e.frn != 0 {
+                wanted.insert(e.frn);
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        match findx2_windows::write_mft_data_cache(&root, &wanted, &path) {
+            Ok(n) => append_content_timing(&format!(
+                "[{}] MFT DATA 缓存 {root}: {n}/{} 候选 · {:.1}s · {}\n",
+                chrono::Local::now().format("%H:%M:%S%.3f"),
+                wanted.len(),
+                t0.elapsed().as_secs_f64(),
+                path.display(),
+            )),
+            Err(e) => append_content_timing(&format!(
+                "[{}] MFT DATA 缓存 {root} 跳过（{e}），继续旧句柄路径\n",
+                chrono::Local::now().format("%H:%M:%S%.3f"),
+            )),
+        }
+    }
+}
+
 fn append_content_timing(line: &str) {
     let Ok(pd) = std::env::var("ProgramData") else {
         return;
@@ -2184,6 +2286,13 @@ fn run_build(
             t_ord.elapsed().as_secs_f64(),
         ));
         order_tables = Some([p0, p1]);
+        if let Some(tables) = &order_tables {
+            let mut letters: Vec<u8> = lcn_tables.keys().copied().collect();
+            letters.sort_unstable();
+            for letter in letters {
+                ensure_mft_data_cache(letter, &tables[0], &tables[1]);
+            }
+        }
     }
     // ── 大小文件双通道 ───────────────────────────────────────────────────
     // 用户要求：不仅要快，而且**不能牺牲收录完整性**。

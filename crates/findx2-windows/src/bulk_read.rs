@@ -12,8 +12,12 @@
 
 #[cfg(windows)]
 mod imp {
+    use std::collections::HashSet;
     use std::mem::size_of;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
+
+    use crate::mft_extents::{decode_mft_data_cache, MftDataCache};
 
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
@@ -42,6 +46,8 @@ mod imp {
     /// `FSCTL_QUERY_ALLOCATED_RANGES`：取 VDL（有效数据长度）覆盖范围。
     const FSCTL_QUERY_ALLOCATED_RANGES: u32 = 0x0009_40CF;
     const READ_CHUNK: usize = 32 * 1024 * 1024;
+    /// MFT `$DATA` 缓存文件默认同样按 30 天过期（与 lcn-cache 一致）。
+    const MFT_DATA_CACHE_TTL_SECS: u64 = 30 * 86400;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum BulkMode {
@@ -118,6 +124,12 @@ mod imp {
         bytes_per_cluster: u64,
         /// 会话前卷 USN 水位（`NextUsn`）；不可用时 None。调用方结束时比对该水位可判「读期间变更」。
         usn_watermark: Option<u64>,
+        /// RawVolume 专用的 `$MFT` 记录级 `$DATA` 缓存（无缓存/过期/USN 变化则 None）。
+        mft: Option<MftDataCache>,
+        /// 缓存快照之后经 USN 增量标脏的 FRN：这些文件必须回退旧句柄路径。
+        mft_dirty: HashSet<u64>,
+        mft_raw_reads: AtomicU64,
+        mft_raw_fallbacks: AtomicU64,
     }
 
     unsafe impl Send for BulkReader {}
@@ -150,6 +162,94 @@ mod imp {
         }
     }
 
+    fn mft_raw_enabled() -> bool {
+        !matches!(
+            std::env::var("FINDX_MFT_RAW").as_deref().map(str::trim),
+            Ok("0") | Ok("off") | Ok("false") | Ok("OFF") | Ok("FALSE")
+        )
+    }
+
+    fn mft_cache_path(drive: &str) -> Option<std::path::PathBuf> {
+        let letter = drive.chars().next()?.to_ascii_uppercase();
+        let dir = match std::env::var_os("FINDX_MFT_DATA_CACHE_DIR") {
+            Some(d) if !d.is_empty() => std::path::PathBuf::from(d),
+            _ => std::path::PathBuf::from(std::env::var_os("ProgramData")?)
+                .join("FindX"),
+        };
+        Some(dir.join(format!("mft-data-{letter}.bin")))
+    }
+
+    /// 加载 `mft-data-X.bin` 并验证：30 天内、卷簇大小一致、USN journal id 与
+    /// NextUsn 和当前卷完全相同。任何一条不满足都返回 None，调用方走旧句柄路径。
+    fn load_valid_mft_cache(
+        drive: &str,
+        bytes_per_cluster: u64,
+    ) -> Option<(MftDataCache, HashSet<u64>)> {
+        if !mft_raw_enabled() {
+            return None;
+        }
+        let path = mft_cache_path(drive)?;
+        let md = std::fs::metadata(&path).ok()?;
+        let age = md.modified().ok()?.elapsed().ok()?.as_secs();
+        if age >= MFT_DATA_CACHE_TTL_SECS {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        let cache = decode_mft_data_cache(&bytes).ok()?;
+        if cache.is_empty() || cache.bytes_per_cluster() != bytes_per_cluster {
+            return None;
+        }
+        let (cur_id, cur_first, cur_next) = crate::query_journal_state(drive).ok()?;
+        let (cache_id, cache_next) = cache.usn_watermark();
+        let cur_next_u = cur_next.max(0) as u64;
+        if cache_id == 0
+            || cache_id != cur_id
+            || cache_next > cur_next_u
+            || cache_next < cur_first.max(0) as u64
+        {
+            return None;
+        }
+        let dirty = if cache_next == cur_next_u {
+            HashSet::new()
+        } else {
+            crate::read_usn_changed_frns(
+                drive,
+                cur_id,
+                cache_next as i64,
+                cur_next_u as i64,
+            )
+            .ok()?
+        };
+        Some((cache, dirty))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reader_with_mft_cache(
+        handle: HANDLE,
+        cache: MftDataCache,
+        bytes_per_cluster: u64,
+    ) -> BulkReader {
+        BulkReader {
+            root: "T:".into(),
+            mode: BulkMode::RawVolume,
+            hint: HANDLE::default(),
+            raw: Mutex::new(Some(RawVol { handle })),
+            bytes_per_cluster,
+            usn_watermark: None,
+            mft: Some(cache),
+            mft_dirty: HashSet::new(),
+            mft_raw_reads: AtomicU64::new(0),
+            mft_raw_fallbacks: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    impl BulkReader {
+        pub(super) fn mark_mft_dirty(&mut self, frn: u64) {
+            self.mft_dirty.insert(frn);
+        }
+    }
+
     impl BulkReader {
         /// 为卷打开 bulk 读取器。非 NTFS / 远程 / 无权限 → `Disabled` 实例（仍可安全调用）。
         pub fn open(root: &str) -> Self {
@@ -160,6 +260,10 @@ mod imp {
                 raw: Mutex::new(None),
                 bytes_per_cluster: 4096,
                 usn_watermark: None,
+                mft: None,
+                mft_dirty: HashSet::new(),
+                mft_raw_reads: AtomicU64::new(0),
+                mft_raw_fallbacks: AtomicU64::new(0),
             };
             let Some(drive) = normalize_drive(root) else {
                 return disabled();
@@ -239,6 +343,14 @@ mod imp {
                     }
                 }
             }
+            let (mft, mft_dirty) = if mode == BulkMode::RawVolume {
+                match load_valid_mft_cache(&drive, bpc) {
+                    Some((c, d)) => (Some(c), d),
+                    None => (None, HashSet::new()),
+                }
+            } else {
+                (None, HashSet::new())
+            };
             BulkReader {
                 root: drive,
                 mode,
@@ -246,6 +358,10 @@ mod imp {
                 raw: Mutex::new(raw),
                 bytes_per_cluster: bpc,
                 usn_watermark,
+                mft,
+                mft_dirty,
+                mft_raw_reads: AtomicU64::new(0),
+                mft_raw_fallbacks: AtomicU64::new(0),
             }
         }
 
@@ -259,6 +375,24 @@ mod imp {
 
         pub fn usn_watermark(&self) -> Option<u64> {
             self.usn_watermark
+        }
+
+        /// MFT `$DATA` 缓存直读是否启用（缓存有效且未被环境变量关闭）。
+        pub fn mft_raw_enabled(&self) -> bool {
+            self.mode == BulkMode::RawVolume && self.mft.is_some() && mft_raw_enabled()
+        }
+
+        pub fn mft_cache_entries(&self) -> usize {
+            self.mft.as_ref().map(|c| c.len()).unwrap_or(0)
+        }
+
+        /// 本读取器通过 MFT 缓存成功直读/回退的次数（诊断用）。
+        pub fn mft_raw_reads(&self) -> u64 {
+            self.mft_raw_reads.load(Ordering::Relaxed)
+        }
+
+        pub fn mft_raw_fallbacks(&self) -> u64 {
+            self.mft_raw_fallbacks.load(Ordering::Relaxed)
         }
 
         /// 读一个文件。`max_bytes` 是类型/大小硬切阈值；任何不满足都 `Fallback`。
@@ -276,6 +410,49 @@ mod imp {
             }
             if let Err(reason) = check_bulk_safe(attrs, size, mtime_ft, now_ft, max_bytes) {
                 return BulkOutcome::Fallback(reason);
+            }
+            // RawVolume + 有效 MFT `$DATA` 缓存：绕过 OpenFileById / ACL 句柄打开，
+            // 常驻小文件直接从缓存取正文，非驻留按记录的 runlist 对卷句柄顺序直读。
+            // 缓存与卷 USN 水位绑定（open 时已校验），任何不匹配/不支持形状回退旧路径。
+            if self.mode == BulkMode::RawVolume && mft_raw_enabled() {
+                if let Some(cache) = self.mft.as_ref() {
+                    if let Some(e) = cache.find(frn) {
+                        if self.mft_dirty.contains(&frn) {
+                            self.mft_raw_fallbacks.fetch_add(1, Ordering::Relaxed);
+                        } else if !e.is_unsupported() {
+                            if let Err(reason) = check_bulk_safe(
+                                e.attrs,
+                                e.size,
+                                e.mtime_ft,
+                                now_ft,
+                                max_bytes,
+                            ) {
+                                self.mft_raw_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                return BulkOutcome::Fallback(reason);
+                            }
+                            if e.size != size {
+                                self.mft_raw_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                return BulkOutcome::Fallback("size_changed");
+                            }
+                            let bytes = if e.is_resident() {
+                                cache
+                                    .resident_bytes(e)
+                                    .filter(|b| b.len() as u64 == size)
+                                    .map(|b| b.to_vec())
+                            } else {
+                                cache
+                                    .runs_for(e)
+                                    .and_then(|runs| self.read_raw_runs(runs, size))
+                            };
+                            if let Some(buf) = bytes {
+                                self.mft_raw_reads.fetch_add(1, Ordering::Relaxed);
+                                return BulkOutcome::Read(buf);
+                            }
+                            self.mft_raw_fallbacks.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // 形状不支持（属性列表/压缩/稀疏等）或直读失败：走旧句柄路径。
+                    }
+                }
             }
             // ACL / 存在性预检：OpenFileById(FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL)。
             let h = match self.open_data(frn) {
@@ -384,6 +561,61 @@ mod imp {
                     }
                     Err(e) => Err(e.code().0 as u32 & 0xffff),
                 }
+            }
+        }
+
+        /// 按 MFT 记录里的连续 run 列表 raw 读整个文件（VCN 从 0 开始，无空洞）。
+        /// 与 `read_raw` 的区别：不需要逐文件句柄/retrieval ioctl/verify_samples，
+        /// 直接受卷 mutex 保护；调用方只有在缓存与 USN 水位验证通过时才会进入。
+        fn read_raw_runs(&self, runs: &[(u64, u64)], size: u64) -> Option<Vec<u8>> {
+            let guard = self.raw.lock().ok()?;
+            let raw = guard.as_ref()?;
+            let bpc = self.bytes_per_cluster.max(1);
+            let total_clusters: u64 = runs
+                .iter()
+                .try_fold(0u64, |acc, &(_, len)| acc.checked_add(len))?;
+            if total_clusters.checked_mul(bpc)? < size {
+                return None;
+            }
+            let mut out = vec![0u8; size as usize];
+            let mut off = 0usize;
+            for &(lcn, len) in runs {
+                if off >= out.len() {
+                    break;
+                }
+                let mut remaining = len
+                    .checked_mul(bpc)?
+                    .min((out.len() - off) as u64);
+                let mut pos = lcn.checked_mul(bpc)?;
+                unsafe {
+                    let mut np: i64 = 0;
+                    if SetFilePointerEx(raw.handle, pos as i64, Some(&mut np), FILE_BEGIN).is_err() {
+                        return None;
+                    }
+                }
+                while remaining > 0 && off < out.len() {
+                    let want = remaining.min(16 * 1024 * 1024) as usize;
+                    let got = unsafe {
+                        let mut n: u32 = 0;
+                        if ReadFile(raw.handle, Some(&mut out[off..off + want]), Some(&mut n), None)
+                            .is_err()
+                        {
+                            return None;
+                        }
+                        n as usize
+                    };
+                    if got == 0 {
+                        return None;
+                    }
+                    off += got;
+                    remaining -= got as u64;
+                    pos += got as u64;
+                }
+            }
+            if off == out.len() {
+                Some(out)
+            } else {
+                None
             }
         }
 
@@ -637,6 +869,18 @@ mod imp {
         pub fn usn_watermark(&self) -> Option<u64> {
             None
         }
+        pub fn mft_raw_enabled(&self) -> bool {
+            false
+        }
+        pub fn mft_cache_entries(&self) -> usize {
+            0
+        }
+        pub fn mft_raw_reads(&self) -> u64 {
+            0
+        }
+        pub fn mft_raw_fallbacks(&self) -> u64 {
+            0
+        }
         pub fn read_file(
             &self,
             _frn: u64,
@@ -749,6 +993,162 @@ mod tests {
             reader.read_file(frn, md.len(), md.file_attributes(), mtime_ft, now_ft + 600 * 10_000_000, 10),
             BulkOutcome::Fallback("over_limit")
         ));
+    }
+
+    #[test]
+    fn mft_raw_cache_reads_resident_and_nonresident_without_opening_file() {
+        use crate::mft_extents::{encode_mft_data_cache, MftDataRecord};
+        use crate::decode_mft_data_cache;
+        use std::os::windows::io::IntoRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 11644473600;
+        let now_ft = now * 10_000_000;
+        let old_ft = now_ft - 600 * 10_000_000;
+
+        // 用一个临时普通文件充当“卷”：lc 1 簇 + 3 簇两个不连续 run，中间是空洞。
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake_volume.bin");
+        let mut vol = vec![0u8; 4 * 4096];
+        let payload: Vec<u8> = (0..6000u32).map(|i| (i % 251) as u8).collect();
+        vol[4096..4096 + 4096].copy_from_slice(&payload[..4096]);
+        vol[3 * 4096..3 * 4096 + 1904].copy_from_slice(&payload[4096..]);
+        std::fs::write(&fake, &vol).unwrap();
+        let disk = std::fs::read(&fake).unwrap();
+        assert_eq!(disk.len(), vol.len());
+        assert_eq!(&disk[12288..12291], &payload[4096..4099]);
+
+        let resident_frn = (7u64 << 48) | 42;
+        let resident_body = b"resident raw mft payload".to_vec();
+        let nonres_frn = (8u64 << 48) | 77;
+        let cache_blob = encode_mft_data_cache(
+            &[
+                MftDataRecord {
+                    file_id: resident_frn,
+                    size: resident_body.len() as u64,
+                    mtime_ft: old_ft,
+                    attrs: 0x80,
+                    resident: Some(resident_body.clone()),
+                    runs: vec![],
+                    reason_code: 0,
+                },
+                MftDataRecord {
+                    file_id: nonres_frn,
+                    size: payload.len() as u64,
+                    mtime_ft: old_ft,
+                    attrs: 0x20,
+                    resident: None,
+                    runs: vec![(1, 1), (3, 1)],
+                    reason_code: 0,
+                },
+            ],
+            4096,
+            1,
+            2,
+        )
+        .unwrap();
+        let cache = decode_mft_data_cache(&cache_blob).unwrap();
+        let f = std::fs::File::open(&fake).unwrap();
+        let reader = super::imp::test_reader_with_mft_cache(
+            HANDLE(f.into_raw_handle()),
+            cache,
+            4096,
+        );
+        assert!(reader.mft_raw_enabled());
+        assert_eq!(reader.mft_cache_entries(), 2);
+        match reader.read_file(
+            resident_frn,
+            resident_body.len() as u64,
+            0x80,
+            old_ft,
+            now_ft,
+            1 << 20,
+        ) {
+            BulkOutcome::Read(got) => assert_eq!(got, resident_body),
+            other => panic!("resident cache must read, got {}", describe_outcome(&other)),
+        }
+        match reader.read_file(nonres_frn, payload.len() as u64, 0x20, old_ft, now_ft, 1 << 20) {
+            BulkOutcome::Read(got) => {
+                if got != payload {
+                    let idx = got.iter().zip(payload.iter()).position(|(a, b)| a != b);
+                    panic!(
+                        "payload mismatch at {:?}: gotlen={} wantlen={} got={:?} want={:?}",
+                        idx,
+                        got.len(),
+                        payload.len(),
+                        idx.map(|i| got[i]),
+                        idx.map(|i| payload[i])
+                    );
+                }
+            }
+            other => panic!("nonresident runs must read, got {}", describe_outcome(&other)),
+        }
+        assert_eq!(reader.mft_raw_reads(), 2);
+        assert_eq!(reader.mft_raw_fallbacks(), 0);
+        // 缓存 size 与索引 size 不一致：不能读旧 run，直接回退 size_changed。
+        assert!(matches!(
+            reader.read_file(nonres_frn, payload.len() as u64 + 1, 0x20, old_ft, now_ft, 1 << 20),
+            BulkOutcome::Fallback("size_changed")
+        ));
+        assert_eq!(reader.mft_raw_fallbacks(), 1);
+        // 超出缓存大小/阈值：走安全门回退，绝不越界读。
+        assert!(matches!(
+            reader.read_file(nonres_frn, payload.len() as u64, 0x20, old_ft, now_ft, 100),
+            BulkOutcome::Fallback("over_limit")
+        ));
+    }
+
+    #[test]
+    fn mft_dirty_frn_skips_cache_and_does_not_raw_read() {
+        use crate::mft_extents::{encode_mft_data_cache, MftDataRecord};
+        use crate::decode_mft_data_cache;
+        use std::os::windows::io::IntoRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        let now_ft = 133_000_000_000_000_000u64;
+        let old_ft = now_ft - 600 * 10_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake_volume.bin");
+        std::fs::write(&fake, vec![0u8; 4096]).unwrap();
+        let frn = (9u64 << 48) | 123;
+        let blob = encode_mft_data_cache(
+            &[MftDataRecord {
+                file_id: frn,
+                size: 12,
+                mtime_ft: old_ft,
+                attrs: 0x80,
+                resident: Some(b"stale bytes!".to_vec()),
+                runs: vec![],
+                reason_code: 0,
+            }],
+            4096,
+            1,
+            1,
+        )
+        .unwrap();
+        let cache = decode_mft_data_cache(&blob).unwrap();
+        let f = std::fs::File::open(&fake).unwrap();
+        let mut reader = super::imp::test_reader_with_mft_cache(
+            HANDLE(f.into_raw_handle()),
+            cache,
+            4096,
+        );
+        reader.mark_mft_dirty(frn);
+        match reader.read_file(frn, 12, 0x80, old_ft, now_ft, 1 << 20) {
+            BulkOutcome::Fallback(_) => {}
+            BulkOutcome::Read(b) => panic!("dirty FRN must not return cached bytes: {b:?}"),
+        }
+        assert_eq!(reader.mft_raw_reads(), 0);
+        assert_eq!(reader.mft_raw_fallbacks(), 1);
+    }
+
+    fn describe_outcome(o: &BulkOutcome) -> String {
+        match o {
+            BulkOutcome::Read(b) => format!("Read({})", b.len()),
+            BulkOutcome::Fallback(r) => format!("Fallback({r})"),
+        }
     }
 
     fn file_frn(path: &std::path::Path) -> Option<u64> {

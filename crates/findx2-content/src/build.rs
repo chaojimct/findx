@@ -861,6 +861,8 @@ pub struct PlanOrderEntry {
     pub phase: u8,
     pub volume: u8,
     pub lcn: Option<u64>,
+    /// 文件 FRN（含序列号）；MFT `$DATA` 缓存预生成时无需回查索引条目。
+    pub frn: u64,
 }
 
 /// 规划单个条目（原 plan_range_from_store 循环体）。统计写入 `st`；
@@ -1065,6 +1067,7 @@ pub fn plan_order_from_store(
                         phase: plan_class(&it.path),
                         volume,
                         lcn,
+                        frn: it.frn,
                     });
                 }
             }
@@ -2036,7 +2039,7 @@ mod tests {
 
     #[test]
     fn order_entries_sort_globally_by_volume_lcn_and_keep_missing_last() {
-        let e = |idx, phase, volume, lcn| PlanOrderEntry { idx, phase, volume, lcn };
+        let e = |idx, phase, volume, lcn| PlanOrderEntry { idx, phase, volume, lcn, frn: idx as u64 };
         let mut v = vec![
             e(9, 1, b'D', Some(300)),
             e(2, 1, b'D', None),

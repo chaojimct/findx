@@ -26,7 +26,7 @@
   - 拼音辅库：`pinyin_aux::build_aux_from_index` 支持轻量主库直接遍历有效文档文本回填，首字母/全拼/前缀/半截尾音/模糊音/连续音节校验在新引擎查询侧实现（`pinyin_walk` 全绿；同一轻量引擎，不再建 Tantivy 辅库）。
   - 迁移/回退：旧 Tantivy 目录无需转换即可继续打开；重建（删除/替换目录或 service rebuild）自动切到轻量引擎；需要回退时保留的旧目录可直接由旧引擎打开。
   - 旧索引/旧引擎路径保留，`w5_doctext_fingerprint` 按引擎分支验收；`doctext_store()` 在轻量引擎下为空壳缓存（新引擎摘要不再依赖它）。
-- [ ] **P2-4 验收与上线（进行中，约 90%）**：
+- [ ] **P2-4 验收与上线（进行中，约 92%）**：
   - [x] 正确性：`findx2-content --lib` **115 passed / 0 failed / 1 ignored**；集成测试 `m0_roundtrip(1)`、`engine_seam(1)`、`full_pipeline(2)`、`pinyin_walk(1)`、`cancel(1)`、`w4_bulk(2 passed/1 ignored)`、`w5_doctext_fingerprint(3)` 全绿；`findx2-service` `content_index::` **13 passed**；`cargo check -p findx2-service` 0 errors。`verify-content` fixture（full_pipeline）通过。
   - [x] 引擎性能（合成基准 `crates/findx2-content/examples/p2_light_bench.rs`，release，冷启）：
     - 100 万篇 / 533MB 文本：**82.99s**（12,050 docs/s，commit 76.4s），20 段，打印 100 万，压缩文本 392.9MB，磁盘 1422.9MB（1.4GB）；进程峰值 **WorkingSet 241.5MB / Private 255.5MB**；`open_reader` 12ms；查询命中 1000 条时 6.3–12.1ms，唯一词 0.29ms。
@@ -90,13 +90,27 @@
 - [x] **真实物理窗口冷读实测（非管理员 FileId 模式，2026-12-27）**：
   - D: 稠密窗口 1000 篇 / 33.9MB，LCN 命中 1000/1000（100%），bulk_reads=995、fallback 仅 1（over_limit），抽取线程累计 71.8s，墙钟 **9.4s = 106.5 docs/s**，text 33.9MB、idx 7.1MB。
   - 对照：D: 稀疏随机样本 1000 篇 / 11.9MB（seed113，全局物理序 + 保序），LCN 命中 848/1000，墙钟 **21.7s = 46.0 docs/s**，线程累计 167.8s。稠密物理窗口即使字节数 2.8× 仍快 2.3×（3.6MB/s vs 0.55MB/s）。
-  - 微文件稠密窗口（at350，0.3MB/1000 篇）单线程 5.6s = 179.3 docs/s（约 5.5ms/篇）；说明即使 100% LCN 命中、数据接近 0 字节，逐文件 `OpenFileById` + 元数据/ACL/句柄读取开销仍在 ~5ms/篇量级。按 1.16M 篇折算仅打开成本就 ~108 分钟，**要冲击全量 ≤3 分钟，必须绕过逐文件 handle 打开（走 $MFT/记录 + 批量 raw extent 直读，WinShun 同路线），否则单靠排序/并发无法达成**。
+  - 微文件稠密窗口（at350，0.3MB/1000 篇）单线程 5.6s = 179.3 docs/s（约 5.5ms/篇）。~~说明即使 100% LCN 命中、数据接近 0 字节，逐文件 `OpenFileById` + 元数据/ACL/句柄读取开销仍在 ~5ms/篇量级。~~ **（2026-12-27 后续推翻）同一窗口二次热读仅 0.1s（约 10,000 docs/s），5.5ms/篇主要是冷盘元数据/ACL 随机读 I/O，不是 syscall 固有开销；但非管理员冷读仍无法达到全量 ≤3 分钟目标，因此继续走 $MFT 记录级缓存 + RawVolume 直读（见末尾 MFT DATA 缓存一节点）。**
   - 尝试过后台顺序预取（单线程先 bulk 读再交给并行抽取）：稀疏样本 1000 篇实测 29.3s/34.1 docs/s，慢于原并发 21.7s/46 docs/s（串行放大 MFT/数据随机读等待），已回退未保留；结论：在逐文件 OpenFileById 架构内加预取无收益。
 - [x] **整轮全局物理序真实索引实测 + 并行化**：
   - 串行基线（真实生产索引只读，`--plan-order`）：entries=13,629,971；candidates=1,285,699；LCN 命中 1,069,420（83.2%，缓存 12/15 已 11.65 天，16.8% 新条目未命中）；phase0 123,457（命中 104,045；C 71,026 / D 40,446 / E 11,985），phase1 1,162,242（命中 965,375；C 378,501 / D 622,543 / E 161,198）；规划 **16.05s** + 排序 0.07s = 16.12s。
   - `plan_order_from_store` 改为按 64K 条目分块 rayon 并行扫描（每块本地 BuildStats，候选筛选逻辑不变）：同机同索引复测 **plan=1.74s + sort=0.07s = 1.81s（9.2×）**，候选数、LCN 命中、阶段/卷分布与串行基线逐项一致，`sorted=true`。
   - 全量重建固定规划成本因此从 ~16s 降到 ~1.8s；服务 release 二进制已重建包含全局物理序 + 并行规划（`D:\build\findx2-target\release\findx2-service.exe`，60,694,528 字节，2026-12-27 05:13:18），仍未部署。
 - [x] **测试**：`cargo test -p findx2-content --lib` **120 passed / 0 failed / 1 ignored**；`cargo test -p findx2-service --bin findx2-service resume` **2 passed**（126 filtered）；`cargo build --release --bin findx2-service` 与 bench 示例均成功。
-- [ ] 仍未完成：真实 107 万/1.16M 篇全量端到端 ≤3 分钟未达成/未实测；当前明确瓶颈是逐文件 `OpenFileById`/元数据 I/O（~5ms/篇顺序/9.4ms/篇 8 并发）与 HDD 83.5 万文件 50GB 读量，下一步需做 $MFT 记录级批量数据 extent 读取或与用户确认验收口径（是否包含 44.9GB 富文档/27GB PDF 抽取；仅 phase1 代码文本 28.25GB 也仍受逐文件打开限制）。LCN 缓存命中 83.2% 也需在重建前刷新（一次全卷 MFT 扫描成本高，应作为准备步骤而非每轮）。生产部署/UAC 验收仍未做。
+- [ ] 仍未完成：真实 107 万/1.16M 篇全量端到端 ≤3 分钟未达成/未实测；当前明确瓶颈是冷盘逐文件 `OpenFileById`/元数据 I/O 与 HDD 83.5 万文件 50GB 读量。已实现 $MFT 记录级 `$DATA` 缓存 + RawVolume 直读（见下一节），下一步需管理员/服务权限实测真实卷缓存生成与直读收益，并与用户确认验收口径（是否包含 44.9GB 富文档/27GB PDF 抽取；仅 phase1 代码文本 28.25GB）。LCN 缓存命中 83.2% 也需在重建前刷新（一次全卷 MFT 扫描成本高，应作为准备步骤而非每轮）。生产部署/UAC 验收仍未做。
 
-- 当前整体：**P2 约 96%**（P2-1/2/3 完成，P2-4 验收上线约 90%）。
+- 当前整体：**P2 约 97%**（P2-1/2/3 完成，P2-4 验收上线约 92%）。
+## 2026-12-27 MFT `$DATA` 缓存与 RawVolume 直读（未提权验证）
+
+- [x] **冷读/热读复核**：同一 D: 微文件稠密窗口二次热跑 0.1s（约 10,000 docs/s）、首次冷跑 5.6s，证实旧“逐文件 OpenFileById 固有 5.5ms/篇”结论错误，瓶颈是冷盘元数据/ACL 随机 I/O；非管理员冷读仍慢，继续实施 RawVolume 直读。冷稠密窗口线程对比（新窗口、保序、global 顺序）：at260 t8 0.3MB 1.7s；at270 t16 37.4MB 4.8s；at280 t32 22.6MB 5.2s；at290 t8 30.8MB 9.2s（峰值 WS 2110.6MB）；at300 t16 29.9MB 6.6s（峰值 WS 2113.6MB，基线加载生产索引约 2.1GB，线程差异很小）。
+- [x] **`$MFT` 记录级 `$DATA` 缓存**（`crates/findx2-windows/src/mft_extents.rs`）：新增 `FXDMAP01` 紧凑缓存（64B 头 + 48B/条固定条目 + run/resident 池），只接受未命名、无属性列表、未压缩/加密/稀疏、`lowest_vcn==0`、无分片且 VDL 完整的 `$DATA`，其余形状记录原因码并在读路径回退旧句柄。`scan_mft_data_wanted` 按 64MB extent 块并行扫卷内 `$MFT`、只保留 wanted FRN。
+- [x] **USN 增量标脏替代整表作废**：`usn::read_usn_changed_frns(volume, journal_id, start, end)` 读 `[start,end)` 变更 FRN 集合。扫描期间卷发生无关写入不再整卷报错，只剔除受影响 wanted FRN 并以扫描结束水位作为缓存水位；`BulkReader` 加载时校验 journal id/游标范围，读取缓存水位到当前 `NextUsn` 的增量并把 dirty FRN 回退旧句柄路径，其余文件继续 raw 直读。`content_index::mft_data_cache_reusable` 同步改为范围校验（journal id 一致、缓存水位落在 `[FirstUsn, NextUsn]`），后续写入由加载侧增量处理，不再因 C: 等活跃卷有新写入就整份重建缓存。
+- [x] **RawVolume 直读**（`crates/findx2-windows/src/bulk_read.rs`）：`BulkReader::open` 在 RawVolume 模式加载有效 `mft-data-{X}.bin`（`FINDX_MFT_DATA_CACHE_DIR` 或 `%ProgramData%\FindX`，30 天内、簇大小一致、非空）；`read_file` 安全门后优先查缓存，常驻直接返回正文，非驻留持 raw 锁 `SetFilePointerEx+ReadFile` 卷句柄读取 runlist（`read_raw_runs`，无 `OpenFileById`/无 verify_samples），size 不一致或读失败/不支持形状回退旧路径并计数。`FINDX_MFT_RAW=0/off/false` 可关闭。
+- [x] **构建管线接入**（`crates/findx2-content/src/build.rs`、`crates/findx2-service/src/content_index.rs`）：`PlanOrderEntry` 增加 `frn`；服务在整轮全局 LCN 规划后按卷收集 phase0/phase1 候选的唯一 FRN 生成并写入 `mft-data-{C,D,E}.bin`（tmp + rename）；`FINDX_NO_MFT_DATA_CACHE` 跳过、`FINDX_MFT_DATA_FORCE` 强制重建，失败只记日志继续旧路径。
+- [x] **测试与构建**：
+  - `cargo test -p findx2-windows --lib mft_data`：1 passed（常驻/两段 run 非驻留/压缩/稀疏/多 extent/编解码往返/截断坏 magic）。
+  - `cargo test -p findx2-windows --lib mft_raw_cache`：1 passed（fake-volume 临时文件 + RawVol 句柄：常驻正文、6000B 拆 run 读取、size_changed、over_limit、`mft_raw_reads==2`）。
+  - `cargo test -p findx2-windows --lib mft_dirty`：1 passed（dirty FRN 跳过缓存且不触发 raw 读）。
+  - `cargo test -p findx2-windows --lib`：**84 passed / 0 failed / 1 ignored**；`cargo test -p findx2-content --lib`：**120 passed / 0 failed / 1 ignored**（首轮曾遇 `byte_capped_async_commit_keeps_all_docs` 时序型失败，单跑与整包复跑均通过）；`cargo test -p findx2-service --bin findx2-service content_index`：**13 passed**；`cargo check -p findx2-service --tests` 通过。
+  - release 重建成功：`D:\build\findx2-target\release\findx2-service.exe` 与 `examples\content_bench_plan.exe` 均包含本轮 MFT 代码（尚未部署）。
+- [ ] 未验证/未完成：非管理员无法打开真实卷句柄，`scan_mft_data_wanted`、缓存生成与 RawVolume 直读只通过单测/fake-volume 验证，尚未在管理员/SYSTEM 真实卷实测；真实全量 107 万/1.16M 端到端 ≤3 分钟未实测；生产部署、旧索引迁移/回退与 UAC 验收未做（生产未改未重启）。

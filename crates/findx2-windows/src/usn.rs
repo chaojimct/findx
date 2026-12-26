@@ -159,6 +159,127 @@ fn parse_read_usn_record(
     }
 }
 
+/// 读取 `[start_usn, end_usn)` 区间内所有变更过的 FRN 集合（含严格序列号的
+/// 64-bit file reference，与 `MftDataCache` 的 key 一致）。
+///
+/// 用途：MFT `$DATA` 快照缓存加载/生成后，用 USN 增量把「快照之后发生写入」
+/// 的 FRN 标脏；调用方只需回退这些文件的旧句柄路径，其余文件仍可 raw 直读，
+/// 不需要因为卷上任何无关写入把整份缓存作废。Journal wrap（start < FirstUsn）
+/// 或 journal id 变化返回错误，调用方应按整份缓存不可用处理。
+pub fn read_usn_changed_frns(
+    volume: &str,
+    journal_id: u64,
+    start_usn: i64,
+    end_usn: i64,
+) -> Result<std::collections::HashSet<u64>> {
+    let mut dirty = std::collections::HashSet::new();
+    if end_usn <= start_usn {
+        return Ok(dirty);
+    }
+    let dev = volume_device_path(volume);
+    let h = open_volume_handle(&dev)?;
+    let close = || {
+        let _ = unsafe { CloseHandle(h) };
+    };
+    let jd = match unsafe { query_usn_journal(h) } {
+        Ok(j) => j,
+        Err(e) => {
+            close();
+            return Err(e);
+        }
+    };
+    if jd.UsnJournalID != journal_id {
+        close();
+        return Err(findx2_core::Error::JournalGap(
+            "USN journal ID 已变化，MFT DATA 缓存失效".into(),
+        ));
+    }
+    if start_usn < jd.FirstUsn || end_usn > jd.NextUsn {
+        close();
+        return Err(findx2_core::Error::JournalGap(
+            "USN 游标已被覆写/超出范围，MFT DATA 缓存失效".into(),
+        ));
+    }
+    let mut cursor = start_usn;
+    let mut out = vec![0u8; 1 << 20];
+    let mut rounds = 0u32;
+    while cursor < end_usn {
+        rounds += 1;
+        if rounds > 100_000 {
+            close();
+            return Err(findx2_core::Error::Platform(
+                "USN 增量读取轮次异常，MFT DATA 缓存失效".into(),
+            ));
+        }
+        let read_data = READ_USN_JOURNAL_DATA_V0 {
+            StartUsn: cursor,
+            ReasonMask: u32::MAX,
+            ReturnOnlyOnClose: 0,
+            Timeout: 0,
+            BytesToWaitFor: 0,
+            UsnJournalID: journal_id,
+        };
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                FSCTL_READ_USN_JOURNAL,
+                Some(&read_data as *const _ as *const _),
+                size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+                Some(out.as_mut_ptr() as *mut _),
+                out.len() as u32,
+                Some(&mut returned),
+                None,
+            )
+        };
+        if let Err(e) = ok {
+            close();
+            if is_journal_entry_deleted(&e) {
+                return Err(findx2_core::Error::JournalGap(
+                    "USN 游标已被覆写（ERROR_JOURNAL_ENTRY_DELETED），MFT DATA 缓存失效".into(),
+                ));
+            }
+            return Err(findx2_core::Error::Platform(format!(
+                "USN 增量读取失败: {e}"
+            )));
+        }
+        if returned < 8 {
+            break;
+        }
+        let slice = &out[..returned as usize];
+        let next_cursor = i64::from_le_bytes(slice[0..8].try_into().unwrap());
+        let mut off = 8usize;
+        while off + 8 <= slice.len() {
+            let rec_len = u32::from_le_bytes(slice[off..off + 4].try_into().unwrap()) as usize;
+            if rec_len < 8 || off + rec_len > slice.len() {
+                close();
+                return Err(findx2_core::Error::Platform(
+                    "USN 增量记录长度非法，MFT DATA 缓存失效".into(),
+                ));
+            }
+            let rec = &slice[off..off + rec_len];
+            off += rec_len;
+            match parse_read_usn_record(rec) {
+                Some((fr, _, _, _, _, _, _)) => {
+                    dirty.insert(fr);
+                }
+                None => {
+                    close();
+                    return Err(findx2_core::Error::Platform(
+                        "USN 增量记录版本不支持，MFT DATA 缓存失效".into(),
+                    ));
+                }
+            }
+        }
+        if next_cursor <= cursor {
+            break;
+        }
+        cursor = next_cursor;
+    }
+    close();
+    Ok(dirty)
+}
+
 fn volume_root_for_info(volume: &str) -> String {
     let v = volume.trim().trim_end_matches('\\');
     if v.len() == 1

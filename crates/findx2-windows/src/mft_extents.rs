@@ -1090,6 +1090,801 @@ mod imp {
         Ok(out)
     }
 
+    // ── $MFT 记录级 `$DATA` runlist 缓存（P2-4 raw extent 直读）──────────────
+    //
+    // 背景：非管理员 FileId 模式逐文件 OpenFileById 在冷盘上仍有元数据/ACL
+    // 随机读；即使 LCN 100% 命中、数据只有 0.3MB，1000 个微文件单线程也要
+    // 5.6s（约 5.5ms/篇）。要冲击全量 ≤3 分钟，必须像 WinShun 一样绕过
+    // 逐文件打开：整卷扫一遍 $MFT，把候选文件的常驻数据或非驻留 runlist
+    // 固化成 compact 缓存，构建时直接对卷句柄 raw 读。
+    //
+    // 安全边界：缓存只保存“无属性列表、未压缩、未加密、非稀疏、未分片
+    // （lowest_vcn=0）、VDL 完整”的未命名 $DATA；其余记录带 reason code
+    // 保留，由调用方回退旧句柄路径。缓存头记录 USN journal id 与 NextUsn，
+    // 加载时与当前卷比对，任何变更都会让整份缓存失效（宁可回退，不读旧数据）。
+
+    pub const MFT_DATA_CACHE_MAGIC: &[u8; 8] = b"FXDMAP01";
+    const MFT_DATA_CACHE_VERSION: u32 = 1;
+    const MFT_DATA_HEADER_LEN: usize = 64;
+    const MFT_DATA_ENTRY_LEN: usize = 48;
+    pub const MFT_DATA_FLAG_RESIDENT: u8 = 1;
+    pub const MFT_DATA_FLAG_UNSUPPORTED: u8 = 2;
+
+    pub fn mft_data_reason_str(code: u8) -> &'static str {
+        match code {
+            0 => "ok",
+            1 => "no_data",
+            2 => "directory",
+            3 => "attribute_list",
+            4 => "duplicate_data",
+            5 => "compressed",
+            6 => "encrypted",
+            7 => "sparse",
+            8 => "multi_extent",
+            9 => "vdl_incomplete",
+            10 => "run_length_mismatch",
+            11 => "bad_runlist",
+            12 => "reparse",
+            13 => "truncated",
+            _ => "unsupported",
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct MftDataRecord {
+        pub file_id: u64,
+        pub size: u64,
+        pub mtime_ft: u64,
+        pub attrs: u32,
+        /// 常驻未命名 `$DATA`（小文件，数据就在 MFT 记录体内）。
+        pub resident: Option<Vec<u8>>,
+        /// 非驻留未命名 `$DATA` 的物理 run：`(lcn, len_clusters)`，VCN 从 0 连续。
+        pub runs: Vec<(u64, u64)>,
+        pub reason_code: u8,
+    }
+
+    impl MftDataRecord {
+        pub fn reason(&self) -> &'static str {
+            mft_data_reason_str(self.reason_code)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MftDataEntry {
+        pub frn: u64,
+        pub size: u64,
+        pub mtime_ft: u64,
+        pub attrs: u32,
+        pub flags: u8,
+        pub reason: u8,
+        pub run_off: u32,
+        pub run_len: u32,
+        pub res_off: u32,
+        pub res_len: u32,
+    }
+
+    impl MftDataEntry {
+        pub fn is_resident(&self) -> bool {
+            self.flags & MFT_DATA_FLAG_RESIDENT != 0
+        }
+        pub fn is_unsupported(&self) -> bool {
+            self.flags & MFT_DATA_FLAG_UNSUPPORTED != 0
+        }
+        pub fn reason_code(&self) -> u8 {
+            self.reason
+        }
+        pub fn reason(&self) -> &'static str {
+            mft_data_reason_str(self.reason)
+        }
+    }
+
+    /// 紧凑的 FRN → `$DATA` 记录缓存：固定 48B 条目 + run/resident 池，按 FRN 升序二分。
+    pub struct MftDataCache {
+        bytes_per_cluster: u64,
+        usn_journal_id: u64,
+        usn_next: u64,
+        entries: Vec<MftDataEntry>,
+        runs: Vec<(u64, u64)>,
+        resident: Vec<u8>,
+    }
+
+    impl MftDataCache {
+        pub fn len(&self) -> usize {
+            self.entries.len()
+        }
+        pub fn is_empty(&self) -> bool {
+            self.entries.is_empty()
+        }
+        pub fn bytes_per_cluster(&self) -> u64 {
+            self.bytes_per_cluster
+        }
+        pub fn usn_watermark(&self) -> (u64, u64) {
+            (self.usn_journal_id, self.usn_next)
+        }
+        pub fn entries(&self) -> &[MftDataEntry] {
+            &self.entries
+        }
+        pub fn find(&self, frn: u64) -> Option<&MftDataEntry> {
+            self.entries
+                .binary_search_by_key(&frn, |e| e.frn)
+                .ok()
+                .map(|i| &self.entries[i])
+        }
+        pub fn resident_bytes(&self, e: &MftDataEntry) -> Option<&[u8]> {
+            if !e.is_resident() || e.is_unsupported() {
+                return None;
+            }
+            let start = e.res_off as usize;
+            let end = start.checked_add(e.res_len as usize)?;
+            self.resident.get(start..end)
+        }
+        pub fn runs_for(&self, e: &MftDataEntry) -> Option<&[(u64, u64)]> {
+            if e.is_resident() || e.is_unsupported() {
+                return None;
+            }
+            let start = e.run_off as usize;
+            let end = start.checked_add(e.run_len as usize)?;
+            self.runs.get(start..end)
+        }
+    }
+
+    /// 解析一条已还原 USA 的 MFT 记录的未命名 `$DATA`。
+    ///
+    /// 返回 None 表示记录本身不是有效在用文件记录（坏 magic / 未使用 / seq0 /
+    /// ordinal 不一致）；可解析但形状不安全（目录/属性列表/压缩/加密/稀疏/分片/
+    /// VDL 不完整）的记录返回带 `reason_code` 的占位，调用方按原因回退。
+    pub fn parse_mft_data_record(
+        record: &[u8],
+        ordinal: u64,
+        bytes_per_cluster: u64,
+    ) -> Option<MftDataRecord> {
+        if record.len() < 48 || &record[0..4] != b"FILE" {
+            return None;
+        }
+        let seq = u16::from_le_bytes(record[16..18].try_into().ok()?);
+        let rec_flags = u16::from_le_bytes(record[22..24].try_into().ok()?);
+        let header_no = u32::from_le_bytes(record[44..48].try_into().ok()?);
+        if seq == 0 || (rec_flags & 1) == 0 || header_no != ordinal as u32 {
+            return None;
+        }
+        let file_id = ((seq as u64) << 48) | ordinal;
+        let first_attr = u16::from_le_bytes(record[0x14..0x16].try_into().ok()?) as usize;
+        let mut off = first_attr;
+        let mut reason: u8 = 0;
+        let mut has_attr_list = false;
+        let mut data_seen = false;
+        let mut has_index_root = false;
+        let mut is_dir = (rec_flags & 2) != 0;
+        let mut size = 0u64;
+        let mut allocated = 0u64;
+        let mut initialized = 0u64;
+        let mut mtime = 0u64;
+        let mut fn_mtime = 0u64;
+        let mut attrs = 0u32;
+        let mut fn_attrs = 0u32;
+        let mut found_si = false;
+        let mut found_fn = false;
+        let mut resident: Option<Vec<u8>> = None;
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+
+        while off + 8 <= record.len() {
+            let atype = u32::from_le_bytes(record[off..off + 4].try_into().ok()?);
+            if atype == 0 || atype == 0xFFFF_FFFF {
+                break;
+            }
+            let alen = u32::from_le_bytes(record[off + 4..off + 8].try_into().ok()?) as usize;
+            if alen < 24 || off + alen > record.len() {
+                if reason == 0 {
+                    reason = 13;
+                }
+                break;
+            }
+            let non_res = record[off + 8];
+            let name_len = record[off + 9] as usize;
+            match atype {
+                0x10 if non_res == 0 => {
+                    let csize =
+                        u32::from_le_bytes(record[off + 16..off + 20].try_into().ok()?) as usize;
+                    let coff =
+                        u16::from_le_bytes(record[off + 20..off + 22].try_into().ok()?) as usize;
+                    if csize >= 48 && coff + 48 <= alen {
+                        let base = off + coff;
+                        mtime = u64::from_le_bytes(record[base + 8..base + 16].try_into().ok()?);
+                        attrs = u32::from_le_bytes(record[base + 32..base + 36].try_into().ok()?);
+                        found_si = true;
+                        if attrs & 0x10 != 0 {
+                            is_dir = true;
+                        }
+                    }
+                }
+                0x30 if non_res == 0 => {
+                    let csize =
+                        u32::from_le_bytes(record[off + 16..off + 20].try_into().ok()?) as usize;
+                    let coff =
+                        u16::from_le_bytes(record[off + 20..off + 22].try_into().ok()?) as usize;
+                    if csize >= 66 && coff + 66 <= alen {
+                        let base = off + coff;
+                        let f_mtime =
+                            u64::from_le_bytes(record[base + 16..base + 24].try_into().ok()?);
+                        let f_flags =
+                            u32::from_le_bytes(record[base + 56..base + 60].try_into().ok()?);
+                        if !found_fn {
+                            fn_mtime = f_mtime;
+                            fn_attrs = f_flags;
+                            found_fn = true;
+                        }
+                        if f_flags & 0x10 != 0 {
+                            is_dir = true;
+                        }
+                    }
+                }
+                0x20 => has_attr_list = true,
+                0x90 => has_index_root = true,
+                0xC0 => {
+                    if reason == 0 {
+                        reason = 12;
+                    }
+                }
+                0x80 if name_len == 0 => {
+                    if data_seen {
+                        if reason == 0 {
+                            reason = 4;
+                        }
+                    } else {
+                        data_seen = true;
+                        let attr_flags =
+                            u16::from_le_bytes(record[off + 12..off + 14].try_into().ok()?);
+                        if attr_flags & 0x0001 != 0 {
+                            reason = 5;
+                        } else if attr_flags & 0x4000 != 0 {
+                            reason = 6;
+                        } else if attr_flags & 0x8000 != 0 {
+                            reason = 7;
+                        }
+                        if non_res == 0 {
+                            let csize = u32::from_le_bytes(
+                                record[off + 16..off + 20].try_into().ok()?,
+                            ) as usize;
+                            let coff = u16::from_le_bytes(
+                                record[off + 20..off + 22].try_into().ok()?,
+                            ) as usize;
+                            let start = off.checked_add(coff);
+                            let end = start.and_then(|s| s.checked_add(csize));
+                            if let (Some(s), Some(e)) = (start, end) {
+                                if e <= off + alen && e <= record.len() {
+                                    size = csize as u64;
+                                    allocated = size;
+                                    initialized = size;
+                                    resident = Some(record[s..e].to_vec());
+                                } else if reason == 0 {
+                                    reason = 13;
+                                }
+                            } else if reason == 0 {
+                                reason = 13;
+                            }
+                        } else if non_res == 1 {
+                            if alen < 0x40 {
+                                if reason == 0 {
+                                    reason = 13;
+                                }
+                            } else {
+                                let lowest_vcn =
+                                    u64::from_le_bytes(record[off + 0x10..off + 0x18].try_into().ok()?);
+                                let highest_vcn =
+                                    u64::from_le_bytes(record[off + 0x18..off + 0x20].try_into().ok()?);
+                                let run_off = u16::from_le_bytes(
+                                    record[off + 0x20..off + 0x22].try_into().ok()?,
+                                ) as usize;
+                                allocated = u64::from_le_bytes(
+                                    record[off + 0x28..off + 0x30].try_into().ok()?,
+                                );
+                                size = u64::from_le_bytes(
+                                    record[off + 0x30..off + 0x38].try_into().ok()?,
+                                );
+                                initialized = u64::from_le_bytes(
+                                    record[off + 0x38..off + 0x40].try_into().ok()?,
+                                );
+                                if lowest_vcn != 0 || highest_vcn < lowest_vcn {
+                                    if reason == 0 {
+                                        reason = 8;
+                                    }
+                                } else if reason == 0 {
+                                    if run_off >= alen {
+                                        reason = 11;
+                                    } else {
+                                        let mut p = off + run_off;
+                                        let attr_end = off + alen;
+                                        let mut vcn = lowest_vcn;
+                                        let mut prev_lcn: i64 = 0;
+                                        let mut total_clusters: u64 = 0;
+                                        while p < attr_end {
+                                            let head = record[p];
+                                            if head == 0 {
+                                                break;
+                                            }
+                                            let ll = (head & 0x0F) as usize;
+                                            let ol = ((head >> 4) & 0x0F) as usize;
+                                            p += 1;
+                                            if ll == 0
+                                                || ll > 8
+                                                || ol > 8
+                                                || p + ll + ol > attr_end
+                                            {
+                                                reason = 11;
+                                                break;
+                                            }
+                                            let mut len: u64 = 0;
+                                            for i in 0..ll {
+                                                len |= (record[p + i] as u64) << (8 * i);
+                                            }
+                                            p += ll;
+                                            if ol == 0 {
+                                                // 稀疏/空洞 run：raw 直读无有效字节。
+                                                reason = 7;
+                                                break;
+                                            }
+                                            let mut d: i64 = 0;
+                                            for i in 0..ol {
+                                                d |= (record[p + i] as i64) << (8 * i);
+                                            }
+                                            let sh = 64 - ol * 8;
+                                            d = (d << sh) >> sh;
+                                            p += ol;
+                                            if len == 0 {
+                                                reason = 11;
+                                                break;
+                                            }
+                                            prev_lcn = match prev_lcn.checked_add(d) {
+                                                Some(v) if v >= 0 => v,
+                                                _ => {
+                                                    reason = 11;
+                                                    break;
+                                                }
+                                            };
+                                            runs.push((prev_lcn as u64, len));
+                                            total_clusters = total_clusters.saturating_add(len);
+                                            vcn = vcn.saturating_add(len);
+                                        }
+                                        if reason == 0 {
+                                            if vcn != highest_vcn.saturating_add(1) {
+                                                reason = 10;
+                                            } else if size == 0
+                                                || allocated < size
+                                                || initialized < size
+                                                || total_clusters
+                                                    .checked_mul(bytes_per_cluster)
+                                                    .map(|b| b < size)
+                                                    .unwrap_or(true)
+                                            {
+                                                reason = 9;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if reason == 0 {
+                            reason = 11;
+                        }
+                        if non_res != 0 && non_res != 1 && reason == 0 {
+                            reason = 11;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            off += alen;
+        }
+
+        if !found_si {
+            mtime = fn_mtime;
+            attrs = fn_attrs;
+        }
+        if is_dir || has_index_root {
+            reason = 2;
+        } else if !data_seen {
+            if reason == 0 {
+                reason = 1;
+            }
+        } else if has_attr_list && reason == 0 {
+            reason = 3;
+        } else if reason == 0 {
+            if let Some(res) = &resident {
+                if res.len() as u64 != size {
+                    reason = 13;
+                }
+            } else if runs.is_empty() && size > 0 {
+                reason = 10;
+            }
+        }
+        if reason != 0 {
+            // 不安全的记录不缓存正文/run，避免调用方误用。
+            resident = None;
+            runs.clear();
+        }
+        Some(MftDataRecord {
+            file_id,
+            size,
+            mtime_ft: mtime,
+            attrs,
+            resident,
+            runs,
+            reason_code: reason,
+        })
+    }
+
+    /// 序列化为 compact 二进制缓存（magic FXDMAP01）。
+    pub fn encode_mft_data_cache(
+        records: &[MftDataRecord],
+        bytes_per_cluster: u64,
+        usn_journal_id: u64,
+        usn_next: u64,
+    ) -> findx2_core::Result<Vec<u8>> {
+        let mut sorted: Vec<&MftDataRecord> = records.iter().collect();
+        sorted.sort_by_key(|r| r.file_id);
+        sorted.dedup_by_key(|r| r.file_id);
+        let mut entries: Vec<MftDataEntry> = Vec::with_capacity(sorted.len());
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut resident: Vec<u8> = Vec::new();
+        for r in sorted {
+            if r.reason_code != 0 {
+                entries.push(MftDataEntry {
+                    frn: r.file_id,
+                    size: r.size,
+                    mtime_ft: r.mtime_ft,
+                    attrs: r.attrs,
+                    flags: MFT_DATA_FLAG_UNSUPPORTED,
+                    reason: r.reason_code,
+                    run_off: 0,
+                    run_len: 0,
+                    res_off: 0,
+                    res_len: 0,
+                });
+                continue;
+            }
+            if let Some(res) = &r.resident {
+                let res_off = u32::try_from(resident.len()).map_err(|_| {
+                    findx2_core::Error::Platform("MFT DATA 缓存常驻正文池超过 4GB".into())
+                })?;
+                let res_len = u32::try_from(res.len()).map_err(|_| {
+                    findx2_core::Error::Platform("单条 MFT 常驻正文超过 4GB".into())
+                })?;
+                resident.extend_from_slice(res);
+                entries.push(MftDataEntry {
+                    frn: r.file_id,
+                    size: r.size,
+                    mtime_ft: r.mtime_ft,
+                    attrs: r.attrs,
+                    flags: MFT_DATA_FLAG_RESIDENT,
+                    reason: 0,
+                    run_off: 0,
+                    run_len: 0,
+                    res_off,
+                    res_len,
+                });
+            } else {
+                let run_off = u32::try_from(runs.len()).map_err(|_| {
+                    findx2_core::Error::Platform("MFT DATA 缓存 run 池超过 4G 条".into())
+                })?;
+                let run_len = u32::try_from(r.runs.len()).map_err(|_| {
+                    findx2_core::Error::Platform("单条 MFT run 列表超过 4G 条".into())
+                })?;
+                runs.extend_from_slice(&r.runs);
+                entries.push(MftDataEntry {
+                    frn: r.file_id,
+                    size: r.size,
+                    mtime_ft: r.mtime_ft,
+                    attrs: r.attrs,
+                    flags: 0,
+                    reason: 0,
+                    run_off,
+                    run_len,
+                    res_off: 0,
+                    res_len: 0,
+                });
+            }
+        }
+        let total = MFT_DATA_HEADER_LEN
+            .checked_add(entries.len().saturating_mul(MFT_DATA_ENTRY_LEN))
+            .and_then(|n| n.checked_add(runs.len().saturating_mul(16)))
+            .and_then(|n| n.checked_add(resident.len()))
+            .ok_or_else(|| findx2_core::Error::Platform("MFT DATA 缓存大小溢出".into()))?;
+        let mut out = vec![0u8; total];
+        out[0..8].copy_from_slice(MFT_DATA_CACHE_MAGIC);
+        out[8..12].copy_from_slice(&MFT_DATA_CACHE_VERSION.to_le_bytes());
+        out[16..24].copy_from_slice(&(entries.len() as u64).to_le_bytes());
+        out[24..32].copy_from_slice(&(runs.len() as u64).to_le_bytes());
+        out[32..40].copy_from_slice(&(resident.len() as u64).to_le_bytes());
+        out[40..48].copy_from_slice(&bytes_per_cluster.to_le_bytes());
+        out[48..56].copy_from_slice(&usn_journal_id.to_le_bytes());
+        out[56..64].copy_from_slice(&usn_next.to_le_bytes());
+        let mut p = MFT_DATA_HEADER_LEN;
+        for e in &entries {
+            out[p..p + 8].copy_from_slice(&e.frn.to_le_bytes());
+            out[p + 8..p + 16].copy_from_slice(&e.size.to_le_bytes());
+            out[p + 16..p + 24].copy_from_slice(&e.mtime_ft.to_le_bytes());
+            out[p + 24..p + 28].copy_from_slice(&e.attrs.to_le_bytes());
+            out[p + 28] = e.flags;
+            out[p + 29] = e.reason;
+            out[p + 32..p + 36].copy_from_slice(&e.run_off.to_le_bytes());
+            out[p + 36..p + 40].copy_from_slice(&e.run_len.to_le_bytes());
+            out[p + 40..p + 44].copy_from_slice(&e.res_off.to_le_bytes());
+            out[p + 44..p + 48].copy_from_slice(&e.res_len.to_le_bytes());
+            p += MFT_DATA_ENTRY_LEN;
+        }
+        for &(lcn, len) in &runs {
+            out[p..p + 8].copy_from_slice(&lcn.to_le_bytes());
+            out[p + 8..p + 16].copy_from_slice(&len.to_le_bytes());
+            p += 16;
+        }
+        out[p..].copy_from_slice(&resident);
+        Ok(out)
+    }
+
+    pub fn decode_mft_data_cache(bytes: &[u8]) -> findx2_core::Result<MftDataCache> {
+        let bad = |m: &str| findx2_core::Error::Platform(format!("MFT DATA 缓存无效：{m}"));
+        if bytes.len() < MFT_DATA_HEADER_LEN || &bytes[0..8] != MFT_DATA_CACHE_MAGIC {
+            return Err(bad("magic/长度"));
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if version != MFT_DATA_CACHE_VERSION {
+            return Err(bad("version"));
+        }
+        let count = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+        let runs_count = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+        let resident_len = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+        let bytes_per_cluster = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+        let usn_journal_id = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+        let usn_next = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
+        if bytes_per_cluster == 0 {
+            return Err(bad("bpc=0"));
+        }
+        let expected = MFT_DATA_HEADER_LEN
+            .checked_add(count.checked_mul(MFT_DATA_ENTRY_LEN).ok_or_else(|| bad("count"))?)
+            .and_then(|n| n.checked_add(runs_count.checked_mul(16)?))
+            .and_then(|n| n.checked_add(resident_len))
+            .ok_or_else(|| bad("size overflow"))?;
+        if bytes.len() != expected {
+            return Err(bad("文件长度与头不符"));
+        }
+        let entries_end = MFT_DATA_HEADER_LEN + count * MFT_DATA_ENTRY_LEN;
+        let runs_end = entries_end + runs_count * 16;
+        let mut entries = Vec::with_capacity(count);
+        let mut prev_frn: Option<u64> = None;
+        for i in 0..count {
+            let p = MFT_DATA_HEADER_LEN + i * MFT_DATA_ENTRY_LEN;
+            let e = MftDataEntry {
+                frn: u64::from_le_bytes(bytes[p..p + 8].try_into().unwrap()),
+                size: u64::from_le_bytes(bytes[p + 8..p + 16].try_into().unwrap()),
+                mtime_ft: u64::from_le_bytes(bytes[p + 16..p + 24].try_into().unwrap()),
+                attrs: u32::from_le_bytes(bytes[p + 24..p + 28].try_into().unwrap()),
+                flags: bytes[p + 28],
+                reason: bytes[p + 29],
+                run_off: u32::from_le_bytes(bytes[p + 32..p + 36].try_into().unwrap()),
+                run_len: u32::from_le_bytes(bytes[p + 36..p + 40].try_into().unwrap()),
+                res_off: u32::from_le_bytes(bytes[p + 40..p + 44].try_into().unwrap()),
+                res_len: u32::from_le_bytes(bytes[p + 44..p + 48].try_into().unwrap()),
+            };
+            if let Some(prev) = prev_frn {
+                if e.frn <= prev {
+                    return Err(bad("条目未按 FRN 严格递增"));
+                }
+            }
+            prev_frn = Some(e.frn);
+            if (e.run_off as usize).saturating_add(e.run_len as usize) > runs_count {
+                return Err(bad("run 索引越界"));
+            }
+            if (e.res_off as usize).saturating_add(e.res_len as usize) > resident_len {
+                return Err(bad("resident 索引越界"));
+            }
+            entries.push(e);
+        }
+        let mut runs = Vec::with_capacity(runs_count);
+        for i in 0..runs_count {
+            let p = entries_end + i * 16;
+            runs.push((
+                u64::from_le_bytes(bytes[p..p + 8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[p + 8..p + 16].try_into().unwrap()),
+            ));
+        }
+        let resident = bytes[runs_end..runs_end + resident_len].to_vec();
+        Ok(MftDataCache {
+            bytes_per_cluster,
+            usn_journal_id,
+            usn_next,
+            entries,
+            runs,
+            resident,
+        })
+    }
+
+    /// 整卷扫一遍 `$MFT`，只为 `wanted` 中的 FRN 生成 `$DATA` 记录。
+    /// 与 `file_lcn_map` 一样需要管理员/SYSTEM；失败返回 Err，调用方不启用缓存。
+    pub fn scan_mft_data_wanted(
+        root: &str,
+        wanted: &std::collections::HashSet<u64>,
+    ) -> findx2_core::Result<(Vec<MftDataRecord>, u64, u64)> {
+        let (jid0, _, next0) = crate::query_journal_state(root).unwrap_or((0, 0, 0));
+        if wanted.is_empty() {
+            return Ok((Vec::new(), jid0, next0.max(0) as u64));
+        }
+        let vol_h = open_volume(root)?;
+        let setup = (|| -> findx2_core::Result<(u64, usize, u64)> {
+            unsafe {
+                let mut buf = vec![0u8; size_of::<NTFS_VOLUME_DATA_BUFFER>() + 256];
+                let mut ret: u32 = 0;
+                DeviceIoControl(
+                    vol_h,
+                    FSCTL_GET_NTFS_VOLUME_DATA,
+                    None,
+                    0,
+                    Some(buf.as_mut_ptr() as _),
+                    buf.len() as u32,
+                    Some(&mut ret),
+                    None,
+                )
+                .map_err(w2e("MFT DATA 缓存读卷信息"))?;
+                let vd = &*(buf.as_ptr() as *const NTFS_VOLUME_DATA_BUFFER);
+                let bpc = vd.BytesPerCluster as u64;
+                let mft_off = vd.MftStartLcn as u64 * bpc;
+                let mut np: i64 = 0;
+                SetFilePointerEx(vol_h, mft_off as i64, Some(&mut np), FILE_BEGIN)
+                    .map_err(w2e("MFT DATA record_size seek"))?;
+                let mut probe = vec![0u8; 4096];
+                let mut got: u32 = 0;
+                ReadFile(vol_h, Some(probe.as_mut_slice()), Some(&mut got), None)
+                    .map_err(w2e("MFT DATA record_size 读"))?;
+                let alloc = u32::from_le_bytes(probe[0x1C..0x20].try_into().unwrap()) as usize;
+                let rs = if (MIN_RECORD_SIZE..=MAX_RECORD_SIZE).contains(&alloc) {
+                    alloc
+                } else {
+                    1024
+                };
+                Ok((bpc, rs, mft_off))
+            }
+        })();
+        let (bytes_per_cluster, record_size, mft_offset) = match setup {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(vol_h);
+                }
+                return Err(e);
+            }
+        };
+        let mut extents = match open_mft(vol_h, root) {
+            Ok(mft_h) => {
+                let e = retrieval_extents(mft_h);
+                unsafe {
+                    let _ = CloseHandle(mft_h);
+                }
+                e?
+            }
+            Err(_) => match read_extents_record0(vol_h, mft_offset, bytes_per_cluster) {
+                Ok(e) => e,
+                Err(e) => {
+                    unsafe {
+                        let _ = CloseHandle(vol_h);
+                    }
+                    return Err(e);
+                }
+            },
+        };
+        extents.sort_by_key(|r| r.0);
+        let records_per_cluster = (bytes_per_cluster / record_size as u64).max(1);
+        let mut out: Vec<MftDataRecord> = Vec::new();
+        let mut buf = vec![0u8; READ_BUF_SIZE];
+        for &(start_vcn, lcn, len_clusters) in &extents {
+            let mut remaining = len_clusters * bytes_per_cluster;
+            let ext_offset = lcn * bytes_per_cluster;
+            let mut vcn = start_vcn;
+            loop {
+                if remaining == 0 {
+                    break;
+                }
+                let to_read = std::cmp::min(buf.len() as u64, remaining) as usize;
+                let mut got: u32 = 0;
+                let ok_read = unsafe {
+                    let mut np: i64 = 0;
+                    SetFilePointerEx(vol_h, ext_offset as i64 + (len_clusters * bytes_per_cluster - remaining) as i64, Some(&mut np), FILE_BEGIN).is_ok()
+                        && ReadFile(vol_h, Some(&mut buf[..to_read]), Some(&mut got), None).is_ok()
+                };
+                if !ok_read || got == 0 {
+                    break;
+                }
+                let got = got as usize;
+                remaining -= got as u64;
+                if got < record_size {
+                    break;
+                }
+                let usable = got / record_size * record_size;
+                let base = vcn * records_per_cluster;
+                let parts: Vec<MftDataRecord> = buf[..usable]
+                    .par_chunks_exact_mut(record_size)
+                    .enumerate()
+                    .filter_map(|(i, rec)| {
+                        let ord = base + i as u64;
+                        if ord == 0 {
+                            return None;
+                        }
+                        if !apply_fixups(rec) {
+                            return None;
+                        }
+                        let seq = u16::from_le_bytes([rec[0x10], rec[0x11]]) as u64;
+                        let fid = (seq << 48) | ord;
+                        if !wanted.contains(&fid) {
+                            return None;
+                        }
+                        parse_mft_data_record(rec, ord, bytes_per_cluster)
+                    })
+                    .collect();
+                out.extend(parts);
+                vcn += usable as u64 / bytes_per_cluster.max(1);
+                if got < to_read {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(vol_h);
+        }
+        let (jid1, _first1, next1) = crate::query_journal_state(root).unwrap_or((0, 0, 0));
+        if jid0 == 0 || jid0 != jid1 {
+            return Err(findx2_core::Error::Platform(
+                "MFT DATA 缓存需要可用的 USN Journal".into(),
+            ));
+        }
+        if next0 != next1 {
+            // 扫描期间卷上有无关写入很正常（尤其 C:）；只把涉及 wanted 的 FRN
+            // 从结果剔除，其余快照依然一致，缓存水位记到 next1 供加载时继续对账。
+            let dirty = crate::read_usn_changed_frns(root, jid1, next0, next1)?;
+            if !dirty.is_empty() {
+                out.retain(|r| !dirty.contains(&r.file_id));
+            }
+        }
+        out.sort_by_key(|r| r.file_id);
+        out.dedup_by_key(|r| r.file_id);
+        Ok((out, jid1, next1.max(0) as u64))
+    }
+
+    /// 扫描并原子写出 `mft-data-X.bin`；返回写入的条目数。
+    pub fn write_mft_data_cache(
+        root: &str,
+        wanted: &std::collections::HashSet<u64>,
+        path: &std::path::Path,
+    ) -> findx2_core::Result<usize> {
+        let (records, jid, next) = scan_mft_data_wanted(root, wanted)?;
+        let bytes = encode_mft_data_cache(&records, bytes_per_cluster_of(root)?, jid, next)?;
+        let tmp = path.with_extension("bin.tmp");
+        std::fs::write(&tmp, &bytes).map_err(findx2_core::Error::Io)?;
+        std::fs::rename(&tmp, path).map_err(findx2_core::Error::Io)?;
+        Ok(records.len())
+    }
+
+    fn bytes_per_cluster_of(root: &str) -> findx2_core::Result<u64> {
+        let h = open_volume(root)?;
+        let r = unsafe {
+            let mut buf = vec![0u8; size_of::<NTFS_VOLUME_DATA_BUFFER>() + 256];
+            let mut ret: u32 = 0;
+            DeviceIoControl(
+                h,
+                FSCTL_GET_NTFS_VOLUME_DATA,
+                None,
+                0,
+                Some(buf.as_mut_ptr() as _),
+                buf.len() as u32,
+                Some(&mut ret),
+                None,
+            )
+            .map_err(w2e("MFT DATA bpc 查询"))?;
+            let vd = &*(buf.as_ptr() as *const NTFS_VOLUME_DATA_BUFFER);
+            Ok(vd.BytesPerCluster as u64)
+        };
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        r
+    }
+
     /// 用 FRN 直接打开文件（`OpenFileById`），绕开整条目录树。
     ///
     /// 为什么值得：机械盘上冷 open 的耗时 98% 在路径解析——实测同一批 <4KB 文件，
@@ -1932,6 +2727,96 @@ mod imp {
             b[off + 0x30..off + 0x38].copy_from_slice(&size.to_le_bytes());
             b[off + 0x48..off + 0x4C].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
             b
+        }
+
+        #[test]
+        fn mft_data_resident_nonresident_and_codec_roundtrip() {
+            // 常驻：数据直接取自 MFT 记录，size/attrs/mtime 与元数据解析一致。
+            let rec = synthetic_record(42, 7, true, "hello.txt", 1, 5, false, 12);
+            let d = parse_mft_data_record(&rec, 42, 4096).expect("常驻应解析");
+            assert_eq!(d.file_id, (7u64 << 48) | 42);
+            assert_eq!(d.size, 12);
+            assert_eq!(d.attrs, 0x20);
+            assert_eq!(d.mtime_ft, 133_000_000_000_000_000);
+            assert_eq!(d.reason_code, 0);
+            assert_eq!(d.resident.as_ref().unwrap().len(), 12);
+            assert!(d.runs.is_empty());
+
+            // 非驻留：两段 run（3 簇 + 增量 +2 后的 2 簇），覆盖 VCN 0..=4。
+            let mut nr = synthetic_record(77, 4, true, "big.txt", 1, 5, false, 0);
+            let mut off = 48usize;
+            loop {
+                let at = u32::from_le_bytes(nr[off..off + 4].try_into().unwrap());
+                if at == 0x80 {
+                    break;
+                }
+                let al = u32::from_le_bytes(nr[off + 4..off + 8].try_into().unwrap()) as usize;
+                off += al;
+            }
+            nr[off + 8] = 1;
+            nr[off + 0x0c..off + 0x0e].copy_from_slice(&0u16.to_le_bytes());
+            nr[off + 0x10..off + 0x18].copy_from_slice(&0u64.to_le_bytes()); // lowest_vcn
+            nr[off + 0x18..off + 0x20].copy_from_slice(&4u64.to_le_bytes()); // highest_vcn
+            nr[off + 0x20..off + 0x22].copy_from_slice(&0x40u16.to_le_bytes());
+            let real: u64 = 5 * 4096 - 100;
+            nr[off + 0x28..off + 0x30].copy_from_slice(&(5 * 4096u64).to_le_bytes());
+            nr[off + 0x30..off + 0x38].copy_from_slice(&real.to_le_bytes());
+            nr[off + 0x38..off + 0x40].copy_from_slice(&real.to_le_bytes());
+            nr[off + 0x40..off + 0x46].copy_from_slice(&[0x11, 3, 5, 0x11, 2, 2]);
+            nr[off + 4..off + 8].copy_from_slice(&0x46u32.to_le_bytes());
+            let d2 = parse_mft_data_record(&nr, 77, 4096).expect("非驻留应解析");
+            assert_eq!(d2.reason_code, 0, "reason={}", d2.reason());
+            assert_eq!(d2.size, real);
+            assert_eq!(d2.runs, vec![(5, 3), (7, 2)]);
+            assert!(d2.resident.is_none());
+
+            // 压缩/稀疏/分片：必须标记 unsupported 且不携带数据。
+            let mut bad = nr.clone();
+            bad[off + 0x0c..off + 0x0e].copy_from_slice(&1u16.to_le_bytes());
+            let b = parse_mft_data_record(&bad, 77, 4096).unwrap();
+            assert_eq!(b.reason_code, 5);
+            assert!(b.runs.is_empty());
+            let mut sparse = nr.clone();
+            sparse[off + 0x40..off + 0x42].copy_from_slice(&[0x01, 3]);
+            let s = parse_mft_data_record(&sparse, 77, 4096).unwrap();
+            assert_eq!(s.reason_code, 7);
+            let mut multi = nr.clone();
+            multi[off + 0x10..off + 0x18].copy_from_slice(&1u64.to_le_bytes());
+            let m = parse_mft_data_record(&multi, 77, 4096).unwrap();
+            assert_eq!(m.reason_code, 8);
+
+            // 编码/解码往返：FRN 升序、resident/run 池偏移与 reason 都保持。
+            let unsupported = MftDataRecord {
+                file_id: (9u64 << 48) | 99,
+                size: 0,
+                mtime_ft: 0,
+                attrs: 0,
+                resident: None,
+                runs: vec![],
+                reason_code: 3,
+            };
+            let blob = encode_mft_data_cache(&[d2.clone(), d.clone(), unsupported.clone()], 4096, 11, 222)
+                .expect("encode");
+            let cache = decode_mft_data_cache(&blob).expect("decode");
+            assert_eq!(cache.len(), 3);
+            assert_eq!(cache.usn_watermark(), (11, 222));
+            assert_eq!(cache.bytes_per_cluster(), 4096);
+            let e1 = cache.find(d.file_id).unwrap();
+            assert!(e1.is_resident());
+            assert_eq!(cache.resident_bytes(e1).unwrap().len(), 12);
+            let e2 = cache.find(d2.file_id).unwrap();
+            assert!(!e2.is_resident());
+            assert_eq!(cache.runs_for(e2).unwrap(), &[(5, 3), (7, 2)]);
+            let e3 = cache.find(unsupported.file_id).unwrap();
+            assert!(e3.is_unsupported());
+            assert_eq!(e3.reason(), "attribute_list");
+            assert!(cache.find(12345).is_none());
+
+            // 截断/坏 magic/乱序必须拒绝。
+            assert!(decode_mft_data_cache(&blob[..blob.len() - 1]).is_err());
+            let mut badmagic = blob.clone();
+            badmagic[0] = b'X';
+            assert!(decode_mft_data_cache(&badmagic).is_err());
         }
 
         #[test]
