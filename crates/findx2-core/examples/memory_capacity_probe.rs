@@ -2,7 +2,7 @@
 use findx2_core::{v6_load,V6Layout,IndexStore,SearchEngine};
 use serde_json::{json,Value};
 use std::{path::PathBuf,mem::size_of};
-fn vector<T>(v:&Vec<T>)->Value{json!({"len":v.len(),"capacity":v.capacity(),"element_bytes":size_of::<T>(),"len_bytes":v.len()*size_of::<T>(),"capacity_bytes":v.capacity()*size_of::<T>()})}
+fn vector<T: findx2_core::spill::SpillElem>(v:&findx2_core::spill::SpillVec<T>)->Value{json!({"len":v.len(),"capacity":v.capacity(),"element_bytes":size_of::<T>(),"len_bytes":v.len()*size_of::<T>(),"capacity_bytes":v.capacity()*size_of::<T>(),"mapped":v.is_mapped(),"mapped_capacity_bytes":v.mapped_capacity_bytes()})}
 fn stats(s:&IndexStore)->Value{json!({"entries":vector(&s.entries),"frns":vector(&s.frns),"names":vector(&s.names_buf),"dirs":vector(&s.dirs),"ranges":vector(&s.dir_path_ranges),"dirpaths":vector(&s.dir_paths_buf),"entry_identity":s.frn_to_entry.memory_capacity_stats(),"directory_identity":s.dir_index.memory_capacity_stats()})}
 #[cfg(windows)]fn process_memory()->Value{
  #[repr(C)]struct Counters{cb:u32,faults:u32,peak_ws:usize,ws:usize,peak_paged:usize,paged:usize,peak_nonpaged:usize,nonpaged:usize,pagefile:usize,peak_pagefile:usize,private:usize}
@@ -21,7 +21,7 @@ fn main(){
  let s=v6_load(&V6Layout::for_index(&path)).expect("read-only v6 load; no fallback save");emit("loaded_no_usage_no_overlay",&s,None);
  let engine=SearchEngine::new(s);
  {let s=engine.index_store();emit("engine_overlay_allocated_no_usage",&s,None);}
- engine.enable_usage(256*1024*1024).expect("same usage budget as diagnostic service");
+ engine.enable_usage(1024*1024*1024).expect("diagnostic usage budget (service derives available/4)");
  let usage=engine.usage_memory_capacity_stats();{let s=engine.index_store();emit("usage_enabled_no_watch_backfill",&s,Some(usage));}
  if additional>0{
   let mut s=engine.index_store_mut();

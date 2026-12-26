@@ -919,7 +919,10 @@ impl SearchEngine {
         let mut records=Vec::new();
         records.try_reserve_exact(SLOTS).map_err(|_|crate::Error::Platform("metadata flush page allocation failed".into()))?;
         let mut total=0;
-        for start in (0..self.metadata_overlay.capacity()).step_by(SLOTS) {
+        // 懒分配的 overlay 在首次 put 前 capacity()==0，但仍需执行一轮排空回调：
+        // 调用方（complete_metadata_with_pages）依赖回调期间的并发写入做二次校验。
+        let slots = self.metadata_overlay.capacity().max(1);
+        for start in (0..slots).step_by(SLOTS) {
             let mut g=self.store.write();
             if epoch.is_some_and(|e|self.usage.lock().epoch!=e){return Err(crate::Error::Platform("metadata flush epoch changed".into()));}
             self.metadata_overlay.snapshot_range_into(start,start.saturating_add(SLOTS),&mut records);

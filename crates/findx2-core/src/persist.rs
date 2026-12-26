@@ -187,14 +187,17 @@ pub fn file_entry_from_disk_bytes_v5(b: &[u8; FILE_ENTRY_V5_DISK_SIZE]) -> FileE
 }
 
 
-/// 与 `entries` 对齐的 FRN 表（写入时与头 `entry_count` 必须一致，避免服务加载失败）
-fn frns_for_persist(store: &IndexStore) -> Vec<u64> {
+/// 与 `entries` 对齐的 FRN 表（写入时与头 `entry_count` 必须一致，避免服务加载失败）。
+/// 对齐正常时零拷贝借用；只有历史不等长库才复制补齐。
+fn frns_for_persist(store: &IndexStore) -> std::borrow::Cow<'_, [u64]> {
     let n = store.entries.len();
-    let mut frns = store.frns.clone();
-    if frns.len() != n {
+    if store.frns.len() == n {
+        std::borrow::Cow::Borrowed(store.frns.as_slice())
+    } else {
+        let mut frns = store.frns.to_vec();
         frns.resize(n, 0);
+        std::borrow::Cow::Owned(frns)
     }
-    frns
 }
 
 /// 写入 `index.bin`（任意 `Write`）
@@ -743,20 +746,20 @@ pub fn load_index_bin_with_progress(
     };
     let (name_starts, name_traits) = crate::index::scan_name_tables(&names_buf);
     let mut store = IndexStore {
-        names_buf,
-        name_starts,
-        name_traits,
-        entries,
+        names_buf: names_buf.into(),
+        name_starts: name_starts.into(),
+        name_traits: name_traits.into(),
+        entries: entries.into(),
         allocated: crate::AllocCol::from_vec(allocations),
-        dirs,
+        dirs: dirs.into(),
         dir_index,
-        dir_paths_buf,
-        dir_path_ranges,
+        dir_paths_buf: dir_paths_buf.into(),
+        dir_path_ranges: dir_path_ranges.into(),
         volumes,
         ext_filter,
         deleted,
         policy_excluded,
-        frns,
+        frns: frns.into(),
         frn_to_entry,
         metadata_ready,
         trigram,

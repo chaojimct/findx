@@ -393,12 +393,14 @@ fn now_unix_ms() -> u64 {
 
 /// 交互搜索开始：搜索进行期间内容索引让路，结束后再保持 250 ms 静默窗口（防连打）。
 pub(crate) fn note_search_begin() {
+    crate::idle_trim::touch();
     SEARCH_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     SEARCH_QUIET_AFTER_MS.store(now_unix_ms().saturating_add(250), Ordering::Release);
 }
 
 /// 交互搜索结束（成功/取消/报错均调用）。
 pub(crate) fn note_search_end() {
+    crate::idle_trim::touch();
     // 先刷新静默窗口再递减，避免并发下出现「已减到 0 但窗口还没写」的缝隙。
     SEARCH_QUIET_AFTER_MS.store(now_unix_ms().saturating_add(250), Ordering::Release);
     let _ = SEARCH_IN_FLIGHT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {

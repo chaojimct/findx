@@ -134,17 +134,21 @@ impl DirAgg {
 /// `DirAgg` 48 → 64 字节：多出的 16 字节是 `allocated` + `alloc_known`，
 /// 换来磁盘清理建议不再需要逐文件物理扫描。
 const _: () = assert!(std::mem::size_of::<DirAgg>() == 64);
+// SAFETY: 全字段为整数，全零位合法，Copy，无 Drop。映射后不占进程私有工作集。
+unsafe impl crate::spill::SpillElem for DirAgg {}
 /// 8-byte intrusive file sibling links; parent is FileEntry.dir_idx.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct FileLinks { next: u32, prev: u32 }
 impl Default for FileLinks { fn default() -> Self { Self { next: NIL, prev: NIL } } }
 const _: () = assert!(std::mem::size_of::<FileLinks>() == 8);
+// SAFETY: 两个 u32 字段，全零位合法，Copy，无 Drop。
+unsafe impl crate::spill::SpillElem for FileLinks {}
 /// Packed 2-bit freshness per entry: 0 unknown, 1 known, 2 dirty, 3 error.
-struct Freshness { bytes: Vec<u8> }
+struct Freshness { bytes: crate::spill::SpillVec<u8> }
 impl Freshness {
     fn with_len(n: usize) -> Result<Self, String> {
-        let mut s = Self { bytes: Vec::new() };
+        let mut s = Self { bytes: crate::spill::SpillVec::new() };
         s.resize(n)?;
         Ok(s)
     }
@@ -250,8 +254,8 @@ impl OrphanQueue {
 }
 #[derive(Default)]
 pub(crate) struct UsageRuntime {
-    dirs: Vec<DirAgg>,
-    file_links: Vec<FileLinks>,
+    dirs: crate::spill::SpillVec<DirAgg>,
+    file_links: crate::spill::SpillVec<FileLinks>,
     freshness: Freshness,
     roots: HashMap<u8, u32>,
     tickets: HashMap<usize, u64>,
@@ -264,7 +268,7 @@ pub(crate) struct UsageRuntime {
     ancestor_visits: u64,
     page_cursors: Vec<Option<PageContinuation>>,
 }
-impl Default for Freshness { fn default() -> Self { Self { bytes: Vec::new() } } }
+impl Default for Freshness { fn default() -> Self { Self { bytes: crate::spill::SpillVec::new() } } }
 impl UsageRuntime {
     fn bytes(&self) -> usize {
         self.dirs.capacity() * std::mem::size_of::<DirAgg>()

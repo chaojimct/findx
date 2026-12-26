@@ -9,7 +9,7 @@
 //!
 //! 墓碑主要来自 USN 增量删除的日积月累，增长缓慢（实测一天约 2-4%）。
 //! 每次服务启动体检一次（阈值见 [`IndexStore::should_compact`]：≥10 万条目且
-//! 墓碑比 >25%），墓碑永远到不了高水位 —— GUI 的手动「一键压缩」保留作兜底。
+//! 墓碑比 >15%），墓碑永远到不了高水位 —— GUI 的手动「一键压缩」保留作兜底。
 //!
 //! ## 失败语义
 //!
@@ -54,6 +54,20 @@ pub fn auto_compact_if_needed(
     store: &mut IndexStore,
     index: &Path,
 ) -> anyhow::Result<AutoCompactOutcome> {
+    auto_compact_if_needed_with_saver(store, index, |s| save_atomically(s, index))
+}
+
+/// 与 [`auto_compact_if_needed`] 相同，但落盘由调用方注入：服务端 v6 布局必须通过
+/// `v6_save_full` 发布新 generation，写旧 `index.bin` 对 v6 加载路径不可见（会导致
+/// 每次启动重复压缩）。单测/旧格式继续用原子写 `index.bin`。
+pub fn auto_compact_if_needed_with_saver<F>(
+    store: &mut IndexStore,
+    index: &Path,
+    saver: F,
+) -> anyhow::Result<AutoCompactOutcome>
+where
+    F: FnOnce(&IndexStore) -> anyhow::Result<()>,
+{
     if !store.should_compact() {
         return Ok(AutoCompactOutcome::Skipped);
     }
@@ -63,14 +77,35 @@ pub fn auto_compact_if_needed(
     info!("索引墓碑比超阈值：{tomb} / {n_before}（{pct}%），启动窗口内自动压缩");
 
     load_state::note_compaction_started(tomb as u64);
-    let outcome = compact_and_save(store, index);
+    let outcome = compact_and_save(store, index, saver);
     load_state::note_compaction_finished();
     outcome
 }
 
+/// v6 服务启动入口：压缩后用 `v6_save_full` 发布新 generation，确保下次启动直接读取
+/// 压缩后的快照，而不是再次压缩同一批墓碑。
+pub fn auto_compact_if_needed_for_v6(
+    store: &mut IndexStore,
+    index: &Path,
+    layout: &findx2_core::V6Layout,
+) -> anyhow::Result<AutoCompactOutcome> {
+    auto_compact_if_needed_with_saver(store, index, |s| {
+        findx2_core::v6_save_full(layout, s)
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("v6 快照落盘失败: {e}"))
+    })
+}
+
 /// 压缩主体（守卫 → 落盘 → tri 置空）。任何路径离开前都会 [`load_state::note_compaction_finished`]
 /// （由调用方包住）。
-fn compact_and_save(store: &mut IndexStore, index: &Path) -> anyhow::Result<AutoCompactOutcome> {
+fn compact_and_save<F>(
+    store: &mut IndexStore,
+    index: &Path,
+    saver: F,
+) -> anyhow::Result<AutoCompactOutcome>
+where
+    F: FnOnce(&IndexStore) -> anyhow::Result<()>,
+{
     let t0 = std::time::Instant::now();
     // deleted 是 RoaringBitmap，len() 返回 u64（与 CLI compact 同一换算）。
     let n_before = store.entry_count();
@@ -92,20 +127,21 @@ fn compact_and_save(store: &mut IndexStore, index: &Path) -> anyhow::Result<Auto
         ));
     }
 
-    // 原子落盘：tmp + rename。失败只降级不阻断 —— 内存里的压缩结果依然有效，
-    // 文件等下次启动（或 save 周期）再收口。
-    let saved_ok = match save_atomically(store, index) {
+    // trigram 边车的 posting 是旧下标，压缩后必须作废：落盘前先置空，避免 v6 快照
+    // 把旧 postings 带进新 generation；调用方既有的「trigram.is_none() → 后台补建」
+    // 路径会重建并热替换，期间搜索走全表扫描兜底。
+    // （tri_pending / cjk_names 已由 compact_tombstones 按新下标重映射。）
+    store.trigram = None;
+
+    // 落盘：旧格式写 index.bin（tmp+rename）；v6 走注入的 v6_save_full 发布新 generation。
+    // 失败只降级不阻断 —— 内存里的压缩结果依然有效，文件等下次启动（或 save 周期）再收口。
+    let saved_ok = match saver(store) {
         Ok(()) => true,
         Err(e) => {
             warn!("自动压缩落盘失败（内存已回收，文件下次启动再试）: {e}");
             false
         }
     };
-
-    // trigram 边车的 posting 是旧下标，内存必须置空；调用方既有的
-    // 「trigram.is_none() → 后台补建」路径会重建并热替换，期间搜索走全表扫描兜底。
-    // （tri_pending / cjk_names 已由 compact_tombstones 按新下标重映射。）
-    store.trigram = None;
 
     let elapsed_secs = t0.elapsed().as_secs_f64();
     info!(

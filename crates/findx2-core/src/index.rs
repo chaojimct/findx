@@ -41,10 +41,12 @@ struct ScopedIdentity {
     idx: u32,
     volume_slot: u32,
 }
+// SAFETY: 全零位是合法值（u64/u32），Copy，无 Drop。
+unsafe impl crate::spill::SpillElem for ScopedIdentity {}
 
 #[derive(Debug, Default, Clone)]
 pub struct FrnIdxMap {
-    sorted: Vec<ScopedIdentity>,
+    sorted: crate::spill::SpillVec<ScopedIdentity>,
     /// USN 增量过来的 ((frn, volume_slot) -> idx) 覆盖。
     overlay: FxHashMap<(u64, u32), u32>,
 }
@@ -61,7 +63,7 @@ impl FrnIdxMap {
     /// 仅为 sorted 段预分配，overlay 走默认 0 容量；与 hashbrown 相比少了 2x 系数。
     pub fn with_capacity(cap: usize) -> Self {
         Self {
-            sorted: Vec::with_capacity(cap),
+            sorted: crate::spill::SpillVec::with_capacity(cap),
             overlay: FxHashMap::default(),
         }
     }
@@ -342,7 +344,7 @@ pub(crate) fn paths_excluded(full: &str, ex: &str, sep: u8) -> bool {
 }
 
 /// 目录项（路径重建）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirEntry {
     pub frn: u64,
     pub parent_idx: u32,
@@ -350,6 +352,8 @@ pub struct DirEntry {
     pub name_offset: u32,
     pub name_len: u16,
 }
+// SAFETY: 全部字段为整数，全零位合法，Copy，无 Drop。
+unsafe impl crate::spill::SpillElem for DirEntry {}
 
 /// 单文件元数据，32 字节（v8 内存/落盘布局；与 v5 磁盘布局逐字节一致）。
 ///
@@ -386,6 +390,8 @@ pub struct FileEntry {
     /// 翻回 true 也不会把它恢复成已知；只有新的元数据提交会清掉这一位。
     pub _pad: u16,
 }
+// SAFETY: 全部字段为整数，全零位合法，Copy，无 Drop。
+unsafe impl crate::spill::SpillElem for FileEntry {}
 
 /// FILETIME（100ns 自 1601-01-01 UTC）→ Unix 秒（自 1970-01-01 UTC）。
 /// 0 → 0（保留「未知」）。
@@ -496,24 +502,26 @@ struct SlotSnap {
 /// 主索引（P0-2 单卷重建需要整体克隆：读锁下 memcpy，搜索不阻塞）。
 #[derive(Clone)]
 pub struct IndexStore {
-    pub names_buf: Vec<u8>,
+    /// 大列统一走 [`crate::spill::SpillVec`]：小索引留在私有堆，大列自动映射到临时文件，
+    /// 让服务常驻私有工作集不再被 1.3GB+ 的列容量绑住（对齐 WinShun 的热/冷分层）。
+    pub names_buf: crate::spill::SpillVec<u8>,
     /// W2 唯一名字表：`names_buf` 中每个 NUL 结尾名字段的起始字节偏移（升序），下标 = name_id。
     /// 构建 / 加载 / 多卷 merge 后由 [`scan_name_tables`] 整表生成；`append_name` 追加、
     /// checkpoint 回滚 `truncate_name_tables` 同步维护，始终与 `names_buf` 对齐。
-    pub name_starts: Vec<u32>,
+    pub name_starts: crate::spill::SpillVec<u32>,
     /// 与 `name_starts` 一一对齐的名字特征字节，见 [`name_trait_byte`]。
-    pub name_traits: Vec<u8>,
-    pub entries: Vec<FileEntry>,
+    pub name_traits: crate::spill::SpillVec<u8>,
+    pub entries: crate::spill::SpillVec<FileEntry>,
     /// v8：与 `entries` 对齐的物理占用列（簇对齐磁盘成本，0 = 未知）。
     /// 名字搜索扫描热路径不读它；占用页 / 磁盘清理 / 排序才 `get(idx)`。
     pub allocated: crate::AllocCol,
-    pub dirs: Vec<DirEntry>,
+    pub dirs: crate::spill::SpillVec<DirEntry>,
     pub dir_index: FrnIdxMap,
     /// 目录完整路径池（小写 UTF-8，如 `\users\alice\`，不含盘符与末尾文件名）。
     /// 可为空：新索引与 Everything 一致仅存父链 + 短名，路径由 [`IndexStore::resolve_dir_path_lower`] 按需拼。
-    pub dir_paths_buf: Vec<u8>,
+    pub dir_paths_buf: crate::spill::SpillVec<u8>,
     /// 每个 `DirEntry` 在 `dir_paths_buf` 中的 [offset, len)；全 0 表示未物化，走按需解析。
-    pub dir_path_ranges: Vec<(u32, u32)>,
+    pub dir_path_ranges: crate::spill::SpillVec<(u32, u32)>,
     pub volumes: Vec<VolumeState>,
     pub ext_filter: [Option<RoaringBitmap>; 256],
     pub deleted: RoaringBitmap,
@@ -530,7 +538,7 @@ pub struct IndexStore {
     /// **不进 `index.bin`**，所以不涉及索引格式版本变更。
     pub policy_excluded: RoaringBitmap,
     /// 与 `entries[i]` 对齐的文件引用号（Windows FRN），用于 USN 增量删除 / 改名
-    pub frns: Vec<u64>,
+    pub frns: crate::spill::SpillVec<u64>,
     pub frn_to_entry: FrnIdxMap,
     /// `false` 表示首遍快速建库尚未回填 size/mtime；时间/大小过滤与排序将降级（见 [`SearchEngine`]）。
     pub metadata_ready: bool,
@@ -769,7 +777,7 @@ impl IndexStore {
     /// （实测 17.4M 条目只追加 6 万条，entries/frns/names 常驻从 ~1.52GB 涨到 ~2.6GB）。
     /// 启动加载后一次性多留 3% 余量，避免「加一条就翻倍」。
     pub fn ensure_growth_headroom(&mut self) {
-        fn pad<T>(v: &mut Vec<T>, min_extra: usize) {
+        fn pad<T: crate::spill::SpillElem>(v: &mut crate::spill::SpillVec<T>, min_extra: usize) {
             if v.is_empty() {
                 return;
             }
@@ -788,23 +796,32 @@ impl IndexStore {
         pad(&mut self.dir_path_ranges, 512);
         pad(&mut self.dir_paths_buf, 4096);
         if let crate::AllocCol::Mem(v) = &mut self.allocated {
-            pad(v, 4096);
+            if v.is_empty() {
+                return;
+            }
+            let target = v.len().saturating_add((v.len() / 32).max(4096.min(v.len())));
+            if v.capacity() < target {
+                let _ = v.try_reserve(target - v.len());
+            }
         }
     }
 
     /// 回收明显超过「长度 + 约 3% 余量」的膨胀容量（例如 WAL 大规模回放触发过
     /// `Vec` 翻倍），把容量重建到紧凑值后仍保留增量余量；无膨胀时为 O(1) 空操作。
+    ///
+    /// 注意：已落到文件映射的列（`SpillVec` 映射态）不参与回收——它们不占进程私有工作集，
+    /// 未触及的映射页也不会读入物理内存；整列重映射只会平白多一次 1GB 级拷贝。
     pub fn reclaim_excess_capacity(&mut self) {
-        fn trim<T: Clone>(v: &mut Vec<T>, min_extra: usize) {
-            if v.is_empty() {
+        fn trim<T: crate::spill::SpillElem>(v: &mut crate::spill::SpillVec<T>, min_extra: usize) {
+            if v.is_empty() || v.is_mapped() {
                 return;
             }
             let slack = (v.len() / 32).max(min_extra.min(v.len()));
             let target = v.len().saturating_add(slack);
             // 仅当容量超过目标 4 倍余量（即膨胀 > 12%）才值得整列拷贝一次。
             if v.capacity() > target.saturating_add(slack.saturating_mul(3)) {
-                let mut next = Vec::with_capacity(target);
-                next.extend(v.iter().cloned());
+                let mut next = crate::spill::SpillVec::with_capacity(target);
+                next.extend_from_slice(v.as_slice());
                 *v = next;
             }
         }
@@ -817,7 +834,16 @@ impl IndexStore {
         trim(&mut self.dir_path_ranges, 512);
         trim(&mut self.dir_paths_buf, 4096);
         if let crate::AllocCol::Mem(v) = &mut self.allocated {
-            trim(v, 4096);
+            if v.is_empty() {
+                return;
+            }
+            let slack = (v.len() / 32).max(4096.min(v.len()));
+            let target = v.len().saturating_add(slack);
+            if v.capacity() > target.saturating_add(slack.saturating_mul(3)) {
+                let mut next = Vec::with_capacity(target);
+                next.extend_from_slice(v);
+                *v = next;
+            }
         }
     }
 
@@ -1147,8 +1173,8 @@ impl IndexStore {
     /// 全量重建唯一名字表与特征字节表（加载 / 建库 / merge 收尾）。
     pub fn rebuild_name_tables(&mut self) {
         let (starts, traits) = scan_name_tables(&self.names_buf);
-        self.name_starts = starts;
-        self.name_traits = traits;
+        self.name_starts = starts.into();
+        self.name_traits = traits.into();
     }
 
     /// checkpoint 回滚：删掉起点 ≥ `names_len` 的名字表项（与 `names_buf.truncate` 配套）。
@@ -1303,7 +1329,7 @@ impl IndexStore {
     /// 从目录拓扑物化 `dir_paths_buf`（旧版索引迁移、或需反复路径过滤时可调用；日常与 Everything 一致可不物化）
     pub fn rebuild_dir_paths(&mut self) {
         self.dir_paths_buf.clear();
-        self.dir_path_ranges = vec![(0, 0); self.dirs.len()];
+        self.dir_path_ranges = vec![(0, 0); self.dirs.len()].into();
         if self.dirs.is_empty() {
             return;
         }
@@ -1623,12 +1649,13 @@ impl IndexStore {
     ///
     /// 墓碑是 USN 删除 / 排除目录 / 卷重建留下的「只标记不删除」条目；它们占满
     /// `entries`（32 B/条）以及与之对齐的 `frns`（8 B/条），并且搜索热路径要逐条
-    /// 判 `is_deleted()`。经验上超过 25% 就是纯负担，超过 50% 已经该压缩了。
+    /// 判 `is_deleted()`。超过 15% 就是纯负担（v6 快照本来就会丢掉墓碑）；
+    /// 超过 50% 已经该压缩了。
     ///
     /// 小库不报警：几百条的墓碑不值得为它跑一次全量压缩。
     pub fn should_compact(&self) -> bool {
         const MIN_ENTRIES: usize = 100_000;
-        const RATIO: f64 = 0.25;
+        const RATIO: f64 = 0.15;
         self.entries.len() >= MIN_ENTRIES && self.tombstone_ratio() > RATIO
     }
 
@@ -1912,10 +1939,10 @@ impl IndexStore {
         }
 
         // —— 10. 落到 self ——
-        self.entries = new_entries;
-        self.frns = new_frns;
-        self.dirs = new_dirs;
-        self.dir_path_ranges = new_dir_path_ranges;
+        self.entries = new_entries.into();
+        self.frns = new_frns.into();
+        self.dirs = new_dirs.into();
+        self.dir_path_ranges = new_dir_path_ranges.into();
         self.dir_index = dir_index;
         self.frn_to_entry = frn_to_entry;
         self.ext_filter = ext_filter;
@@ -3608,20 +3635,20 @@ impl IndexBuilder {
 
         let (name_starts, name_traits) = scan_name_tables(&names_buf);
         let mut store = IndexStore {
-            names_buf,
-            name_starts,
-            name_traits,
-            entries,
+            names_buf: names_buf.into(),
+            name_starts: name_starts.into(),
+            name_traits: name_traits.into(),
+            entries: entries.into(),
             allocated: crate::AllocCol::from_vec(allocations),
-            dirs: dir_entries,
+            dirs: dir_entries.into(),
             dir_index,
-            dir_paths_buf,
-            dir_path_ranges,
+            dir_paths_buf: dir_paths_buf.into(),
+            dir_path_ranges: dir_path_ranges.into(),
             volumes,
             ext_filter,
             deleted: RoaringBitmap::new(),
             policy_excluded: RoaringBitmap::new(),
-            frns,
+            frns: frns.into(),
             frn_to_entry,
             metadata_ready,
             trigram: None,
@@ -3797,20 +3824,20 @@ pub fn merge_index_stores(stores: Vec<IndexStore>) -> crate::Result<IndexStore> 
     let legacy_global_scope = stores_had_legacy && self_parent_roots < merged_volumes.len();
 
     let mut store = IndexStore {
-        names_buf: merged_names,
-        name_starts: merged_name_starts,
-        name_traits: merged_name_traits,
-        entries: merged_entries,
+        names_buf: merged_names.into(),
+        name_starts: merged_name_starts.into(),
+        name_traits: merged_name_traits.into(),
+        entries: merged_entries.into(),
         allocated: crate::AllocCol::from_vec(merged_allocations),
-        dirs: merged_dirs,
+        dirs: merged_dirs.into(),
         dir_index,
-        dir_paths_buf: merged_dir_paths_buf,
-        dir_path_ranges: merged_dir_path_ranges,
+        dir_paths_buf: merged_dir_paths_buf.into(),
+        dir_path_ranges: merged_dir_path_ranges.into(),
         volumes: merged_volumes,
         ext_filter,
         deleted: merged_deleted,
         policy_excluded: merged_policy_excluded,
-        frns: merged_frns,
+        frns: merged_frns.into(),
         frn_to_entry,
         metadata_ready,
         trigram: None,

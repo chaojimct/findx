@@ -129,6 +129,7 @@ pub(crate) fn process_request_with_caller(
     req: IpcRequest,
     caller: Option<&crate::caller_access::CallerToken>,
 ) -> IpcResponse {
+    crate::idle_trim::touch();
     let engine = slot.read().ok().and_then(|g| g.clone());
     match (req, engine) {
         (IpcRequest::PrepareStop{..}|IpcRequest::CommitStop{..}|IpcRequest::CancelStop{..}|IpcRequest::CheckpointIdentity{..},_)=>IpcResponse::Error{message:"requires authenticated elevated Windows pipe transport".into()},

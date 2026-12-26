@@ -344,6 +344,14 @@ pub(crate) fn run_foreground(
 
     crate::load_state::note_custom_phase("正在加载索引分片");
     info!("加载索引 {:?}", index);
+    // 映射后备大列放在内容数据盘同级目录（通常空间充足），避免 C 盘临时空间紧张；
+    // 显式设置 FINDX2_SPILL_DIR 时以环境变量为准（set_spill_dir 只接受首次设置）。
+    if std::env::var_os("FINDX2_SPILL_DIR").is_none() {
+        let content_dir = findx2_content::content_dir_for(&index);
+        if let Some(parent) = content_dir.parent().filter(|p| p.exists()) {
+            findx2_core::spill::set_spill_dir(parent.join("spill"));
+        }
+    }
     let load_t0 = Instant::now();
     // v6 优先（增量分段文件）；v5 老库或 v6 损坏时回退 v5 并重建 v6（自愈，一次性全量写）。
     // v5 回退路径保留上游的 load_state 进度上报（千万级库加载要几十秒，Status 不能静默）。
@@ -474,13 +482,15 @@ pub(crate) fn run_foreground(
         findx2_core::policy_io::mark_applied(&index, &policy, excluded_count);
     }
 
-    // 墓碑自动压缩：体检命中（≥10 万条目且墓碑比 >25%）就在启动窗口内无感回收，
+    // 墓碑自动压缩：体检命中（≥10 万条目且墓碑比 >15%）就在启动窗口内无感回收，
     // Status 显示「自动压缩墓碑」阶段（load_state 上报），GUI 状态栏可见。
+    // v6 布局必须通过 v6_save_full 发布新 generation 才能持久化；写旧 index.bin 对
+    // v6 加载路径不可见，会造成每次启动重复压缩。
     // 落盘失败只降级提示（内存已回收，下次启动重试）；守卫触发则 Err 退出，
     // 宁可不服务也不带可疑索引上线（历史事故教训，见 startup_compact 模块注释）。
     // 压缩阶段有自己的 label（自动压缩墓碑）；先结束 v6 加载阶段。
     crate::load_state::note_custom_finished();
-    match crate::startup_compact::auto_compact_if_needed(&mut store, &index)? {
+    match crate::startup_compact::auto_compact_if_needed_for_v6(&mut store, &index, &v6)? {
         crate::startup_compact::AutoCompactOutcome::Skipped => {}
         crate::startup_compact::AutoCompactOutcome::Compacted { saved_ok, .. } => {
             if !saved_ok {
@@ -492,6 +502,8 @@ pub(crate) fn run_foreground(
                     );
                 }
             }
+            // 压缩临时构建的 Vec 已转成映射列；把私有堆还给系统再进入引擎阶段。
+            findx2_core::mem::trim_working_set();
         }
     }
 
@@ -620,6 +632,8 @@ pub(crate) fn run_foreground(
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(flags.usage_idle_minutes);
     crate::usage_lifecycle::start_janitor(engine.clone(), usage_idle);
+    // 空闲 30s 后把映射大列的工作集页转入 standby，常驻内存回落到几十 MB 量级。
+    crate::idle_trim::start_janitor();
     {
         let mut g = slot.write().expect("EngineSlot 写锁中毒");
         *g = Some(engine.clone());

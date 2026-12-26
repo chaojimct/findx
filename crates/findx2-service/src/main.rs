@@ -33,6 +33,7 @@ mod caller_access;
 mod cli;
 mod content_index;
 mod everything_status;
+mod idle_trim;
 mod ipc_dispatch;
 mod launch_hist;
 mod load_state;
