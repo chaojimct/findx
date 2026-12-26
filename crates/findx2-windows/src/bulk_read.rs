@@ -116,11 +116,105 @@ mod imp {
         }
     }
 
+    /// 卷句柄池：每个线程读写时独占一个句柄，避免单一 raw 锁把所有物理读串行化。
+    /// 空闲句柄留在池中复用；池空时按卷路径临时新开一个句柄（仍需管理员/SYSTEM 权限），
+    /// 用完后归还。`path=None` 用于单测（只使用预置句柄，不再新开卷）。
+    struct RawPool {
+        path: Option<String>,
+        idle: Mutex<Vec<RawVol>>,
+    }
+
+    struct RawLease<'a> {
+        pool: &'a RawPool,
+        vol: Option<RawVol>,
+    }
+
+    impl<'a> RawLease<'a> {
+        fn handle(&self) -> HANDLE {
+            self.vol.as_ref().map(|v| v.handle).unwrap_or_default()
+        }
+    }
+
+    impl Drop for RawLease<'_> {
+        fn drop(&mut self) {
+            if let Some(v) = self.vol.take() {
+                if let Ok(mut idle) = self.pool.idle.lock() {
+                    idle.push(v);
+                }
+            }
+        }
+    }
+
+    fn open_volume_handle(vol_path: &str) -> Option<HANDLE> {
+        let wv = wide(vol_path);
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(wv.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        };
+        match h {
+            Ok(h) if !h.is_invalid() => Some(h),
+            Ok(h) => {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    impl RawPool {
+        fn empty() -> Self {
+            RawPool {
+                path: None,
+                idle: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn from_handle(handle: HANDLE) -> Self {
+            RawPool {
+                path: None,
+                idle: Mutex::new(vec![RawVol { handle }]),
+            }
+        }
+
+        fn for_volume(vol_path: String, first: HANDLE) -> Self {
+            RawPool {
+                path: Some(vol_path),
+                idle: Mutex::new(vec![RawVol { handle: first }]),
+            }
+        }
+
+        fn checkout(&self) -> Option<RawLease<'_>> {
+            if let Ok(mut idle) = self.idle.lock() {
+                if let Some(vol) = idle.pop() {
+                    return Some(RawLease {
+                        pool: self,
+                        vol: Some(vol),
+                    });
+                }
+            }
+            let path = self.path.as_deref()?;
+            let handle = open_volume_handle(path)?;
+            Some(RawLease {
+                pool: self,
+                vol: Some(RawVol { handle }),
+            })
+        }
+    }
+
     pub struct BulkReader {
         root: String,
         mode: BulkMode,
         hint: HANDLE,
-        raw: Mutex<Option<RawVol>>,
+        raw: RawPool,
         bytes_per_cluster: u64,
         /// 会话前卷 USN 水位（`NextUsn`）；不可用时 None。调用方结束时比对该水位可判「读期间变更」。
         usn_watermark: Option<u64>,
@@ -237,7 +331,30 @@ mod imp {
             root: "T:".into(),
             mode: BulkMode::RawVolume,
             hint: HANDLE::default(),
-            raw: Mutex::new(Some(RawVol { handle })),
+            raw: RawPool::from_handle(handle),
+            bytes_per_cluster,
+            usn_watermark: None,
+            mft: Some(cache),
+            mft_dirty: HashSet::new(),
+            mft_raw_reads: AtomicU64::new(0),
+            mft_raw_fallbacks: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reader_with_mft_cache_path(
+        path: &str,
+        cache: MftDataCache,
+        bytes_per_cluster: u64,
+    ) -> BulkReader {
+        BulkReader {
+            root: "T:".into(),
+            mode: BulkMode::RawVolume,
+            hint: HANDLE::default(),
+            raw: RawPool {
+                path: Some(path.to_string()),
+                idle: Mutex::new(Vec::new()),
+            },
             bytes_per_cluster,
             usn_watermark: None,
             mft: Some(cache),
@@ -261,7 +378,7 @@ mod imp {
                 root: root.to_string(),
                 mode: BulkMode::Disabled,
                 hint: HANDLE::default(),
-                raw: Mutex::new(None),
+                raw: RawPool::empty(),
                 bytes_per_cluster: 4096,
                 usn_watermark: None,
                 mft: None,
@@ -311,7 +428,7 @@ mod imp {
                 )
             };
             let mut mode = BulkMode::FileId;
-            let mut raw = None;
+            let mut raw = RawPool::empty();
             let mut bpc = 4096u64;
             if let Ok(h) = vol {
                 if !h.is_invalid() {
@@ -339,7 +456,7 @@ mod imp {
                             }
                         }
                         if ok {
-                            raw = Some(RawVol { handle: h });
+                            raw = RawPool::for_volume(vol_path.clone(), h);
                             mode = BulkMode::RawVolume;
                         } else {
                             let _ = CloseHandle(h);
@@ -359,7 +476,7 @@ mod imp {
                 root: drive,
                 mode,
                 hint,
-                raw: Mutex::new(raw),
+                raw,
                 bytes_per_cluster: bpc,
                 usn_watermark,
                 mft,
@@ -570,10 +687,11 @@ mod imp {
 
         /// 按 MFT 记录里的连续 run 列表 raw 读整个文件（VCN 从 0 开始，无空洞）。
         /// 与 `read_raw` 的区别：不需要逐文件句柄/retrieval ioctl/verify_samples，
-        /// 直接受卷 mutex 保护；调用方只有在缓存与 USN 水位验证通过时才会进入。
+        /// 从卷句柄池租一个独立句柄完成读取（不同线程可并行读，不再被单一 raw 锁串行化）；
+        /// 调用方只有在缓存与 USN 水位验证通过时才会进入。
         fn read_raw_runs(&self, runs: &[(u64, u64)], size: u64) -> Option<Vec<u8>> {
-            let guard = self.raw.lock().ok()?;
-            let raw = guard.as_ref()?;
+            let lease = self.raw.checkout()?;
+            let handle = lease.handle();
             let bpc = self.bytes_per_cluster.max(1);
             let total_clusters: u64 = runs
                 .iter()
@@ -593,7 +711,7 @@ mod imp {
                 let mut pos = lcn.checked_mul(bpc)?;
                 unsafe {
                     let mut np: i64 = 0;
-                    if SetFilePointerEx(raw.handle, pos as i64, Some(&mut np), FILE_BEGIN).is_err() {
+                    if SetFilePointerEx(handle, pos as i64, Some(&mut np), FILE_BEGIN).is_err() {
                         return None;
                     }
                 }
@@ -601,7 +719,7 @@ mod imp {
                     let want = remaining.min(16 * 1024 * 1024) as usize;
                     let got = unsafe {
                         let mut n: u32 = 0;
-                        if ReadFile(raw.handle, Some(&mut out[off..off + want]), Some(&mut n), None)
+                        if ReadFile(handle, Some(&mut out[off..off + want]), Some(&mut n), None)
                             .is_err()
                         {
                             return None;
@@ -628,10 +746,8 @@ mod imp {
             extents: &[(u64, u64, u64)],
             size: u64,
         ) -> std::result::Result<Vec<u8>, ()> {
-            let guard = self.raw.lock().map_err(|_| ())?;
-            let Some(raw) = guard.as_ref() else {
-                return Err(());
-            };
+            let lease = self.raw.checkout().ok_or(())?;
+            let handle = lease.handle();
             let bpc = self.bytes_per_cluster.max(1);
             // 按 LCN 物理簇序读（同文件内乱序 extent 也按盘上先后）。
             let mut order: Vec<&(u64, u64, u64)> = extents.iter().collect();
@@ -651,11 +767,11 @@ mod imp {
                     let n = (want - done).min(chunk.len());
                     unsafe {
                         let mut np: i64 = 0;
-                        if SetFilePointerEx(raw.handle, pos as i64, Some(&mut np), FILE_BEGIN).is_err() {
+                        if SetFilePointerEx(handle, pos as i64, Some(&mut np), FILE_BEGIN).is_err() {
                             return Err(());
                         }
                         let mut got: u32 = 0;
-                        if ReadFile(raw.handle, Some(&mut chunk[..n]), Some(&mut got), None).is_err() {
+                        if ReadFile(handle, Some(&mut chunk[..n]), Some(&mut got), None).is_err() {
                             return Err(());
                         }
                         if got as usize == 0 {
@@ -1146,6 +1262,125 @@ mod tests {
         }
         assert_eq!(reader.mft_raw_reads(), 0);
         assert_eq!(reader.mft_raw_fallbacks(), 1);
+    }
+
+    struct ConcurrentFixture {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        docs: Vec<(u64, Vec<u8>)>,
+        cache: crate::mft_extents::MftDataCache,
+        old_ft: u64,
+        now_ft: u64,
+    }
+
+    fn concurrent_fixture(count: usize) -> ConcurrentFixture {
+        use crate::mft_extents::{encode_mft_data_cache, MftDataRecord};
+        use crate::decode_mft_data_cache;
+        let now_ft = 133_000_000_000_000_000u64;
+        let old_ft = now_ft - 600 * 10_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fake_volume_pool.bin");
+        // count 个文件，每个占两个不连续 run（首 1 簇 + 后续 2 簇），数据跨 run 写入。
+        let mut vol = vec![0u8; (4 + count * 5 + 4) * 4096];
+        let mut docs = Vec::with_capacity(count);
+        let mut records = Vec::with_capacity(count);
+        for i in 0..count {
+            let cap = 3 * 4096usize;
+            let len = (cap - 300).min(1800 + (i * 733) % (cap - 1900));
+            let payload: Vec<u8> = (0..len)
+                .map(|j| ((i * 37 + j * 13 + (j >> 8) * 7) % 251) as u8)
+                .collect();
+            let start = 1 + i * 5;
+            let first = payload.len().min(4096);
+            let off1 = start * 4096;
+            vol[off1..off1 + first].copy_from_slice(&payload[..first]);
+            let off2 = (start + 2) * 4096;
+            vol[off2..off2 + payload.len() - first].copy_from_slice(&payload[first..]);
+            let frn = ((10u64 + i as u64) << 48) | (i as u64 + 1);
+            docs.push((frn, payload.clone()));
+            records.push(MftDataRecord {
+                file_id: frn,
+                size: payload.len() as u64,
+                mtime_ft: old_ft,
+                attrs: 0x20,
+                resident: None,
+                runs: vec![(start as u64, 1), (start as u64 + 2, 2)],
+                reason_code: 0,
+            });
+        }
+        std::fs::write(&path, &vol).unwrap();
+        let blob = encode_mft_data_cache(&records, 4096, 1, 2).unwrap();
+        let cache = decode_mft_data_cache(&blob).unwrap();
+        ConcurrentFixture {
+            _dir: dir,
+            path,
+            docs,
+            cache,
+            old_ft,
+            now_ft,
+        }
+    }
+
+    #[test]
+    fn mft_raw_pool_serves_concurrent_reads_without_corruption() {
+        use std::sync::{Arc, Barrier};
+        let fx = concurrent_fixture(12);
+        // 池初始为空：8 个线程并发读时按卷路径各自新开独立句柄，归还后复用到空闲池；
+        // 每个句柄同一时刻只被一个线程持有，若并发写同一文件指针会互相踩踏。
+        let path = fx.path.to_string_lossy().into_owned();
+        let reader = Arc::new(super::imp::test_reader_with_mft_cache_path(
+            &path, fx.cache, 4096,
+        ));
+        assert!(reader.mft_raw_enabled());
+        let barrier = Arc::new(Barrier::new(8));
+        let mut joins = Vec::new();
+        for t in 0..8usize {
+            let r = Arc::clone(&reader);
+            let b = Arc::clone(&barrier);
+            let docs = fx.docs.clone();
+            let old_ft = fx.old_ft;
+            let now_ft = fx.now_ft;
+            joins.push(std::thread::spawn(move || {
+                b.wait();
+                for round in 0..20 {
+                    let idx = (round * 8 + t) % docs.len();
+                    let (frn, want) = &docs[idx];
+                    match r.read_file(*frn, want.len() as u64, 0x20, old_ft, now_ft, 1 << 20) {
+                        BulkOutcome::Read(got) if got == *want => {}
+                        BulkOutcome::Read(got) => panic!(
+                            "thread {t} round {round} doc {idx}: bytes mismatch len {} vs {}",
+                            got.len(),
+                            want.len()
+                        ),
+                        other => panic!(
+                            "thread {t} round {round} doc {idx}: {}",
+                            describe_outcome(&other)
+                        ),
+                    }
+                }
+            }));
+        }
+        for j in joins {
+            j.join().unwrap();
+        }
+        assert_eq!(reader.mft_raw_reads(), 8 * 20);
+        assert_eq!(reader.mft_raw_fallbacks(), 0);
+    }
+
+    #[test]
+    fn mft_raw_pool_opens_handle_on_demand_and_reuses_it() {
+        let fx = concurrent_fixture(4);
+        let path = fx.path.to_string_lossy().into_owned();
+        let reader = super::imp::test_reader_with_mft_cache_path(&path, fx.cache, 4096);
+        // 池初始为空：首次读取按路径新开句柄，归还后第二次读取复用空闲句柄。
+        for (frn, want) in fx.docs.iter().take(4) {
+            match reader.read_file(*frn, want.len() as u64, 0x20, fx.old_ft, fx.now_ft, 1 << 20) {
+                BulkOutcome::Read(got) => assert_eq!(&got, want),
+                other => panic!("on-demand pool read failed: {}", describe_outcome(&other)),
+            }
+        }
+        assert_eq!(reader.mft_raw_reads(), 4);
+        assert_eq!(reader.mft_raw_fallbacks(), 0);
     }
 
     fn describe_outcome(o: &BulkOutcome) -> String {

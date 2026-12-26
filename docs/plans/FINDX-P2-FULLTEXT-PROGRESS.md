@@ -26,7 +26,7 @@
   - 拼音辅库：`pinyin_aux::build_aux_from_index` 支持轻量主库直接遍历有效文档文本回填，首字母/全拼/前缀/半截尾音/模糊音/连续音节校验在新引擎查询侧实现（`pinyin_walk` 全绿；同一轻量引擎，不再建 Tantivy 辅库）。
   - 迁移/回退：旧 Tantivy 目录无需转换即可继续打开；重建（删除/替换目录或 service rebuild）自动切到轻量引擎；需要回退时保留的旧目录可直接由旧引擎打开。
   - 旧索引/旧引擎路径保留，`w5_doctext_fingerprint` 按引擎分支验收；`doctext_store()` 在轻量引擎下为空壳缓存（新引擎摘要不再依赖它）。
-- [ ] **P2-4 验收与上线（进行中，约 93%）**：
+- [ ] **P2-4 验收与上线（进行中，约 94%）**：
   - [x] 正确性：`findx2-content --lib` **115 passed / 0 failed / 1 ignored**；集成测试 `m0_roundtrip(1)`、`engine_seam(1)`、`full_pipeline(2)`、`pinyin_walk(1)`、`cancel(1)`、`w4_bulk(2 passed/1 ignored)`、`w5_doctext_fingerprint(3)` 全绿；`findx2-service` `content_index::` **13 passed**；`cargo check -p findx2-service` 0 errors。`verify-content` fixture（full_pipeline）通过。
   - [x] 引擎性能（合成基准 `crates/findx2-content/examples/p2_light_bench.rs`，release，冷启）：
     - 100 万篇 / 533MB 文本：**82.99s**（12,050 docs/s，commit 76.4s），20 段，打印 100 万，压缩文本 392.9MB，磁盘 1422.9MB（1.4GB）；进程峰值 **WorkingSet 241.5MB / Private 255.5MB**；`open_reader` 12ms；查询命中 1000 条时 6.3–12.1ms，唯一词 0.29ms。
@@ -125,3 +125,18 @@
 - [ ] 未完成：管理员/SYSTEM 真实卷上的缓存生成、RawVolume 直读命中/回退率与全量端到端 ≤3 分钟实测仍待 UAC 部署窗口验证；生产索引未改、服务未重启。
 
 - 当前整体：**P2 约 97%**（P2-1/2/3 完成，P2-4 验收上线约 93%）。
+
+## 2026-12-27 RawVolume 卷句柄池：解除单锁串行、并发/按需开卷单测
+
+- [x] **卷句柄池替代单一 `Mutex<Option<RawVol>>`**（`crates/findx2-windows/src/bulk_read.rs`）：原实现所有 MFT `$DATA` raw 读和旧 RawVolume extent 读都要争同一把锁，多线程抽取时物理读被串行化；改为 `RawPool`（`idle: Mutex<Vec<RawVol>>` + 卷路径）：
+  - 每个线程读取时 `checkout()` 取一个独占句柄（租约 `RawLease`），I/O 不再持锁；读完归还空闲池；
+  - 池空时按 `\\.\X:` 路径 `CreateFileW` 新开独立卷句柄（仍需管理员/SYSTEM 权限），并发线程各自拿到独立文件指针，真正并行发起物理读；
+  - 任何打开失败/租约失败都返回 `None`，沿用既有回退路径（`OpenFileById`/FileId/原路径），不影响正确性；
+  - 生产卷路径只授权一次于 `BulkReader::open`，测试注入路径或预置 `HANDLE`。
+- [x] **新增单测**：
+  - `mft_raw_pool_serves_concurrent_reads_without_corruption`：12 个跨不连续 run 的非驻留文件、8 线程并发各读 20 轮（池初始为空，并发按需开句柄再复用），校验 160 次正文逐字节正确、`mft_raw_reads==160`、`mft_raw_fallbacks==0`；若共享文件指针并发读，会在不同线程间串位/损坏。
+  - `mft_raw_pool_opens_handle_on_demand_and_reuses_it`：空池按路径按需开句柄并顺次复用，校验 4 篇正文。
+- [x] **测试与构建**：`findx2-windows --lib` **88 passed / 0 failed / 1 ignored**（新增 2 个单测）；`findx2-content --lib` **120 passed / 0 failed / 1 ignored**；`findx2-service` `content_index` **13 passed**；`cargo check -p findx2-service --tests` 通过；release 服务 `D:\build\findx2-target\release\findx2-service.exe`（60,796,416 字节，2026-12-27 07:42:10）与 `content_bench_plan.exe` 已重建，未部署。
+- [ ] 未完成：管理员/SYSTEM 真实卷上多句柄并发开的权限/吞吐、缓存生成、RawVolume 命中/回退率及 107 万/116 万端到端 ≤3 分钟实测仍待 UAC 部署窗口；生产索引未改、服务未重启。
+
+- 当前整体：**P2 约 97%**（P2-1/2/3 完成，P2-4 验收上线约 94%）。
