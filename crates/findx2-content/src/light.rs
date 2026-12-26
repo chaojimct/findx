@@ -20,8 +20,44 @@ use std::io::Write;
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"FXLIGHT1";
-const VERSION: u32 = 1;
-const HEADER_LEN: usize = 112;
+const VERSION: u32 = 2;
+const HEADER_LEN: usize = 128;
+/// 单条文本解压上限，防止损坏/manifest 欺骗导致超大分配。
+const MAX_TEXT_RECORD_BYTES: usize = 128 * 1024 * 1024;
+
+fn encode_text_record(text: &str) -> Result<Vec<u8>> {
+    let raw = text.as_bytes();
+    let z = zstd::stream::encode_all(raw, 1)
+        .map_err(|e| Error::Index(format!("light: 文本压缩失败: {e}")))?;
+    let mut out = Vec::with_capacity(8 + z.len());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(raw).to_le_bytes());
+    out.extend_from_slice(&z);
+    Ok(out)
+}
+
+fn decode_text_record(record: &[u8]) -> Result<String> {
+    if record.len() < 8 {
+        return Err(Error::Index("light: 文本记录过短".into()));
+    }
+    let raw_len = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize;
+    let crc = u32::from_le_bytes(record[4..8].try_into().unwrap());
+    if raw_len > MAX_TEXT_RECORD_BYTES {
+        return Err(Error::Index(format!("light: 文本记录超限 {raw_len}")));
+    }
+    let raw = zstd::stream::decode_all(&record[8..])
+        .map_err(|e| Error::Index(format!("light: 文本解压失败: {e}")))?;
+    if raw.len() != raw_len {
+        return Err(Error::Index(format!(
+            "light: 文本长度不符 expected={raw_len} actual={}",
+            raw.len()
+        )));
+    }
+    if crc32fast::hash(&raw) != crc {
+        return Err(Error::Index("light: 文本 CRC 校验失败".into()));
+    }
+    String::from_utf8(raw).map_err(|e| Error::Index(format!("light: 文本不是 UTF-8: {e}")))
+}
 
 const TAG_CJK: u64 = 1 << 62;
 const TAG_CJK_PAIR: u64 = 2 << 62;
@@ -147,6 +183,8 @@ pub struct LightIndexBuilder {
     doc_keys: Vec<u64>,
     doc_prints: Vec<u32>,
     postings: BTreeMap<u64, Vec<u32>>,
+    /// 每个唯一 print 一份压缩文本记录（raw_len + crc32 + zstd）。
+    print_texts: Vec<Vec<u8>>,
 }
 
 impl LightIndexBuilder {
@@ -162,8 +200,8 @@ impl LightIndexBuilder {
         self.prints.len() as u32
     }
 
-    /// 加入一篇文档；返回该文档映射到的 print id。相同 96-bit 内容指纹共享同一 print。
-    pub fn add_document(&mut self, doc_key: u64, text: &str) -> u32 {
+    /// 加入一篇文档；返回该文档映射到的 print id。相同 96-bit 内容指纹共享同一 print 与文本。
+    pub fn add_document(&mut self, doc_key: u64, text: &str) -> Result<u32> {
         let print = ContentPrint::of_text(text);
         let (print_id, is_new) = match self.print_ids.get(&print).copied() {
             Some(id) => (id, false),
@@ -171,6 +209,7 @@ impl LightIndexBuilder {
                 let id = self.prints.len() as u32;
                 self.prints.push(print);
                 self.print_ids.insert(print, id);
+                self.print_texts.push(encode_text_record(text)?);
                 (id, true)
             }
         };
@@ -187,7 +226,7 @@ impl LightIndexBuilder {
                 }
             }
         }
-        print_id
+        Ok(print_id)
     }
 
     pub fn finish(self, path: &Path) -> Result<()> {
@@ -226,7 +265,16 @@ impl LightIndexBuilder {
         let off_gram_keys = off_print_docs + 4 * doc_count as u64;
         let off_gram_offsets = off_gram_keys + 8 * gram_count as u64;
         let off_postings = off_gram_offsets + 8 * (gram_count as u64 + 1);
-        let total_len = off_postings + 4 * postings_count;
+        let off_text_offsets = off_postings + 4 * postings_count;
+        let off_text_data = off_text_offsets + 8 * (print_count as u64 + 1);
+        let mut text_offsets = Vec::with_capacity(self.print_texts.len() + 1);
+        let mut cursor = off_text_data;
+        text_offsets.push(cursor);
+        for blob in &self.print_texts {
+            cursor += blob.len() as u64;
+            text_offsets.push(cursor);
+        }
+        let total_len = cursor;
 
         let mut out = Vec::with_capacity(total_len as usize);
         out.extend_from_slice(MAGIC);
@@ -246,6 +294,8 @@ impl LightIndexBuilder {
         push_u64(&mut out, off_gram_offsets);
         push_u64(&mut out, off_postings);
         push_u64(&mut out, total_len);
+        push_u64(&mut out, off_text_offsets);
+        push_u64(&mut out, off_text_data);
         debug_assert_eq!(out.len(), HEADER_LEN);
 
         for key in &self.doc_keys {
@@ -271,6 +321,12 @@ impl LightIndexBuilder {
         }
         for print_id in &postings {
             push_u32(&mut out, *print_id);
+        }
+        for offset in &text_offsets {
+            push_u64(&mut out, *offset);
+        }
+        for blob in &self.print_texts {
+            out.extend_from_slice(blob);
         }
         debug_assert_eq!(out.len() as u64, total_len);
 
@@ -302,6 +358,8 @@ pub struct LightIndex {
     off_gram_keys: u64,
     off_gram_offsets: u64,
     off_postings: u64,
+    off_text_offsets: u64,
+    off_text_data: u64,
 }
 
 impl std::fmt::Debug for LightIndex {
@@ -347,6 +405,8 @@ impl LightIndex {
         let off_gram_offsets = read_u64(bytes, 88)?;
         let off_postings = read_u64(bytes, 96)?;
         let total_len = read_u64(bytes, 104)?;
+        let off_text_offsets = read_u64(bytes, 112)?;
+        let off_text_data = read_u64(bytes, 120)?;
         if total_len != len {
             return Err(Error::Index(format!(
                 "light: 文件长度不匹配 header={total_len} actual={len}"
@@ -367,6 +427,8 @@ impl LightIndex {
             off_gram_keys,
             off_gram_offsets,
             off_postings,
+            off_text_offsets,
+            off_text_data,
         };
         index.validate_sections()?;
         Ok(index)
@@ -389,12 +451,22 @@ impl LightIndex {
     }
 
     fn validate_sections(&self) -> Result<()> {
-        let expected = self
+        let postings_end = self
             .off_postings
             .checked_add(self.postings_count.checked_mul(4).ok_or_else(|| Error::Index("light: postings 溢出".into()))?)
             .ok_or_else(|| Error::Index("light: 段偏移溢出".into()))?;
-        if expected != self.mmap.len() as u64 {
-            return Err(Error::Index("light: 段布局长度不一致".into()));
+        if postings_end != self.off_text_offsets {
+            return Err(Error::Index("light: postings 与文本区不衔接".into()));
+        }
+        let text_offsets_end = self
+            .off_text_offsets
+            .checked_add((self.print_count as u64 + 1).checked_mul(8).ok_or_else(|| Error::Index("light: text offsets 溢出".into()))?)
+            .ok_or_else(|| Error::Index("light: 段偏移溢出".into()))?;
+        if text_offsets_end != self.off_text_data {
+            return Err(Error::Index("light: text_offsets 与文本区不衔接".into()));
+        }
+        if self.off_text_data > self.mmap.len() as u64 {
+            return Err(Error::Index("light: 文本区偏移越界".into()));
         }
         // 首个和最后一个 offset 必须闭合，防止截断/越界段进入查询。
         let print_end = self.u64_at(self.off_print_offsets + 8 * self.print_count as u64)?;
@@ -405,8 +477,20 @@ impl LightIndex {
         if gram_end != self.postings_count {
             return Err(Error::Index("light: gram_offsets 闭合失败".into()));
         }
-        if self.off_doc_keys < HEADER_LEN as u64 || self.off_gram_keys + 8 * self.gram_count as u64 > self.mmap.len() as u64 {
-            return Err(Error::Index("light: 段偏移非法".into()));
+        let text_start = self.u64_at(self.off_text_offsets)?;
+        if text_start != self.off_text_data {
+            return Err(Error::Index("light: text_offsets 起点不匹配".into()));
+        }
+        let mut prev = text_start;
+        for i in 1..=self.print_count as u64 {
+            let next = self.u64_at(self.off_text_offsets + 8 * i)?;
+            if next < prev || next > self.mmap.len() as u64 {
+                return Err(Error::Index("light: text_offsets 越界".into()));
+            }
+            prev = next;
+        }
+        if prev != self.mmap.len() as u64 {
+            return Err(Error::Index("light: text_offsets 闭合失败".into()));
         }
         Ok(())
     }
@@ -450,6 +534,29 @@ impl LightIndex {
         let mut out = [0u8; 12];
         out.copy_from_slice(raw);
         Ok(ContentPrint(out))
+    }
+
+    /// 压缩文本区的总字节数（用于内存/磁盘占用统计）。
+    pub fn compressed_text_bytes(&self) -> u64 {
+        self.mmap.len() as u64 - self.off_text_data
+    }
+
+    /// 按唯一 print 读取并校验解压文本；相同内容指纹的文档共享这一份文本。
+    pub fn text_for_print(&self, print_id: u32) -> Result<String> {
+        if print_id >= self.print_count {
+            return Err(Error::Index("light: print_id 越界".into()));
+        }
+        let start = self.u64_at(self.off_text_offsets + 8 * print_id as u64)?;
+        let end = self.u64_at(self.off_text_offsets + 8 * (print_id as u64 + 1))?;
+        if start > end || end > self.mmap.len() as u64 {
+            return Err(Error::Index("light: 文本区间非法".into()));
+        }
+        decode_text_record(self.bytes_at(start, (end - start) as usize)?)
+    }
+
+    pub fn text_for_doc(&self, doc_id: u32) -> Result<String> {
+        let print_id = self.doc_print(doc_id)?;
+        self.text_for_print(print_id)
     }
 
     fn print_doc_range(&self, print_id: u32) -> Result<(u64, u64)> {
@@ -600,12 +707,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("test.fxlight");
         let mut builder = LightIndexBuilder::new();
-        builder.add_document(11, "青松数赋教育平台");
-        builder.add_document(12, "青松教育数字化平台");
-        builder.add_document(13, "青松数赋教育平台");
-        builder.add_document(21, "Hello   World");
-        builder.add_document(22, "hello world");
-        builder.add_document(23, "other text");
+        builder.add_document(11, "青松数赋教育平台").unwrap();
+        builder.add_document(12, "青松教育数字化平台").unwrap();
+        builder.add_document(13, "青松数赋教育平台").unwrap();
+        builder.add_document(21, "Hello   World").unwrap();
+        builder.add_document(22, "hello world").unwrap();
+        builder.add_document(23, "other text").unwrap();
         assert_eq!(builder.doc_count(), 6);
         assert_eq!(builder.print_count(), 5); // 11/13 文本完全一致共享 print；大小写/空白差异保留独立指纹
         builder.finish(&path).unwrap();
@@ -625,6 +732,40 @@ mod tests {
         assert!(index.search_all("lo wo", 10).unwrap().contains(&22));
         assert!(index.search_all("xyz", 10).unwrap().is_empty());
         assert_eq!(index.print_for_doc(0).unwrap(), index.print_for_doc(2).unwrap());
+        assert_eq!(index.text_for_doc(0).unwrap(), "青松数赋教育平台");
+        assert_eq!(index.text_for_doc(2).unwrap(), "青松数赋教育平台");
+        assert_eq!(index.text_for_doc(3).unwrap(), "Hello   World");
+        assert_eq!(index.text_for_doc(4).unwrap(), "hello world");
+        assert_eq!(index.text_for_doc(5).unwrap(), "other text");
+        assert!(index.text_for_doc(99).is_err());
+    }
+
+    #[test]
+    fn compress_text_and_detect_corruption() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("compressed.fxlight");
+        let text = "青松数赋教育平台 ".repeat(2000);
+        let mut builder = LightIndexBuilder::new();
+        builder.add_document(1, &text).unwrap();
+        builder.finish(&path).unwrap();
+
+        let index = LightIndex::open(&path).unwrap();
+        assert_eq!(index.text_for_doc(0).unwrap(), text);
+        assert!(
+            index.compressed_text_bytes() < text.len() as u64,
+            "repetitive text should compress (raw={} compressed={})",
+            text.len(),
+            index.compressed_text_bytes()
+        );
+
+        // 改动文本区任一字节应被 CRC/解压校验发现，而不是返回脏文本。
+        let mut bytes = fs::read(&path).unwrap();
+        let pos = index.off_text_data as usize + index.compressed_text_bytes() as usize / 2;
+        bytes[pos] ^= 0xFF;
+        let corrupt = dir.path().join("corrupt.fxlight");
+        fs::write(&corrupt, bytes).unwrap();
+        let index = LightIndex::open(&corrupt).unwrap();
+        assert!(index.text_for_doc(0).is_err());
     }
 
     #[test]
@@ -632,7 +773,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("test.fxlight");
         let mut builder = LightIndexBuilder::new();
-        builder.add_document(1, "hello world");
+        builder.add_document(1, "hello world").unwrap();
         builder.finish(&path).unwrap();
         let bad = dir.path().join("bad.fxlight");
         fs::write(&bad, b"not-an-index").unwrap();
