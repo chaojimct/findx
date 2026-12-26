@@ -15,7 +15,9 @@ use crate::{Error, Result};
 use memmap2::{Mmap, MmapOptions};
 use sha2::{Digest, Sha256};
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -26,15 +28,37 @@ const HEADER_LEN: usize = 128;
 /// 单条文本解压上限，防止损坏/manifest 欺骗导致超大分配。
 const MAX_TEXT_RECORD_BYTES: usize = 128 * 1024 * 1024;
 
+thread_local! {
+    /// 复用一个 zstd 上下文和输出缓冲。每次 encode_all 都会新建 CCtx 并分配数百 KB，
+    /// 源码/日志这类小文档上这项固定开销比压缩本身还大（实测 50k 篇 26MB：
+    /// encode_all 2.39s → 复用 0.21s，压缩体积 19.2MB → 19.1MB）。
+    static TEXT_COMPRESSOR: RefCell<(zstd::bulk::Compressor<'static>, Vec<u8>)> =
+        RefCell::new((
+            zstd::bulk::Compressor::new(1).expect("init zstd compressor"),
+            Vec::new(),
+        ));
+}
+
 fn encode_text_record(text: &str) -> Result<Vec<u8>> {
     let raw = text.as_bytes();
-    let z = zstd::stream::encode_all(raw, 1)
-        .map_err(|e| Error::Index(format!("light: 文本压缩失败: {e}")))?;
-    let mut out = Vec::with_capacity(8 + z.len());
-    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    out.extend_from_slice(&crc32fast::hash(raw).to_le_bytes());
-    out.extend_from_slice(&z);
-    Ok(out)
+    TEXT_COMPRESSOR.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (compressor, scratch) = &mut *guard;
+        // compress_bound 约为 raw + raw/128 + 64；预留 1/8 足够且避免额外依赖。
+        let need = raw.len() + raw.len() / 8 + 1024;
+        scratch.clear();
+        if scratch.capacity() < need {
+            scratch.reserve(need);
+        }
+        let z_len = compressor
+            .compress_to_buffer(raw, scratch)
+            .map_err(|e| Error::Index(format!("light: 文本压缩失败: {e}")))?;
+        let mut out = Vec::with_capacity(8 + z_len);
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&crc32fast::hash(raw).to_le_bytes());
+        out.extend_from_slice(&scratch[..z_len]);
+        Ok(out)
+    })
 }
 
 fn decode_text_record(record: &[u8]) -> Result<String> {
@@ -190,11 +214,108 @@ fn flush_ascii(buf: &mut Vec<u8>, out: &mut Vec<u64>, include_short_tokens: bool
     buf.clear();
 }
 
+/// 流式 gram 提取：ASCII 语料（代码/日志）按字节单趟滚动生成 3-gram，不再先攒一份
+/// 规范化 ASCII 缓冲再二次扫描；短词/前缀 token 在扫描时顺带产生，输出集合与旧实现一致。
 fn analyze_grams_inner(text: &str, include_short_tokens: bool) -> Vec<u64> {
+    let mut out = Vec::with_capacity(text.len() / 2 + 8);
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut window = [0u8; 3];
+    let mut wlen = 0usize;
+    let mut last_norm: Option<u8> = None;
+    let mut prev_cjk: Option<u64> = None;
+    let mut word = [0u8; 2];
+    let mut word_len = 0usize;
+
+    #[inline]
+    fn flush_word(out: &mut Vec<u64>, word: &[u8; 2], word_len: &mut usize) {
+        if *word_len > 0 && *word_len < 3 {
+            out.push(ascii_short_token(&word[..*word_len]));
+        }
+        *word_len = 0;
+    }
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            i += 1;
+            prev_cjk = None;
+            let nb = if b.is_ascii_whitespace() {
+                b' '
+            } else {
+                b.to_ascii_lowercase()
+            };
+            // 任意连续空白折叠成一个空格；空格本身参与 3-gram。
+            if nb == b' ' && last_norm == Some(b' ') {
+                continue;
+            }
+            last_norm = Some(nb);
+            if wlen < 3 {
+                window[wlen] = nb;
+                wlen += 1;
+            } else {
+                window[0] = window[1];
+                window[1] = window[2];
+                window[2] = nb;
+            }
+            if wlen == 3 {
+                out.push(
+                    TAG_ASCII
+                        | ((window[0] as u64) << 16)
+                        | ((window[1] as u64) << 8)
+                        | (window[2] as u64),
+                );
+            }
+            if include_short_tokens {
+                if nb.is_ascii_alphanumeric() {
+                    if word_len == 0 {
+                        word[0] = nb;
+                        out.push(ascii_raw_token(TAG_ASCII_PREFIX, &word[..1]));
+                    } else if word_len == 1 {
+                        word[1] = nb;
+                        out.push(ascii_raw_token(TAG_ASCII_PREFIX, &word[..2]));
+                    }
+                    word_len += 1;
+                } else if word_len > 0 {
+                    flush_word(&mut out, &word, &mut word_len);
+                }
+            }
+        } else {
+            let ch = text[i..].chars().next().expect("utf8 boundary");
+            i += ch.len_utf8();
+            // 非 ASCII（CJK 或重音/西里尔等）都是 ASCII 段边界。
+            wlen = 0;
+            last_norm = None;
+            if include_short_tokens && word_len > 0 {
+                flush_word(&mut out, &word, &mut word_len);
+            }
+            if is_cjk(ch) {
+                let cp = ch as u64;
+                out.push(TAG_CJK | cp);
+                if let Some(prev) = prev_cjk {
+                    out.push(TAG_CJK_PAIR | (prev << CP_BITS) | cp);
+                }
+                prev_cjk = Some(cp);
+            } else {
+                prev_cjk = None;
+            }
+        }
+    }
+    if include_short_tokens && word_len > 0 {
+        flush_word(&mut out, &word, &mut word_len);
+    }
+
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// 旧实现仅保留作等价性测试参考。
+#[cfg(test)]
+fn analyze_grams_reference(text: &str, include_short_tokens: bool) -> Vec<u64> {
     let mut out = Vec::new();
     let mut ascii = Vec::new();
     let mut prev_cjk: Option<u64> = None;
-
     for ch in text.chars() {
         if is_cjk(ch) {
             flush_ascii(&mut ascii, &mut out, include_short_tokens);
@@ -214,7 +335,6 @@ fn analyze_grams_inner(text: &str, include_short_tokens: bool) -> Vec<u64> {
                 ch as u8
             };
             if byte == b' ' {
-                // 任意连续空白折叠成一个空格；空格本身参与 3-gram。
                 if ascii.last().copied() != Some(b' ') {
                     ascii.push(b' ');
                 }
@@ -222,13 +342,11 @@ fn analyze_grams_inner(text: &str, include_short_tokens: bool) -> Vec<u64> {
                 ascii.push(byte);
             }
         } else {
-            // 非 ASCII、非 CJK 的字母（带重音、西里尔等）不作 gram，作为分段边界。
             flush_ascii(&mut ascii, &mut out, include_short_tokens);
             prev_cjk = None;
         }
     }
     flush_ascii(&mut ascii, &mut out, include_short_tokens);
-
     out.sort_unstable();
     out.dedup();
     out
@@ -278,14 +396,93 @@ fn push_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+#[inline]
+fn extend_u32_slice_le(out: &mut Vec<u8>, values: &[u32]) {
+    #[cfg(target_endian = "little")]
+    {
+        // u32 切片只读、无 padding；小端平台内存布局与段格式一致。
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
+        };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
+#[inline]
+fn extend_u64_slice_le(out: &mut Vec<u8>, values: &[u64]) {
+    #[cfg(target_endian = "little")]
+    {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
+        };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
+/// 构建期 HashMap 用的是整数键（gram / 96-bit 指纹），SipHash 在这里纯属开销；
+/// 用轻量 Fx 风格 hash（不用于持久化哈希或安全边界）。
+#[derive(Default, Clone, Copy)]
+struct FastHasher(u64);
+
+impl FastHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.add(u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.add(u64::from_le_bytes(buf));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
 /// 构建一个不可变轻量段。
 #[derive(Default)]
 pub struct LightIndexBuilder {
     prints: Vec<ContentPrint>,
-    print_ids: HashMap<ContentPrint, u32>,
+    print_ids: FastMap<ContentPrint, u32>,
     doc_keys: Vec<u64>,
     doc_prints: Vec<u32>,
-    postings: HashMap<u64, Vec<u32>>,
+    postings: FastMap<u64, Vec<u32>>,
     /// 每个唯一 print 一份压缩文本记录（raw_len + crc32 + zstd）。
     print_texts: Vec<Vec<u8>>,
 }
@@ -414,20 +611,31 @@ impl LightIndexBuilder {
         let doc_count = self.doc_keys.len() as u32;
         let gram_count = self.postings.len() as u32;
 
-        let mut print_doc_lists = vec![Vec::<u32>::new(); self.prints.len()];
-        for (doc_id, &print_id) in self.doc_prints.iter().enumerate() {
-            print_doc_lists[print_id as usize].push(doc_id as u32);
+        // 两趟 CSR 构造 print -> doc_ids，避免为每个 print 建一个 Vec（5 万篇段上
+        // 会多出数万次小分配）。
+        let mut print_counts = vec![0u32; self.prints.len()];
+        for &print_id in &self.doc_prints {
+            print_counts[print_id as usize] += 1;
         }
         let mut print_offsets = Vec::with_capacity(self.prints.len() + 1);
-        let mut print_docs = Vec::new();
+        let mut running = 0u64;
         print_offsets.push(0u64);
-        for list in print_doc_lists {
-            print_docs.extend_from_slice(&list);
-            print_offsets.push(print_docs.len() as u64);
+        let mut print_cursors = Vec::with_capacity(self.prints.len());
+        for c in &print_counts {
+            print_cursors.push(running as usize);
+            running += *c as u64;
+            print_offsets.push(running);
+        }
+        let mut print_docs = vec![0u32; self.doc_prints.len()];
+        for (doc_id, &print_id) in self.doc_prints.iter().enumerate() {
+            let slot = &mut print_cursors[print_id as usize];
+            print_docs[*slot] = doc_id as u32;
+            *slot += 1;
         }
 
         // HashMap 迭代无序：写出前按 gram 排序；并行合并可能让局部 posting
-        // 段之间的 print id 不单调，这里统一按 print id 排序去重（查询依赖单调）。
+        // 段之间的 print id 不单调，出现逆序时再排序去重（串行/无跨分片重复的
+        // 并行段已经单调，可跳过排序，查询仍依赖单调性）。
         let mut posting_pairs: Vec<(u64, Vec<u32>)> = self.postings.into_iter().collect();
         posting_pairs.sort_unstable_by_key(|(gram, _)| *gram);
         let mut gram_keys = Vec::with_capacity(posting_pairs.len());
@@ -435,8 +643,11 @@ impl LightIndexBuilder {
         let mut postings = Vec::new();
         gram_offsets.push(0u64);
         for (gram, mut list) in posting_pairs {
-            list.sort_unstable();
-            list.dedup();
+            let monotonic = list.windows(2).all(|w| w[0] < w[1]);
+            if !monotonic {
+                list.sort_unstable();
+                list.dedup();
+            }
             gram_keys.push(gram);
             postings.extend_from_slice(&list);
             gram_offsets.push(postings.len() as u64);
@@ -484,33 +695,19 @@ impl LightIndexBuilder {
         push_u64(&mut out, off_text_data);
         debug_assert_eq!(out.len(), HEADER_LEN);
 
-        for key in &self.doc_keys {
-            push_u64(&mut out, *key);
-        }
-        for print_id in &self.doc_prints {
-            push_u32(&mut out, *print_id);
-        }
+        // 小端序编码的整块拷贝：postings 动辄数千万个 u32，逐元素 extend 会放大成
+        // 千万次边界检查/容量更新；这些数组已是 u32/u64，直接按字节切片一次 memcpy。
+        extend_u64_slice_le(&mut out, &self.doc_keys);
+        extend_u32_slice_le(&mut out, &self.doc_prints);
         for print in &self.prints {
             out.extend_from_slice(print.as_bytes());
         }
-        for offset in &print_offsets {
-            push_u64(&mut out, *offset);
-        }
-        for doc_id in &print_docs {
-            push_u32(&mut out, *doc_id);
-        }
-        for gram in &gram_keys {
-            push_u64(&mut out, *gram);
-        }
-        for offset in &gram_offsets {
-            push_u64(&mut out, *offset);
-        }
-        for print_id in &postings {
-            push_u32(&mut out, *print_id);
-        }
-        for offset in &text_offsets {
-            push_u64(&mut out, *offset);
-        }
+        extend_u64_slice_le(&mut out, &print_offsets);
+        extend_u32_slice_le(&mut out, &print_docs);
+        extend_u64_slice_le(&mut out, &gram_keys);
+        extend_u64_slice_le(&mut out, &gram_offsets);
+        extend_u32_slice_le(&mut out, &postings);
+        extend_u64_slice_le(&mut out, &text_offsets);
         for blob in &self.print_texts {
             out.extend_from_slice(blob);
         }
@@ -1029,5 +1226,30 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         fs::write(&path, &bytes[..HEADER_LEN + 3]).unwrap();
         assert!(LightIndex::open(&path).is_err());
+    }
+
+    #[test]
+    fn streaming_analyzer_matches_reference() {
+        let samples = [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "Hello, WORLD!  foo\t\nbar  baz",
+            "fn resolve_dirty_target(&mut self) -> Result<()> { /* 脏文档直读 */ }",
+            "青松集团 FindX 全文索引 v2: 混合 English/中文 与AbC，短词 x yz 12345!!",
+            "café résumé naïve — 带重音边界",
+            "Привет мир 混合中文 tail",
+            "ALL_CAPS camelCase snake_case kebab-case 中文ABCdef中文",
+        ];
+        for text in samples {
+            for include_short in [false, true] {
+                assert_eq!(
+                    analyze_grams_inner(text, include_short),
+                    analyze_grams_reference(text, include_short),
+                    "streaming analyzer diverged for {text:?} include_short={include_short}"
+                );
+            }
+        }
     }
 }

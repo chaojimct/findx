@@ -1012,6 +1012,9 @@ pub struct ContentBuilder {
     /// 目录是本轮新建的（`rebuild` 或原本不存在）：出错时可以整目录删掉。
     fresh: bool,
     since_commit: std::cell::Cell<u64>,
+    /// 自上次 commit 以来累计入队的正文字节数（轻量引擎按字节限批，避免 5 万篇
+    /// 长代码文件把几百 MB 原文常驻在 pending 里）。
+    since_commit_bytes: std::cell::Cell<u64>,
     last_commit: std::cell::Cell<std::time::Instant>,
     /// W5：内容指纹 → 一次性抽取结果（跨批次/并发共享）。
     dedupe: Mutex<DedupeMap>,
@@ -1056,6 +1059,7 @@ impl ContentBuilder {
             cdir: cdir.to_path_buf(),
             fresh,
             since_commit: std::cell::Cell::new(0),
+            since_commit_bytes: std::cell::Cell::new(0),
             last_commit: std::cell::Cell::new(std::time::Instant::now()),
             dedupe: Mutex::new(HashMap::new()),
             bulk: crate::bulk::BulkSession::new(),
@@ -1073,14 +1077,31 @@ impl ContentBuilder {
     /// 中途 commit 的时机：够多篇，或者够久且确实有新东西。
     fn should_commit(&self) -> bool {
         let n = self.since_commit.get();
-        // P2 轻量引擎：每 5 万篇落一个不可变段（commit 仅写段+manifest，毫秒级），
-        // 既保证构建常驻内存受控，也让段数固定在 ~21 个（107 万篇）。
+        // P2 轻量引擎：每 5 万篇 / 96MiB 正文 / 30 秒落一个不可变段。真实代码平均
+        // 每篇 ~15KB，仅按篇数会在 5 万篇时把 ~750MB 原始文本堆在 pending 里；
+        // 按字节限批把构建期峰值内存压回 300–400MB 量级（FINDX_LIGHT_COMMIT_MB 可调）。
         let (docs_limit, secs_limit) = if self.cidx.is_light() {
             (50_000u64, 30u64)
         } else {
             (COMMIT_DOCS, COMMIT_SECS)
         };
-        n >= docs_limit || (n > 0 && self.last_commit.get().elapsed().as_secs() >= secs_limit)
+        let bytes_limit = if self.cidx.is_light() {
+            static BYTES_LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *BYTES_LIMIT.get_or_init(|| {
+                std::env::var("FINDX_LIGHT_COMMIT_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|v| *v >= 8)
+                    .unwrap_or(96)
+                    * 1024
+                    * 1024
+            })
+        } else {
+            u64::MAX
+        };
+        n >= docs_limit
+            || self.since_commit_bytes.get() >= bytes_limit
+            || (n > 0 && self.last_commit.get().elapsed().as_secs() >= secs_limit)
     }
 
     /// 跑一片：抽取 + 入库。**不** commit、**不**等段合并、**不**关 writer，
@@ -1500,6 +1521,13 @@ impl ContentBuilder {
         });
 
         // 消费者（主线程）：写倒排 + 汇报进度。抽取在别的线程并行推进。
+        // 轻量引擎的 commit 只做纯段构建/落盘，不依赖 writer 状态；放到后台线程后
+        // 消费者可以继续把后续文档写进新的 pending 缓冲，提取与段构建/磁盘写入重叠，
+        // 不再每 5 万篇把整条流水线停住几百毫秒。下一次触发 commit 前先 join 上一次。
+        let light_engine = cidx.is_light();
+        let mut async_commit: Option<
+            std::thread::ScopedJoinHandle<'_, (Result<()>, u64)>,
+        > = None;
         for msg in rx {
             match msg {
                 BuildMsg::Doc(mut meta, text, raw_bytes, _dedup_hit) => {
@@ -1549,24 +1577,53 @@ impl ContentBuilder {
                         eprintln!("[content] slow index {:?} {}", dt, meta.path);
                     }
                     self.since_commit.set(self.since_commit.get() + 1);
+                    self.since_commit_bytes
+                        .set(self.since_commit_bytes.get() + body.len() as u64);
                     if self.should_commit() {
-                        let t_commit = std::time::Instant::now();
-                        let committed = commit_retry(cidx);
-                        st.commit_us += t_commit.elapsed().as_micros() as u64;
-                        self.last_commit.set(std::time::Instant::now());
-                        self.since_commit.set(0);
+                        let mut committed: Result<()> = Ok(());
+                        if light_engine {
+                            if let Some(handle) = async_commit.take() {
+                                match handle.join() {
+                                    Ok((res, us)) => {
+                                        st.commit_us += us;
+                                        committed = res;
+                                    }
+                                    Err(_) => {
+                                        committed = Err(Error::Index(
+                                            "轻量段后台提交线程异常退出".into(),
+                                        ));
+                                    }
+                                }
+                            }
+                            if committed.is_ok() {
+                                self.last_commit.set(std::time::Instant::now());
+                                self.since_commit.set(0);
+                                self.since_commit_bytes.set(0);
+                                // 段已落盘（文本去重由段内 96-bit print 完成），清空
+                                // 跨批去重表，避免百万文档构建期间常驻上百万条 DedupeSlot。
+                                self.dedupe
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clear();
+                                let cidx_ref = cidx;
+                                async_commit = Some(scope.spawn(move || {
+                                    let t_commit = std::time::Instant::now();
+                                    let r = commit_retry(cidx_ref);
+                                    (r, t_commit.elapsed().as_micros() as u64)
+                                }));
+                            }
+                        } else {
+                            let t_commit = std::time::Instant::now();
+                            committed = commit_retry(cidx);
+                            st.commit_us += t_commit.elapsed().as_micros() as u64;
+                            self.last_commit.set(std::time::Instant::now());
+                            self.since_commit.set(0);
+                            self.since_commit_bytes.set(0);
+                        }
                         if let Err(e) = committed {
                             fatal = Some(e);
                             cancel.store(true, Ordering::Relaxed);
                             break;
-                        }
-                        // 轻量引擎：段已落盘（文本去重由段内 96-bit print 完成），清空
-                        // 跨批去重表，避免百万文档构建期间常驻上百万条 DedupeSlot。
-                        if cidx.is_light() {
-                            self.dedupe
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clear();
                         }
                     }
                 }
@@ -1620,6 +1677,24 @@ impl ContentBuilder {
                     if !progress(st) {
                         cancel.store(true, Ordering::Relaxed);
                         break;
+                    }
+                }
+            }
+        }
+        // 收尾：等最后一次后台 commit 真正结束；失败同样按致命错误返回。
+        if let Some(handle) = async_commit.take() {
+            match handle.join() {
+                Ok((res, us)) => {
+                    st.commit_us += us;
+                    if let Err(e) = res {
+                        if fatal.is_none() {
+                            fatal = Some(e);
+                        }
+                    }
+                }
+                Err(_) => {
+                    if fatal.is_none() {
+                        fatal = Some(Error::Index("轻量段后台提交线程异常退出".into()));
                     }
                 }
             }

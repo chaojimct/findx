@@ -487,7 +487,9 @@ fn write_manifest_atomic(dir: &Path, manifest: &LightManifest) -> Result<()> {
     {
         let mut f = File::create(&tmp).map_err(|e| io_err(&tmp, e))?;
         f.write_all(&bytes).map_err(|e| io_err(&tmp, e))?;
-        f.sync_all().map_err(|e| io_err(&tmp, e))?;
+        // 与段文件同理：段本身不在每次 commit 做 FlushFileBuffers，单独给
+        // manifest 加同步并不能保证崩溃后的数据完整性，反而在 Windows 上每次
+        // 提交多花几十到几百毫秒（按字节限批后小段提交更频繁，代价被放大）。
     }
     fs::rename(&tmp, &path).map_err(|e| io_err(&path, e))?;
     Ok(())
@@ -970,13 +972,20 @@ impl LightContentIndex {
         }
 
         // 墓碑只记删除（hide_before=sid）；upsert 由新段 id 更大胜出。
+        // 纯新增/覆盖提交不改墓碑时沿用旧文件，避免每次 commit 都白写一个
+        // 空墓碑并多做一次 FlushFileBuffers（Windows 上单次可达数百毫秒）。
         let mut new_tombstones = old_snapshot.tombstones.clone();
-        for key in &deletes {
-            new_tombstones.insert(*key, sid);
-        }
-        let tomb_name = format!("tombstones-{generation}.bin");
-        let tomb_path = self.dir.join(&tomb_name);
-        write_tombstone_file(&tomb_path, &new_tombstones)?;
+        let tomb_name = if deletes.is_empty() {
+            old_manifest.tombstones.clone()
+        } else {
+            for key in &deletes {
+                new_tombstones.insert(*key, sid);
+            }
+            let name = format!("tombstones-{generation}.bin");
+            let tomb_path = self.dir.join(&name);
+            write_tombstone_file(&tomb_path, &new_tombstones)?;
+            Some(name)
+        };
 
         let new_manifest = LightManifest {
             format_version: 1,
@@ -984,7 +993,7 @@ impl LightContentIndex {
             next_segment_id: next_sid,
             live_docs,
             segments: new_segments,
-            tombstones: Some(tomb_name.clone()),
+            tombstones: tomb_name.clone(),
         };
         write_manifest_atomic(&self.dir, &new_manifest)?;
         write_meta_marker(&self.dir, generation)?;
@@ -1018,8 +1027,8 @@ impl LightContentIndex {
             segments: loaded_segments,
             tombstones: new_tombstones,
         };
-        if let Some(old_tomb) = old_manifest.tombstones {
-            if old_tomb != tomb_name {
+        if let Some(old_tomb) = old_manifest.tombstones.as_deref() {
+            if Some(old_tomb) != tomb_name.as_deref() {
                 let _ = fs::remove_file(self.dir.join(old_tomb));
             }
         }
@@ -2353,5 +2362,73 @@ mod tests {
         drop(idx);
         let idx = open_or_create(dir.path()).unwrap();
         assert_eq!(idx.search_ids("青松", 50).unwrap().len(), 19);
+    }
+
+    #[test]
+    fn byte_capped_async_commit_keeps_all_docs() {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("FINDX_LIGHT_COMMIT_MB", v),
+                    None => std::env::remove_var("FINDX_LIGHT_COMMIT_MB"),
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os("FINDX_LIGHT_COMMIT_MB"));
+        std::env::set_var("FINDX_LIGHT_COMMIT_MB", "8");
+
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mut items = Vec::new();
+        // 12 个各约 1MiB 的独立文本：超过 8MiB 字节上限后触发一次后台 commit，
+        // 同时消费者继续接收后续文档；最终 finish 不能丢前一段或后一段。
+        for i in 0..12u64 {
+            let path = data.join(format!("big_{i:02}.txt"));
+            let mut body = format!("文件编号 {i} 唯一标记 token{i:02} 青松数赋\n");
+            while body.len() < 1024 * 1024 {
+                body.push_str(&format!(
+                    "第{}行 代码索引 构建管线 value={} 混合 English text {}\n",
+                    body.len(),
+                    body.len().wrapping_mul(2654435761) % 999_983,
+                    i
+                ));
+            }
+            fs::write(&path, &body).unwrap();
+            items.push(crate::build::PlanItem {
+                frn: i + 1,
+                dir_frn: 1,
+                volume_key: "v".into(),
+                path: path.to_string_lossy().into_owned(),
+                mtime: 1,
+                size: body.len() as u64,
+                attrs: 0,
+                tags: Vec::new(),
+            });
+        }
+        let cdir = dir.path().join("content");
+        let mut st = crate::build::BuildStats::default();
+        crate::build::build_from_plan(
+            &items,
+            &cdir,
+            true,
+            &mut st,
+            false,
+            Some(4),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(st.extracted, 12);
+        let idx = open_or_create(&cdir).unwrap();
+        assert_eq!(idx.num_docs(), 12);
+        assert!(
+            idx.segment_count() >= 2,
+            "byte cap should flush before finish, got {} segments",
+            idx.segment_count()
+        );
+        assert_eq!(idx.search_ids("token00", 20).unwrap().len(), 1);
+        assert_eq!(idx.search_ids("token11", 20).unwrap().len(), 1);
+        assert_eq!(idx.search_ids("青松", 20).unwrap().len(), 12);
     }
 }
