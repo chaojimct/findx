@@ -572,15 +572,38 @@ pub fn extract_by_handle(ext: &str, file: std::fs::File) -> Result<String> {
     }
 }
 
+/// worker 基础设施错误（崩溃/超时/池降级）时才允许纯 Rust 兜底，且只对
+/// 小文件兜底；大 PDF 走纯 Rust 解析可能卡住单个分片数分钟。
+const PDF_FALLBACK_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+fn should_run_pdf_fallback(file_size: u64) -> bool {
+    file_size <= PDF_FALLBACK_MAX_BYTES
+}
+
 pub fn extract_pdf(path: &Path) -> Result<String> {
     // 主路径：worker 进程池里的 pdfium（Chrome 同款，又快又不崩 CJK）。
     // `FINDX_PDFIUM=0` 强制走纯 Rust 兜底（hang 二分开关，默认开 pdfium）。
     if std::env::var("FINDX_PDFIUM").as_deref() != Ok("0") {
         if let Some(pool) = crate::pdf_pool::global() {
-            match pool.extract(path) {
-                Ok(t) => return nonempty_or_scan_err(path, t),
+            match pool.extract_opt(path) {
+                Ok(Some(t)) => return nonempty_or_scan_err(path, t),
+                Ok(None) => {
+                    // pdfium 明确表示无文本层/解析失败（扫描件、畸形 PDF）：
+                    // 直接记失败（NeedsOcr），不再用慢速纯 Rust 解析器重试。
+                    return Err(Error::Extract(
+                        path.display().to_string(),
+                        "pdf 无文本层（扫描版走 M2 OCR）".into(),
+                    ));
+                }
                 Err(_) => {
-                    return extract_pdf_fallback(path).and_then(|t| nonempty_or_scan_err(path, t))
+                    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+                    if !should_run_pdf_fallback(size) {
+                        return Err(Error::Extract(
+                            path.display().to_string(),
+                            format!("pdf worker 失败且文件较大（{size} B），跳过纯 Rust 回退"),
+                        ));
+                    }
+                    return extract_pdf_fallback(path).and_then(|t| nonempty_or_scan_err(path, t));
                 }
             }
         }
@@ -895,6 +918,13 @@ mod tests {
         let t = extract_xls(&p).unwrap();
         assert!(t.contains("A1: 全文搜索"), "{t}");
         assert!(t.contains("费用表"), "{t}");
+    }
+
+    #[test]
+    fn pdf_fallback_only_for_small_files() {
+        assert!(should_run_pdf_fallback(0));
+        assert!(should_run_pdf_fallback(PDF_FALLBACK_MAX_BYTES));
+        assert!(!should_run_pdf_fallback(PDF_FALLBACK_MAX_BYTES + 1));
     }
 
     #[test]

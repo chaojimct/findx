@@ -246,3 +246,19 @@
   - 生产仍运行旧 Tantivy 索引；本轮未迁移、未重启、未部署；真实全量重建达标与 `content-index-rollback` 实库回退演练仍未完成。
 
 - 当前整体：**P2 约 98%**（本轮修复 RawVolume 对齐根因并扩容富文档 worker 池；决定性验证与 WinShun 同机对照仍待 UAC 部署实跑）。
+
+## 2026-12-27 UAC 部署 8f9a284 实测：RawVolume 对齐收益确认，并修复大扫描 PDF 纯 Rust 回退卡死
+
+- [x] **UAC 部署成功（第一次，13:05）**：部署 13:01 构建的 `findx2-service.exe`（SHA256 `ADAD349EA439EB6F9EDE4BD9443C1C07FB29E9051FC179BD6FA7BAF2AD77AEB9`）、`pdf-worker.exe`（`EADFD278...`），服务 PID 17652 以 LocalSystem 运行，日志 `P2_UAC_DEPLOY_OK`；旧 Tantivy 索引挂载 Ready，`content_state=ready`（1,068,951 docs），旧索引在线未迁移。
+- [x] **SYSTEM 真实卷重跑（13:06:03 启动；MFT 缓存已存在，无需再花 228s 准备）**：
+  - 规划 5.0s；首个 10 万条切段 `0..100000`：**13:06:12→13:07:36 墙钟 84.5s**，成功 83,704 / 失败 8,144 / 跳过 5,899；**MFT raw 命中 73,382 / 回退 301 = 99.59%**（对比 10:53 首测 `15,490 / 63,768 = 20.95%`），bulk 直读 73,383 / 回退 18,465（富文档全部为回退）。RawVolume 4K/整簇对齐修复得到真实卷验证：命中率从约 20% 提升到 99.6%，阶段0 首段墙钟从 275.5s 降到 84.5s。
+  - 第二片 `100000..124073`：13:07:37→13:09:04 约 87s；阶段0 小文件通道累计：`scanned 124,073 / extracted 101,236 / failed 8,591 / skipped 10,541`；bulk 84,516 / 回退 25,311；MFT raw 84,510 / 回退 305（99.64%），缓存条目 1,243,320，启用卷 3/3；两片提取窗口合计 **约 172s**（对比 10:53 首测同阶段 10:57:33→11:04:31 约 418s，且上次还需额外 228.6s 生成 MFT 缓存）。
+  - 失败样本核查：采样到的失败 PDF 均无 `/Font`、仅含 `/Image`（扫描型 PDF，无文本层，本就只能走 OCR/跳过），xlsx 样本仅 2 字节（损坏文件）；8,591 失败为真实不可抽取文件计数，不是 worker 回归。注意 8f9a284 的 `extract_pdf` 仍把 worker 返回 FAIL_MARK 当基础设施错误再跑纯 Rust `pdf-extract` 兜底，导致扫描版 PDF 被重复解析。
+- [x] **发现并修复阶段0 大文件积压卡死根因**：
+  - 现象：阶段0 积压队列 3,705 个 >1MiB 大文件在 13:09:04 进入收尾批；直到 13:20:36 才完成一个 1024 批（累计 extracted 101,920 / failed 8,727 / skipped 10,745，即仅 +684/+136/+204），之后取消请求才生效；阶段收尾期间服务日志出现大量 `pdf-extract` 的 `Size entry of trailer dictionary` WARN，说明服务进程在逐个大 PDF 跑纯 Rust 兜底解析，单批被巨型扫描 PDF 卡住 11.5 分钟。
+  - 修复（`crates/findx2-content/src/pdf_pool.rs`、`office.rs`）：新增 `PdfPool::extract_opt` 区分 `Ok(None)`（worker 正常返回：pdfium 明确无文本层/无法解析）与 `Err`（worker 崩溃/超时/池降级）；`extract_pdf` 对 `Ok(None)` 直接返回「pdf 无文本层（扫描版走 M2 OCR）」，不再触发纯 Rust 兜底；仅 worker 基础设施错误且文件 ≤ 8MiB 才允许 `extract_pdf_fallback`，大文件直接记失败，防止单个大 PDF 拖死整个构建分片。
+  - 新增单测 `pdf_fallback_only_for_small_files`；`findx2-content --lib` **129 passed / 0 failed / 1 ignored**；release 重建 `findx2-service.exe` 59,517,440 B / 13:23:13（SHA256 `1F55C1F940321009CC41A9DDF4CB7ABA21FB65AF71747A9518F70799DED8D02A`）、`pdf-worker.exe` 4,596,224 B / 13:23:58（`36CF0026...`）、`findx2.exe` 26,424,832 B / 13:23:57（`64BD36BA...`）。
+- [x] **中止保护与生产状态确认**：发送 `content_cancel` 后构建于 13:20:36 结束，服务状态 `ready` / `构建已取消，仍用旧索引`，`D:\FindX\content` 仍是旧 Tantivy（`meta.json` 存在、无 `light_manifest.json`、无 `content.tantivy-backup`，在线增量更新至 1,069,330 docs），临时 `content.build-*` 目录与 `content.resume` 已清理；未 promote、未改生产索引、未迁移。
+- [ ] **阻塞（需用户再次确认 UAC）**：包含上述 fallback 修复的 release 已构建完成，但第二次 UAC 提权部署被用户取消（`The operation was canceled by the user`），修复尚未部署到 SYSTEM 服务；下一步需重新拉起 UAC 部署 13:23 构建，再重跑阶段0 积压与全量构建。全量 1.28M 候选端到端墙钟仍未完成，同机 WinShun A/B 仍未实测；修复后的阶段0 尾批预计需重新实测确认。
+
+- 当前整体：**P2 约 98%**（RawVolume 对齐修复已获 SYSTEM 实测确认，但大文件积压纯 Rust 回退卡死的新修复尚未部署验证；生产迁移/回退与 WinShun 同机 A/B 仍待完成）。

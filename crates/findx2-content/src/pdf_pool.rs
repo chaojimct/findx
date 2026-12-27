@@ -177,16 +177,21 @@ impl PdfPool {
         Ok(())
     }
 
-    /// 抽取单个 PDF 全文。worker 崩/超时 → kill + 补 worker，本文件记失败。
-    pub fn extract(&self, path: &Path) -> Result<String> {
+    /// 抽取单个 PDF 全文，保留「worker 正常返回但无文本/解析失败」与
+    /// 「worker 基础设施错误（崩溃/超时/池降级）」的区分：前者不应再
+    /// 触发慢速纯 Rust 兜底（大体积扫描版 PDF 会把单个构建分片拖死数分钟）。
+    pub fn extract_opt(&self, path: &Path) -> Result<Option<String>> {
         let mut worker = self.checkout()?;
         let job = path.as_os_str().as_encoded_bytes().to_vec();
         let r = run_job(&mut worker, &job);
         self.checkin(worker, r.is_ok());
-        r.and_then(|opt| {
-            opt.ok_or_else(|| {
-                Error::Extract(path.display().to_string(), "pdf 无文本层或解析失败".into())
-            })
+        r
+    }
+
+    /// 抽取单个 PDF 全文。worker 崩/超时 → kill + 补 worker，本文件记失败。
+    pub fn extract(&self, path: &Path) -> Result<String> {
+        self.extract_opt(path)?.ok_or_else(|| {
+            Error::Extract(path.display().to_string(), "pdf 无文本层或解析失败".into())
         })
     }
 
