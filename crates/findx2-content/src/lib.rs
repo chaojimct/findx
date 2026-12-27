@@ -77,8 +77,10 @@ pub use extract::{
 pub use facts::{ContentFlags, DocFacts, DocProps};
 pub use index::{
     open_reader,
-    content_dir_for, doc_count_readonly, doc_key, open_if_exists, open_or_create, schema_mismatch,
-    ContentDocFlags, ContentFields, ContentHit, ContentIndex, DocMeta, MatchMode, SCHEMA_VERSION,
+    content_dir_for, doc_count_readonly, doc_key, is_legacy_tantivy_dir,
+    legacy_content_backup_dir, open_if_exists, open_or_create, rollback_legacy_content,
+    schema_mismatch, ContentDocFlags, ContentFields, ContentHit, ContentIndex, DocMeta, MatchMode,
+    RollbackOutcome, SCHEMA_VERSION, LEGACY_CONTENT_BACKUP_SUFFIX,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;

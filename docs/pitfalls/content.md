@@ -21,3 +21,9 @@
 ## 内容拼音辅库不要阻塞主库就绪
 
 - 现状：`content_index.rs` 在主库就绪前同步跑 `build_aux_from_index`，小索引无感、大索引会推迟首可搜时间（P3 待办：后台化）。别把这段说成已经异步。
+
+## P2 迁移回退：旧 Tantivy 备份与同级拼音辅库
+
+- `promote_dir` 遇到旧 Tantivy 内容索引会保留到 `<content>.tantivy-backup`（不再成功后删除），旧拼音辅库在内容目录同级（`<content>.pinyin-*`），必须一并挪到 `<backup>.pinyin-*`，否则随后 `build_aux_from_index(rebuild=true)` 会清掉旧辅库。
+- `promote_side` 指针切换兜底不改旧目录；回退只需删除 `<index>.content-dir` 指针。
+- `findx2 content-index-rollback` 需要先停服务（释放 mmap/句柄）；回退后当前轻量库仍在 `<content>.light-rollback-*`，确认无误后再手动清理。

@@ -1614,11 +1614,15 @@ struct BuildResume {
     ordered: bool,
 }
 
+fn path_with_suffix(p: &Path, suffix: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
 /// 内容索引位置的边车文件路径（content_dir_for 读它）。
 fn content_dir_pointer_path(index_bin: &std::path::Path) -> PathBuf {
-    let mut p = index_bin.as_os_str().to_owned();
-    p.push(".content-dir");
-    PathBuf::from(p)
+    path_with_suffix(index_bin, ".content-dir")
 }
 
 /// 内容索引目标卷的可用空间（目录可能还没建，向上找到已存在的祖先）。
@@ -2050,7 +2054,11 @@ fn reattach_content(index_bin: &Path) -> bool {
     true
 }
 
-/// 原子 promote：`final → backup` → `tmp → final` → 删 backup。
+/// 原子 promote：`final → backup` → `tmp → final`。
+///
+/// 旧目录是旧 Tantivy 索引时，`backup` 使用稳定名字 `<content>.tantivy-backup`
+/// 且成功后保留（含其拼音辅库），供 `findx2 content-index-rollback` 回退；
+/// 旧目录本来就是轻量索引时沿用一次性时间戳 backup，成功后删除。
 ///
 /// Windows 下只要旧目录里还有**任何**打开的句柄（本进程的 mmap / docstore
 /// 文件，或一次正在进行的搜索），目录 rename 就返回 `os error 5 拒绝访问`。
@@ -2062,13 +2070,32 @@ fn promote_dir(tmp: &Path, fin: &Path) -> Result<(), String> {
         std::fs::rename(tmp, fin).map_err(|e| format!("发布内容索引失败：{e}"))?;
         return Ok(());
     }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let mut s = fin.as_os_str().to_owned();
-    s.push(format!(".backup-{nanos}"));
-    let bak = PathBuf::from(s);
+    let legacy = findx2_content::is_legacy_tantivy_dir(fin);
+    let bak = if legacy {
+        let bak = findx2_content::legacy_content_backup_dir(fin);
+        // 重复迁移：清掉上一份旧备份（含其同级辅库）再放入当前旧 Tantivy。
+        if bak.exists() {
+            std::fs::remove_dir_all(&bak)
+                .map_err(|e| format!("清理旧 Tantivy 备份失败：{e}"))?;
+        }
+        for suffix in [
+            findx2_content::AUX_INITIALS_SUFFIX,
+            findx2_content::AUX_FULL_SUFFIX,
+        ] {
+            let stale = path_with_suffix(&bak, suffix);
+            if stale.exists() {
+                std::fs::remove_dir_all(&stale)
+                    .map_err(|e| format!("清理旧 Tantivy 辅库备份失败：{e}"))?;
+            }
+        }
+        bak
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        path_with_suffix(fin, &format!(".backup-{nanos}"))
+    };
     let mut last_err = String::new();
     let mut moved = false;
     for attempt in 0..12u64 {
@@ -2096,7 +2123,22 @@ fn promote_dir(tmp: &Path, fin: &Path) -> Result<(), String> {
     }
     match std::fs::rename(tmp, fin) {
         Ok(()) => {
-            let _ = std::fs::remove_dir_all(&bak);
+            if legacy {
+                // 旧 Tantivy 辅库位于内容目录同级（<content>.pinyin-*），一并挪到备份旁边，
+                // 防止稍后的轻量辅库 rebuild 删除它们；回退时再搬回来。
+                for suffix in [
+                    findx2_content::AUX_INITIALS_SUFFIX,
+                    findx2_content::AUX_FULL_SUFFIX,
+                ] {
+                    let from = path_with_suffix(fin, suffix);
+                    if from.exists() {
+                        let to = path_with_suffix(&bak, suffix);
+                        let _ = std::fs::rename(&from, &to);
+                    }
+                }
+            } else {
+                let _ = std::fs::remove_dir_all(&bak);
+            }
             Ok(())
         }
         Err(e) => {
@@ -3332,6 +3374,89 @@ mod fingerprint_tests {
         assert_eq!(StateKind::Stale.as_str(), cs::STALE);
         assert_eq!(StateKind::Failed.as_str(), cs::FAILED);
         assert_eq!(StateKind::Disabled.as_str(), cs::DISABLED);
+    }
+
+    #[test]
+    fn promote_dir_preserves_legacy_backup_and_rolls_back() {
+        let case = tempfile::tempdir().unwrap();
+        let index_bin = case.path().join("index.bin");
+        let fin = case.path().join("index.bin.content");
+        std::fs::create_dir_all(&fin).unwrap();
+        std::fs::write(fin.join("meta.json"), "{}").unwrap();
+        std::fs::write(fin.join("schema_version.json"), SCHEMA_VERSION.to_string()).unwrap();
+        std::fs::write(fin.join("legacy.marker"), "old").unwrap();
+        let old_aux = path_with_suffix(&fin, findx2_content::AUX_INITIALS_SUFFIX);
+        std::fs::create_dir_all(&old_aux).unwrap();
+        std::fs::write(old_aux.join("aux.marker"), "old-aux").unwrap();
+
+        let tmp = case.path().join("index.bin.content.build-1");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("meta.json"), "{}").unwrap();
+        std::fs::write(tmp.join("schema_version.json"), SCHEMA_VERSION.to_string()).unwrap();
+        std::fs::write(tmp.join("light_manifest.json"), "{}").unwrap();
+        std::fs::write(tmp.join("light.marker"), "new").unwrap();
+
+        promote_dir(&tmp, &fin).unwrap();
+        assert_eq!(std::fs::read_to_string(fin.join("light.marker")).unwrap(), "new");
+        assert!(!fin.join("legacy.marker").exists());
+        let bak = findx2_content::legacy_content_backup_dir(&fin);
+        assert_eq!(std::fs::read_to_string(bak.join("legacy.marker")).unwrap(), "old");
+        let bak_aux = path_with_suffix(&bak, findx2_content::AUX_INITIALS_SUFFIX);
+        assert_eq!(std::fs::read_to_string(bak_aux.join("aux.marker")).unwrap(), "old-aux");
+        assert!(!old_aux.exists(), "旧辅库应已让位给后续轻量辅库重建");
+
+        let out = findx2_content::rollback_legacy_content(&index_bin).unwrap();
+        assert!(!out.already_legacy);
+        assert_eq!(std::fs::read_to_string(fin.join("legacy.marker")).unwrap(), "old");
+        assert!(!fin.join("light_manifest.json").exists());
+        assert_eq!(std::fs::read_to_string(old_aux.join("aux.marker")).unwrap(), "old-aux");
+        let kept = out.kept_light.expect("轻量索引应保留");
+        assert!(kept.join("light.marker").is_file());
+        assert!(!bak.exists());
+    }
+
+    #[test]
+    fn promote_dir_replaces_light_index_without_legacy_backup() {
+        let case = tempfile::tempdir().unwrap();
+        let fin = case.path().join("index.bin.content");
+        std::fs::create_dir_all(&fin).unwrap();
+        std::fs::write(fin.join("meta.json"), "{}").unwrap();
+        std::fs::write(fin.join("schema_version.json"), SCHEMA_VERSION.to_string()).unwrap();
+        std::fs::write(fin.join("light_manifest.json"), "{}").unwrap();
+        std::fs::write(fin.join("old.marker"), "old-light").unwrap();
+
+        let tmp = case.path().join("index.bin.content.build-2");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("meta.json"), "{}").unwrap();
+        std::fs::write(tmp.join("schema_version.json"), SCHEMA_VERSION.to_string()).unwrap();
+        std::fs::write(tmp.join("light_manifest.json"), "{}").unwrap();
+        std::fs::write(tmp.join("light.marker"), "new-light").unwrap();
+
+        promote_dir(&tmp, &fin).unwrap();
+        assert_eq!(std::fs::read_to_string(fin.join("light.marker")).unwrap(), "new-light");
+        assert!(!findx2_content::legacy_content_backup_dir(&fin).exists());
+        let leftovers: Vec<_> = std::fs::read_dir(case.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("index.bin.content.backup-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn promote_dir_restores_legacy_when_new_index_cannot_move_in() {
+        let case = tempfile::tempdir().unwrap();
+        let fin = case.path().join("index.bin.content");
+        std::fs::create_dir_all(&fin).unwrap();
+        std::fs::write(fin.join("meta.json"), "{}").unwrap();
+        std::fs::write(fin.join("schema_version.json"), SCHEMA_VERSION.to_string()).unwrap();
+        std::fs::write(fin.join("legacy.marker"), "old").unwrap();
+        // tmp 不存在：fin 改名备份后 rename(tmp, fin) 失败，必须把旧库放回原位。
+        let missing_tmp = case.path().join("index.bin.content.build-missing");
+        assert!(promote_dir(&missing_tmp, &fin).is_err());
+        assert_eq!(std::fs::read_to_string(fin.join("legacy.marker")).unwrap(), "old");
+        assert!(!findx2_content::legacy_content_backup_dir(&fin).exists());
     }
 }
 

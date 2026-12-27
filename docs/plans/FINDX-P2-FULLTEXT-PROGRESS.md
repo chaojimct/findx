@@ -24,9 +24,9 @@
   - `search_ids_mode` 支持 Exact/All/Any、`has:`/`signed:`/`encrypted:`/`old_format:`/`partial:`/`tag:`/`-tag:` 过滤与文本组合；支持只过滤无正文查询。
   - 摘要/高亮：`snippets_for_keys(_windowed)`、`all_windows_for_key`、`full_text_for_key` 直接读段内压缩文本（32MB LRU 解压文本缓存，无源文件依赖）；段内文本按唯一 print 存储（W5 去重/源文件删除语义等价）。
   - 拼音辅库：`pinyin_aux::build_aux_from_index` 支持轻量主库直接遍历有效文档文本回填，首字母/全拼/前缀/半截尾音/模糊音/连续音节校验在新引擎查询侧实现（`pinyin_walk` 全绿；同一轻量引擎，不再建 Tantivy 辅库）。
-  - 迁移/回退：旧 Tantivy 目录无需转换即可继续打开；重建（删除/替换目录或 service rebuild）自动切到轻量引擎；需要回退时保留的旧目录可直接由旧引擎打开。
+  - 迁移/回退：旧 Tantivy 目录无需转换即可继续打开；重建（删除/替换目录或 service rebuild）自动切到轻量引擎；service 迁移时把旧 Tantivy 主库与旧拼音辅库保留到 `<content>.tantivy-backup(.pinyin-*)`，停服务后运行 `findx2 content-index-rollback --index ...` 即可一键回退（当前轻量库改名为 `<content>.light-rollback-*` 保留；`promote_side` 指针切换兜底则直接清除 `.content-dir` 指针恢复默认旧库）。
   - 旧索引/旧引擎路径保留，`w5_doctext_fingerprint` 按引擎分支验收；`doctext_store()` 在轻量引擎下为空壳缓存（新引擎摘要不再依赖它）。
-- [ ] **P2-4 验收与上线（进行中，约 95%）**：
+- [ ] **P2-4 验收与上线（进行中，约 96%）**：
   - [x] 正确性：`findx2-content --lib` **115 passed / 0 failed / 1 ignored**；集成测试 `m0_roundtrip(1)`、`engine_seam(1)`、`full_pipeline(2)`、`pinyin_walk(1)`、`cancel(1)`、`w4_bulk(2 passed/1 ignored)`、`w5_doctext_fingerprint(3)` 全绿；`findx2-service` `content_index::` **13 passed**；`cargo check -p findx2-service` 0 errors。`verify-content` fixture（full_pipeline）通过。
   - [x] 引擎性能（合成基准 `crates/findx2-content/examples/p2_light_bench.rs`，release，冷启）：
     - 100 万篇 / 533MB 文本：**82.99s**（12,050 docs/s，commit 76.4s），20 段，打印 100 万，压缩文本 392.9MB，磁盘 1422.9MB（1.4GB）；进程峰值 **WorkingSet 241.5MB / Private 255.5MB**；`open_reader` 12ms；查询命中 1000 条时 6.3–12.1ms，唯一词 0.29ms。
@@ -163,3 +163,16 @@
 - [x] **仓库卫生脚本修复**（`scripts/clean-stale-target-dirs.ps1`）：`Measure-Object` 仅统计 `-File` 并显式 `-Property Length`，空目录 `Sum` 为 `$null` 时按 0 处理；剩余空间按仓库所在盘符输出。dry-run 实测输出 `no stale staging dirs`。
 - [x] **测试与构建**：`findx2-windows --lib` **91 passed / 0 failed / 1 ignored**；`findx2-content --lib` **121 passed / 0 failed / 1 ignored**（两轮全绿）；`findx2-service` `content_index` **15 passed**（+2）；`cargo check -p findx2-service --tests` 通过。release 重建：`D:\build\findx2-target\release\findx2-service.exe` 60,807,168 字节 / 2026-12-27 09:41:20，`examples\content_bench_plan.exe` 17,114,624 字节 / 09:42:02，均未部署。
 - [ ] 未完成（同前）：管理员/SYSTEM 真实卷实测与 107 万/116 万端到端 ≤3 分钟验收、生产部署/迁移/回退演练仍待 UAC 窗口；本轮未改生产索引、未重启服务。
+
+## 2026-12-27 旧 Tantivy 迁移备份与显式回退
+
+- [x] **迁移保留旧 Tantivy 索引与旧拼音辅库**（`crates/findx2-service/src/content_index.rs::promote_dir`）：此前 `final → backup → tmp → final` 成功后会立即删除 backup，迁移后无法直接回退旧引擎。现在若旧目录是当前 schema 的旧 Tantivy（`is_legacy_tantivy_dir`，有 `meta.json` 且无 `light_manifest.json`）：使用稳定备份名 `<content>.tantivy-backup`，成功后保留，并将同级旧拼音辅库 `<content>.pinyin-*` 一并挪到 `<backup>.pinyin-*`，避免随后的轻量辅库 rebuild 清掉；旧目录本来就是轻量索引时仍按原逻辑删除时间戳 backup。重复迁移会先清理上一份旧备份；新库 rename 失败仍恢复旧库。
+- [x] **新增显式回退 API 与 CLI 命令**：`findx2-content::rollback_legacy_content(index_bin)`（返回 `RollbackOutcome { restored, already_legacy, kept_light, warnings }`）覆盖两种迁移路径：
+  - `promote_dir` 主路径：当前轻量主库与轻量辅库改名为 `<content>.light-rollback-<nanos>(.pinyin-*)` 保留，再把旧 Tantivy 备份及旧辅库换回原位，清理 `.resume`；
+  - `promote_side` 指针兜底：旧 Tantivy 原样留在默认 `<index>.content`（含旧辅库），删除 `<index>.content-dir` 指针即可恢复；当前轻量外部目录保留。
+  - CLI 新增 `findx2 content-index-rollback --index <index.bin>`；服务运行中会拒绝执行（需先停服务释放 mmap/句柄）。
+- [x] **新增测试**：`findx2-content` 3 个（备份恢复并保留轻量库、指针回退、无备份报错）；`findx2-service` 3 个（`promote_dir` 保留旧库+旧辅库并可回退、轻量→轻量不保留 legacy 备份、新库换入失败恢复旧库）；`findx2-cli` 1 个解析测试。`findx2-content --lib` **124 passed / 0 failed / 1 ignored**；`findx2-service content_index` **18 passed**（+3）；`findx2-cli` 回退子命令测试通过。
+- [x] **release 重建**：`D:\build\findx2-target\release\findx2-service.exe` 60,816,384 字节 / 2026-12-27 10:47:32；`D:\build\findx2-target\release\findx2.exe` 28,092,416 字节 / 10:47:20（`content-index-rollback --help` 实测可用）。均未部署、未改生产索引、未重启服务。
+- [ ] 未完成：管理员/SYSTEM 真实卷实测、107 万/116 万全量 ≤3 分钟验收、生产部署后的真实迁移与回退演练仍待 UAC 窗口（CLI 回退需先停服务）；迁移备份会额外占用一份旧 Tantivy 大小磁盘，验收通过后可手动清理。
+
+- 当前整体：**P2 约 98%**（P2-1/2/3 完成，P2-4 验收上线约 96%；剩余为管理员权限实测、部署与实库回退演练）。

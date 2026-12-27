@@ -209,6 +209,12 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         rebuild: bool,
     },
+    /// 从轻量内容索引回退到迁移时保留的旧 Tantivy 索引（先停服务；当前轻量库改名保留）
+    ContentIndexRollback {
+        /// index.bin 路径
+        #[arg(short, long, default_value = "index.bin")]
+        index: std::path::PathBuf,
+    },
     /// 构建拼音辅索引（`index.bin.content.pinyin-initials/` + `.pinyin-full/`）：
     /// 从主内容倒排直接回填，不重读业务文件。供拼音查询加速；
     /// 不存在时拼音查询自动走主索引（无拼音能力）。
@@ -714,6 +720,9 @@ pub fn run() -> Result<()> {
         Commands::ContentIndex { index, rebuild } => {
             build_content_index(&index, rebuild)?;
         }
+        Commands::ContentIndexRollback { index } => {
+            rollback_content_index(&index)?;
+        }
         Commands::ContentIndexPinyin { index, rebuild } => {
             use findx2_content::build_aux_from_index;
             let t0 = std::time::Instant::now();
@@ -1163,6 +1172,32 @@ fn open_content_opt(index: &std::path::Path) -> Option<Arc<dyn ContentSearch>> {
         Some(c) => Some(Arc::new(c)),
         None => None,
     }
+}
+
+/// 回退到迁移前保留的旧 Tantivy 内容索引。
+fn rollback_content_index(index: &std::path::Path) -> Result<()> {
+    #[cfg(windows)]
+    let service_running = crate::remote::service_alive("findx2");
+    #[cfg(not(windows))]
+    let service_running = false;
+    if service_running {
+        return Err(findx2_core::Error::Platform(
+            "findx2-service 正在运行并打开着内容索引；请先停止服务再执行 content-index-rollback。".into(),
+        ));
+    }
+    let out = findx2_content::rollback_legacy_content(index)?;
+    if out.already_legacy {
+        eprintln!("当前内容索引已是旧 Tantivy：{}", out.restored.display());
+        return Ok(());
+    }
+    eprintln!("已回退到旧 Tantivy 内容索引：{}", out.restored.display());
+    if let Some(kept) = &out.kept_light {
+        eprintln!("轻量索引保留在：{}", kept.display());
+    }
+    for w in &out.warnings {
+        eprintln!("[rollback] 警告：{w}");
+    }
+    Ok(())
 }
 
 /// 全量构建 `<index>.content/`（循环逻辑在 findx2-content::build_from_store，CLI 只管打日志）。
@@ -1641,5 +1676,22 @@ mod tests {
 
         assert_eq!(dir_size(dir.path()), 350);
         assert_eq!(dir_size(&dir.path().join("missing")), 0);
+    }
+
+    #[test]
+    fn content_index_rollback_subcommand_parses() {
+        let cli = Cli::try_parse_from([
+            "findx2",
+            "content-index-rollback",
+            "--index",
+            "C:\\data\\index.bin",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::ContentIndexRollback { index } => {
+                assert_eq!(index, std::path::PathBuf::from("C:\\data\\index.bin"));
+            }
+            _ => panic!("expected content-index-rollback subcommand"),
+        }
     }
 }

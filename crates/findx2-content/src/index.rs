@@ -481,9 +481,192 @@ pub fn content_dir_for(index_bin: &Path) -> std::path::PathBuf {
             return std::path::PathBuf::from(txt);
         }
     }
-    let mut dir = index_bin.as_os_str().to_owned();
-    dir.push(".content");
-    std::path::PathBuf::from(dir)
+    default_content_dir_for(index_bin)
+}
+
+fn default_content_dir_for(index_bin: &Path) -> std::path::PathBuf {
+    append_os_suffix(index_bin, ".content")
+}
+
+fn content_dir_pointer_for(index_bin: &Path) -> std::path::PathBuf {
+    append_os_suffix(index_bin, ".content-dir")
+}
+
+fn append_os_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    std::path::PathBuf::from(s)
+}
+
+/// 旧 Tantivy 内容索引迁移到轻量引擎时保留的稳定备份目录后缀。
+/// 备份与当前内容索引同级：`<content-dir>.tantivy-backup`。
+pub const LEGACY_CONTENT_BACKUP_SUFFIX: &str = ".tantivy-backup";
+
+/// 旧 Tantivy 迁移备份目录路径（无论备份是否存在）。
+pub fn legacy_content_backup_dir(content_dir: &Path) -> std::path::PathBuf {
+    append_os_suffix(content_dir, LEGACY_CONTENT_BACKUP_SUFFIX)
+}
+
+/// 是否为当前 schema 的旧 Tantivy 内容索引目录（没有轻量 manifest）。
+pub fn is_legacy_tantivy_dir(dir: &Path) -> bool {
+    dir.join("meta.json").is_file()
+        && !crate::light_store::is_light_dir(dir)
+        && read_schema_version(dir) == Some(SCHEMA_VERSION)
+}
+
+/// `rollback_legacy_content` 的结果。
+#[derive(Debug, Clone)]
+pub struct RollbackOutcome {
+    /// 回退后生效的内容索引目录（旧 Tantivy）。
+    pub restored: std::path::PathBuf,
+    /// 回退前已经是旧 Tantivy，没有做任何移动。
+    pub already_legacy: bool,
+    /// 回退前生效的轻量索引（可能留在原名外部目录或改名保留）。
+    pub kept_light: Option<std::path::PathBuf>,
+    /// 辅库等非关键文件迁移失败时的告警（主库已回退成功）。
+    pub warnings: Vec<String>,
+}
+
+fn unique_rollback_kept_dir(active: &Path) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut n = 0u32;
+    loop {
+        let suffix = if n == 0 {
+            format!(".light-rollback-{nanos}")
+        } else {
+            format!(".light-rollback-{nanos}-{n}")
+        };
+        let cand = append_os_suffix(active, &suffix);
+        if !cand.exists() {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn rollback_aux_warning(warnings: &mut Vec<String>, action: &str, from: &Path, to: &Path, e: std::io::Error) {
+    warnings.push(format!(
+        "拼音辅库{action}失败（{} → {}）：{e}",
+        from.display(),
+        to.display()
+    ));
+}
+
+/// 从轻量内容索引回退到迁移时保留的旧 Tantivy 索引（需要先停服务）。
+///
+/// 两种迁移方式都覆盖：
+/// 1. 正常 promote：旧 Tantivy 被改名到 `<active>.tantivy-backup`，旧拼音辅库同理；
+///    回退时把当前轻量目录改名为 `<active>.light-rollback-<nanos>` 保留，再换回旧库与旧辅库。
+/// 2. 指针切换兜底（`promote_side`）：旧 Tantivy 原封不动留在默认 `<index>.content`，
+///    删除 `<index>.content-dir` 指针即可立即恢复旧库。
+pub fn rollback_legacy_content(index_bin: &Path) -> Result<RollbackOutcome> {
+    let pointer = content_dir_pointer_for(index_bin);
+    let active = content_dir_for(index_bin);
+    let default_dir = default_content_dir_for(index_bin);
+
+    // 指针切换迁移：旧库从未被移动；清掉指针即恢复默认目录。
+    if pointer.is_file() && active != default_dir && is_legacy_tantivy_dir(&default_dir) {
+        std::fs::remove_file(&pointer).map_err(|e| Error::Io(pointer.display().to_string(), e))?;
+        return Ok(RollbackOutcome {
+            restored: default_dir,
+            already_legacy: false,
+            kept_light: Some(active),
+            warnings: Vec::new(),
+        });
+    }
+
+    if is_legacy_tantivy_dir(&active) {
+        return Ok(RollbackOutcome {
+            restored: active,
+            already_legacy: true,
+            kept_light: None,
+            warnings: Vec::new(),
+        });
+    }
+
+    let backup = legacy_content_backup_dir(&active);
+    if !is_legacy_tantivy_dir(&backup) {
+        return Err(Error::Index(format!(
+            "未找到可回退的旧 Tantivy 备份（期望 {}）",
+            backup.display()
+        )));
+    }
+
+    let mut warnings = Vec::new();
+    let mut kept = None;
+    if active.exists() {
+        let k = unique_rollback_kept_dir(&active);
+        std::fs::rename(&active, &k).map_err(|e| Error::Io(active.display().to_string(), e))?;
+        // 轻量辅库在目录外（同级 `<dir>.pinyin-*`），先随当前轻量主库一起挪走，
+        // 给即将换回的旧 Tantivy 辅库让位。
+        for suffix in [
+            crate::pinyin_aux::AUX_INITIALS_SUFFIX,
+            crate::pinyin_aux::AUX_FULL_SUFFIX,
+        ] {
+            let from = append_os_suffix(&active, suffix);
+            if !from.exists() {
+                continue;
+            }
+            let to = append_os_suffix(&k, suffix);
+            if let Err(e) = std::fs::rename(&from, &to) {
+                rollback_aux_warning(&mut warnings, "随轻量库保留", &from, &to, e);
+            }
+        }
+        kept = Some(k);
+    }
+
+    if let Err(e) = std::fs::rename(&backup, &active) {
+        if let Some(k) = &kept {
+            let _ = std::fs::rename(k, &active);
+            for suffix in [
+                crate::pinyin_aux::AUX_INITIALS_SUFFIX,
+                crate::pinyin_aux::AUX_FULL_SUFFIX,
+            ] {
+                let from = append_os_suffix(k, suffix);
+                if from.exists() {
+                    let _ = std::fs::rename(&from, append_os_suffix(&active, suffix));
+                }
+            }
+        }
+        return Err(Error::Io(backup.display().to_string(), e));
+    }
+
+    // 恢复旧 Tantivy 拼音辅库（若迁移时存在）。
+    for suffix in [
+        crate::pinyin_aux::AUX_INITIALS_SUFFIX,
+        crate::pinyin_aux::AUX_FULL_SUFFIX,
+    ] {
+        let from = append_os_suffix(&backup, suffix);
+        if !from.exists() {
+            continue;
+        }
+        let to = append_os_suffix(&active, suffix);
+        if to.exists() {
+            warnings.push(format!(
+                "旧拼音辅库 {} 未恢复：目标已存在 {}",
+                from.display(),
+                to.display()
+            ));
+            continue;
+        }
+        if let Err(e) = std::fs::rename(&from, &to) {
+            rollback_aux_warning(&mut warnings, "恢复", &from, &to, e);
+        }
+    }
+    // 轻量构建断点对旧 Tantivy 无意义，顺手清掉。
+    let resume = append_os_suffix(&active, ".resume");
+    if resume.is_file() {
+        let _ = std::fs::remove_file(&resume);
+    }
+    Ok(RollbackOutcome {
+        restored: active,
+        already_legacy: false,
+        kept_light: kept,
+        warnings,
+    })
 }
 
 /// 目录里有 tantivy 库但 schema 版本对不上（旧版二进制/旧代码建的库）：
@@ -1782,6 +1965,125 @@ mod tests {
             std::path::PathBuf::from("E:\\FindX\\content")
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rollback_restores_legacy_backup_and_keeps_light_index() {
+        let root = std::env::temp_dir().join(format!(
+            "findx-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let index = root.join("index.bin");
+        let active = root.join("index.bin.content");
+        let light_aux = active.with_file_name("index.bin.content.pinyin-initials");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::create_dir_all(&light_aux).unwrap();
+        std::fs::write(active.join("meta.json"), "{}").unwrap();
+        std::fs::write(active.join("schema_version.json"), SCHEMA_VERSION.to_string()).unwrap();
+        std::fs::write(active.join("light_manifest.json"), "{}").unwrap();
+        std::fs::write(active.join("light.marker"), "new").unwrap();
+        std::fs::write(light_aux.join("aux.marker"), "light-aux").unwrap();
+        std::fs::write(active.with_file_name("index.bin.content.resume"), "{}").unwrap();
+
+        let backup = legacy_content_backup_dir(&active);
+        let backup_aux = backup.with_file_name(format!(
+            "index.bin.content{}.pinyin-initials",
+            LEGACY_CONTENT_BACKUP_SUFFIX
+        ));
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::create_dir_all(&backup_aux).unwrap();
+        std::fs::write(backup.join("meta.json"), "{}").unwrap();
+        std::fs::write(backup.join("schema_version.json"), SCHEMA_VERSION.to_string()).unwrap();
+        std::fs::write(backup.join("legacy.marker"), "old").unwrap();
+        std::fs::write(backup_aux.join("aux.marker"), "old-aux").unwrap();
+        assert!(is_legacy_tantivy_dir(&backup));
+
+        let out = rollback_legacy_content(&index).unwrap();
+        assert!(!out.already_legacy);
+        assert_eq!(out.restored, active);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert_eq!(std::fs::read_to_string(active.join("legacy.marker")).unwrap(), "old");
+        assert!(!active.join("light_manifest.json").exists());
+        assert!(!active.join("light.marker").exists());
+        assert_eq!(
+            std::fs::read_to_string(active.with_file_name("index.bin.content.pinyin-initials").join("aux.marker")).unwrap(),
+            "old-aux"
+        );
+        assert!(!backup.exists());
+        assert!(!active.with_file_name("index.bin.content.resume").exists());
+        let kept = out.kept_light.expect("轻量索引应改名保留");
+        assert_eq!(std::fs::read_to_string(kept.join("light.marker")).unwrap(), "new");
+        assert!(kept.join("light_manifest.json").is_file());
+        assert_eq!(
+            std::fs::read_to_string(kept.with_file_name(format!(
+                "{}.pinyin-initials",
+                kept.file_name().unwrap().to_string_lossy()
+            )).join("aux.marker")).unwrap(),
+            "light-aux"
+        );
+        let again = rollback_legacy_content(&index).unwrap();
+        assert!(again.already_legacy);
+        assert!(again.kept_light.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_clears_pointer_when_default_dir_is_legacy() {
+        let root = std::env::temp_dir().join(format!(
+            "findx-rollback-ptr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let index = root.join("index.bin");
+        let default_dir = root.join("index.bin.content");
+        let light_dir = root.join("content-123");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(&light_dir).unwrap();
+        std::fs::write(default_dir.join("meta.json"), "{}").unwrap();
+        std::fs::write(default_dir.join("schema_version.json"), SCHEMA_VERSION.to_string()).unwrap();
+        std::fs::write(default_dir.join("legacy.marker"), "old").unwrap();
+        std::fs::write(light_dir.join("light_manifest.json"), "{}").unwrap();
+        std::fs::write(light_dir.join("light.marker"), "new").unwrap();
+        let pointer = root.join("index.bin.content-dir");
+        std::fs::write(&pointer, light_dir.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(content_dir_for(&index), light_dir);
+
+        let out = rollback_legacy_content(&index).unwrap();
+        assert_eq!(out.restored, default_dir);
+        assert_eq!(out.kept_light.as_deref(), Some(light_dir.as_path()));
+        assert!(!pointer.exists());
+        assert_eq!(content_dir_for(&index), default_dir);
+        assert_eq!(std::fs::read_to_string(default_dir.join("legacy.marker")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(light_dir.join("light.marker")).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_errors_when_light_has_no_legacy_backup() {
+        let root = std::env::temp_dir().join(format!(
+            "findx-rollback-none-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let index = root.join("index.bin");
+        let active = root.join("index.bin.content");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::write(active.join("meta.json"), "{}").unwrap();
+        std::fs::write(active.join("schema_version.json"), SCHEMA_VERSION.to_string()).unwrap();
+        std::fs::write(active.join("light_manifest.json"), "{}").unwrap();
+        assert!(rollback_legacy_content(&index).is_err());
+        assert!(active.join("light_manifest.json").is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
