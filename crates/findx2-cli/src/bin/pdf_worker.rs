@@ -38,8 +38,7 @@
 //! - 子进程启动即绑定 pdfium（exe 旁 `pdfium.dll`，备选系统库）；绑定失败
 //!   直接 exit(1)，父进程降级走纯 Rust 兜底。
 
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 
 fn main() {
     // W7：worker 主线程自降权（受限令牌 + Low 完整性）；失败不致命，父进程 Job Object 仍兜底。
@@ -285,107 +284,36 @@ struct BoxesReply {
     page_h: f32,
 }
 
-/// 带块缓存的按需文件读取器。
+/// ≥64MB 的大 PDF 整文件一次读入再交给 pdfium；小/中文件继续按需读取。
 ///
-/// pdfium 通过 `FPDF_LoadCustomDocument` 回调逐块读取 PDF；直接把未缓冲的
-/// `std::fs::File` 交给 `load_pdf_from_file` 时，每次回调都会单独 seek+read。
-/// 实测一个 377MB 扫描版 PDF（无文本层）冷盘会发起 **5.4 万次、累计读取
-/// 1.3GB** 的零碎小读（约 3.5× 读放大），在机械盘 8 并发 worker 下单篇
-/// 从 29s 恶化到超过 60s 超时；反而不如老的整文件读一次。这里缓存
-/// `chunk_size` 大小的对齐块（64KiB～8MiB，随文件大小自适应），
-/// 重复访问同一区域直接命中内存，跨块顺序读取合并成大块 read，
-/// 同时保留「只读 pdfium 实际访问到的部分」这一按需语义。
-struct PdfFileReader {
-    file: File,
-    len: u64,
-    pos: u64,
-    chunk_size: usize,
-    cache_start: u64,
-    cache: Vec<u8>,
+/// `pdfium.load_pdf_from_file` 在 `pdfium-render 0.9.6` 里是
+/// `load_pdf_from_reader(File)`，每次 `FPDF_FILEACCESS` 回调直接 seek+read。
+/// 对 300–500MB 扫描版 PDF 实测会发起 5 万次零碎小读、读放大 3.5× 以上
+///（377MB 文件读出 1.3GB，冷盘单篇 29s，8 并发机械盘下超过 60s 超时）。
+/// 曾尝试用单块预读缓存包装读取回调，但 pdfium 会在对象表与页数据间反复
+/// 跳转，单块缓存被不断换入换出，反而把读放大推到几十 GB。大文件直接从
+/// 机械盘顺序读一遍（377MB 约数秒）再在内存里解析，符合 HDD 最优访问模式；
+/// 小文件/扫描件继续 `load_pdf_from_file` 按需读，避免白读图片流。
+const WHOLE_READ_PDF_MIN_BYTES: u64 = 64 * 1024 * 1024;
+
+fn should_whole_read_pdf(len: u64) -> bool {
+    len >= WHOLE_READ_PDF_MIN_BYTES
 }
 
-fn pdf_read_chunk_size(len: u64) -> usize {
-    let target = (len / 64).clamp(64 * 1024, 8 * 1024 * 1024);
-    (target as usize).next_power_of_two().min(8 * 1024 * 1024)
-}
-
-impl PdfFileReader {
-    fn open(path: &std::path::Path) -> std::io::Result<Self> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
-        Ok(Self {
-            file,
-            len,
-            pos: 0,
-            chunk_size: pdf_read_chunk_size(len),
-            cache_start: 0,
-            cache: Vec::new(),
-        })
-    }
-
-    fn fill_chunk(&mut self) -> std::io::Result<()> {
-        let align = self.chunk_size as u64;
-        let start = self.pos / align * align;
-        let n = (self.len - start).min(align) as usize;
-        self.cache.resize(n, 0);
-        self.file.seek(SeekFrom::Start(start))?;
-        self.file.read_exact(&mut self.cache)?;
-        self.cache_start = start;
-        Ok(())
-    }
-}
-
-impl Read for PdfFileReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty() || self.pos >= self.len {
-            return Ok(0);
-        }
-        let want = (buf.len() as u64).min(self.len - self.pos) as usize;
-        let mut filled = 0;
-        while filled < want {
-            let cache_end = self.cache_start + self.cache.len() as u64;
-            if self.pos < self.cache_start || self.pos >= cache_end {
-                self.fill_chunk()?;
-            }
-            let off = (self.pos - self.cache_start) as usize;
-            let take = (self.cache.len() - off).min(want - filled);
-            buf[filled..filled + take].copy_from_slice(&self.cache[off..off + take]);
-            self.pos += take as u64;
-            filled += take;
-        }
-        Ok(filled)
-    }
-}
-
-impl Seek for PdfFileReader {
-    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
-        let next = match from {
-            SeekFrom::Start(n) => n as i128,
-            SeekFrom::End(n) => self.len as i128 + n as i128,
-            SeekFrom::Current(n) => self.pos as i128 + n as i128,
-        };
-        if next < 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "attempted to seek before start of PDF",
-            ));
-        }
-        self.pos = next as u64;
-        Ok(self.pos)
-    }
-}
-
-/// 用 Rust 打开文件后交给 pdfium 的自定义读取器按需读取，而不是把整个文件
-/// 先读成一个 `Vec<u8>`：`FPDF_LoadDocument` 在 Windows 上不接受非 ASCII 路径，
-/// 但 `FPDF_LoadCustomDocument` 的文件句柄来自 Rust `File::open`，中文路径和
-/// MAX_PATH 都不受影响。读取经过 `PdfFileReader` 块缓存，避免 pdfium 逐块
-/// 回调退化成海量随机小读与读放大。
+/// 用 Rust 打开文件后交给 pdfium：`FPDF_LoadDocument` 在 Windows 上不接受
+/// 非 ASCII 路径，但 `load_pdf_from_file` 的 `FPDF_LoadCustomDocument` 文件句柄
+/// 来自 Rust `File::open`，中文路径和 MAX_PATH 都不受影响。
 fn load_doc<'a>(
     pdfium: &'a pdfium_render::prelude::Pdfium,
     path: &str,
 ) -> Option<pdfium_render::prelude::PdfDocument<'a>> {
-    let reader = PdfFileReader::open(std::path::Path::new(path)).ok()?;
-    pdfium.load_pdf_from_reader(reader, None).ok()
+    let path_ref = std::path::Path::new(path);
+    let len = std::fs::metadata(path_ref).map(|m| m.len()).unwrap_or(0);
+    if should_whole_read_pdf(len) {
+        let bytes = std::fs::read(path_ref).ok()?;
+        return pdfium.load_pdf_from_byte_vec(bytes, None).ok();
+    }
+    pdfium.load_pdf_from_file(path_ref, None).ok()
 }
 
 /// 单页命中框：逐字重建文本（保证字↔框 1:1，不依赖 `all()` 的 rect 抽取顺序），
@@ -558,51 +486,14 @@ fn ocr_page(page: &pdfium_render::prelude::PdfPage) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Seek, SeekFrom};
 
     #[test]
-    fn pdf_read_chunk_size_scales_with_file_and_is_bounded() {
-        assert_eq!(pdf_read_chunk_size(0), 64 * 1024);
-        assert_eq!(pdf_read_chunk_size(1 << 20), 64 * 1024);
-        assert_eq!(pdf_read_chunk_size(64 << 20), 1 << 20);
-        assert_eq!(pdf_read_chunk_size(377 << 20), 8 << 20);
-        assert_eq!(pdf_read_chunk_size(1 << 30), 8 << 20);
-    }
-
-    #[test]
-    fn cached_pdf_reader_handles_cross_chunk_reads_and_seeks() {
-        let len = 300_000usize;
-        let path = std::env::temp_dir().join(format!(
-            "findx-pdf-reader-{}-{}.bin",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-        std::fs::write(&path, &data).unwrap();
-
-        let mut r = PdfFileReader::open(&path).unwrap();
-        assert_eq!(r.chunk_size, 64 * 1024);
-        // 跨块读取
-        let mut buf = vec![0u8; 150_000];
-        r.seek(SeekFrom::Start(12_345)).unwrap();
-        r.read_exact(&mut buf).unwrap();
-        assert_eq!(buf, data[12_345..162_345]);
-        // 回退到已缓存块内，应直接命中缓存
-        let mut hit = vec![0u8; 4096];
-        r.seek(SeekFrom::Start(70_000)).unwrap();
-        r.read_exact(&mut hit).unwrap();
-        assert_eq!(hit, data[70_000..74_096]);
-        // 越过 EOF 返回 0，Start 相对/FromEnd 行为一致
-        r.seek(SeekFrom::End(-10)).unwrap();
-        let mut tail = Vec::new();
-        r.read_to_end(&mut tail).unwrap();
-        assert_eq!(tail, data[len - 10..]);
-        r.seek(SeekFrom::Start(len as u64)).unwrap();
-        let mut zero = [0u8; 8];
-        assert_eq!(r.read(&mut zero).unwrap(), 0);
-        let _ = std::fs::remove_file(&path);
+    fn whole_read_pdf_threshold_only_applies_to_large_files() {
+        assert!(!should_whole_read_pdf(0));
+        assert!(!should_whole_read_pdf(50 << 20));
+        assert!(!should_whole_read_pdf(WHOLE_READ_PDF_MIN_BYTES - 1));
+        assert!(should_whole_read_pdf(WHOLE_READ_PDF_MIN_BYTES));
+        assert!(should_whole_read_pdf(377 << 20));
+        assert!(should_whole_read_pdf(512 << 20));
     }
 }

@@ -86,7 +86,8 @@
 - 约定：只读搜索/快照用 `read_recursive()` / `try_read_recursive()`（允许新读者越过等待中的 writer，数据互斥不变）；全量快照取锁前必须检查索引卷余量 ≥3 GiB（`MIN_FULL_SNAPSHOT_FREE_BYTES`），不足交给检查点退避，不要在 ENOSPC 盘上反复启动 1.6 GiB 快照。
 - 注意：`findx2-core` 的磁盘满注入测试会污染并行写盘测试，跑 core lib 用 `-- --test-threads=1`。
 
-## 不要直接把未缓冲 File 交给 pdfium 按需读取：大 PDF 会读放大 3.5×、5 万次零碎小读
+## 大 PDF 不要直接按需读（读放大 3.5×/5 万次零碎读），也不要单块预读缓存
 
-- 现象（2026-12-27 18:16–18:25 全量构建实测）：`pdfium.load_pdf_from_file` 在 `pdfium-render 0.9.6` 里是 `load_pdf_from_reader(File)`，每次 `FPDF_FILEACCESS` 回调直接 `seek+read`。阶段0尾段排序后前 32 个条目是 300–500MB 扫描版 PDF，一个 377MB PDF 冷盘被读出 **1,299MB / 54,522 次读**（约 3.5× 读放大、平均 24KB/次），单篇冷盘 29.146s，热盘 0.139s；8 并发 worker 在机械盘上直接超过 60s 超时，每 32 条尾段小批耗时 17–138s（前 4 批 128 条耗 248s），而 13:40 旧版整文件读尾段 3,705 条约 10 分钟。
-- 约定：`pdf_worker::load_doc` 使用自定义 `PdfFileReader`（`Read+Seek` 块缓存）包住 `File`，再交给 `load_pdf_from_reader`。块大小 `next_power_of_two(clamp(len/64, 64KiB, 8MiB))`：377MB 文件按 8MiB 对齐块读取，小文件维持 64KiB；同一块内重复读命中内存，跨块顺序读合并。实测同类 361MB 扫描 PDF 冷盘 **29.146s → 6.210s（4.7×）**，热盘 0.624s；10 个 3–35MB 真实 PDF 新旧输出哈希/NONE 完全一致。不要退回直接 `load_pdf_from_file`，也不要在 worker 里无脑整文件 `fs::read`（小/中扫描件会白读图片流）。
+- 现象（2026-12-27 全量构建实测）：`pdfium.load_pdf_from_file` 在 `pdfium-render 0.9.6` 里是 `load_pdf_from_reader(File)`，每次 `FPDF_FILEACCESS` 回调直接 `seek+read`。阶段0尾段前 32 个条目是 300–500MB 扫描版 PDF，一个 377MB PDF 冷盘被读出 **1,299MB / 54,522 次读**（约 3.5× 读放大、平均 24KB/次），单篇冷盘 29.146s、热盘 0.139s；8 并发 worker 在机械盘上超过 60s 超时，每 32 条尾段小批 17–138s（前 4 批 128 条耗 248s），而 13:40 旧版整文件读尾段 3,705 条约 10 分钟。
+- 曾试错：给 `load_pdf_from_reader` 套单块对齐预读缓存（8MiB）——pdfium 在对象表与页数据间反复跳转，单块缓存不断换入换出，8 个 worker 一度把 `ReadTransferCount` 推高到 **34GB / 17,241 次读**（热缓存也耗 6s+/篇），比直接按需读更糟，已放弃。
+- 约定（最终方案）：`pdf_worker::load_doc` 以 `WHOLE_READ_PDF_MIN_BYTES = 64MiB` 为界混合：**≥64MB 大 PDF 先 `std::fs::read` 整文件一次顺序读入再 `load_pdf_from_byte_vec`**（机械盘顺序读 180–200MB/s，988MB 冷门扫描 PDF 实测 7.549s 返回 NONE）；**<64MB 小/中 PDF 继续 `load_pdf_from_file` 按需读**（扫描件不白读图片流；中文路径/长路径仍走 Rust `File::open` 的 custom document 回调）。10 个 3–35MB 真实 PDF 输出哈希/NONE 与旧版一致，`findx2-content --lib` 133 passed。不要单块大预读、也不要对 ≤50MB 扫描件无脑整读。

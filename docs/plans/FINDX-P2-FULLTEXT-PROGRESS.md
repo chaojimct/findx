@@ -331,3 +331,15 @@
   - 新增单测 `pdf_read_chunk_size_scales_with_file_and_is_bounded`、`cached_pdf_reader_handles_cross_chunk_reads_and_seeks`（`cargo test -p findx2-cli --bin pdf-worker` 2 passed）；重建 debug pdf-worker 后 `findx2-content --lib` **133 passed / 0 failed / 1 ignored**（含 `pool_preserves_text_for_non_ascii_pdf_path`、`pool_reports_no_text_layer_as_worker_none`）。
   - release 仅重建 `pdf-worker.exe`（2026-12-27 18:30:39，4,608,512 B，SHA256 `CF13DBFFFC89B3F29A0529CC04078A8F16446BAED197F77ED67FEC12563DB22F`）；`findx2-service.exe` 仍为 `7DC49760…`。
 - [ ] **下一步**：需再次 UAC 只更新 `pdf-worker.exe` 后重跑全量，验证阶段0尾段大 PDF 不再超时风暴；继续压阶段0小文件（248s）与阶段1 吞吐；WinShun 同机同语料 A/B、promote/回滚实库演练仍未完成。P2 整体维持 **约 75%**。
+
+### 更正（19:05）：单块预读缓存反而放大到 34GB 读，改为 ≥64MB 整读 / 小 PDF 按需混合
+
+- 第二次全量验证（18:50:55–18:57 取消，部署 `1e7e185` 的块缓存 pdf-worker）：
+  - 阶段0小文件 0..100000 **111s**（成功 83,277 / 失败 167 / 跳过 14,310，其中缺失路径 7,963；`is_path_missing` 归 skipped 生效），100000..124828 **82s**，小文件合计 **193s**（较 18:16 轮 248s 快 55s）。
+  - 但尾段首批 32 条仍耗 **103s**（成功 7 / 失败 23 / 跳过 2）；采样 pdf-worker `ReadTransferCount` 出现 **34,618MB / 17,241 次读**（单进程），原因是 8MiB 单块缓存被 pdfium 在对象表与页数据间反复跳转不断驱逐，读放大从 1.3GB 恶化到 30GB+（热缓存 361MB PDF 仍 6.21s，实为 34GB 内存拷贝所致，并非冷盘收益）。
+- 最终修复（`crates/findx2-cli/src/bin/pdf_worker.rs`）：
+  - `WHOLE_READ_PDF_MIN_BYTES = 64MiB` 阈值：`>=64MB` 的大 PDF 先用 `std::fs::read` 整文件顺序读一次再 `load_pdf_from_byte_vec`；`<64MB` 保持 `load_pdf_from_file` 按需读（不白读扫描件图片流；中文路径不受影响）。
+  - 988MB 冷门扫描 PDF（不在本次候选内，未缓存）整读+扫描返回 NONE **7.549s**（约 131MB/s 顺序读）；10 个 3–35MB 真实 PDF 与按需旧版输出哈希/NONE 全一致。
+  - 单测改为 `whole_read_pdf_threshold_only_applies_to_large_files`（`cargo test -p findx2-cli --bin pdf-worker` 1 passed）；重建 debug pdf-worker 后 `findx2-content --lib` **133 passed / 0 failed / 1 ignored**。
+  - release `pdf-worker.exe` 重建：18:59:08，4,609,536 B，SHA256 `5C64F2E764A5AFC138E401C2675CCFD69C9190A6E944791FB6B47FD2BAB4149C`（**需再次 UAC 覆盖线上 `CF13DBFF…` 坏版本**，`findx2-service.exe` 仍 `7DC49760…`）。
+- [ ] 待部署 5C64F2E7 后重跑全量，确认尾段首批耗时从 103–138s 降至与整文件读同量级，并继续压阶段0 193–248s 与阶段1；P2 约 75%。
