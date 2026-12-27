@@ -298,3 +298,14 @@
 - [x] **启动全量构建前检查索引卷与内容卷余量**（`crates/findx2-service/src/content_index.rs`）：`start_build_scope()` 在停增量/进入 Building 前检查 `index.bin` 所在卷 ≥3 GiB（v6 一代快照实测约 1.6 GiB，上次 C: 仅余 2.1GB 放行后触发 ENOSPC 热重试与 75–97s 搜索阻塞）和内容目标卷 ≥2 GiB；不足直接返回明确错误，不改变运行状态。
 - [x] **本轮测试**：`findx2-content --lib` **131 passed / 0 failed / 1 ignored**（含新增 `reset_reaps_idle_workers_and_pool_stays_usable`）；`findx2-content --test w5_doctext_fingerprint` **4 passed / 0 failed**（新增 `duplicate_docx_gets_text_fingerprint_and_shared_compressed_text`：两个同内容 docx 均成功抽取、各可搜到正文、轻量引擎 `prints=1` 共享压缩文本）；`findx2-service content_index` **21 passed / 0 failed**（新增 `build_preflight_rejects_low_index_or_content_volume_free_space`）。本轮未重建 release、未部署、未重跑全量，生产仍为 13:40 构建 + 旧 Tantivy。
 - [ ] **下一步**：P2 整体维持 **约 75%**（不因本轮工程修复上调，核心吞吐/搜索可用性/WinShun 同机对照仍未验收）。剩余高优先级：①在 SYSTEM 全量构建中验证本轮富文档免预读/WINSHUN profile 对阶段0 墙钟的真实改善并记录数字；②继续压 PDF/Office 抽取架构瓶颈（逐文件 IPC、批次 barrier、扫描 PDF 空跑）；③构建与搜索同进程的锁/CPU 隔离；④重建 release 后需 UAC 部署再实测；⑤WinShun 同机 A/B 与 promote/回滚实库演练。
+
+## 2026-12-27 PDF worker 按需读取文件（不再整文件读入内存）
+
+- [x] **`pdf_worker::load_doc` 改用 `pdfium.load_pdf_from_file`（自定义 reader 按需读块）**（`crates/findx2-cli/src/bin/pdf_worker.rs`）：此前每次抽取（以及预览 `--boxes`）都先 `std::fs::read(path)` 把整个 PDF 复制进 `Vec<u8>` 再 `load_pdf_from_byte_vec`，3–50MB 大 PDF / 扫描件会白读并驻留整文件；`FPDF_LoadDocument` 直接传路径在 Windows 上不支持非 ASCII，但 `load_pdf_from_file` 是先由 Rust `File::open`（Unicode 路径）再用 `FPDF_LoadCustomDocument` 回调，中文路径/长路径均可，且 pdfium 只读取实际访问的块。
+- [x] **实测 A/B（本机，10 个真实 PDF，28.5–38.2MB，合计约 325MB；旧版为 13:41 release，新版为当前源码 release）**：
+  - 首次读取（含从 D: 机械盘读文件）：旧 **4.435s**（成功 3 / 无文本层 7）→ 新 **1.887s**（成功 3 / 无文本层 7），**约 2.35×**。
+  - 已进系统缓存后复测：新版 **1.201s**，旧版 **1.306s**（热态主要省 CPU/内存拷贝，收益较小；真正收益在冷盘避免整文件读）。
+  - 7 个图文/扫描版大 PDF 无文本层：旧 0.204–0.446s/个（整文件读+逐页文本检查），新 **0.014–0.019s/个**（仅打开文档/页树，不读图片流）；用 `--boxes` 的 `pagelens` 模式核对 3 个样本，旧/新页数一致（76 / 14 / 96 页），确认均成功打开而非加载失败。
+  - 3 个有文本层 PDF 输出正文 **SHA-256 完全一致**（`804b0c625181` / `0236e7fc177d` / `ef4a721ef88a`），无功能回归；中文文件名全部正常。
+- [x] **新增回归单测**（`crates/findx2-content/src/pdf_pool.rs`）：`pool_preserves_text_for_non_ascii_pdf_path`（中文目录+中文文件名）、`pool_reports_no_text_layer_as_worker_none`（无文本层 PDF 必须返回 `Ok(None)` 而非加载/基础设施错误）。重建 debug `pdf-worker.exe` 后定向 4 passed；`findx2-content --lib` **133 passed / 0 failed / 1 ignored**；`w5_doctext_fingerprint` **4 passed / 0 failed**。
+- [ ] **未做/下一步**：release 已重建但未部署：`findx2-service.exe` 59,578,368 B / SHA256 `E127042C...`（含 `d6544c1`、`3898cd6` 与本轮）、`pdf-worker.exe` 4,608,512 B / SHA256 `A27E1D1C...`、`findx2.exe` 26,415,104 B / SHA256 `A9CC647C...`，均为 2026-12-27 16:40–16:41 构建；本轮未 UAC 部署/未重跑全量。P2 整体维持 **约 75%**；下一步优先在 SYSTEM 全量构建中验证冷盘 PDF 阶段0/尾段墙钟改善，并继续压 Office/PDF 抽取与构建期搜索阻塞。

@@ -410,4 +410,43 @@ trailer<</Root 1 0 R>>";
         let text = pool.extract(&p).expect("最小 PDF 应解出文本");
         assert!(text.contains("hello pool"), "{text:?}");
     }
+
+    #[test]
+    fn pool_preserves_text_for_non_ascii_pdf_path() {
+        if worker_exe_for_test().is_none() {
+            eprintln!("SKIP: pdf-worker 未构建（先 cargo build -p findx2-cli --bin pdf-worker）");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("中文目录");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("测试文档.pdf");
+        std::fs::write(&p, TINY_PDF).unwrap();
+        let pool = global().expect("worker 存在时池应可用");
+        let text = pool.extract(&p).expect("非 ASCII 路径 PDF 应解出文本");
+        assert!(text.contains("hello pool"), "{text:?}");
+    }
+
+    #[test]
+    fn pool_reports_no_text_layer_as_worker_none() {
+        if worker_exe_for_test().is_none() {
+            eprintln!("SKIP: pdf-worker 未构建（先 cargo build -p findx2-cli --bin pdf-worker）");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("no-text.pdf");
+        // 单页无文字 PDF：验证按需文件读取仍能成功打开文档，且「无文本层」
+        // 走 Ok(None) 而不是加载失败/基础设施错误（后者会触发慢兜底）。
+        const NO_TEXT_PDF: &[u8] = b"%PDF-1.4
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R>>endobj
+4 0 obj<</Length 0>>stream
+endstream
+endobj
+trailer<</Root 1 0 R>>";
+        std::fs::write(&p, NO_TEXT_PDF).unwrap();
+        let pool = global().expect("worker 存在时池应可用");
+        assert_eq!(pool.extract_opt(&p).unwrap(), None);
+    }
 }

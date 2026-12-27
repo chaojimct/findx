@@ -284,15 +284,16 @@ struct BoxesReply {
     page_h: f32,
 }
 
-/// 读成字节再交给 pdfium：`FPDF_LoadDocument` 在 Windows 上不接受非 ASCII 路径
-/// （实测中文文件名一律加载失败，最终回退 `pdf-extract` → GBK 编码 panic）。
-/// 走内存加载绕开路径编码，顺带不受 MAX_PATH 限制。
+/// 用 Rust 打开文件后交给 pdfium 的自定义读取器按需读取，而不是把整个文件
+/// 先读成一个 `Vec<u8>`：`FPDF_LoadDocument` 在 Windows 上不接受非 ASCII 路径，
+/// 但 `FPDF_LoadCustomDocument` 的文件句柄来自 Rust `File::open`，中文路径和
+/// MAX_PATH 都不受影响。对 3–50MB 的大 PDF/扫描件，不再每次把全文件复制进
+/// 内存，只读 pdfium 实际访问的块，显著降低峰值内存和一次性读盘量。
 fn load_doc<'a>(
     pdfium: &'a pdfium_render::prelude::Pdfium,
     path: &str,
 ) -> Option<pdfium_render::prelude::PdfDocument<'a>> {
-    let bytes = std::fs::read(path).ok()?;
-    pdfium.load_pdf_from_byte_vec(bytes, None).ok()
+    pdfium.load_pdf_from_file(std::path::Path::new(path), None).ok()
 }
 
 /// 单页命中框：逐字重建文本（保证字↔框 1:1，不依赖 `all()` 的 rect 抽取顺序），

@@ -74,3 +74,8 @@
 
 - 现象（2026-12-27）：内容索引写 D:，但 `index.bin` 的 v6 代际快照写在 C:（一代约 1.6GB，失败重试走 full_snapshot）；C: 仅余 2.1GB 时允许构建，触发约 5,588 条 ENOSPC、快照 5s 热重试和 75–97s 搜索阻塞。
 - 约定：`start_build_scope()` 进入 Building 前检查索引卷 ≥3GiB、内容目标卷 ≥2GiB，不足直接报错并保持增量运行；不要只在构建循环里检查最终内容目录所在卷。
+
+## PDF worker 不要先 `std::fs::read` 整个文件再交给 pdfium
+
+- 现象（2026-12-27 实测）：`pdf_worker::load_doc` 用 `std::fs::read` + `load_pdf_from_byte_vec` 规避中文路径，但每次抽取和预览都把 3–50MB PDF 整文件读入并驻留；10 个 28–38MB 真实 PDF 首次读取 4.435s，其中 7 个无文本层扫描/图册仅逐页查文本也要 0.2–0.44s/个。
+- 约定：`pdfium.load_pdf_from_file(path, None)` 是先由 Rust `File::open`（Unicode 路径 OK）再走 `FPDF_LoadCustomDocument` 回调按需读块，不是直传路径的 `FPDF_LoadDocument`，中文文件名/长路径不受影响；无文本层大 PDF 不再读图片流（实测降到 0.014–0.019s/个），有文本层输出逐字节一致（SHA-256 一致）。新增 `pdf_pool` 中文路径与无文本层 `Ok(None)` 回归单测；不要把「扫描件变快」误当成加载失败——可用 `--boxes` 的 `pagelens` 核对页数。
