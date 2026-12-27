@@ -85,3 +85,8 @@
 - 根因：`AdmissionStore::read()` 用 `parking_lot::RwLock::read()`；parking_lot writer 在 `lock_exclusive_slow` 先置 `WRITER_BIT` 再等旧读者退出。`persist_index_locked` 的 `NeedFull` 分支 `let store = engine.index_store(); v6_save_full_at(...)` 持 IndexStore 读锁做 1.6 GiB 压缩写盘，期间任一 USN watcher `write()` 置 `WRITER_BIT` 后，后续搜索 `read()` 全部排队到快照结束。
 - 约定：只读搜索/快照用 `read_recursive()` / `try_read_recursive()`（允许新读者越过等待中的 writer，数据互斥不变）；全量快照取锁前必须检查索引卷余量 ≥3 GiB（`MIN_FULL_SNAPSHOT_FREE_BYTES`），不足交给检查点退避，不要在 ENOSPC 盘上反复启动 1.6 GiB 快照。
 - 注意：`findx2-core` 的磁盘满注入测试会污染并行写盘测试，跑 core lib 用 `-- --test-threads=1`。
+
+## 不要直接把未缓冲 File 交给 pdfium 按需读取：大 PDF 会读放大 3.5×、5 万次零碎小读
+
+- 现象（2026-12-27 18:16–18:25 全量构建实测）：`pdfium.load_pdf_from_file` 在 `pdfium-render 0.9.6` 里是 `load_pdf_from_reader(File)`，每次 `FPDF_FILEACCESS` 回调直接 `seek+read`。阶段0尾段排序后前 32 个条目是 300–500MB 扫描版 PDF，一个 377MB PDF 冷盘被读出 **1,299MB / 54,522 次读**（约 3.5× 读放大、平均 24KB/次），单篇冷盘 29.146s，热盘 0.139s；8 并发 worker 在机械盘上直接超过 60s 超时，每 32 条尾段小批耗时 17–138s（前 4 批 128 条耗 248s），而 13:40 旧版整文件读尾段 3,705 条约 10 分钟。
+- 约定：`pdf_worker::load_doc` 使用自定义 `PdfFileReader`（`Read+Seek` 块缓存）包住 `File`，再交给 `load_pdf_from_reader`。块大小 `next_power_of_two(clamp(len/64, 64KiB, 8MiB))`：377MB 文件按 8MiB 对齐块读取，小文件维持 64KiB；同一块内重复读命中内存，跨块顺序读合并。实测同类 361MB 扫描 PDF 冷盘 **29.146s → 6.210s（4.7×）**，热盘 0.624s；10 个 3–35MB 真实 PDF 新旧输出哈希/NONE 完全一致。不要退回直接 `load_pdf_from_file`，也不要在 worker 里无脑整文件 `fs::read`（小/中扫描件会白读图片流）。

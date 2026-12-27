@@ -316,3 +316,18 @@
 - [x] **修复二：全量快照 3 GiB 运行期空间守卫（`crates/findx2-service/src/run.rs`）**：`NeedFull` 分支在取 `engine.index_store()` 之前检查 `index.bin` 所在卷可用空间，`MIN_FULL_SNAPSHOT_FREE_BYTES = 3 GiB`；不足时直接返回明确错误，由 `CheckpointRetryState` 退避，避免在 C 盘 ENOSPC 时反复启动 1.6 GiB 注定失败的快照（上次 14:05 仅剩约 2.1 GiB 仍放行）。新增纯函数 `full_snapshot_space_ok` 与测试 `full_snapshot_space_guard_requires_three_gibibytes`。
 - [x] **测试**：`findx2-core --lib -- --test-threads=1` **141 passed / 0 failed / 10 ignored**（34.13s）；`findx2-service --bin findx2-service full_snapshot_space_guard` **1 passed**；`checkpoint_fence` 定向串行 **8 passed**（磁盘满注入测试会污染并行写盘测试，源码 `persist_tx.rs` 已有注释，需串行跑 core lib）。本轮未 UAC 部署、未改生产索引、未重启服务。
 - [ ] **release 已重建（未部署）**：`findx2-service.exe` 59,580,416 B / 2026-12-27 17:41:51 / SHA256 `7DC49760...`（含 `d6544c1`、`3898cd6`、`bc5e41b` 与本轮两项修复）；`findx2.exe` 26,415,104 B / 17:42:10 / SHA256 `12C12454...`；`pdf-worker.exe` SHA256 `A27E1D1C...`（未变）。P2 整体维持 **约 75%**；下一步需 UAC 部署后重跑 SYSTEM 全量构建，观察构建期间搜索 `blocking_ms` 是否从 75–97s 降到正常量级，并继续验证冷盘 PDF 按需读取对阶段0/尾段墙钟的真实改善。
+
+## 2026-12-27 部署后全量实测：搜索阻塞修复有效，但按需读取导致大 PDF 读放大回归并修复
+
+- [x] **UAC 部署 17:41 release 成功（18:13:32–18:14:10）**：`findx2-service.exe` SHA256 `7DC49760…`、`pdf-worker.exe` `A27E1D1C…` 上线；旧进程 82168/92132 在 StopPending 20s 后被强制结束，新服务 PID 67296 加载 1,382.9 万条索引 9.69s，旧 Tantivy 内容索引仍在线；21 个残留 pdf-worker 随旧进程清理。
+- [x] **全量构建 18:16:47 启动，18:25 取消**：
+  - 规划 5.5s（复用 LCN/MFT 缓存），阶段0 0..100000 片 **134s**（成功 91,584 / 失败 240 / 跳过 5,803，MFT raw 命中 78,954/回退 303=99.62%），100000..124532 片 **114s**（累计成功 109,807 / 失败 610 / 跳过 10,410）；阶段0 小文件合计 **248s**（13:06 两次实测 84.5s+87s，但当时可能有前次构建残留缓存，冷盘口径待复核）。
+  - 构建期间搜索探测 **blocking_ms=229ms**（此前同窗口 59,602–97,181ms），说明 `read_recursive` 读者插队修复生效；但本轮未等到全量快照 NeedFull 场景。
+  - 阶段0 尾段 3,705 条中前 192 条：18:21:03→18:25:36 共 4 分 33 秒，4 个小批分别 138s / 44s / 49s / 17s，成功仅 +87 / 失败 +63 / 跳过 +42；失败集中在 300–500MB 扫描版 PDF。
+  - 根因实证：`Win32_Process` 采样 pdf-worker 读盘 `ReadTransferCount=1299MB / ReadOperationCount=54,522`（377MB 文件），热盘 0.139s、冷盘 29.146s；即 `pdfium.load_pdf_from_file` 未缓冲回调产生海量小读+3.5× 读放大，8 并发机械盘下集体超 60s 超时。上一次 13:40 构建用整文件读时尾段 3,705 条约 10 分钟即跑完，证明这是 `bc5e41b` 按需读取引入的回归。
+- [x] **修复：`pdf_worker::load_doc` 增加块缓存读取器 `PdfFileReader`**（`crates/findx2-cli/src/bin/pdf_worker.rs`）：
+  - 实现 `Read+Seek`，按 `next_power_of_two(clamp(len/64, 64KiB, 8MiB))` 对齐块缓存文件内容；pdfium 多次回访同块命中内存，跨块合并大块读，同时保留只读实际访问区域。
+  - 真实 A/B（377MB vs 361MB 扫描版 PDF，均无文本层）：冷盘旧 **29.146s**（且读放大 1.3GB）→ 新 **6.210s**（4.7×），热盘新 0.624s；10 个 3–35MB 真实 PDF 新旧 worker 输出 SHA-256/NONE 完全一致。
+  - 新增单测 `pdf_read_chunk_size_scales_with_file_and_is_bounded`、`cached_pdf_reader_handles_cross_chunk_reads_and_seeks`（`cargo test -p findx2-cli --bin pdf-worker` 2 passed）；重建 debug pdf-worker 后 `findx2-content --lib` **133 passed / 0 failed / 1 ignored**（含 `pool_preserves_text_for_non_ascii_pdf_path`、`pool_reports_no_text_layer_as_worker_none`）。
+  - release 仅重建 `pdf-worker.exe`（2026-12-27 18:30:39，4,608,512 B，SHA256 `CF13DBFFFC89B3F29A0529CC04078A8F16446BAED197F77ED67FEC12563DB22F`）；`findx2-service.exe` 仍为 `7DC49760…`。
+- [ ] **下一步**：需再次 UAC 只更新 `pdf-worker.exe` 后重跑全量，验证阶段0尾段大 PDF 不再超时风暴；继续压阶段0小文件（248s）与阶段1 吞吐；WinShun 同机同语料 A/B、promote/回滚实库演练仍未完成。P2 整体维持 **约 75%**。
