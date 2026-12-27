@@ -127,6 +127,71 @@ fn prefetch_batch(
     bulk.prefetch(&reqs)
 }
 
+/// 富文档顺序预热：单篇超过这个体积就不预热。大文件在 worker 里本来就是一整篇
+/// 顺序读（`WHOLE_READ_PDF_MIN_BYTES = 0`），提前读一遍只会把页缓存挤爆。
+const WARM_RICH_MAX_BYTES: u64 = 96 * 1024 * 1024;
+
+/// 预热结果：篇数、字节数，以及**打开**与**读取**各自耗掉的微秒。
+///
+/// 拆开这两个量是因为它们指向完全不同的优化：open 大 → 每个文件都要按路径解析
+/// 目录项（冷盘每篇 open 数百毫秒，机械盘 MFT 碎片），只能改成按 FRN/LCN 直读；
+/// read 大 → 是真吞吐上限，只能靠减少重复读或换介质。
+#[derive(Debug, Default, Clone, Copy)]
+struct WarmStats {
+    docs: u64,
+    bytes: u64,
+    open_us: u64,
+    read_us: u64,
+}
+
+/// 富文档（PDF / Office / IFilter / 图片 OCR）的顺序预热：按批次里的物理序
+/// **整篇读一遍再丢弃**，只把内容留在系统页缓存里。
+///
+/// 为什么需要它：阶段 0 的富文档不是走 bulk 整读，而是把**路径**交给 pdfium /
+/// Office worker，worker 各自 open + read。批次按 LCN 排好序也没用——每个 worker
+/// 都在自己那一刻去随机寻道，机械盘上实测 8 线程只有约 1.1 路并发（互相把磁头拽
+/// 回去），热盘同为 1200 篇 257.6 docs/s，冷盘只有 16.4 docs/s。把读盘收拢到
+/// **一条按物理序推进的线程**上，盘上就只有一遍顺序读，worker 的 read 命中页缓存。
+///
+/// 预热只读不解析，失败静默跳过（文件被删/占用交给抽取侧统计）。
+fn warm_rich_batch(batch: &[PlanItem]) -> WarmStats {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut st = WarmStats::default();
+    for item in batch {
+        if item.size == 0 || item.size > WARM_RICH_MAX_BYTES {
+            continue;
+        }
+        // 纯文本走 bulk 整读预取（字节会被真正用上），这里只负责喂 worker 的那些。
+        let ext = ext_lower_of(&item.path);
+        if crate::bulk::bytes_extractable(&ext) {
+            continue;
+        }
+        if should_extract_known(Path::new(&item.path), item.size, item.attrs).is_none() {
+            continue;
+        }
+        let t_open = std::time::Instant::now();
+        let opened = std::fs::File::open(&item.path);
+        st.open_us += t_open.elapsed().as_micros() as u64;
+        let Ok(mut f) = opened else {
+            continue;
+        };
+        use std::io::Read;
+        let mut total = 0u64;
+        let t_read = std::time::Instant::now();
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => total += n as u64,
+                Err(_) => break,
+            }
+        }
+        st.read_us += t_read.elapsed().as_micros() as u64;
+        st.docs += 1;
+        st.bytes += total;
+    }
+    st
+}
+
 /// PDF 抽取诊断：全盘只有几千个 PDF，却出现「索引里搜得到文件名、搜不到正文」
 /// 且失败样本里看不到一条 PDF 的情况，说明它们在某个环节被静默吞掉了。
 /// 这里按条数限流打前 30 条，三条路径（跳过/失败/成功）各记一行，一轮构建就能定论。
@@ -202,6 +267,15 @@ pub struct BuildStats {
     /// `(count, extract_us)`。用于区分「卡在 pdfium 池」「卡在 IFilter 池」还是
     /// 「卡在纯文本读盘」，而不是只有一个笼统的 `extract_us`。
     pub per_ext: BTreeMap<String, (u64, u64)>,
+    /// 富文档顺序预热：预取线程按物理序把文档整篇读进页缓存后丢弃字节的篇数与字节数。
+    /// 它读盘**一次**（顺序），worker 再读时命中内存；没有它，worker 自己按路径读
+    /// 就是每篇一次随机寻道（机械盘实测 16.4 docs/s vs 热盘 88.7 docs/s）。
+    pub warm_docs: u64,
+    pub warm_bytes: u64,
+    /// 预热的耗时拆分：`open_us` 是按路径解析并打开文件的累计（目录/元数据随机读），
+    /// `read_us` 是真正读数据的累计。两者对应的优化方向完全不同，不能合并。
+    pub warm_open_us: u64,
+    pub warm_read_us: u64,
     /// bulk 回退原因样本（前 100 条）。
     pub bulk_fallback_reasons: Vec<String>,
     /// 前 100 个失败样本（路径 + 原因），供诊断失败构成用；多了不存。
@@ -1426,6 +1500,20 @@ impl ContentBuilder {
         std::env::var("FINDX_DEDUPE").as_deref().map(str::trim),
         Ok("0") | Ok("off") | Ok("false")
     );
+    // 富文档顺序预热开关：默认开。热盘上它只是多一遍页缓存命中，冷盘/机械盘上
+    // 它把「每篇一次随机寻道」换成「一遍顺序读」，实测冷热差 15–25×。
+    let warm_rich = !matches!(
+        std::env::var("FINDX_WARM_RICH").as_deref().map(str::trim),
+        Ok("0") | Ok("off") | Ok("false")
+    );
+    let warm_docs = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let warm_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let warm_open_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let warm_read_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let warm_docs_pf = warm_docs.clone();
+    let warm_bytes_pf = warm_bytes.clone();
+    let warm_open_us_pf = warm_open_us.clone();
+    let warm_read_us_pf = warm_read_us.clone();
 
     std::thread::scope(|scope| {
         // 生产者：分批并行抽取，结果入队。
@@ -1451,6 +1539,18 @@ impl ContentBuilder {
                 let pf_handle = pf.spawn(move || {
                     for ci in pf_req_rx {
                         let map = prefetch_batch(chunks_for_pf[ci], bulk_for_pf, crowded_for_pf);
+                        // 同一批里先把富文档按物理序读进页缓存，再交批次给生产者。
+                        // 顺序必须与 prefetch_batch 一致地按 batch 顺序推进，才等于
+                        // 盘上的 LCN 升序；两者都在同一线程上，不会互相抢磁头。
+                        if warm_rich {
+                            let w = warm_rich_batch(chunks_for_pf[ci]);
+                            if w.docs > 0 {
+                                warm_docs_pf.fetch_add(w.docs, Ordering::Relaxed);
+                                warm_bytes_pf.fetch_add(w.bytes, Ordering::Relaxed);
+                                warm_open_us_pf.fetch_add(w.open_us, Ordering::Relaxed);
+                                warm_read_us_pf.fetch_add(w.read_us, Ordering::Relaxed);
+                            }
+                        }
                         if pf_res_tx.send((ci, map)).is_err() {
                             break;
                         }
@@ -2031,6 +2131,11 @@ impl ContentBuilder {
         let _ = producer.join();
     });
 
+    st.warm_docs = warm_docs.load(Ordering::Relaxed);
+    st.warm_bytes = warm_bytes.load(Ordering::Relaxed);
+    st.warm_open_us = warm_open_us.load(Ordering::Relaxed);
+    st.warm_read_us = warm_read_us.load(Ordering::Relaxed);
+
     // 阶段耗时汇总：调并发 / 批大小 / 排序顺序之前先看这两行，别再盲调。
     if st.stat_us + st.extract_us + st.send_us + st.index_us + st.commit_us + st.open_us > 0 {
         let s = |us: u64| us as f64 / 1e6;
@@ -2058,6 +2163,18 @@ impl ContentBuilder {
                 .collect::<Vec<_>>()
                 .join(" · ");
             findx2_core::progress!("内容索引按卷：{line}");
+        }
+        // 富文档顺序预热：给了篇数/字节，就能和 `per_ext` 的抽取耗时对照——
+        // 预热覆盖到的格式（pdf/office）若仍慢，说明慢在解析不在读盘。
+        if st.warm_docs > 0 {
+            findx2_core::progress!(
+                "内容索引预热：{} 篇 / {:.1} MB 已按物理序读入页缓存（open {:.1}s · read {:.1}s，{:.1} ms/篇）",
+                st.warm_docs,
+                st.warm_bytes as f64 / (1024.0 * 1024.0),
+                st.warm_open_us as f64 / 1e6,
+                st.warm_read_us as f64 / 1e6,
+                (st.warm_open_us + st.warm_read_us) as f64 / 1000.0 / st.warm_docs as f64
+            );
         }
         // 按格式：一眼看出是 pdfium 池、IFilter 池还是纯文本读盘在吃掉墙钟。
         if !st.per_ext.is_empty() {
@@ -2223,7 +2340,54 @@ mod tests {
         assert_eq!(ext_kind_of(r"D:\a\README"), "text");
     }
 
-    fn plan_item(volume: &str, path: &str) -> PlanItem {        PlanItem {
+    /// 预热只吃富文档：纯文本走 bulk 整读预取（字节会被真正用上），超限大文件
+    /// 由 worker 自己整读。这条单测锁的是「别把 44.9GB 富文档再读第二遍」。
+    #[test]
+    fn warm_rich_batch_reads_rich_docs_and_skips_plain_and_oversized() {
+        // 同进程里别的用例会改全局索引口径（`set_index_kinds` / 大小上限），
+        // 不先钉回全量就会随用例执行顺序偶发失配。
+        crate::extract::set_index_kinds(0);
+        crate::extract::set_size_limit_profile(crate::extract::SizeLimitProfile::FindxDefault);
+        let dir = std::env::temp_dir().join(format!(
+            "findx2-warm-rich-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("a.pdf");
+        let txt = dir.join("b.txt");
+        std::fs::write(&pdf, b"%PDF-1.4 warm me").unwrap();
+        std::fs::write(&txt, b"plain text goes through bulk prefetch").unwrap();
+
+        let mk = |path: &std::path::Path, size: u64| {
+            let mut it = plan_item("C:", &path.to_string_lossy());
+            it.size = size;
+            it
+        };
+        let pdf_size = std::fs::metadata(&pdf).unwrap().len();
+        let batch = vec![
+            mk(&pdf, pdf_size),
+            mk(&txt, 40),
+            // 超过 96MiB 的门槛但文件不存在：既不预热也不报错
+            mk(&dir.join("huge.pdf"), WARM_RICH_MAX_BYTES + 1),
+        ];
+        let pdf_eligible = crate::extract::should_extract_known(&pdf, pdf_size, 0).is_some();
+        let warm = warm_rich_batch(&batch);
+        // 纯文本与超限条目**任何情况下**都不该被预热（这两条不受全局口径影响）。
+        assert!(warm.docs <= 1, "纯文本/超限条目不该进预热: docs={}", warm.docs);
+        if pdf_eligible {
+            assert_eq!(warm.docs, 1, "富文档必须被预热");
+            assert_eq!(warm.bytes, pdf_size);
+            assert!(warm.read_us > 0, "预热必须真的读了一次数据");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn plan_item(volume: &str, path: &str) -> PlanItem {
+        PlanItem {
             frn: 0,
             dir_frn: 0,
             volume_key: volume.to_string(),

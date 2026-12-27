@@ -388,3 +388,30 @@
   3. 上述两项落地后仍需 UAC 部署 + SYSTEM 全量验证，才谈得上与 WinShun 同机同口径 A/B。
 - **阻塞（无变化）**：20:19 发起的 UAC 部署至今**未被确认**（`C:\ProgramData\FindX\uac-deploy-p2.log` 末条仍是 19:02:59 `P2_UAC_DEPLOY_OK`），线上仍是 `7DC49760…` service + `5C64F2E7…` worker（PID 59060）；本轮全部工作未部署、未触碰生产索引、未重启服务。
 - P2 整体维持 **约 78%**（不因诊断计量上调；性能验收仍未通过）。
+
+### 01:17–02:40 阶段：UAC 部署成功 + 富文档顺序预热（同输入实测 353s → 198s，1.8×）
+
+- **UAC 部署成功（01:17:29，用户确认弹窗）**：`findx2-service.exe` SHA256 `F411A4BB978FE4D7358E7C995A93854957EC6FBA2E70EB6FB0DE4B6B0104EE58`（59,726,848 B，含 `7a356b6` 双缓冲预取 + `6c2d92f` 全 PDF 整读 + `9923f88` 按格式计量）、`pdf-worker.exe` `DF1690CD0DEDC2A8353B75BC87CFC24F93B9DDC2F655F0C0F04AD9AABDFCCAEE`（4,611,584 B）、`pdfium.dll` 未变；备份 `C:\ProgramData\FindX\backup\findx2-service-20261228-011706.exe`（旧 `7DC49760…`）。服务 PID **30696**，健康检查 `P2_UAC_DEPLOY_OK`。此前 20:19、02:xx 几次发起的部署因未确认而作废，本轮是第一次真正上线。
+- **新增富文档顺序预热**（`crates/findx2-content/src/build.rs`）：
+  - `warm_rich_batch()`：在既有 preload 线程上，按批次内**物理序**把富文档整篇读一遍再丢弃字节，只把内容留在系统页缓存；worker 随后按路径读时命中内存。单篇上限 `WARM_RICH_MAX_BYTES = 96 MiB`（更大的由 worker 自己整读，预热只会挤缓存）；纯文本仍走 `bulk.prefetch`（字节会被真正用上）；`should_extract_known` 不可抽取的一律跳过。
+  - 开关 `FINDX_WARM_RICH=0/off/false` 关闭，默认开。
+  - `WarmStats { docs, bytes, open_us, read_us }` → `BuildStats.warm_docs/warm_bytes/warm_open_us/warm_read_us`；构建收尾新增一行 `内容索引预热：N 篇 / X MB（open a s · read b s，c ms/篇）`。**open 与 read 必须分开**：两者对应的优化方向完全不同（前者按路径解析目录项，后者是吞吐上限）。
+  - 单测 `warm_rich_batch_reads_rich_docs_and_skips_plain_and_oversized`（纯文本与 >96MiB 条目不得进预热；全局口径被并发用例改动时按 `should_extract_known` 实测结果断言）。
+- **实测（非管理员、真实生产索引只读副本 `D:\build\idxcopy`、`--rich-only --threads 8 --order global`）**：
+  | 样本 | 预热 | 墙钟 | 吞吐 | 抽取(线程累计) | pdf | 预热自身 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | seed 31 / 1200 篇 | 关 | **353.2s** | 3.4 docs/s | 858.3s | 2076.5 ms/篇 | — |
+  | seed 31 / 1200 篇 | 开 | **197.6s** | 6.1 docs/s | 198.9s | 1095.9 ms/篇 | 831 篇/848.9MB，open 0.2s + read 13.6s = 16.6 ms/篇 |
+  | seed 51 / 1200 篇 | 开 | **46.7s** | 25.7 docs/s | 31.6s | 143.9 ms/篇 | 828 篇/763.7MB，open 25.0s + read 6.8s = 38.4 ms/篇 |
+  - **同输入对照（seed 31）**：353.2s → 197.6s，**1.8×**；抽取线程累计 858.3s → 198.9s（−77%），证明 8 路随机读被收敛成 1 路顺序读、抽取期 IO 等待基本清零。
+  - **剩余大头是「按路径 open」，不是读数据**：seed 51 里 open 25.0s 占预热 32s 的 78%、占总墙钟一半；read 只有 6.8s（763MB ≈ **112 MB/s**，盘本身不慢）。与此前 13–18ms/篇的 stat 结论同源：冷盘上路径解析（逐级目录项随机读）比数据本身贵。
+  - **重 PDF 样本（seed 31）预热后仍是 pdfium 解析主导**（1095.9 ms/篇）——那部分与 IO 无关，不能再用「读盘慢」解释。
+- **工具缺陷（新发现，必须记住）**：`content_bench_plan` 直接对**线上** `C:\ProgramData\FindX\index.bin` 开库（包括只做规划的 `--plan-order`），在服务运行时会**无限阻塞**在加载后的公共前缀：读满 1.08 GB 后 0 CPU、21 线程、「1 线程 Executive wait」，三次复现；同一份索引复制到 `D:\build\idxcopy` 后 **7.4s** 加载完成并正常跑完。后续所有基准一律跑副本；「基准工具只读打开、不得写/扩线上索引」列为待修项。
+- **测试**：`findx2-content --lib` **137 passed / 0 failed / 1 ignored**；`scripts/check_repo.ps1` 全绿。
+- **边界**：本轮未改生产索引、未在服务上触发全量构建；部署重启属 P2 部署动作。线上 `Status` 偶发 `blocking_ms=4143`（02:20），长持读锁问题仍未压。
+- **下一步（按实测排序）**：
+  1. 富文档**按 FRN 直读**：用 `BulkReader`（RawVolume，已有 `prefetch_mft` 能力）按 LCN/FRN 读字节交给 worker，彻底绕开按路径 open 的 30ms/篇；pdf 走 `load_pdf_from_byte_vec`（已有路径），docx/xlsx/pptx 走 zip 字节解析，ole/IFilter 暂留路径。
+  2. 重 PDF 的 pdfium 解析成本（1.1s/篇）单独评估（页数/图像流/是否可跳图）。
+  3. 轻量引擎入库侧补 `ingest_us` 计量。
+  4. 上述落地后 UAC 部署 + SYSTEM 全量验证，再谈 WinShun 同机同口径 A/B。
+- P2 整体 **约 80%**（预热这一工作包有同输入实测收益，才上调 2 个点；性能验收仍未达成）。
