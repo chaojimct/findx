@@ -360,3 +360,12 @@
 - **测试**：`findx2-windows` 预取单测 1 passed；`findx2-content --lib` 133 passed / 0 failed / 1 ignored（4.75s）；`pdf-worker` 单测 1 passed；`scripts/check_repo.ps1` 全部通过。
 - **产物**：release `findx2-service.exe` SHA256 `482A50502654A0C0CB71590A487C186288C37556C35AE145869B0DB01EE71CE3`，`pdf-worker.exe` SHA256 `9E37123CC6386C394B73D983EE88B694F46FC5FD46ED99A4988C0FD5F67B861F`（均仅本地构建，未部署）。
 - **阻塞（需用户处理）**：20:07 发起 UAC 部署，UAC 确认未在 2 分钟内完成，已撤回；线上仍为 `7DC49760…` service + `5C64F2E7…` worker（PID 59060）。请点一次 UAC 后即可部署并触发全量构建，验证阶段1 D: 盘 400k..500k 是否从 102s 明显下降。
+
+### 20:19 阶段：预取与抽取双缓冲重叠 + 预取窗口 64→512MiB（已提交 `7a356b6`，待 UAC 部署实测）
+
+- **双缓冲预取流水线**（`crates/findx2-content/src/build.rs`）：抽 `prefetch_batch`，生产者额外起一条常驻 preload 线程；当前批在 rayon 抽取 + 入库时，后台线程按 LCN 顺序为下一批做 `BulkSession::prefetch`，两者从串行改为重叠；最后一批/取消时关闭请求通道自然回收（取消最多等当前批预取完成）。新增 `build_pipeline_double_buffers_across_many_small_batches`（7 篇按 `Some(2)` 切 4 批）通过，覆盖多批流水线与末批收尾。
+- **预取预算 64/128MiB → 512MiB 统一常量**（`findx2-windows::MFT_PREFETCH_BUDGET_BYTES`）：阶段0 每 1024 批纯文本平均约 256MiB，旧 64MiB 预算只预取前约 1/4 批，其余仍逐文件随机读；现整批尽量一次预取，`BulkReader::prefetch_mft` 与 `BulkSession::prefetch` 对齐同一上限。
+- **修复超大文件阻断后续预取**（`crates/findx2-content/src/bulk.rs`）：预取预算判定从 `break` 改为逐项 `continue`（抽 `BulkSession::select_prefetch_indices`），LCN 顺序中排前面的单个超大文件不再把整批后续小文件挡在预取之外；新增单测 `prefetch_selection_skips_oversized_item_without_blocking_later_files`。
+- **测试**：`findx2-content --lib` **135 passed / 0 failed / 1 ignored**；`findx2-windows --lib mft_prefetch` 1 passed；`--test cancel` 1 passed；`--test w5_doctext_fingerprint` 4 passed；`pwsh scripts/check_repo.ps1` 全部通过。
+- **release 重建（2026-12-27 20:18）**：`findx2-service.exe` SHA256 `DD04D3C14105163C74C3DEE22B1597B2675EA4AEF0C498BF7B81648AC31D2CE5`；`pdf-worker.exe` `D1967B503A9AE7D65CACFAC04980DE0045FCAD76DC994E3761F53FE16F4D729B`（整读版重编）；`findx2.exe` `233F2592F07D116BA539F68B41FC6CEC2DA9E84C5B0F2376A929041A428C6CC2`；`content_bench_plan.exe` `FEAF2987862010E00A30433699F553E356D9FFF57B5F8651E781A6B87846A27C`。
+- **[进行中] UAC 部署**：20:19 重新发起 `findx2-p2-uac-deploy.ps1`，等待用户点击 UAC 确认；确认后部署并把 UAC 回执与本轮全量实测数字补记在线下。
