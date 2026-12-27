@@ -2,7 +2,7 @@
 
 更新：2026-12-27
 
-目标：对齐 WinShun 的全文索引形态，把全文索引从 Tantivy 全量重写为轻量 gram/指纹/映射段引擎，目标 **本机约 107 万内容文档全量重建 ≤ 3 分钟**，常驻内存保持 **300–400MB 量级**。
+目标：对齐 WinShun 的全文索引形态，把全文索引从 Tantivy 全量重写为轻量 gram/指纹/映射段引擎。**验收标准以 WinShun 为对标（2026-12-27 用户确认）：同机同语料、同文件大小/类型口径下，首建墙钟与吞吐达到或超过 WinShun（仓库记录的 WinShun 对标值：38 万文件 16 s、顺序读 550→1070 MB/s），并保持常驻内存 300–400MB 量级。此前“约 107 万内容文档全量重建 ≤ 3 分钟”为内部自行设定、用于推进优化的参考线，不是 WinShun 指标，不再作为验收硬标准。**
 
 ## 前置（已完成）
 
@@ -201,3 +201,10 @@
   - 真实全量端到端 ≤3 分钟未达成/未验收；生产迁移 promote、旧 Tantivy 备份与 `content-index-rollback` 实库回退演练尚未执行（当前生产仍为旧 Tantivy）。
 
 - 当前整体：**P2 约 98%**（P2-1/2/3 完成；P2-4 已部署新二进制并完成首次 SYSTEM 实测/MFT 缓存，但真实全量重建耗时未达标且中途保护性中止，待优化阶段0/PDF 后重跑验收与实库迁移回退）。
+
+## 2026-12-27 验收标准纠正：按 WinShun 同口径对标，不把 3 分钟当硬指标
+
+- [x] **来源核查**：`≤3 分钟` 只出现在本台账第 5 行等 P2 自述里，是内部为了推进轻量引擎设定的参考目标；仓库没有 WinShun 的 3 分钟指标。`docs/plans/FINDX-2.8.x-ROADMAP.md` 第 105 行唯一记录的 WinShun 量化对标为「卷直读 bulk；38 万文件 16 s；E: 550→1070 MB/s」；第 111 行提到 `wsbench --verify`。
+- [x] **本机 WinShun 0.99.27 线索**：本机装有 `C:\Program Files\WinShun`；`C:\Users\Mact\AppData\Roaming\WinShun\WinShun.ini` 的 `[Content]` 配置为 `MaxFileSizeMB=2 / MaxCodeFileSizeMB=1 / MaxDataFileSizeMB=2 / MaxDocumentFileSizeMB=50 / Index=true`。上次 FindX 生产构建传入的是 `max_file_mb=0`（不限大小），把 27GB PDF/44.9GB 富文档全部纳入；口径不一致，不能直接对比，也不能拿「全量不限制大小」去套 WinShun 的 38 万文件/16 s。
+- [x] **新验收口径（用户确认）**：以 WinShun 为唯一对标，在**同机（MACT-HOME）、同语料范围/文件大小上限/类型过滤、同冷热条件**下，首建墙钟和吞吐达到或超过 WinShun；同时保持 FindX 的 `content:` 查询/摘要/高亮/拼音辅库/脏文档直读/在线增量兼容、旧索引可迁移可回退，常驻内存 300–400MB 量级。绝对吞吐（如 1070 MB/s）受磁盘物理上限影响（本机 D:/E: 是 SATA HDD），必须同盘实测对比或用相对倍率，不能拿别的机器的 SSD 数值硬套。
+- [ ] 下一步：先按 WinShun 的 `[Content]` 大小上限/类型口径算出 FindX 对应候选集并做同机 A/B；需要实测 WinShun 本机首建墙钟（安装目录未见 `wsbench`，需确认其 38 万/16 s 原始口径或构造同规模语料两边同跑），再针对阶段0/PDF 抽取与 RawVolume 直读优化，达到或超过 WinShun 后再做生产迁移与回退演练。
