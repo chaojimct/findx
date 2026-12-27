@@ -39,6 +39,9 @@ struct Worker {
     stdin: ChildStdin,
     rx: mpsc::Receiver<Result<Option<String>>>,
     reader: Option<JoinHandle<()>>,
+    /// Pool generation at spawn time; reset() invalidates workers checked out
+    /// across a build-end recycle so they are dropped on return, not pooled.
+    generation: u64,
     _job: Option<crate::sandbox::JobHandle>,
 }
 
@@ -53,6 +56,7 @@ struct PoolState {
     spawned: usize,
     consecutive_crashes: u32,
     disabled: bool,
+    generation: u64,
 }
 
 static GLOBAL: std::sync::OnceLock<Option<OfficePool>> = std::sync::OnceLock::new();
@@ -88,6 +92,7 @@ impl OfficePool {
                 spawned: 0,
                 consecutive_crashes: 0,
                 disabled: false,
+                generation: 0,
             }),
         })
     }
@@ -128,6 +133,7 @@ impl OfficePool {
             stdin,
             rx,
             reader: Some(reader),
+            generation: st.generation,
             _job: job,
         });
         st.spawned += 1;
@@ -190,6 +196,11 @@ impl OfficePool {
 
     fn checkin(&self, worker: Worker, ok: bool) {
         let mut st = self.inner.lock().expect("office pool 锁中毒");
+        if ok && worker.generation != st.generation {
+            drop(worker);
+            st.spawned = st.spawned.saturating_sub(1);
+            return;
+        }
         if ok {
             st.consecutive_crashes = 0;
             st.workers.push(worker);
@@ -200,6 +211,23 @@ impl OfficePool {
                 st.disabled = true;
             }
         }
+    }
+
+    /// 杀掉所有空闲 worker（构建收尾回收；下次 checkout 按需补位）。
+    pub fn reset(&self) {
+        let mut st = self.inner.lock().expect("office pool 锁中毒");
+        st.generation = st.generation.wrapping_add(1);
+        st.workers.clear();
+        st.spawned = 0;
+        st.consecutive_crashes = 0;
+        st.disabled = false;
+    }
+}
+
+/// 进程级重置（构建收尾回收常驻 worker）；池未初始化则无操作。
+pub fn reset_global() {
+    if let Some(Some(pool)) = GLOBAL.get() {
+        pool.reset();
     }
 }
 
@@ -287,6 +315,28 @@ mod tests {
         assert_eq!(resolve_pool_size(Some("12"), 16), 12);
         assert_eq!(resolve_pool_size(Some(" 0 "), 16), 1);
         assert_eq!(resolve_pool_size(Some("bad"), 10), 10);
+    }
+
+    #[test]
+    fn reset_reaps_idle_workers_and_pool_stays_usable() {
+        if crate::pdf_pool::worker_exe().is_none() {
+            eprintln!("SKIP: pdf-worker 未构建");
+            return;
+        }
+        let pool = OfficePool::new().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("tiny.docx");
+        tiny_docx(&p);
+        assert!(pool.extract_one(&p, "docx").unwrap().contains("w7 handle office"));
+        assert_eq!(pool.inner.lock().unwrap().workers.len(), 1);
+        assert_eq!(pool.inner.lock().unwrap().spawned, 1);
+        pool.reset();
+        let st = pool.inner.lock().unwrap();
+        assert_eq!(st.workers.len(), 0, "reset 后不应再有常驻 worker");
+        assert_eq!(st.spawned, 0);
+        drop(st);
+        // 回收后按需补位，池仍可正常抽取。
+        assert!(pool.extract_one(&p, "docx").unwrap().contains("w7 handle office"));
     }
 
     #[test]

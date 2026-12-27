@@ -87,3 +87,15 @@ pub use index::{
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// 构建收尾回收所有富文档 worker 池里的空闲常驻进程。
+///
+/// worker 进程池按需补位：构建结束后清掉空闲 worker 不影响后续增量抽取，
+/// 下次 checkout 会重新拉起；避免一次全量构建留下几十个 `pdf-worker.exe`
+/// 常驻占内存/句柄。正在被增量线程 checkout 的 worker 带旧 generation，
+/// 归还时自行退出，不会放回池里。
+pub fn recycle_extract_workers() {
+    pdf_pool::reset_global();
+    office_pool::reset_global();
+    ifilter_pool::reset_global();
+}

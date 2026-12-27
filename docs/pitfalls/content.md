@@ -59,3 +59,18 @@
 
 - 现象（2026-12-27 全量构建 300k–400k / 400k–500k 分片 failed 分别 +64,582 / +29,100）：`content_bench_plan --slice-probe` 显示 300k–400k 段 100,000 条里 37,601 条在 `C:\named_entities.rs\` 下，而该目录已从磁盘删除；索引残留条目在抽取时返回 NotFound，旧代码把它计入 `failed`，让失败数虚高且掩盖真实 PDF/Office 失败。规划阶段的 `entry_display_path` 失败/不匹配卷也没有样本。
 - 约定：`Error::is_path_missing()` 识别 IO NotFound（2/3）及 worker 的 missing 文本，归入 `skipped` 并单独累计 `BuildStats.missing`（断点也持久化，日志显示「含缺失路径」）；规划失败样本并入 `failed_samples`。不要把缺失路径算成抽取失败；诊断分片用 `--slice-probe`，不要在探针里逐条 `Path::exists()`（冷 HDD 十万条极慢）。
+
+## 富文档不要在 worker 前做采样指纹预读
+
+- 现象（2026-12-27 全量构建）：富文档（PDF/Office/图片）在进入 `pdf-worker` 前先调用 `fingerprint_path_sampled()` 做预去重；≤768KB 的小 Office 文档因此被整文件读一遍，随后 worker 再次读同一文件，阶段0 的 120,051 个富文档在机械盘上白白多一轮随机读与寻道。
+- 约定：预去重只对已经单次读入内存的纯文本计算 `fingerprint_bytes`；富文档抽取成功后再用正文 `fingerprint_bytes(text.as_bytes())` 作为 96-bit 指纹（与 `index.rs` 缺省回退一致），仍会在 `DocMeta.fingerprint` 与压缩文本段内去重。`dedup_hits` 只反映纯文本预去重，富文档重复样本会重复抽取但共享压缩文本。
+
+## 构建收尾必须回收富文档 worker，池 reset 要带 generation
+
+- 现象（2026-12-27 全量构建取消后）：全局 `PdfPool`/`OfficePool`/`IfilterPool` 持有空闲 worker 直到进程退出，一次构建留下 21 个常驻 `pdf-worker.exe`。
+- 约定：构建线程用 Drop guard 调用 `content::recycle_extract_workers()`；所有池 reset 时必须递增 generation，checkout 跨越 reset 的 worker 归还时按 generation 丢弃并扣减 `spawned`，不能塞回池或漏计数（否则增量线程借用期间会误杀/多拉 worker）。`reset_global()` 用 `GLOBAL.get()`，池未初始化不触发初始化。
+
+## 全量构建启动前要检查 index.bin 所在卷余量
+
+- 现象（2026-12-27）：内容索引写 D:，但 `index.bin` 的 v6 代际快照写在 C:（一代约 1.6GB，失败重试走 full_snapshot）；C: 仅余 2.1GB 时允许构建，触发约 5,588 条 ENOSPC、快照 5s 热重试和 75–97s 搜索阻塞。
+- 约定：`start_build_scope()` 进入 Building 前检查索引卷 ≥3GiB、内容目标卷 ≥2GiB，不足直接报错并保持增量运行；不要只在构建循环里检查最终内容目录所在卷。

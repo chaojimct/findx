@@ -1489,11 +1489,20 @@ impl ContentBuilder {
                                     None => extract_text(path),
                                 };
                                 // W5 内容指纹去重：同指纹只抽取一次（并发重复等待首个结果）。
+                                // 纯文本已在上面的单次读取里拿到 bytes，可直接算指纹；富文档
+                                // （PDF/Office/图片）之前用 fingerprint_path_sampled 在 worker
+                                // 解析前把文件再读一遍——小 Office 文档会整文件读两次，机械盘上
+                                // 把阶段 0 拖慢数分钟。改为抽取成功后按正文算指纹（与 index 层
+                                // fingerprint=None 时的回退一致），文档仍有 96-bit 指纹并可去重
+                                // 存储；重复富文档的提取不在预去重阶段拦截。
                                 let outcome: Option<std::result::Result<DedupOutcome, Error>> =
                                     if dedupe_on {
                                         let fp_opt = match fp {
                                             Some(f) => Some(f),
-                                            None => crate::doctext::fingerprint_path_sampled(path).ok(),
+                                            None if plain_bytes => {
+                                                crate::doctext::fingerprint_path_sampled(path).ok()
+                                            }
+                                            None => None,
                                         };
                                         if let Some(f) = fp_opt {
                                             let slot = {
@@ -1543,6 +1552,11 @@ impl ContentBuilder {
                                             raw_bytes: t.raw_bytes,
                                         }))
                                     };
+                                if fp.is_none() {
+                                    if let Some(Ok(DedupOutcome::Ok { text, .. })) = outcome.as_ref() {
+                                        fp = Some(crate::doctext::fingerprint_bytes(text.as_bytes()));
+                                    }
+                                }
                                 let dt = t0.elapsed();
                                 let extract_us = dt.as_micros() as u64;
                                 if dt.as_secs() >= 10 {

@@ -25,6 +25,7 @@ struct Worker {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    generation: u64,
     /// C3 沙箱：Job Object（1 GiB 内存上限 / 禁子进程 / 关闭即杀）。
     _job: Option<crate::sandbox::JobHandle>,
 }
@@ -39,6 +40,7 @@ struct PoolState {
     spawned: usize,
     consecutive_crashes: u32,
     disabled: bool,
+    generation: u64,
 }
 
 static GLOBAL: std::sync::OnceLock<Option<IfilterPool>> = std::sync::OnceLock::new();
@@ -65,6 +67,7 @@ impl IfilterPool {
                 spawned: 0,
                 consecutive_crashes: 0,
                 disabled: false,
+                generation: 0,
             }),
         })
     }
@@ -90,6 +93,7 @@ impl IfilterPool {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            generation: st.generation,
             _job: job,
         });
         st.spawned += 1;
@@ -143,6 +147,11 @@ impl IfilterPool {
 
     fn checkin(&self, worker: Worker, ok: bool) {
         let mut st = self.inner.lock().expect("ifilter pool 锁中毒");
+        if ok && worker.generation != st.generation {
+            drop(worker);
+            st.spawned = st.spawned.saturating_sub(1);
+            return;
+        }
         if ok {
             st.consecutive_crashes = 0;
             st.workers.push(worker);
@@ -152,6 +161,23 @@ impl IfilterPool {
                 st.disabled = true;
             }
         }
+    }
+
+    /// 杀掉所有空闲 worker（构建收尾回收；下次 checkout 按需补位）。
+    pub fn reset(&self) {
+        let mut st = self.inner.lock().expect("ifilter pool 锁中毒");
+        st.generation = st.generation.wrapping_add(1);
+        st.workers.clear();
+        st.spawned = 0;
+        st.consecutive_crashes = 0;
+        st.disabled = false;
+    }
+}
+
+/// 进程级重置（构建收尾回收常驻 worker）；池未初始化则无操作。
+pub fn reset_global() {
+    if let Some(Some(pool)) = GLOBAL.get() {
+        pool.reset();
     }
 }
 

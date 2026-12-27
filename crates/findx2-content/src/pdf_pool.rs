@@ -287,9 +287,9 @@ impl PdfPool {
     }
 }
 
-/// 进程级重置（组件安装/卸载后调用）；池未初始化则无操作。
+/// 进程级重置（构建收尾回收常驻 worker / 组件安装卸载后调用）；池未初始化则无操作。
 pub fn reset_global() {
-    if let Some(pool) = global() {
+    if let Some(Some(pool)) = GLOBAL.get() {
         pool.reset();
     }
 }

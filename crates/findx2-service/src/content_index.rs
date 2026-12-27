@@ -1078,6 +1078,24 @@ fn start_build_scope(
             return Err("内容索引已过期（文件索引已重建），请点“重建”而不是“构建”".into());
         }
         let engine = g.engine.clone().ok_or("文件名索引尚未加载")?;
+        // 启动前磁盘守卫：全量构建本身把内容写 D:/E:，但文件索引的 v6 代际快照
+        // （实测约 1.6 GB/代，失败重试用 full_snapshot）写在 index.bin 所在卷（C:）。
+        // 上次 C: 只剩 2.1 GB 时放行，结果构建期间快照反复 ENOSPC，把搜索/系统
+        // 拖到 75–97s 卡顿。开始前就先检查两个卷，空间不够直接拒绝并给出明确原因，
+        // 不停止增量、不进入 Building 状态。
+        check_build_volume_space(
+            free_bytes_for(&g.index_bin),
+            &g.index_bin,
+            MIN_INDEX_VOLUME_FREE_BYTES,
+            "系统/索引卷可用空间不足",
+        )?;
+        let target_cdir = findx2_content::content_dir_for(&g.index_bin);
+        check_build_volume_space(
+            free_bytes_for(&target_cdir),
+            &target_cdir,
+            MIN_CONTENT_VOLUME_FREE_BYTES,
+            "内容索引目标卷可用空间不足",
+        )?;
         // 元数据回填与内容索引可以并行：前者只在每页提交时短暂持写锁，
         // 后者只在规划分片时短暂持读锁，二者不会互相等待。旧的“回填未完成
         // 就拒绝内容构建”把用户永久挡在门外（回填一旦卡住，内容索引就永远
@@ -1140,6 +1158,9 @@ fn start_build_scope(
     std::thread::Builder::new()
         .name("findx2-content-build".into())
         .spawn(move || {
+            // 全量构建结束/取消/panic 都回收常驻富文档 worker；否则一次构建会留下
+            // 最多 8 pdf + 16 office + 2 ifilter 个 pdf-worker.exe 常驻直到服务重启。
+            let _recycle_workers = RecycleExtractWorkersGuard;
             // 构建线程 panic（毒文件/解析器 bug 漏网）不能无声冻屏：
             // 兜底落 FAILED 状态，GUI 看得到、下次可重建。
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1623,6 +1644,31 @@ fn path_with_suffix(p: &Path, suffix: &str) -> PathBuf {
 /// 内容索引位置的边车文件路径（content_dir_for 读它）。
 fn content_dir_pointer_path(index_bin: &std::path::Path) -> PathBuf {
     path_with_suffix(index_bin, ".content-dir")
+}
+
+/// 启动全量构建前索引卷所需余量：v6 一代快照实测约 1.6 GB，再给段合并/WAL 留余量。
+pub(crate) const MIN_INDEX_VOLUME_FREE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+/// 启动全量构建前内容索引目标卷最低余量（与运行期间的 2 GB 守卫一致）。
+pub(crate) const MIN_CONTENT_VOLUME_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// 启动前空间守卫纯函数（便于单测）；`None` 表示无法探测，保持放行。
+fn check_build_volume_space(
+    free: Option<u64>,
+    path: &Path,
+    min_free: u64,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(free) = free {
+        if free < min_free {
+            return Err(format!(
+                "{label}（{} 剩 {:.1} GB，需 ≥{:.0} GB）。请先释放该卷空间后再开始构建",
+                path.display(),
+                free as f64 / 1073741824.0,
+                min_free as f64 / 1073741824.0,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 内容索引目标卷的可用空间（目录可能还没建，向上找到已存在的祖先）。
@@ -3119,6 +3165,14 @@ fn run_build(
     );
 }
 
+struct RecycleExtractWorkersGuard;
+
+impl Drop for RecycleExtractWorkersGuard {
+    fn drop(&mut self) {
+        findx2_content::recycle_extract_workers();
+    }
+}
+
 fn worker_loop(
     engine: Arc<SearchEngine>,
     index: Arc<findx2_content::ContentIndex>,
@@ -3418,6 +3472,38 @@ mod fingerprint_tests {
         assert!(env_flag_enabled(Some("1")));
         assert!(env_flag_enabled(Some("true")));
         assert!(env_flag_enabled(Some("on")));
+    }
+
+    #[test]
+    fn build_preflight_rejects_low_index_or_content_volume_free_space() {
+        let idx = Path::new(r"C:\ProgramData\FindX\index.bin");
+        let err = check_build_volume_space(
+            Some(MIN_INDEX_VOLUME_FREE_BYTES - 1),
+            idx,
+            MIN_INDEX_VOLUME_FREE_BYTES,
+            "系统/索引卷可用空间不足",
+        )
+        .unwrap_err();
+        assert!(err.contains("系统/索引卷可用空间不足"), "{err}");
+        assert!(err.contains("需 ≥3 GB"), "{err}");
+        assert!(check_build_volume_space(
+            Some(MIN_INDEX_VOLUME_FREE_BYTES),
+            idx,
+            MIN_INDEX_VOLUME_FREE_BYTES,
+            "x"
+        )
+        .is_ok());
+        // 无法探测（非 Windows/网络路径）不阻塞构建。
+        assert!(check_build_volume_space(None, idx, MIN_INDEX_VOLUME_FREE_BYTES, "x").is_ok());
+        let content = Path::new(r"D:\FindX\content");
+        let err = check_build_volume_space(
+            Some(MIN_CONTENT_VOLUME_FREE_BYTES - 1),
+            content,
+            MIN_CONTENT_VOLUME_FREE_BYTES,
+            "内容索引目标卷可用空间不足",
+        )
+        .unwrap_err();
+        assert!(err.contains("内容索引目标卷可用空间不足"), "{err}");
     }
 
     #[test]

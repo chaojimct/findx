@@ -138,6 +138,47 @@ fn thousand_duplicates_extracted_once_and_cached_snippet_survives_source_delete(
 }
 
 #[test]
+fn duplicate_docx_gets_text_fingerprint_and_shared_compressed_text() {
+    if findx2_content::office_pool::global().is_none() {
+        eprintln!("SKIP: pdf-worker 未构建");
+        return;
+    }
+    let case = tempfile::tempdir().unwrap();
+    let root = case.path().join("vol");
+    std::fs::create_dir_all(&root).unwrap();
+    let cdir = case.path().join("content");
+    std::fs::create_dir_all(&cdir).unwrap();
+    let mut items = Vec::new();
+    for (i, name) in ["a.docx", "b.docx"].iter().enumerate() {
+        let p = root.join(name);
+        let f = std::fs::File::create(&p).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        z.start_file("word/document.xml", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        use std::io::Write as _;
+        z.write_all(br#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>richdupmarker shared rich text</w:t></w:r></w:p></w:body></w:document>"#)
+            .unwrap();
+        z.finish().unwrap();
+        let size = std::fs::metadata(&p).unwrap().len();
+        items.push(item(8100 + i as u64, &p, size));
+    }
+    let mut st = BuildStats::default();
+    build_from_plan(&items, &cdir, true, &mut st, true, None, |_| true).unwrap();
+    assert_eq!(st.extracted, 2, "{st:?}");
+    assert_eq!(st.failed, 0, "{st:?}");
+    // 富文档不再在 worker 解析前做采样预读（dedup_hits 只统计纯文本预去重）。
+    assert_eq!(st.dedup_hits, 0, "{st:?}");
+    let cidx = open_or_create(&cdir).unwrap();
+    let hits = cidx.search("richdupmarker", 10).unwrap();
+    assert_eq!(hits.len(), 2, "两个 docx 都应可搜到正文");
+    if cidx.is_light() {
+        let stats = cidx.light_stats().expect("light stats");
+        assert_eq!(stats.docs, 2);
+        assert_eq!(stats.prints, 1, "正文指纹相同应只存一份压缩文本: {stats:?}");
+    }
+}
+
+#[test]
 fn missing_cache_falls_back_and_backfills_async() {
     let case = tempfile::tempdir().unwrap();
     let root = case.path().join("vol");
