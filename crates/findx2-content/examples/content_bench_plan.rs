@@ -157,6 +157,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .cloned()
             .collect();
+        if std::env::args().any(|a| a == "--rich-only") {
+            docs.retain(|i| {
+                let ext = Path::new(&i.path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                !findx2_content::bulk::bytes_extractable(&ext)
+            });
+        }
         println!("[build] vol_filter={:?} matching={}", vol_filter, docs.len());
         let dense_n: Option<usize> = std::env::args()
             .position(|a| a == "--dense")
@@ -378,6 +388,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if !reasons.is_empty() {
             println!("[build] bulk_fallback_reasons(sample)={:?}", reasons);
+        }
+        if std::env::args().any(|a| a == "--show-fails") {
+            for s in bst.failed_samples.iter().take(40) {
+                println!("[fail] {s}");
+            }
         }
     }
     if std::env::args().any(|a| a == "--dups") {

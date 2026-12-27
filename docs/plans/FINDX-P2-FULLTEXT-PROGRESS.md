@@ -222,3 +222,27 @@
 - [ ] 下一步：核对 WinShun 38 万/16 s 的原始语料/硬件/冷热口径（本机 WinShun 0.99.27 已安装但服务停止、`ws` 需在 GUI 开启连接且无 `wsbench` 基准子命令），优先用同机可控语料构造 A/B；同时继续优化阶段0/PDF 积压与 phase1 每文件吞吐，以 WinShun 同条件实测为验收线；生产仍为旧 Tantivy，未迁移。
 
 - 当前整体：**P2 约 98%**（新增 WinShun 同口径上限开关与候选集实测；生产迁移/回退与同机 WinShun A/B 仍未完成）。
+
+## 2026-12-27 直读对齐根因修复与富文档 worker 池扩容
+
+- [x] **定位并修复 RawVolume 非驻留文件几乎全回退的根因**（`crates/findx2-windows/src/bulk_read.rs`）：
+  - 证据反推：首次 SYSTEM 实测 `mft-data-{C,D,E}.bin` 对 C/D 候选覆盖 99.8%（C 406,750/409,262、D 663,320/663,323），但首段 10 万条 `MFT raw 命中 15,490 / 回退 63,768 = 20.95%`；该命中数恰好等于缓存中**驻留文件**占比（C 19.9% / D 20.7%）。驻留文件从 MFT 内存缓存直接返回，非驻留文件需要走卷句柄 `ReadFile`，几乎全部失败退回 `OpenFileById` 慢路径。
+  - 根因：`read_raw_runs` 把非驻留文件直接读进普通 `Vec<u8>`（仅 1 字节对齐）且按精确文件字节数读取；Windows 卷句柄 `ReadFile` 要求缓冲区、偏移、读取长度按扇区/簇对齐（非对齐/非整扇区返回错误或短读）。
+  - 修复：新增 RAII `AlignedBuf`（`alloc_zeroed`，`align=max(bpc,4096)`）；`read_raw_runs` 按 `total_clusters*bpc` 分配对齐整簇缓冲、每 run 按 16MiB 块读满整簇后截取前 `size` 字节；旧 `read_raw`（extent 路径）同样改为 `size.div_ceil(bpc)*bpc` 对齐缓冲、按整簇读取，不再使用未对齐 `Vec<u8>` 接卷句柄。
+  - 预期：非驻留且支持形态（非稀疏/压缩/加密/重解析/属性列表/仅驻留）的文件从「几乎必回退」变为 raw 命中；C/D/E 缓存中驻留约 16.6–20.7%，C/E 另有约 3 万条 sparse/不支持形态（`u7`），因此真实命中率仍有形态上限，但 phase1 代码文本的 80% 非驻留文件应大幅转为 LCN 直读。**真实卷验证仍待 SYSTEM 权限**（本机当前 PowerShell 非管理员，无法打开 `\\.\X:`），需下一次 UAC 部署后用 `content-timing.log` 的 `MFT raw 命中/回退` 实核。
+- [x] **富文档 worker 池按抽取线程扩容 + 持久读线程**（`crates/findx2-content/src/{office_pool,pdf_pool}.rs`）：
+  - Office 池默认 4 → `extract_threads.clamp(4,16)`（本机 20 逻辑核自动 16，4x 并发）；PDF 池默认上限维持 8（控制每 worker 常驻 pdfium 内存，不再把常驻内存推高）；新增 `FINDX_OFFICE_WORKERS` / `FINDX_PDF_WORKERS` 环境覆盖。
+  - 每个 worker 启动时创建常驻 stdout 读线程 + `mpsc` 通道，删除每个文件 job 内 `std::thread::scope` 新建/回收 OS 线程；worker Drop 先 kill 再 join 读线程，超时/坏 worker 逻辑保持。
+  - 新增单测 `office_pool_size_follows_extract_threads_and_env_override`、`pdf_pool_size_follows_extract_threads_and_env_override`，真实 worker 协议单测 `pool_roundtrip_tiny_pdf`、`office_worker_reads_duplicated_handle_without_path_reopen` 均通过。
+- [x] **基准诊断增强**（`examples/content_bench_plan.rs`）：新增 `--rich-only`（过滤可 bulk 直读的纯文本/代码，只压富文档）与 `--show-fails`（打印 `failed_samples`），便于后续压测富文档与定位失败。
+- [x] **富文档热态样本实测（MACT-HOME，非管理员 FileId 模式，同一 D: 物理稠密窗口 4000 篇，生产 `pdf-worker.exe` 需用同 commit release 构建，避免 examples/ 下 2026-12-16 旧 worker 造成全失败假象）**：
+  - 旧并发 4/8：8.7s = 461.2 docs/s（抽取线程累计 34.5s），extracted=3876 / failed=122 / skipped=2。新默认 16/8：8.3s = 482.9 docs/s（抽取线程累计 31.6s），成功率一致（+4.8%）；1200 篇 303.2MB 富文档热态约 4.0s（213–300 docs/s，首轮含 16 个 worker 启动，样本含大量重复文件 `dedup_hits=397`）。
+  - 另一 3000 篇纯文档样本（344.4MB，主要为纯文本）热态 0.7s / 4,030 docs/s，无回归。
+  - 结论：worker 池扩容对高重复/少量长尾 PDF 样本收益有限（热态仅个位数提升），但移除了每文件线程创建开销且不抬高 PDF 常驻内存；真正待验证的大头仍是 RawVolume 非驻留直读命中率（上项）。
+- [x] **测试与检查**：`findx2-windows --lib` **91 passed / 0 failed / 1 ignored**；`findx2-content --lib` **128 passed / 0 failed / 1 ignored**（+2 池大小单测）；`findx2-content --test cancel` 1 passed；`--test w4_bulk` 2 passed / 1 ignored；`check_repo.ps1` 全部通过；release 已重建 `findx2-service.exe` 59,524,096 B、`findx2.exe` 26,525,184 B、`pdf-worker.exe` 4,597,760 B、`content_bench_plan.exe` 17,287,680 B（2026-12-27 13:01，**未部署、未改生产索引、未重启服务**）。
+- [ ] 下一步（未完成/阻塞）：
+  - **需用户 UAC 确认**：部署最新 release 二进制并重跑 SYSTEM 内容构建验证；首段检查 `MFT raw 命中率` 是否从 20.95% 明显抬升、观察写入 `D:\FindX\content.build-*` 的峰值内存/搜索阻塞、确认是否仍远慢于 WinShun 同条件实测。
+  - 同机 WinShun 首建墙钟仍未测得（服务停止、`ws` 需 GUI 开启连接、无 `wsbench`）；下一步需在可控同语料/同冷热条件下做 A/B，或先由用户提供 WinShun 38 万/16s 的原始口径确认。
+  - 生产仍运行旧 Tantivy 索引；本轮未迁移、未重启、未部署；真实全量重建达标与 `content-index-rollback` 实库回退演练仍未完成。
+
+- 当前整体：**P2 约 98%**（本轮修复 RawVolume 对齐根因并扩容富文档 worker 池；决定性验证与 WinShun 同机对照仍待 UAC 部署实跑）。

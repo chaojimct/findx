@@ -118,6 +118,33 @@ mod imp {
         Ok(())
     }
 
+    /// 原始卷句柄的 ReadFile 要求缓冲区按扇区/簇对齐、读取长度与偏移为扇区倍数。
+    /// 普通 `Vec<u8>` 只有 1 字节对齐，直接读非驻留文件会失败并退回慢速句柄路径。
+    struct AlignedBuf {
+        ptr: *mut u8,
+        layout: std::alloc::Layout,
+    }
+
+    impl AlignedBuf {
+        fn zeroed(len: usize, align: usize) -> Option<Self> {
+            let layout = std::alloc::Layout::from_size_align(len, align).ok()?;
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+            if ptr.is_null() {
+                return None;
+            }
+            Some(Self { ptr, layout })
+        }
+        fn as_mut(&mut self) -> &mut [u8] {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
+        }
+    }
+
+    impl Drop for AlignedBuf {
+        fn drop(&mut self) {
+            unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+        }
+    }
+
     struct RawVol {
         handle: HANDLE,
     }
@@ -705,49 +732,80 @@ mod imp {
             let total_clusters: u64 = runs
                 .iter()
                 .try_fold(0u64, |acc, &(_, len)| acc.checked_add(len))?;
-            if total_clusters.checked_mul(bpc)? < size {
+            let allocated_bytes = total_clusters.checked_mul(bpc)?;
+            if allocated_bytes < size || size == 0 {
                 return None;
             }
-            let mut out = vec![0u8; size as usize];
+            // 卷句柄的 ReadFile 要求缓冲区与读取长度按扇区/簇对齐。以前直接读进
+            // `Vec<u8>` 且按文件精确字节数读：驻留文件不碰卷句柄（命中率高），
+            // 非驻留文件几乎全部回退旧句柄路径。这里按簇向上取整分配 4K 对齐的
+            // 临时缓冲区，整 run 读完再截取前 `size` 字节。
+            let align = usize::try_from(bpc.max(4096)).ok()?;
+            let alloc_len = usize::try_from(allocated_bytes).ok()?;
+            let mut tmp = AlignedBuf::zeroed(alloc_len, align)?;
+            let buf = tmp.as_mut();
             let mut off = 0usize;
+            let mut all_ok = true;
             for &(lcn, len) in runs {
-                if off >= out.len() {
-                    break;
-                }
-                let mut remaining = len
-                    .checked_mul(bpc)?
-                    .min((out.len() - off) as u64);
-                let mut pos = lcn.checked_mul(bpc)?;
+                let run_bytes = match len.checked_mul(bpc) {
+                    Some(v) => v as usize,
+                    None => {
+                        all_ok = false;
+                        break;
+                    }
+                };
+                let end = match off.checked_add(run_bytes) {
+                    Some(v) if v <= buf.len() => v,
+                    _ => {
+                        all_ok = false;
+                        break;
+                    }
+                };
+                let mut pos = match lcn.checked_mul(bpc) {
+                    Some(v) => v,
+                    None => {
+                        all_ok = false;
+                        break;
+                    }
+                };
                 unsafe {
                     let mut np: i64 = 0;
                     if SetFilePointerEx(handle, pos as i64, Some(&mut np), FILE_BEGIN).is_err() {
-                        return None;
+                        all_ok = false;
+                        break;
                     }
                 }
-                while remaining > 0 && off < out.len() {
-                    let want = remaining.min(16 * 1024 * 1024) as usize;
+                let mut cur = off;
+                while cur < end {
+                    let want = (end - cur).min(16 * 1024 * 1024);
                     let got = unsafe {
                         let mut n: u32 = 0;
-                        if ReadFile(handle, Some(&mut out[off..off + want]), Some(&mut n), None)
+                        if ReadFile(handle, Some(&mut buf[cur..cur + want]), Some(&mut n), None)
                             .is_err()
                         {
-                            return None;
+                            0
+                        } else {
+                            n as usize
                         }
-                        n as usize
                     };
-                    if got == 0 {
-                        return None;
+                    if got == 0 || got > want {
+                        all_ok = false;
+                        break;
                     }
-                    off += got;
-                    remaining -= got as u64;
+                    cur += got;
                     pos += got as u64;
                 }
+                if !all_ok {
+                    break;
+                }
+                off = end;
             }
-            if off == out.len() {
-                Some(out)
+            let result = if all_ok && off >= size as usize {
+                Some(buf[..size as usize].to_vec())
             } else {
                 None
-            }
+            };
+            result
         }
 
         fn read_raw(
@@ -758,47 +816,54 @@ mod imp {
             let lease = self.raw.checkout().ok_or(())?;
             let handle = lease.handle();
             let bpc = self.bytes_per_cluster.max(1);
+            if size == 0 {
+                return Err(());
+            }
+            let need_clusters = size.div_ceil(bpc);
+            let alloc_len = usize::try_from(need_clusters.checked_mul(bpc).ok_or(())?).map_err(|_| ())?;
+            let align = usize::try_from(bpc.max(4096)).map_err(|_| ())?;
+            let mut tmp = AlignedBuf::zeroed(alloc_len, align).ok_or(())?;
             // 按 LCN 物理簇序读（同文件内乱序 extent 也按盘上先后）。
             let mut order: Vec<&(u64, u64, u64)> = extents.iter().collect();
             order.sort_by_key(|&&(_, lcn, _)| lcn);
-            let mut out = vec![0u8; size as usize];
-            let mut chunk = vec![0u8; READ_CHUNK.min(size.max(1) as usize)];
+            let buf = tmp.as_mut();
             let mut covered = 0u64;
             for &&(vcn, lcn, len) in &order {
-                let dst = (vcn * bpc) as usize;
-                if dst >= out.len() {
+                let dst = usize::try_from(vcn.checked_mul(bpc).ok_or(())?).map_err(|_| ())?;
+                if dst >= alloc_len {
                     continue;
                 }
-                let want = ((len * bpc) as usize).min(out.len() - dst);
+                let want = usize::try_from(len.checked_mul(bpc).ok_or(())?)
+                    .map_err(|_| ())?
+                    .min(alloc_len - dst);
                 let mut done = 0usize;
-                let mut pos = lcn * bpc;
+                let mut pos = lcn.checked_mul(bpc).ok_or(())?;
                 while done < want {
-                    let n = (want - done).min(chunk.len());
+                    let n = (want - done).min(READ_CHUNK);
                     unsafe {
                         let mut np: i64 = 0;
                         if SetFilePointerEx(handle, pos as i64, Some(&mut np), FILE_BEGIN).is_err() {
                             return Err(());
                         }
                         let mut got: u32 = 0;
-                        if ReadFile(handle, Some(&mut chunk[..n]), Some(&mut got), None).is_err() {
+                        if ReadFile(handle, Some(&mut buf[dst + done..dst + done + n]), Some(&mut got), None)
+                            .is_err()
+                        {
                             return Err(());
                         }
-                        if got as usize == 0 {
+                        if got == 0 || got as usize > n {
                             return Err(());
                         }
-                        out[dst + done..dst + done + got as usize]
-                            .copy_from_slice(&chunk[..got as usize]);
                         done += got as usize;
                         pos += got as u64;
                     }
                 }
                 covered += (want as u64) / bpc;
             }
-            let need_clusters = size.div_ceil(bpc);
             if covered < need_clusters && order.iter().map(|e| e.2).sum::<u64>() < need_clusters {
                 return Err(());
             }
-            Ok(out)
+            Ok(buf[..size as usize].to_vec())
         }
     }
 

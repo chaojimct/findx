@@ -10,11 +10,26 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::{Error, Result};
 
-const POOL_SIZE: usize = 4;
+/// 默认 worker 并发数：跟随构建抽取线程数（上限 16），可用 `FINDX_OFFICE_WORKERS` 覆盖。
+/// 旧实现固定 4：20 核机器上 16 个抽取线程抢 4 个 office worker，docx/xlsx/pptx
+/// 大量排队，是阶段 0 富文档构建的主要瓶颈之一。
+const MIN_POOL_SIZE: usize = 4;
+const MAX_POOL_SIZE: usize = 16;
+fn resolve_pool_size(env_value: Option<&str>, extract_threads: usize) -> usize {
+    if let Some(v) = env_value.and_then(|s| s.trim().parse::<usize>().ok()) {
+        return v.clamp(1, 64);
+    }
+    extract_threads.clamp(MIN_POOL_SIZE, MAX_POOL_SIZE)
+}
+fn default_pool_size() -> usize {
+    let env = std::env::var("FINDX_OFFICE_WORKERS").ok();
+    resolve_pool_size(env.as_deref(), crate::BuildConfig::auto().extract_threads)
+}
 const JOB_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_CONSECUTIVE_CRASHES: u32 = 6;
 const FAIL_MARK: u64 = u64::MAX;
@@ -22,12 +37,14 @@ const FAIL_MARK: u64 = u64::MAX;
 struct Worker {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    rx: mpsc::Receiver<Result<Option<String>>>,
+    reader: Option<JoinHandle<()>>,
     _job: Option<crate::sandbox::JobHandle>,
 }
 
 pub struct OfficePool {
     exe: PathBuf,
+    pool_size: usize,
     inner: Mutex<PoolState>,
 }
 
@@ -65,6 +82,7 @@ impl OfficePool {
         let exe = crate::pdf_pool::worker_exe()?;
         Some(Self {
             exe,
+            pool_size: default_pool_size(),
             inner: Mutex::new(PoolState {
                 workers: Vec::new(),
                 spawned: 0,
@@ -91,10 +109,25 @@ impl OfficePool {
             .stdout
             .take()
             .ok_or_else(|| Error::Extract("office-worker".into(), "stdout 接管失败".into()))?;
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::Builder::new()
+            .name("findx-office-reader".into())
+            .spawn(move || {
+                let mut out = BufReader::new(stdout);
+                loop {
+                    let frame = read_frame(&mut out);
+                    let terminal = frame.is_err();
+                    if tx.send(frame).is_err() || terminal {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| Error::Extract("office-worker".into(), format!("读线程创建失败: {e}")))?;
         st.workers.push(Worker {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            rx,
+            reader: Some(reader),
             _job: job,
         });
         st.spawned += 1;
@@ -132,7 +165,7 @@ impl OfficePool {
         if let Some(w) = take_alive(&mut st) {
             return Ok(w);
         }
-        if st.spawned < POOL_SIZE {
+        if st.spawned < self.pool_size {
             self.spawn_locked(&mut st)?;
             return take_alive(&mut st)
                 .ok_or_else(|| Error::Extract("office-worker".into(), "无可用 worker".into()));
@@ -177,23 +210,16 @@ fn run_job(worker: &mut Worker, job: &[u8]) -> Result<Option<String>> {
         .and_then(|_| worker.stdin.write_all(b"\n"))
         .and_then(|_| worker.stdin.flush())
         .map_err(|e| Error::Extract("office-worker".into(), format!("下发任务失败: {e}")))?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            let r = read_frame(&mut worker.stdout);
-            let _ = tx.send(r);
-        });
-        match rx.recv_timeout(JOB_TIMEOUT) {
-            Ok(r) => r,
-            Err(_) => {
-                let _ = worker.child.kill();
-                Err(Error::Extract(
-                    "office-worker".into(),
-                    "单文件超时 60s，已重启 worker".into(),
-                ))
-            }
+    match worker.rx.recv_timeout(JOB_TIMEOUT) {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = worker.child.kill();
+            Err(Error::Extract(
+                "office-worker".into(),
+                "单文件超时 60s，已重启 worker".into(),
+            ))
         }
-    })
+    }
 }
 
 fn read_frame(out: &mut BufReader<ChildStdout>) -> Result<Option<String>> {
@@ -221,6 +247,9 @@ fn read_frame(out: &mut BufReader<ChildStdout>) -> Result<Option<String>> {
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        if let Some(h) = self.reader.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -247,6 +276,17 @@ mod tests {
         z.start_file("word/document.xml", opts).unwrap();
         z.write_all(br#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>w7 handle office</w:t></w:r></w:p></w:body></w:document>"#).unwrap();
         z.finish().unwrap();
+    }
+
+    #[test]
+    fn office_pool_size_follows_extract_threads_and_env_override() {
+        assert_eq!(resolve_pool_size(None, 2), 4);
+        assert_eq!(resolve_pool_size(None, 8), 8);
+        assert_eq!(resolve_pool_size(None, 16), 16);
+        assert_eq!(resolve_pool_size(None, 64), 16);
+        assert_eq!(resolve_pool_size(Some("12"), 16), 12);
+        assert_eq!(resolve_pool_size(Some(" 0 "), 16), 1);
+        assert_eq!(resolve_pool_size(Some("bad"), 10), 10);
     }
 
     #[test]

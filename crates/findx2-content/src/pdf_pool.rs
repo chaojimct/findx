@@ -12,16 +12,27 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::{Error, Result};
 
-/// worker 并发数：单文件 ~100ms–1.5s 级，8 路 ≈ 5–10 篇/秒。
-///
-/// 曾固定 4：20 核机器上 16 个抽取线程抢 4 个 worker，PDF 多的目录会排队
-/// 到每个文件白等几十秒。每 worker 常驻 pdfium 约 100–200MB，8 个在 32GB
-/// 机器上留得住（可用内存低于 2GB 时调用方本来就会限流）。
-const POOL_SIZE: usize = 8;
+/// 默认 worker 并发数：跟随构建抽取线程数（下限 4、上限 8），
+/// 可用 `FINDX_PDF_WORKERS` 覆盖。每 worker 常驻 pdfium 约几十 MB，16 个在
+/// 32GB 机器上虽然放得下，但会抬高常驻内存并放大构建峰值；上限维持 8，
+/// 只把每个 job 新建/回收 OS 线程的开销去掉。
+const MIN_POOL_SIZE: usize = 4;
+const MAX_POOL_SIZE: usize = 8;
+fn resolve_pool_size(env_value: Option<&str>, extract_threads: usize) -> usize {
+    if let Some(v) = env_value.and_then(|s| s.trim().parse::<usize>().ok()) {
+        return v.clamp(1, 64);
+    }
+    extract_threads.clamp(MIN_POOL_SIZE, MAX_POOL_SIZE)
+}
+fn default_pool_size() -> usize {
+    let env = std::env::var("FINDX_PDF_WORKERS").ok();
+    resolve_pool_size(env.as_deref(), crate::BuildConfig::auto().extract_threads)
+}
 /// 单文件超时：扫描版/巨型 PDF 也应在 1 分钟内有结果；超时 kill + 重启 worker。
 const JOB_TIMEOUT: Duration = Duration::from_secs(60);
 /// OCR 模式：逐页识别，整本扫描件可能要十几分钟。
@@ -47,7 +58,8 @@ const FAIL_MARK: u64 = u64::MAX;
 struct Worker {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    rx: mpsc::Receiver<Result<Option<String>>>,
+    reader: Option<JoinHandle<()>>,
     /// Pool generation at spawn time; reset() invalidates stale workers so a
     /// worker started before OCR was enabled cannot be reused afterwards.
     generation: u64,
@@ -57,6 +69,7 @@ struct Worker {
 
 pub struct PdfPool {
     exe: PathBuf,
+    pool_size: usize,
     inner: Mutex<PoolState>,
 }
 
@@ -102,6 +115,7 @@ impl PdfPool {
         let exe = worker_exe()?;
         Some(Self {
             exe,
+            pool_size: default_pool_size(),
             inner: Mutex::new(PoolState {
                 workers: Vec::new(),
                 spawned: 0,
@@ -137,10 +151,25 @@ impl PdfPool {
         let stdout = child.stdout.take().ok_or_else(|| {
             Error::Extract("pdf-worker".into(), "stdout 接管失败".into())
         })?;
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::Builder::new()
+            .name("findx-pdf-reader".into())
+            .spawn(move || {
+                let mut out = BufReader::new(stdout);
+                loop {
+                    let frame = read_frame(&mut out);
+                    let terminal = frame.is_err();
+                    if tx.send(frame).is_err() || terminal {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| Error::Extract("pdf-worker".into(), format!("读线程创建失败: {e}")))?;
         st.workers.push(Worker {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            rx,
+            reader: Some(reader),
             generation: st.generation,
             _job: job,
         });
@@ -181,7 +210,7 @@ impl PdfPool {
         if let Some(w) = take_alive(&mut st) {
             return Ok(w);
         }
-        if st.spawned < POOL_SIZE {
+        if st.spawned < self.pool_size {
             self.spawn_locked(&mut st)?;
             return take_alive(&mut st)
                 .ok_or_else(|| Error::Extract("pdf-worker".into(), "无可用 worker".into()));
@@ -269,23 +298,16 @@ fn run_job(worker: &mut Worker, job: &[u8]) -> Result<Option<String>> {
         .and_then(|_| worker.stdin.write_all(b"\n"))
         .and_then(|_| worker.stdin.flush())
         .map_err(|e| Error::Extract("pdf-worker".into(), format!("下发任务失败: {e}")))?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            let r = read_frame(&mut worker.stdout);
-            let _ = tx.send(r);
-        });
-        match rx.recv_timeout(job_timeout()) {
-            Ok(r) => r,
-            Err(_) => {
-                let _ = worker.child.kill();
-                Err(Error::Extract(
-                    "pdf-worker".into(),
-                    format!("单文件超时 {}s，已重启 worker", job_timeout().as_secs()),
-                ))
-            }
+    match worker.rx.recv_timeout(job_timeout()) {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = worker.child.kill();
+            Err(Error::Extract(
+                "pdf-worker".into(),
+                format!("单文件超时 {}s，已重启 worker", job_timeout().as_secs()),
+            ))
         }
-    })
+    }
 }
 
 fn read_frame(out: &mut BufReader<ChildStdout>) -> Result<Option<String>> {
@@ -313,6 +335,9 @@ fn read_frame(out: &mut BufReader<ChildStdout>) -> Result<Option<String>> {
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        if let Some(h) = self.reader.take() {
+            let _ = h.join();
+        }
         // 绝不 wait：这个 Drop 经常在**持池锁**时执行（checkin 丢弃坏 worker、
         // checkout 淘汰死 worker），而 `wait()` 会一直阻塞到子进程真正退出。
         // pdfium 在某些畸形 PDF 上会僵死到 TerminateProcess 都得等，于是一次
@@ -354,6 +379,17 @@ trailer<</Root 1 0 R>>";
 
     fn worker_exe_for_test() -> Option<PathBuf> {
         super::worker_exe()
+    }
+
+    #[test]
+    fn pdf_pool_size_follows_extract_threads_and_env_override() {
+        assert_eq!(resolve_pool_size(None, 2), 4);
+        assert_eq!(resolve_pool_size(None, 8), 8);
+        assert_eq!(resolve_pool_size(None, 16), 8);
+        assert_eq!(resolve_pool_size(None, 64), 8);
+        assert_eq!(resolve_pool_size(Some("6"), 16), 6);
+        assert_eq!(resolve_pool_size(Some(" 999 "), 8), 64);
+        assert_eq!(resolve_pool_size(Some("bad"), 10), 8);
     }
 
     #[test]

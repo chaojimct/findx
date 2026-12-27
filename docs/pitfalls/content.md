@@ -32,3 +32,13 @@
 
 - 现象（2026-12-27 SYSTEM 真实全量构建）：阶段0 富文档积压 3,734 个大文件走低速通道时，`run` 仍按 `cfg.batch=1024` 一次性把整批大 PDF 送进 `par_iter`，等整批 barrier 收齐才回调 `progress`；取消 `content_cancel` 迟迟不生效，进程 WorkingSet 涨到 ~1.45GB、PageFileUsage ~5.7GB，只能强停服务中止；同批期间搜索请求出现 113 秒阻塞。
 - 约定：`extract_threads_override = Some(n)` 的低速/大文件通道用 `run_chunk_size` 把批大小限制为 `n`（上限 16），普通通道保持 `cfg.batch`；`par_iter` 每项启动前检查取消标志，取消后不再启动新文件（已在解析的单个大文件仍等该线程返回）。改这段必须跑 `findx2-content --lib`、`--test cancel`、`--test full_pipeline`。
+
+## RawVolume 卷句柄读取必须 4K 对齐并按簇取整
+
+- 现象（2026-12-27 首次 SYSTEM 实测日志反推）：MFT `$DATA` 缓存覆盖了 C/D 候选的 99.8%，但首段 10 万条里 raw 命中仅 15,490 / 78,961（20.95%），且 15,490 恰好等于缓存中驻留文件所占比例（C 19.9% / D 20.7%）。原因是 `read_raw_runs` 把非驻留文件直接读进普通 `Vec<u8>`（1 字节对齐）且按精确文件字节数读取，卷句柄 `ReadFile` 要求缓冲区和读取长度/偏移按扇区对齐，非驻留文件几乎全部失败退回 `OpenFileById` 慢路径；驻留文件不碰卷句柄所以命中。
+- 约定：`read_raw_runs`/`read_raw` 统一用 `AlignedBuf::zeroed(clusters * bpc, max(bpc, 4096))`，偏移按 LCN×bpc，读取长度按整簇（不超过 16MB/次）向上取整，读完整 run 后再截取前 `size` 字节。不要用普通 `Vec<u8>` 直接接卷句柄 `ReadFile`。SYSTEM 验收时先看 `content-timing.log` 的 `MFT raw 命中 / 回退` 是否从 20% 提升至支持形态的 80%+。
+
+## 基准环境残留旧 `pdf-worker.exe` 会静默让所有富文档解析失败
+
+- 现象（2026-12-27）：`content_bench_plan.exe` 放在 `target/release/examples/` 时，`worker_exe()` 会先命中同目录里 2026-12-16 的旧 `pdf-worker.exe`，结果 office worker 对所有 docx/xlsx 都返回 `office worker 解析失败`，被误判为池改造回归。生产布局（exe 同目录一个 `pdf-worker.exe`）不会遇到。
+- 约定：跑真实富文档基准前先确认基准目录（含 `examples/`）没有陈旧 `pdf-worker.exe`，或每次重建后把它删掉/替换为同 commit 的 release worker。
