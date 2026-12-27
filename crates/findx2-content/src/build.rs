@@ -153,7 +153,7 @@ pub struct BuildStats {
 }
 
 /// 规划项：解析好的待抽取文件（service 分片规划后脱离锁执行）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlanItem {
     pub frn: u64,
     /// 父目录的 FRN。排序用：真正贵的是打开目录（目录项随机读），所以主键是

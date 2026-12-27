@@ -262,3 +262,14 @@
 - [ ] **阻塞（需用户再次确认 UAC）**：包含上述 fallback 修复的 release 已构建完成，但第二次 UAC 提权部署被用户取消（`The operation was canceled by the user`），修复尚未部署到 SYSTEM 服务；下一步需重新拉起 UAC 部署 13:23 构建，再重跑阶段0 积压与全量构建。全量 1.28M 候选端到端墙钟仍未完成，同机 WinShun A/B 仍未实测；修复后的阶段0 尾批预计需重新实测确认。
 
 - 当前整体：**P2 约 98%**（RawVolume 对齐修复已获 SYSTEM 实测确认，但大文件积压纯 Rust 回退卡死的新修复尚未部署验证；生产迁移/回退与 WinShun 同机 A/B 仍待完成）。
+
+## 2026-12-27 阶段尾大文件积压改为小批推进 + 积压队列断点续建
+
+- [x] **阶段尾积压小批化与可取消/可观测**（`crates/findx2-service/src/content_index.rs`）：此前阶段收尾把整个 `large_backlog`（实测 3,705 条）一次交给 `ContentBuilder::run`，内部按 `cfg.batch=1024` 做 rayon barrier，进度只在整批收齐后回传、取消也只能等整批；现在按 `large_tail_chunk_size(extract_threads) = extract_threads*2 clamp(16,64)`（本机 16 线程 → 32 条/小批）逐批推进，每批前后落断点并写入计时日志，`content_cancel` 每小批前检查，失败/取消最多重做一个小批。
+- [x] **修复阶段尾积压未纳入断点、续建会漏大文件的问题**：
+  - 根因：分片断点 `start` 在进入阶段尾前已经保存为 `active_len`，但积压大文件仍在内存队列里；若进程在阶段尾期间被杀/崩溃，续建会从 `start=active_len` 直接进入下一阶段，整批大文件被跳过。
+  - 修复：`PlanItem` 派生 `serde::Serialize/Deserialize`；新增 `content.resume-tail.json` 边车（`save_resume_tail`/`load_resume_tail`），分片压入积压、批次清空、阶段尾每个小批前后原子更新；续建时若 `resume` 有效则恢复积压队列，成功/取消/`clear_resume` 一并清理。新增测试 `resume_tail_roundtrips_pending_large_items_and_clears`、`large_tail_chunk_size_is_bounded`。
+- [x] **测试与构建**：`findx2-content --lib` **129 passed / 0 failed / 1 ignored**；`findx2-service content_index` **20 passed / 0 failed**（+2 新测试）；release 重建 `findx2-service.exe` 59,578,368 B / 13:40:21（SHA256 `EEF2E2DE4B8C9B113710AFE1BD71599378AA912603E50220E967B628BE74DDA0`）、`pdf-worker.exe` 4,596,224 B / 13:41:13（`C620E180...`）、`findx2.exe` 26,424,832 B / 13:41:12（`9EC19E0A...`）。
+- [ ] **仍未部署/未实跑**：第二次 UAC 提权部署此前被取消，本构建尚未安装到服务；生产仍运行旧 Tantivy、未迁移。下一步需用户批准 UAC 后部署 13:40 构建，重跑 SYSTEM 阶段0 尾批与全量构建，再继续 WinShun 同机 A/B 与实库回退演练。
+
+- 当前整体：**P2 约 98%**（阶段尾小批化与断点续建已补强并通过单测；关键剩余仍是 UAC 部署新构建、完成全量实测与 WinShun 同机对照）。

@@ -1652,6 +1652,42 @@ fn resume_path(final_cdir: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+fn resume_tail_path(final_cdir: &Path) -> PathBuf {
+    let mut s = final_cdir.as_os_str().to_owned();
+    s.push(".resume-tail.json");
+    PathBuf::from(s)
+}
+
+/// 阶段收尾的大文件积压队列断点：分片断点只记 `start`，积压项没有进入
+/// 有序列表末尾之前就崩溃的话会随进程丢失；单独落 JSON 以便续建时补做。
+fn save_resume_tail(final_cdir: &Path, items: &[findx2_content::PlanItem]) {
+    let path = resume_tail_path(final_cdir);
+    if items.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let Ok(body) = serde_json::to_vec(items) else {
+        return;
+    };
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn load_resume_tail(final_cdir: &Path) -> Vec<findx2_content::PlanItem> {
+    std::fs::read(resume_tail_path(final_cdir))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn large_tail_chunk_size(extract_threads: usize) -> usize {
+    extract_threads.saturating_mul(2).clamp(16, 64)
+}
+
 fn scope_name(scope: BuildScope) -> &'static str {
     match scope {
         BuildScope::All => "all",
@@ -1990,6 +2026,7 @@ fn load_resume(final_cdir: &Path) -> Option<BuildResume> {
 
 fn clear_resume(final_cdir: &Path) {
     let _ = std::fs::remove_file(resume_path(final_cdir));
+    let _ = std::fs::remove_file(resume_tail_path(final_cdir));
 }
 
 /// 清掉遗留的 `<content>.build-*` 临时目录（崩溃/取消留下的半成品）。
@@ -2415,7 +2452,24 @@ fn run_build(
     }
     // 大文件通道只用四分之一的抽取线程（至少 2 条），把机器留给用户。
     let low_threads = (extract_threads / 4).max(2);
-    let mut large_backlog: Vec<findx2_content::PlanItem> = Vec::new();
+    // 阶段收尾积压队列不走有序列表下标（分片断点 start 在进入尾段前已到
+    // active_len），必须从边车 JSON 恢复；否则尾段中断后续建会跳过整批大文件。
+    let mut large_backlog: Vec<findx2_content::PlanItem> = if use_tmp && resume.is_some() {
+        let tail = load_resume_tail(&final_cdir);
+        if !tail.is_empty() {
+            append_content_timing(&format!(
+                "[{}] 续建恢复阶段尾积压队列 {} 条\n",
+                chrono::Local::now().format("%H:%M:%S%.3f"),
+                tail.len(),
+            ));
+        }
+        tail
+    } else {
+        if use_tmp {
+            let _ = std::fs::remove_file(resume_tail_path(&final_cdir));
+        }
+        Vec::new()
+    };
         // 整轮构建共用一个 `ContentBuilder`：writer、抽取线程池只建一次，
         // 中途按「条数或时间」节流 commit，段合并交给后台线程。
         // 旧写法每片都 `build_from_plan`，等于每片重开 writer + commit + 等合并，
@@ -2645,6 +2699,9 @@ fn run_build(
                 .into_iter()
                 .partition(|i| i.size < LARGE_FILE_THRESHOLD);
             large_backlog.extend(large);
+            if use_tmp {
+                save_resume_tail(&final_cdir, &large_backlog);
+            }
             append_content_timing(&format!(
                 "[{}] 片 {}..{} 阶段{}: 锁等待 {:.0}ms · 规划 {:.0}ms · 候选 {} 条（小 {} / 积压 {}）\n",
                 chrono::Local::now().format("%H:%M:%S%.3f"),
@@ -2681,6 +2738,9 @@ fn run_build(
                         break;
                     }
                 }
+                if use_tmp {
+                    save_resume_tail(&final_cdir, &large_backlog);
+                }
             }
             start = end;
             // 分片完成（build_from_plan 返回前已 commit）→ 落断点。
@@ -2704,15 +2764,52 @@ fn run_build(
             }
         }
         // 阶段收尾：本阶段的积压大文件先补建，避免跨阶段堆积。
+        // 以前一次把整个积压队列塞进 `run`（默认按 1024 条 barrier），既看不到
+        // 进度、取消也只能等整批；现在按线程数的 2 倍小批推进，每批前后落积压
+        // 断点，失败/取消最多重做一个小批。
         if result.is_ok() && !large_backlog.is_empty() {
-            let mut batch: Vec<_> = large_backlog.drain(..).collect();
+            let mut tail_items: Vec<_> = std::mem::take(&mut large_backlog);
             // LPT：大文件先启动。按 size 升序会把 38GB 的巨型 PDF/PPTX 留到最后，
             // 收尾阶段只剩少数线程工作，全量构建被长尾拖成单线程等待。
-            batch.sort_by_key(|i| std::cmp::Reverse(i.size));
-            if let Some(b) = builder.as_ref() {
-                if let Err(e) = run(b, &batch, None, &mut st) {
-                    result = Err(e);
+            tail_items.sort_by_key(|i| std::cmp::Reverse(i.size));
+            let tail_chunk = large_tail_chunk_size(extract_threads);
+            let tail_total = tail_items.len();
+            append_content_timing(&format!(
+                "[{}] 阶段{}尾段积压开始：{} 条，每小批 {} 条\n",
+                chrono::Local::now().format("%H:%M:%S%.3f"),
+                phase,
+                tail_total,
+                tail_chunk,
+            ));
+            let mut tail_done = 0usize;
+            while tail_done < tail_items.len() && result.is_ok() {
+                if cancel_flag.load(Ordering::Acquire) {
+                    result = Err(findx2_content::Error::Cancelled);
+                    break;
                 }
+                let tail_end = (tail_done + tail_chunk).min(tail_items.len());
+                // 运行前先保存当前小批 + 余下队列：小批中途崩溃也可整批恢复。
+                if use_tmp {
+                    save_resume_tail(&final_cdir, &tail_items[tail_done..]);
+                }
+                if let Some(b) = builder.as_ref() {
+                    if let Err(e) = run(b, &tail_items[tail_done..tail_end], None, &mut st) {
+                        result = Err(e);
+                        break;
+                    }
+                }
+                tail_done = tail_end;
+                if use_tmp {
+                    save_resume_tail(&final_cdir, &tail_items[tail_done..]);
+                }
+                append_content_timing(&format!(
+                    "[{}] 阶段{}尾段进度：{}/{}（剩 {}）\n",
+                    chrono::Local::now().format("%H:%M:%S%.3f"),
+                    phase,
+                    tail_done,
+                    tail_total,
+                    tail_items.len() - tail_done,
+                ));
             }
         }
         if result.is_err() || phase >= last_phase {
@@ -3655,6 +3752,59 @@ mod merged_search_tests {
 
         clear_resume(&final_cdir);
         assert!(load_resume(&final_cdir).is_none());
+    }
+
+    #[test]
+    fn resume_tail_roundtrips_pending_large_items_and_clears() {
+        let case = tempfile::tempdir().unwrap();
+        let final_cdir = case.path().join("index.bin.content");
+        assert!(load_resume_tail(&final_cdir).is_empty());
+        let items = vec![
+            findx2_content::PlanItem {
+                frn: 11,
+                dir_frn: 5,
+                volume_key: "C".into(),
+                path: r"C:\docs\big1.pdf".into(),
+                mtime: 1_700_000_000,
+                size: 2 * 1024 * 1024,
+                attrs: 0x20,
+                tags: vec!["重要".into()],
+            },
+            findx2_content::PlanItem {
+                frn: 12,
+                dir_frn: 5,
+                volume_key: "C".into(),
+                path: r"C:\docs\big2.xlsx".into(),
+                mtime: 1_700_000_001,
+                size: 3 * 1024 * 1024,
+                attrs: 0x20,
+                tags: vec![],
+            },
+        ];
+        save_resume_tail(&final_cdir, &items);
+        assert!(resume_tail_path(&final_cdir).is_file());
+        let back = load_resume_tail(&final_cdir);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].frn, 11);
+        assert_eq!(back[0].size, 2 * 1024 * 1024);
+        assert_eq!(back[0].tags, vec!["重要".to_string()]);
+        assert_eq!(back[1].path, r"C:\docs\big2.xlsx");
+
+        save_resume_tail(&final_cdir, &[]);
+        assert!(!resume_tail_path(&final_cdir).exists());
+        save_resume_tail(&final_cdir, &items);
+        clear_resume(&final_cdir);
+        assert!(!resume_tail_path(&final_cdir).exists());
+    }
+
+    #[test]
+    fn large_tail_chunk_size_is_bounded() {
+        assert_eq!(large_tail_chunk_size(2), 16);
+        assert_eq!(large_tail_chunk_size(8), 16);
+        assert_eq!(large_tail_chunk_size(16), 32);
+        assert_eq!(large_tail_chunk_size(20), 40);
+        assert_eq!(large_tail_chunk_size(64), 64);
+        assert_eq!(large_tail_chunk_size(128), 64);
     }
 
     /// 全新重建要清掉上次崩溃留下的 `*.build-*` 半成品目录。
