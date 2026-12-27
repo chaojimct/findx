@@ -290,11 +290,13 @@ struct BoxesReply {
 /// `load_pdf_from_reader(File)`，每次 `FPDF_FILEACCESS` 回调直接 seek+read。
 /// 对 300–500MB 扫描版 PDF 实测会发起 5 万次零碎小读、读放大 3.5× 以上
 ///（377MB 文件读出 1.3GB，冷盘单篇 29s，8 并发机械盘下超过 60s 超时）。
-/// 曾尝试用单块预读缓存包装读取回调，但 pdfium 会在对象表与页数据间反复
-/// 跳转，单块缓存被不断换入换出，反而把读放大推到几十 GB。大文件直接从
-/// 机械盘顺序读一遍（377MB 约数秒）再在内存里解析，符合 HDD 最优访问模式；
-/// 小文件/扫描件继续 `load_pdf_from_file` 按需读，避免白读图片流。
-const WHOLE_READ_PDF_MIN_BYTES: u64 = 64 * 1024 * 1024;
+/// 整文件读入再解析：`load_pdf_from_file` 每次 pdfium 读取回调都 seek+read，
+/// 300–500MB 扫描版 PDF 实测 5 万次零碎小读、读放大 3.5× 以上（377MB 文件
+/// 读出 1.3GB，冷盘单篇 29s，8 并发超时）；1–64MB 中小文件在机械盘上同样
+/// 受零碎随机读拖累（19:03 全量阶段0 尾段 12m30s，慢于旧整读版 9m49s）。
+/// 曾尝试单块预读缓存，但 pdfium 会在对象表与页数据间反复跳转，把读放大
+/// 推到 34GB。因此所有 PDF 都先顺序 `std::fs::read` 一次再交给 pdfium。
+const WHOLE_READ_PDF_MIN_BYTES: u64 = 0;
 
 fn should_whole_read_pdf(len: u64) -> bool {
     len >= WHOLE_READ_PDF_MIN_BYTES
@@ -488,11 +490,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn whole_read_pdf_threshold_only_applies_to_large_files() {
-        assert!(!should_whole_read_pdf(0));
-        assert!(!should_whole_read_pdf(50 << 20));
-        assert!(!should_whole_read_pdf(WHOLE_READ_PDF_MIN_BYTES - 1));
-        assert!(should_whole_read_pdf(WHOLE_READ_PDF_MIN_BYTES));
+    fn whole_read_pdf_applies_to_all_file_sizes() {
+        assert!(should_whole_read_pdf(0));
+        assert!(should_whole_read_pdf(1));
+        assert!(should_whole_read_pdf(50 << 20));
         assert!(should_whole_read_pdf(377 << 20));
         assert!(should_whole_read_pdf(512 << 20));
     }
