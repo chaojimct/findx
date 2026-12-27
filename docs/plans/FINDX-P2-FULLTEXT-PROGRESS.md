@@ -350,3 +350,13 @@
 - 阶段0：19:03:47→19:20:07 共 **16m20s**（规划 5.7s + 0..100k 127s + 100k..124k 93s + 尾段 3,707 条 **12m30s**）。对比 13:53 旧全量整读版阶段0 12m41s（小文件 172s + 尾段 9m49s）：混合策略把小/中 PDF 继续走 `load_pdf_from_file` 按需读，在机械盘上仍产生大量零碎随机读，尾段反而比整文件读慢 **2m41s**；证明对 <64MB PDF 也应回到整文件读/顺序批量读，下一改动处理。
 - 阶段1（进行中）：19:20:07 开始，0..100k 18s、100..200k 11s、200..300k 16s、300..400k 71s（其中 42,493 条已删除路径经 `is_path_missing` 归 skipped）、400..500k 102s；19:24:00 进入 500..600k。前 300k（C: SSD 小文件）极快，300k 后 D: 机械盘每 100k 约 100s（约 1000 篇/s，MFT raw 命中 505,710/回退 1,790），瓶颈是逐文件 raw 读的 HDD 随机 IOPS，而非倒排写入。
 - 下一步（明确）：① 对 PDF 回到整文件读（或批量顺序读）消除按需读随机 IO；② 阶段1/阶段0 小文件实现按 LCN 连续区段的卷批量顺序读（一次 8–16MB 读入再切片分发），目标把 D: 盘 100k/100s 提到 HDD 顺序上限量级；③ 完整结果待本轮构建结束后记录。P2 维持约 75%。
+
+### 20:09 阶段：批量顺序预取 + 全量 PDF 整读（已提交，待 UAC 部署实测）
+
+- **取消 19:03 低效全量构建**：19:43:56 取消，阶段1 已到 1,182,588 成功、尾段 112/1701（剩 1,589），整轮已耗 40m09s；`D:\FindX\content.build-*` 与 resume 边车已清理，服务仍为旧版 PID 59060。
+- **`58bb58d` 批量 MFT 顺序预取**：新增 `BulkReader::prefetch_mft`（按 LCN 排序把同区段多个文件的 run 合并成 `≤16MiB` 连续 span 用单卷句柄顺序读，再切片分发；常驻文件直接取缓存；只处理 ≥2 个文件的 span，单文件/空洞 >16KB 的交回 rayon 并行 `fetch` 保留并发）。`BuildConfig` 每批 1024 先预取，命中项免 `fetch`；新增 `BulkSession::prefetch`、`BulkPrefetchReq` 与单测 `mft_prefetch_batch_reads_adjacent_fragmented_and_resident_files`。
+- **真实 LCN 间隙分布（`content_bench_plan --plan-order`，默认 FindxDefault 口径）**：候选 1,292,513 / LCN 命中 1,069,323（82.7%）；phase1 17.25GB（有 LCN 条目）中 **49.1% 字节与前文件物理连续**，桥接 ≤1 簇覆盖 51.6%、≤4 簇 54.3%（额外空洞 947MB，约 10% 放大）、≤16 簇 58.9%（额外 3.94GB，38% 放大）、≤64 簇 65.1%（额外 14.6GB，130% 放大）；phase0 33.1% 连续。故选 16KB（4 簇）阈值，避免大空洞读放大。基准工具新增 `[plan-gap]` 诊断输出。
+- **`6c2d92f` 所有 PDF 整文件读**：`WHOLE_READ_PDF_MIN_BYTES=0`，消除 1–64MB PDF 在机械盘上的按需随机读（19:03 尾段 12m30s 慢于旧整读 9m49s 的直接原因）；单测更新为 `whole_read_pdf_applies_to_all_file_sizes`。
+- **测试**：`findx2-windows` 预取单测 1 passed；`findx2-content --lib` 133 passed / 0 failed / 1 ignored（4.75s）；`pdf-worker` 单测 1 passed；`scripts/check_repo.ps1` 全部通过。
+- **产物**：release `findx2-service.exe` SHA256 `482A50502654A0C0CB71590A487C186288C37556C35AE145869B0DB01EE71CE3`，`pdf-worker.exe` SHA256 `9E37123CC6386C394B73D983EE88B694F46FC5FD46ED99A4988C0FD5F67B861F`（均仅本地构建，未部署）。
+- **阻塞（需用户处理）**：20:07 发起 UAC 部署，UAC 确认未在 2 分钟内完成，已撤回；线上仍为 `7DC49760…` service + `5C64F2E7…` worker（PID 59060）。请点一次 UAC 后即可部署并触发全量构建，验证阶段1 D: 盘 400k..500k 是否从 102s 明显下降。
