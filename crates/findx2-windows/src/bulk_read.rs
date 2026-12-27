@@ -10,6 +10,24 @@
 //! 安全边界：压缩 / 加密 / 重解析点 / 稀疏 / 离线 / 云占位 / 修改时间 <5 分钟 /
 //! 超过类型阈值 / VDL 尾未初始化 / 大小变化 / 抽样校验不一致 → 一律回退，不猜测数据。
 
+/// MFT `$DATA` 缓存文件默认按 30 天过期（与 lcn-cache 一致）；预生成与加载侧共用。
+pub const MFT_DATA_CACHE_TTL_SECS: u64 = 30 * 86400;
+
+/// MFT `$DATA` 缓存环境开关（预生成与加载侧共用）：
+/// `FINDX_NO_MFT_DATA_CACHE` 任意值或 `FINDX_MFT_RAW=0/off/false` 均完全停用缓存
+/// （既不重新生成，也不加载已有文件），全部退回旧句柄路径。
+pub fn mft_data_cache_env_disabled(mft_raw: Option<&str>, no_mft_data_cache: bool) -> bool {
+    if no_mft_data_cache {
+        return true;
+    }
+    matches!(
+        mft_raw.map(str::trim),
+        Some(v) if v.eq_ignore_ascii_case("0")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+    )
+}
+
 #[cfg(windows)]
 mod imp {
     use std::collections::HashSet;
@@ -46,8 +64,7 @@ mod imp {
     /// `FSCTL_QUERY_ALLOCATED_RANGES`：取 VDL（有效数据长度）覆盖范围。
     const FSCTL_QUERY_ALLOCATED_RANGES: u32 = 0x0009_40CF;
     const READ_CHUNK: usize = 32 * 1024 * 1024;
-    /// MFT `$DATA` 缓存文件默认同样按 30 天过期（与 lcn-cache 一致）。
-    const MFT_DATA_CACHE_TTL_SECS: u64 = 30 * 86400;
+    use super::MFT_DATA_CACHE_TTL_SECS;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum BulkMode {
@@ -257,9 +274,9 @@ mod imp {
     }
 
     fn mft_raw_enabled() -> bool {
-        !matches!(
-            std::env::var("FINDX_MFT_RAW").as_deref().map(str::trim),
-            Ok("0") | Ok("off") | Ok("false") | Ok("OFF") | Ok("FALSE")
+        !crate::mft_data_cache_env_disabled(
+            std::env::var("FINDX_MFT_RAW").ok().as_deref(),
+            std::env::var_os("FINDX_NO_MFT_DATA_CACHE").is_some(),
         )
     }
 
@@ -296,15 +313,7 @@ mod imp {
         let (cur_id, cur_first, cur_next) = crate::query_journal_state(drive).ok()?;
         let (cache_id, cache_next) = cache.usn_watermark();
         let cur_next_u = cur_next.max(0) as u64;
-        if cache_id == 0
-            || cache_id != cur_id
-            || cache_next > cur_next_u
-            || cache_next < cur_first.max(0) as u64
-        {
-            return None;
-        }
-        let delta_span = cur_next_u.saturating_sub(cache_next);
-        if delta_span > crate::MFT_DATA_MAX_USN_DELTA_BYTES {
+        if !crate::mft_cache_usn_reusable(cache_id, cache_next, cur_id, cur_first, cur_next) {
             return None;
         }
         let dirty = if cache_next == cur_next_u {
@@ -1057,6 +1066,17 @@ mod tests {
         assert_eq!(check_bulk_safe(0x80, 100, now - 1000, now, 1024).unwrap_err(), "recent");
         assert_eq!(check_bulk_safe(0x80, 100, now + 5000, now, 1024).unwrap_err(), "recent");
         assert_eq!(check_bulk_safe(0x10, 100, old, now, 1024).unwrap_err(), "directory");
+    }
+
+    #[test]
+    fn mft_cache_env_switches_disable_generation_and_loading() {
+        assert!(!mft_data_cache_env_disabled(None, false));
+        assert!(!mft_data_cache_env_disabled(Some("1"), false));
+        assert!(mft_data_cache_env_disabled(None, true));
+        assert!(mft_data_cache_env_disabled(Some("1"), true));
+        for off in ["0", "off", "OFF", "false", " False "] {
+            assert!(mft_data_cache_env_disabled(Some(off), false), "{off}");
+        }
     }
 
     #[test]

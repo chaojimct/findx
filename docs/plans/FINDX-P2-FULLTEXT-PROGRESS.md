@@ -26,7 +26,7 @@
   - 拼音辅库：`pinyin_aux::build_aux_from_index` 支持轻量主库直接遍历有效文档文本回填，首字母/全拼/前缀/半截尾音/模糊音/连续音节校验在新引擎查询侧实现（`pinyin_walk` 全绿；同一轻量引擎，不再建 Tantivy 辅库）。
   - 迁移/回退：旧 Tantivy 目录无需转换即可继续打开；重建（删除/替换目录或 service rebuild）自动切到轻量引擎；需要回退时保留的旧目录可直接由旧引擎打开。
   - 旧索引/旧引擎路径保留，`w5_doctext_fingerprint` 按引擎分支验收；`doctext_store()` 在轻量引擎下为空壳缓存（新引擎摘要不再依赖它）。
-- [ ] **P2-4 验收与上线（进行中，约 94%）**：
+- [ ] **P2-4 验收与上线（进行中，约 95%）**：
   - [x] 正确性：`findx2-content --lib` **115 passed / 0 failed / 1 ignored**；集成测试 `m0_roundtrip(1)`、`engine_seam(1)`、`full_pipeline(2)`、`pinyin_walk(1)`、`cancel(1)`、`w4_bulk(2 passed/1 ignored)`、`w5_doctext_fingerprint(3)` 全绿；`findx2-service` `content_index::` **13 passed**；`cargo check -p findx2-service` 0 errors。`verify-content` fixture（full_pipeline）通过。
   - [x] 引擎性能（合成基准 `crates/findx2-content/examples/p2_light_bench.rs`，release，冷启）：
     - 100 万篇 / 533MB 文本：**82.99s**（12,050 docs/s，commit 76.4s），20 段，打印 100 万，压缩文本 392.9MB，磁盘 1422.9MB（1.4GB）；进程峰值 **WorkingSet 241.5MB / Private 255.5MB**；`open_reader` 12ms；查询命中 1000 条时 6.3–12.1ms，唯一词 0.29ms。
@@ -140,3 +140,17 @@
 - [ ] 未完成：管理员/SYSTEM 真实卷上多句柄并发开的权限/吞吐、缓存生成、RawVolume 命中/回退率及 107 万/116 万端到端 ≤3 分钟实测仍待 UAC 部署窗口；生产索引未改、服务未重启。
 
 - 当前整体：**P2 约 97%**（P2-1/2/3 完成，P2-4 验收上线约 94%）。
+
+## 2026-12-27 MFT 缓存判定统一、USN 增量完整性与构建诊断
+
+- [x] **USN 增量「提前结束」不再静默成功**（`crates/findx2-windows/src/usn.rs`）：`read_usn_changed_frns` 循环在 `returned < 8` 或 `next_cursor <= cursor` 时会 break；此前若游标尚未到达 `end_usn` 仍返回 `Ok(dirty)`，会把未覆盖区间的变更当干净，导致 MFT 缓存漏标脏文件。新增 `ensure_usn_delta_complete`，读完若 `cursor < end_usn` 返回 `JournalGap` 使整份缓存失效，回退旧句柄路径。
+- [x] **预生成/加载判定统一**：
+  - 新增 `mft_cache_usn_reusable(cache_id, cache_next, journal_id, first_usn, next_usn)`（`usn.rs`）：journal id 非 0 且一致、水位在 `[FirstUsn, NextUsn]`、增量 ≤ 256 MiB；`BulkReader::load_valid_mft_cache` 与服务端 `mft_data_cache_reusable` 均改用它，避免预生成判「复用」而加载侧判「失效」导致整轮静默退回旧句柄。
+  - `MFT_DATA_CACHE_TTL_SECS` 提升为公开常量（30 天），服务不再硬编码。
+  - 新增 `mft_data_cache_env_disabled(mft_raw, no_mft_data_cache)`：`FINDX_NO_MFT_DATA_CACHE` 此前只跳过预生成、已有缓存仍被 `BulkReader` 加载；现与 `FINDX_MFT_RAW=0/off/false` 一样同时停用预生成和加载（大小写/空白容错）。
+- [x] **构建日志补齐直读诊断**：`BulkSession::mft_raw_stats()` 汇总各卷读取器的 `volumes/active_volumes/cache_entries/raw_reads/raw_fallbacks`（`MftRawStats::merge`）；`ContentBuilder::mft_raw_stats()` 暴露给服务；`content-timing.log` 的「累计」行追加载 `bulk 直读/回退` 与 `MFT raw 命中/回退 · 缓存条目 · 启用卷 x/y`，管理员/UAC 验收时可直接核对缓存是否加载与命中率。
+- [x] **新增单测**：`mft_cache_usn_reusable_checks_id_range_and_delta_cap`（id/范围/恰好超 1 字节/负游标）、`usn_delta_incomplete_coverage_is_rejected`、`mft_cache_env_switches_disable_generation_and_loading`、`mft_raw_stats_merge_sums_all_fields`。
+- [x] **测试与构建**：`findx2-windows --lib` **91 passed / 0 failed / 1 ignored**（+3）；`findx2-content --lib` **121 passed / 0 failed / 1 ignored**（+1）；`findx2-content --test w4_bulk` **2 passed / 1 ignored**；`findx2-service content_index` **13 passed**；`cargo check -p findx2-service --tests` 通过；release 服务 `D:\build\findx2-target\release\findx2-service.exe`（60,808,192 字节，2026-12-27 08:47:07）与 `content_bench_plan.exe`（17,116,160 字节，08:47:51）已重建，未部署。
+- [ ] 未完成：管理员/SYSTEM 真实卷实测（缓存生成、RawVolume 命中/回退率、多句柄吞吐）与 107 万/116 万端到端 ≤3 分钟验收仍待 UAC 部署窗口；生产索引未改、服务未重启。
+
+- 当前整体：**P2 约 98%**（P2-1/2/3 完成，P2-4 验收上线约 95%；剩余为管理员权限实测与部署验收）。

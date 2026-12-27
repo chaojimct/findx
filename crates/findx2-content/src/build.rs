@@ -1195,6 +1195,11 @@ impl ContentBuilder {
         self.preserve_batch_order = yes;
     }
 
+    /// 当前 `ContentBuilder` 会话内 MFT `$DATA` 缓存直读/回退累计（用于构建日志验收）。
+    pub fn mft_raw_stats(&self) -> crate::bulk::MftRawStats {
+        self.bulk.mft_raw_stats()
+    }
+
     /// 中途 commit 的时机：够多篇，或者够久且确实有新东西。
     fn should_commit(&self) -> bool {
         let n = self.since_commit.get();

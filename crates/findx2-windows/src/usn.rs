@@ -171,6 +171,38 @@ fn parse_read_usn_record(
 pub const MFT_DATA_MAX_USN_DELTA_BYTES: u64 = 256 * 1024 * 1024;
 const READ_USN_MAX_DIRTY_FRNS: usize = 2_000_000;
 
+/// 服务端预生成与 `BulkReader` 加载侧共用的 USN 水位判定：journal id 必须一致、
+/// 缓存水位必须落在 `[FirstUsn, NextUsn]` 内，且从缓存水位到当前 `NextUsn`
+/// 的增量不超过 `MFT_DATA_MAX_USN_DELTA_BYTES`。两边必须使用同一判定，避免
+/// 预生成判「可复用」而加载侧判「不可用」导致整轮静默退回旧句柄路径。
+pub fn mft_cache_usn_reusable(
+    cache_journal_id: u64,
+    cache_next_usn: u64,
+    journal_id: u64,
+    first_usn: i64,
+    next_usn: i64,
+) -> bool {
+    if cache_journal_id == 0 || cache_journal_id != journal_id {
+        return false;
+    }
+    let first = first_usn.max(0) as u64;
+    let next = next_usn.max(0) as u64;
+    cache_next_usn >= first
+        && cache_next_usn <= next
+        && next.saturating_sub(cache_next_usn) <= MFT_DATA_MAX_USN_DELTA_BYTES
+}
+
+/// USN 增量读取必须覆盖 `[start, end)`；读循环因返回不足/游标不前进提前结束时，
+/// 不能把不完整的 dirty 集合当成完整结果返回（否则漏标脏 FRN 会拿旧缓存正文）。
+fn ensure_usn_delta_complete(cursor: i64, end_usn: i64) -> Result<()> {
+    if cursor < end_usn {
+        return Err(findx2_core::Error::JournalGap(format!(
+            "USN 增量读取未覆盖目标区间（{cursor} < {end_usn}），MFT DATA 缓存失效"
+        )));
+    }
+    Ok(())
+}
+
 /// 解析一次 `FSCTL_READ_USN_JOURNAL` 缓冲区（前 8 字节为下一游标，随后为变长
 /// `USN_RECORD`），把其中所有记录的 64-bit FRN 收集到 `dirty`。纯函数便于单测。
 fn parse_usn_changed_frns_slice(
@@ -309,6 +341,7 @@ pub fn read_usn_changed_frns(
         cursor = next_cursor;
     }
     close();
+    ensure_usn_delta_complete(cursor, end_usn)?;
     Ok(dirty)
 }
 
@@ -949,6 +982,33 @@ mod tests {
         buf.truncate(buf.len() - 7);
         assert!(parse_usn_changed_frns_slice(&buf, &mut dirty).is_err());
         assert!(parse_usn_changed_frns_slice(&[0u8; 4], &mut dirty).is_err());
+    }
+
+    #[test]
+    fn mft_cache_usn_reusable_checks_id_range_and_delta_cap() {
+        let id = 42u64;
+        let max = MFT_DATA_MAX_USN_DELTA_BYTES;
+        // 正常：水位等于当前 NextUsn，或增量在 256 MiB 上限内。
+        assert!(mft_cache_usn_reusable(id, 1000, id, 100, 1000));
+        assert!(mft_cache_usn_reusable(id, 1000, id, 100, (1000 + max) as i64));
+        // journal 重建 / id 为 0 一律失效。
+        assert!(!mft_cache_usn_reusable(0, 1000, id, 100, 1000));
+        assert!(!mft_cache_usn_reusable(id, 1000, id + 1, 100, 1000));
+        // 水位早于 FirstUsn（被覆写）或晚于 NextUsn（缓存来自未来）失效。
+        assert!(!mft_cache_usn_reusable(id, 99, id, 100, 1000));
+        assert!(!mft_cache_usn_reusable(id, 1001, id, 100, 1000));
+        // 增量超过上限失效（含恰好超 1 字节）。
+        assert!(!mft_cache_usn_reusable(id, 1000, id, 100, (1000 + max + 1) as i64));
+        // FirstUsn 为负时按 0 处理；负 NextUsn 归零后水位 0 可复用空缓存水位。
+        assert!(mft_cache_usn_reusable(id, 0, id, -10, 0));
+        assert!(!mft_cache_usn_reusable(id, 1, id, -10, -1));
+    }
+
+    #[test]
+    fn usn_delta_incomplete_coverage_is_rejected() {
+        assert!(ensure_usn_delta_complete(200, 200).is_ok());
+        assert!(ensure_usn_delta_complete(250, 200).is_ok());
+        assert!(ensure_usn_delta_complete(199, 200).is_err());
     }
 
     pub(super) fn rec(fr: u64, reason: u32, name: &str) -> ParsedWatchRec {

@@ -1804,6 +1804,7 @@ fn mft_data_cache_path(letter: u8) -> Option<std::path::PathBuf> {
 }
 
 fn mft_data_cache_reusable(letter: u8, root: &str, path: &Path) -> bool {
+    let _ = letter;
     let Ok(md) = std::fs::metadata(path) else {
         return false;
     };
@@ -1811,7 +1812,7 @@ fn mft_data_cache_reusable(letter: u8, root: &str, path: &Path) -> bool {
         .modified()
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .map(|d| d.as_secs() < 30 * 86400)
+        .map(|d| d.as_secs() < findx2_windows::MFT_DATA_CACHE_TTL_SECS)
         .unwrap_or(false);
     if !fresh {
         return false;
@@ -1829,22 +1830,16 @@ fn mft_data_cache_reusable(letter: u8, root: &str, path: &Path) -> bool {
         return false;
     };
     let (cid, cnext) = cache.usn_watermark();
-    let _ = letter;
-    // 之后的写入由 BulkReader 加载时读取 USN 增量按 FRN 标脏回退，无需整表重扫；
-    // 但增量跨度过大时直接判不可复用，避免加载超大 journal 区间或攒出巨量 dirty 集。
-    let next_u = next.max(0) as u64;
-    cid != 0
-        && cid == id
-        && cnext <= next_u
-        && cnext >= first.max(0) as u64
-        && next_u.saturating_sub(cnext) <= findx2_windows::MFT_DATA_MAX_USN_DELTA_BYTES
+    // 与 BulkReader 加载侧共用同一判定（journal id/水位范围/256MiB 增量上限），
+    // 之后的写入由加载时读取 USN 增量按 FRN 标脏回退，无需整表重扫。
+    findx2_windows::mft_cache_usn_reusable(cid, cnext, id, first, next)
 }
 
 fn mft_data_cache_disabled() -> bool {
-    matches!(
-        std::env::var("FINDX_MFT_RAW").as_deref().map(str::trim),
-        Ok("0") | Ok("off") | Ok("false") | Ok("OFF") | Ok("FALSE")
-    ) || std::env::var("FINDX_NO_MFT_DATA_CACHE").is_ok()
+    findx2_windows::mft_data_cache_env_disabled(
+        std::env::var("FINDX_MFT_RAW").ok().as_deref(),
+        std::env::var_os("FINDX_NO_MFT_DATA_CACHE").is_some(),
+    )
 }
 
 fn mft_data_cache_needs_build(letter: u8) -> bool {
@@ -2384,10 +2379,10 @@ fn run_build(
             // 服务的 stderr 没有接收方（关键节点走 `svc_log`），`progress!` 的输出
             // 在这里会凭空蒸发——耗时数据必须自己落文件，否则一轮几十分钟的构建
             // 跑完什么证据都不剩（实机验证过：日志里 grep 不到任何 content 行）。
-            fn log_stage_summary(st: &findx2_content::BuildStats) {
+            fn log_stage_summary(st: &findx2_content::BuildStats, mft: findx2_content::bulk::MftRawStats) {
                 let s = |us: u64| us as f64 / 1e6;
                 let line = format!(
-                    "[{}] 累计 | 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}\n",
+                    "[{}] 累计 | 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {} | bulk 直读 {} / 回退 {} | MFT raw 命中 {} / 回退 {} · 缓存条目 {} · 启用卷 {}/{}\n",
                     chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
                     s(st.extract_us),
                     s(st.stat_us),
@@ -2400,6 +2395,13 @@ fn run_build(
                     st.extracted,
                     st.failed,
                     st.skipped,
+                    st.bulk_reads,
+                    st.bulk_fallbacks,
+                    mft.raw_reads,
+                    mft.raw_fallbacks,
+                    mft.cache_entries,
+                    mft.active_volumes,
+                    mft.volumes,
                 );
                 append_content_timing(&line);
             }
@@ -2422,7 +2424,7 @@ fn run_build(
                 !flag.load(Ordering::Acquire)
             });
             if out.is_ok() {
-                log_stage_summary(st);
+                log_stage_summary(st, b.mft_raw_stats());
             }
             out
         };

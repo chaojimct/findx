@@ -121,3 +121,7 @@
 - **快照主列满容量 + 小追加触发 Vec 2 倍扩容**：v6 加载的 `entries/frns/names_buf/name_starts/dirs/...` 容量恰好等于长度；WAL 回放或 USN 只新增几万条，Rust `Vec` 翻倍就让常驻从 ~1.52GB 涨到 ~2.6GB（实测 17.4M 条目追加 6 万条）。修复：`assemble_v6_store` 末尾 `ensure_growth_headroom()` 留约 3% 余量；`replay_wal_at_boot` 后 `reclaim_excess_capacity()` 对膨胀超过 12% 余量的列重建到紧凑容量。
 - **`MetaOverlay` 无条件预分配 278MB**：`SearchEngine::new` 为全部 17M 条目预分配两个 `Vec<AtomicU64>`，但 `metadata_ready=true` 稳态永不写入；改为 `OnceLock` 首次 `put` 才分配，`capacity()` 未分配返回 0，flush 空扫自然跳过（`metadata_ready=false` 回填仍正常工作）。
 - **实测（MACT-HOME 2026-12-26）**：旧服务 worker private ~3.55GB / WS ~1.65GB；部署 WAL 缓存+fold 门闸+懒 overlay 后，稳态读从每 1–2s 12.96MB 降到 0（偶发几十 KB），写降到 ~10–20KB/500ms，CPU 0%，private ~2.6GB / WS ~1.53GB；headroom 修复后预期 private 回到 ~1.6GB（重启后 `metadata_ready=true` 不再建占用树/回填）。另：停旧服务时曾卡在 `Shutdown requested; waiting for watch workers` 10 分钟，最终靠提权强杀才完成部署；排查停机时注意该风险。
+## P2 内容索引 MFT 缓存（2026-12-27）
+- **预生成与加载侧 USN 判定必须同源**：服务端 `mft_data_cache_reusable` 与 `BulkReader::load_valid_mft_cache` 曾各写一份 journal id/水位/256MiB 增量判断；任一边改动会导致预生成判复用、加载判失效，整轮静默退回旧句柄。现统一用 `findx2_windows::mft_cache_usn_reusable`，TTL 用公开常量 `MFT_DATA_CACHE_TTL_SECS`，环境开关用 `mft_data_cache_env_disabled`（`FINDX_NO_MFT_DATA_CACHE` 也同时停用已有缓存加载）。
+- **USN 增量读不完整必须报 JournalGap**：`read_usn_changed_frns` 循环因返回字节不足/游标不前进提前 break 时，若 `cursor < end_usn` 必须返回 `JournalGap` 而不是 `Ok(dirty)`，否则漏标脏 FRN、raw 路径会拿旧缓存正文。
+- **构建验收看 content-timing.log 累计行**：已追加 `bulk 直读/回退` 与 `MFT raw 命中/回退 · 缓存条目 · 启用卷 x/y`；管理员部署后先确认启用卷数与命中数，再判断是否需要回退旧路径排查。

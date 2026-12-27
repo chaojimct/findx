@@ -126,6 +126,27 @@ pub enum BulkFetch {
     Fallback(&'static str),
 }
 
+/// 本会话已打开的卷读取器上的 MFT `$DATA` 直读累计统计（验收诊断用）。
+/// `active_volumes` 是成功加载 MFT 缓存并启用 raw 直读的卷数；`volumes` 是已打开读取器的卷数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MftRawStats {
+    pub volumes: usize,
+    pub active_volumes: usize,
+    pub cache_entries: usize,
+    pub raw_reads: u64,
+    pub raw_fallbacks: u64,
+}
+
+impl MftRawStats {
+    pub fn merge(&mut self, other: MftRawStats) {
+        self.volumes += other.volumes;
+        self.active_volumes += other.active_volumes;
+        self.cache_entries += other.cache_entries;
+        self.raw_reads += other.raw_reads;
+        self.raw_fallbacks += other.raw_fallbacks;
+    }
+}
+
 pub struct BulkSession {
     pub enabled: bool,
     pub thresholds: BulkThresholds,
@@ -145,6 +166,27 @@ impl BulkSession {
             #[cfg(not(windows))]
             _p: (),
         }
+    }
+
+    #[cfg(windows)]
+    pub fn mft_raw_stats(&self) -> MftRawStats {
+        let guard = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = MftRawStats::default();
+        for reader in guard.values().flatten() {
+            out.volumes += 1;
+            if reader.mft_raw_enabled() {
+                out.active_volumes += 1;
+            }
+            out.cache_entries += reader.mft_cache_entries();
+            out.raw_reads += reader.mft_raw_reads();
+            out.raw_fallbacks += reader.mft_raw_fallbacks();
+        }
+        out
+    }
+
+    #[cfg(not(windows))]
+    pub fn mft_raw_stats(&self) -> MftRawStats {
+        MftRawStats::default()
     }
 
     pub fn max_bytes_for(&self, path: &str) -> u64 {
@@ -235,6 +277,37 @@ impl Default for BulkSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mft_raw_stats_merge_sums_all_fields() {
+        let mut a = MftRawStats {
+            volumes: 1,
+            active_volumes: 1,
+            cache_entries: 10,
+            raw_reads: 7,
+            raw_fallbacks: 2,
+        };
+        let b = MftRawStats {
+            volumes: 2,
+            active_volumes: 0,
+            cache_entries: 3,
+            raw_reads: 0,
+            raw_fallbacks: 5,
+        };
+        a.merge(b);
+        assert_eq!(
+            a,
+            MftRawStats {
+                volumes: 3,
+                active_volumes: 1,
+                cache_entries: 13,
+                raw_reads: 7,
+                raw_fallbacks: 7,
+            }
+        );
+        // 新建会话尚未打开读取器时统计为零。
+        assert_eq!(BulkSession::new().mft_raw_stats(), MftRawStats::default());
+    }
 
     #[test]
     fn thresholds_by_class_and_configurable() {
