@@ -369,3 +369,22 @@
 - **测试**：`findx2-content --lib` **135 passed / 0 failed / 1 ignored**；`findx2-windows --lib mft_prefetch` 1 passed；`--test cancel` 1 passed；`--test w5_doctext_fingerprint` 4 passed；`pwsh scripts/check_repo.ps1` 全部通过。
 - **release 重建（2026-12-27 20:18）**：`findx2-service.exe` SHA256 `DD04D3C14105163C74C3DEE22B1597B2675EA4AEF0C498BF7B81648AC31D2CE5`；`pdf-worker.exe` `D1967B503A9AE7D65CACFAC04980DE0045FCAD76DC994E3761F53FE16F4D729B`（整读版重编）；`findx2.exe` `233F2592F07D116BA539F68B41FC6CEC2DA9E84C5B0F2376A929041A428C6CC2`；`content_bench_plan.exe` `FEAF2987862010E00A30433699F553E356D9FFF57B5F8651E781A6B87846A27C`。
 - **[进行中] UAC 部署**：20:19 重新发起 `findx2-p2-uac-deploy.ps1`，等待用户点击 UAC 确认；确认后部署并把 UAC 回执与本轮全量实测数字补记在线下。
+
+
+### 21:30 阶段：按格式抽取计时（定位富文档并发真相），UAC 仍未确认
+
+- **新增按格式计量（`BuildStats.per_ext`）**：`crates/findx2-content/src/build.rs` 新增 `ext_kind_of()`（pdf / ole(IFilter) / docx / xlsx / pptx / text 六桶，另有 ineligible、cancelled 诊断桶），`ExtractOutcome` 与 `BuildMsg::Batch` 带上格式桶，消费者单线程累加；构建收尾新增一行 `内容索引按格式：...`，基准工具新增逐桶 `[build] per_ext ...` 输出。目的：三套抽取器（pdfium 池 / IFilter 池 / Office zip 池）与纯文本走的是完全不同的阻塞模型，只有一个总 `extract_us` 无法归因到具体池。
+- **单测**：`ext_kind_buckets_map_extractors_not_extensions`（扩展名→抽取器分桶、大小写、无扩展名不 panic）；`findx2-content --lib` **136 passed / 0 failed / 1 ignored**。
+- **实测（本机，非管理员 FileId 模式，真实生产索引只读采样）**：
+  - 富文档 600 篇 / 818.3MB（`--rich-only`，8 抽取线程，热盘）：**6.8s = 88.7 docs/s**，成功 389 / 跳过 182 / 失败 29，正文 71.7MB，索引 18.4MB；阶段 `抽取(线程累计) 8.0s + commit 1.6s + 尾段 1.6s`。
+  - 按格式：**pdf 81 篇 44.3 ms/篇**、xlsx 208 篇 16.1 ms/篇、ole(IFilter) 79 篇 10.9 ms/篇、docx 43 篇 3.6 ms/篇、pptx 7 篇 11.4 ms/篇。即富文档耗时由 PDF(44ms) 与 xlsx(16ms) 主导，IFilter 只占 0.86s。
+  - 冷盘对照：富文档 1200 篇 / 1776.8MB（同 8 线程，冷盘）**73.4s = 16.4 docs/s**；热盘同窗口 **257.6 docs/s**。冷热差约 **15–25×**，说明阶段0 富文档尾段的墙钟几乎全是随机读延迟，不是 CPU 解析。
+  - 纯文本对照：1000 篇代码 8 线程 **27.4s = 36.5 docs/s**（bulk 命中 828 篇 / 9.1MB），与富文档量级不同，但同样受冷读主导。
+  - 并发度核算：热盘 600 篇里 `extract 线程累计 8.0s / 抽取墙钟约 3.4s ≈ 2.3 路并发`（8 线程上限），冷盘 1200 篇 `75.5s / 约 69s ≈ 1.1 路`。冷盘并发塌到 1 说明机械盘上 8 路 300KB–1.5MB 随机读互相当成寻道抖动，线程数再多也不转化为吞吐。
+- **结论（写入下一步依据）**：P2 阶段0（123,457 富文档 / 44.9GB，PDF 4,071 文件 / 27GB）当前瓶颈排序为 ①富文档冷盘随机读（每篇一次 worker 内按路径读，绕开了批量顺序预取）②PDF 44ms/篇的解析成本 ③入库侧串行写入未单独计时。倒排/压缩文本本身已不是瓶颈。
+- **下一步（明确、非巡检）**：
+  1. 把阶段0 富文档也纳入批量顺序预取：按 LCN 把 pdf/xlsx/docx 的字节顺序读进预取缓冲，再以「字节」而不是「路径」交给 pdfium/Office worker（worker 侧已有 `load_pdf_from_byte_vec` 通路，需扩协议 + 池侧新入口），使 44.9GB 富文档从 8 路随机读改为单路顺序读叠加并行解析。
+  2. 给轻量引擎入库侧补 `ingest_us` 计量（现在 `index_us` 对 light 引擎为 0，消费者写段成本被算进 commit/尾段，无法判断入库是否成为热盘上限）。
+  3. 上述两项落地后仍需 UAC 部署 + SYSTEM 全量验证，才谈得上与 WinShun 同机同口径 A/B。
+- **阻塞（无变化）**：20:19 发起的 UAC 部署至今**未被确认**（`C:\ProgramData\FindX\uac-deploy-p2.log` 末条仍是 19:02:59 `P2_UAC_DEPLOY_OK`），线上仍是 `7DC49760…` service + `5C64F2E7…` worker（PID 59060）；本轮全部工作未部署、未触碰生产索引、未重启服务。
+- P2 整体维持 **约 78%**（不因诊断计量上调；性能验收仍未通过）。

@@ -10,7 +10,7 @@
 //! 因此拆成两步：`plan_range_from_store`（store 读锁只拿毫秒级）
 //! + `build_from_plan`（无锁抽取入库）。CLI 单线程独占，直接用 `build_from_store`。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -45,6 +45,21 @@ fn ext_lower_of(path: &str) -> String {
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default()
+}
+
+/// 抽取诊断用的格式桶：只用于汇总「每格式抽取线程累计耗时/篇数」，
+/// 不参与任何收录/失败判定。真实全量构建里 PDF/Office/OLE 走各自进程池，
+/// 只看一个总 `extract_us` 无法判断到底卡在哪个池上。
+fn ext_kind_of(path: &str) -> &'static str {
+    let ext = ext_lower_of(path);
+    match ext.as_str() {
+        "pdf" => "pdf",
+        "doc" | "ppt" | "rtf" | "msg" => "ole",
+        "docx" | "docm" | "dotx" | "dotm" => "docx",
+        "xls" | "xlsx" | "xlsm" | "xltx" | "xltm" | "xlsb" | "ods" => "xlsx",
+        "odt" | "odp" | "otp" | "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => "pptx",
+        _ => "text",
+    }
 }
 
 fn parent_dir_key(path: &str) -> String {
@@ -183,6 +198,10 @@ pub struct BuildStats {
     pub bulk_reads: u64,
     pub bulk_bytes: u64,
     pub bulk_fallbacks: u64,
+    /// 按格式（pdf/docx/xlsx/pptx/ole/text）汇总的抽取线程累计耗时与篇数：
+    /// `(count, extract_us)`。用于区分「卡在 pdfium 池」「卡在 IFilter 池」还是
+    /// 「卡在纯文本读盘」，而不是只有一个笼统的 `extract_us`。
+    pub per_ext: BTreeMap<String, (u64, u64)>,
     /// bulk 回退原因样本（前 100 条）。
     pub bulk_fallback_reasons: Vec<String>,
     /// 前 100 个失败样本（路径 + 原因），供诊断失败构成用；多了不存。
@@ -1334,6 +1353,8 @@ impl ContentBuilder {
             bulk_reasons: Vec<String>,
             /// 本批按卷汇总：`(卷键, 尝试数, 抽取微秒)`。
             per_volume: Vec<(String, u64, u64)>,
+            /// 本批按格式汇总：`(格式桶, 篇数, 抽取微秒)`，用于定位具体阻塞的进程池。
+            per_ext: Vec<(&'static str, u64, u64)>,
         },
     }
 
@@ -1349,6 +1370,8 @@ impl ContentBuilder {
         dedup_hit: bool,
         bulk_read_bytes: u64,
         bulk_fallback: Option<&'static str>,
+        /// 格式桶（pdf/docx/xlsx/pptx/ole/text），仅诊断汇总用。
+        kind: &'static str,
     }
 
     const SAMPLE_PER_BATCH: usize = 16;
@@ -1476,6 +1499,7 @@ impl ContentBuilder {
                                         dedup_hit: false,
                                         bulk_read_bytes: 0,
                                         bulk_fallback: None,
+                                        kind: "cancelled",
                                     };
                                 }
                                 let path = Path::new(&item.path);
@@ -1501,6 +1525,7 @@ impl ContentBuilder {
                                         dedup_hit: false,
                                         bulk_read_bytes: 0,
                                         bulk_fallback: None,
+                                        kind: "ineligible",
                                     };
                                 }
                                 let ext = ext_lower_of(&item.path);
@@ -1689,6 +1714,7 @@ impl ContentBuilder {
                                     dedup_hit,
                                     bulk_read_bytes,
                                     bulk_fallback,
+                                    kind: ext_kind_of(&item.path),
                                 }
                             })
                             .collect()
@@ -1712,7 +1738,14 @@ impl ContentBuilder {
                 let (mut stat_us, mut extract_us, mut send_us) = (0u64, 0u64, 0u64);
                 let mut per_volume: std::collections::HashMap<String, (u64, u64)> =
                     std::collections::HashMap::new();
+                // 按格式汇总：(篇数, 抽取微秒)。PDF/Office/OLE 各自走不同进程池，
+                // 只有分开计才能看出到底哪个池在串行拖尾。
+                let mut per_ext: std::collections::HashMap<&'static str, (u64, u64)> =
+                    std::collections::HashMap::new();
                 for item in extracted {
+                    let ke = per_ext.entry(item.kind).or_default();
+                    ke.0 += 1;
+                    ke.1 += item.extract_us;
                     stat_us += item.stat_us;
                     extract_us += item.extract_us;
                     dedup_hits += u64::from(item.dedup_hit);
@@ -1783,6 +1816,10 @@ impl ContentBuilder {
                         bulk_fallbacks,
                         bulk_reasons,
                         per_volume: per_volume
+                            .into_iter()
+                            .map(|(k, (n, us))| (k, n, us))
+                            .collect(),
+                        per_ext: per_ext
                             .into_iter()
                             .map(|(k, (n, us))| (k, n, us))
                             .collect(),
@@ -1929,6 +1966,7 @@ impl ContentBuilder {
                     bulk_fallbacks,
                     bulk_reasons,
                     per_volume,
+                    per_ext,
                 } => {
                     st.stat_us += stat_us;
                     st.extract_us += extract_us;
@@ -1937,6 +1975,11 @@ impl ContentBuilder {
                     st.bulk_reads += bulk_reads;
                     st.bulk_bytes += bulk_bytes;
                     st.bulk_fallbacks += bulk_fallbacks;
+                    for (kind, n, us) in per_ext {
+                        let e = st.per_ext.entry(kind.to_string()).or_default();
+                        e.0 += n;
+                        e.1 += us;
+                    }
                     if st.bulk_fallback_reasons.len() < 100 {
                         let room = 100 - st.bulk_fallback_reasons.len();
                         st.bulk_fallback_reasons
@@ -2015,6 +2058,20 @@ impl ContentBuilder {
                 .collect::<Vec<_>>()
                 .join(" · ");
             findx2_core::progress!("内容索引按卷：{line}");
+        }
+        // 按格式：一眼看出是 pdfium 池、IFilter 池还是纯文本读盘在吃掉墙钟。
+        if !st.per_ext.is_empty() {
+            let mut rows: Vec<(&String, &(u64, u64))> = st.per_ext.iter().collect();
+            rows.sort_by_key(|(_, (_, us))| std::cmp::Reverse(*us));
+            let line = rows
+                .iter()
+                .map(|(kind, (n, us))| {
+                    let ms = if *n > 0 { *us as f64 / 1000.0 / *n as f64 } else { 0.0 };
+                    format!("{kind}: {n} 篇/抽取 {:.1}s/{ms:.1} ms/篇", s(*us))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            findx2_core::progress!("内容索引按格式：{line}");
         }
     }
 
@@ -2140,8 +2197,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn low_concurrency_channel_chunks_by_thread_count() {
-        assert_eq!(run_chunk_size(1024, None), 1024);
+    fn low_concurrency_channel_chunks_by_thread_count() {        assert_eq!(run_chunk_size(1024, None), 1024);
         assert_eq!(run_chunk_size(1024, Some(2)), 2);
         assert_eq!(run_chunk_size(1024, Some(8)), 8);
         assert_eq!(run_chunk_size(4, Some(8)), 4);
@@ -2150,8 +2206,24 @@ mod tests {
         assert_eq!(run_chunk_size(1024, Some(64)), 16);
     }
 
-    fn plan_item(volume: &str, path: &str) -> PlanItem {
-        PlanItem {
+    /// 按格式分桶只用于诊断：必须把三套抽取器（pdfium / IFilter / Office zip）
+    /// 和纯文本分开，否则同一个 `extract_us` 无法归因到具体进程池。
+    #[test]
+    fn ext_kind_buckets_map_extractors_not_extensions() {
+        assert_eq!(ext_kind_of(r"D:\a\b.pdf"), "pdf");
+        assert_eq!(ext_kind_of(r"D:\a\b.PDF"), "pdf");
+        assert_eq!(ext_kind_of(r"D:\a\old.doc"), "ole");
+        assert_eq!(ext_kind_of(r"D:\a\old.ppt"), "ole");
+        assert_eq!(ext_kind_of(r"D:\a\mail.msg"), "ole");
+        assert_eq!(ext_kind_of(r"D:\a\doc.docx"), "docx");
+        assert_eq!(ext_kind_of(r"D:\a\book.xls"), "xlsx");
+        assert_eq!(ext_kind_of(r"D:\a\deck.pptx"), "pptx");
+        assert_eq!(ext_kind_of(r"D:\a\notes.txt"), "text");
+        // 无扩展名/未知扩展名不能 panic，一律落 text 桶。
+        assert_eq!(ext_kind_of(r"D:\a\README"), "text");
+    }
+
+    fn plan_item(volume: &str, path: &str) -> PlanItem {        PlanItem {
             frn: 0,
             dir_frn: 0,
             volume_key: volume.to_string(),

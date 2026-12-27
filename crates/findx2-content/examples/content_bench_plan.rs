@@ -491,6 +491,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(0) as f64
                 / 1048576.0
         );
+        // 按格式拆开：判断卡在 pdfium 池 / IFilter 池 / 纯文本读盘。
+        let mut per_ext: Vec<(&String, &(u64, u64))> = bst.per_ext.iter().collect();
+        per_ext.sort_by_key(|(_, (_, us))| std::cmp::Reverse(*us));
+        for (kind, (n, us)) in per_ext {
+            println!(
+                "[build] per_ext {kind}: {} 篇 · 线程累计 {:.2}s · {:.1} ms/篇",
+                n,
+                *us as f64 / 1e6,
+                if *n > 0 { *us as f64 / 1000.0 / *n as f64 } else { 0.0 }
+            );
+        }
         let mut reasons: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
         for r in &bst.bulk_fallback_reasons {
             *reasons.entry(r.as_str()).or_default() += 1;
