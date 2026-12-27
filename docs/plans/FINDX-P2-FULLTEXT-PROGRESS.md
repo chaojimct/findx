@@ -273,3 +273,20 @@
 - [ ] **仍未部署/未实跑**：第二次 UAC 提权部署此前被取消，本构建尚未安装到服务；生产仍运行旧 Tantivy、未迁移。下一步需用户批准 UAC 后部署 13:40 构建，重跑 SYSTEM 阶段0 尾批与全量构建，再继续 WinShun 同机 A/B 与实库回退演练。
 
 - 当前整体：**P2 约 98%**（阶段尾小批化与断点续建已补强并通过单测；关键剩余仍是 UAC 部署新构建、完成全量实测与 WinShun 同机对照）。
+
+## 2026-12-27 真实全量构建结果、P2 重新评估与本轮修复
+
+- [x] **UAC 部署并启动全量构建（13:52–14:20）**：第三次 UAC 提权成功，部署 13:40 构建的 `findx2-service.exe`（SHA256 `EEF2E2DE...`）和 `pdf-worker.exe`（`C620E180...`），服务 PID 92132；13:53:46 触发全量重建，复用 MFT/LCN 缓存（规划 4.9s）。
+- [x] **实测墙钟（不合格）**：13:53:46 → 14:20:33 手动取消，共 **26 分 47 秒**，仅处理 1,086,159 / 1,291,773（84.1%），平均约 **676 篇/秒**，外推完整首建约 **32 分钟**；而 WinShun 路线图引用的 38 万/16s 约 2.37 万篇/秒（**仍差约 30 倍**），同机同条件 WinShun 首建 A/B 仍未测得。对比旧 Tantivy 历史 2h19m 约快 4–5 倍，但**核心性能验收未通过**。
+  - 阶段0 小文件通道+尾段：13:53:46→14:06:27 约 12 分 41 秒跑完 124,532 条；其中 3,705 条大文件尾段小批有连续进度（修复 11.5 分钟卡死有效），但尾段本身仍耗约数分钟。
+  - 阶段1 各 10 万条分片耗时 **7s–285s** 剧烈波动；到 14:12 累计抽取线程耗时 **15,073s**，stat 446s、commit 278s、入库约 10s、等待 15s——**约 95% 时间在 PDF/Office 抽取**，不是 gram 倒排或 mmap 写入。
+  - 系统卡顿实证：构建期间服务日志记录搜索阻塞 **75.2s / 94.3s / 97.2s / 86.8s / 94.1s**；取消后 21 个 `pdf-worker.exe` 仍由全局池常驻，未随构建结束回收。
+- [x] **发现两个严重问题（待下一轮修复/验证）**：
+  1. **C 盘满 + 检查点重试风暴**：14:05 起 C 盘可用空间跌至约 2.1GB，服务检查点日志出现大量 `磁盘空间不足 (os error 112)`（约 5,588 条），`FullResync` 标记每 5s 触发一次全量快照重试（三个卷监听线程各自重试），持续写 C 盘并放大卡顿；本轮已为下个构建加指数退避（见下），但 C 盘空间与检查点失败根因（快照需要 ~1.5–3GB 余量）仍需在下次构建前确保。
+  2. **失败数虚高且构成不清**：本轮累计 failed 103,381，其中 300k–400k 分片一次 +64,582、400k–500k +29,100；分片诊断（`content_bench_plan --plan-order --slice-probe 1:300000:400000`，14:37 当前索引）显示该段 100,000 条里有 **37,601 条路径位于 `C:\named_entities.rs\`**，而该目录在磁盘上已不存在（`Test-Path=False`），延伸的旧索引条目被抽取报 NotFound 并计入 failed。旧运行分片顺序因在线 USN 更新与当前略有偏移，但「索引残留已删除路径被算成抽取失败」的根因已定位；本轮改为单独计入 missing/skipped。
+- [x] **本轮代码修复（未部署，等下一轮 UAC）**：
+  - `crates/findx2-service/src/run.rs`：新增 `CheckpointRetryState`，检查点 IO 失败退避从固定 5s 改为 **5s→10s→20s→40s→80s→160s→300s 封顶**，成功重置 attempts/next；避免磁盘满时三个监听线程每 5s 热循环全量快照重试与日志刷屏。新增单测 `checkpoint_retry_backoff_doubles_and_caps`，更新 `checkpoint_disk_failure_does_not_end_watcher_and_retry_is_backed_off`。
+  - `crates/findx2-content/src/error.rs`、`build.rs`、`crates/findx2-service/src/content_index.rs`：新增 `Error::is_path_missing()`（IO NotFound/Windows 2/3 及 worker 的 missing 文本）；抽取阶段缺路径错误归入 skipped 并单独累计 `BuildStats.missing`，不再计入 failed；`content-timing.log` 显示 `跳过（含缺失路径）`；断点 `content.resume` 持久化 missing；规划阶段失败样本（路径不可解析/不匹配卷）并入 `failed_samples` 供状态查看，避免失败样本只看到 PDF/xlsx。
+  - `crates/findx2-content/examples/content_bench_plan.rs`：新增 `--slice-probe <phase>:<start>:<end>`，可只读诊断任意有序分片的扩展名/路径根分布；注意不要在探针里逐条 `Path::exists()`（HDD 冷盘 10 万条会非常慢）。
+- [x] **本轮测试**：`findx2-content --lib` **130 passed / 0 failed / 1 ignored**；`findx2-service content_index` **20 passed / 0 failed**；定向服务测试（检查点退避、磁盘失败重试、断点序列化）**3 passed / 0 failed**（`cargo test -p findx2-service --bin findx2-service`，服务无 lib target）。
+- [ ] **下一步（P2 未完成）**：当前整体从 98% 下调为 **约 75%**——核心索引/格式/断点代码已落地，但端到端性能、失败归因、搜索可用性与 WinShun 同机验收均未通过。后续先完成：①解决 C 盘空间与检查点快照锁/重试问题；②针对 PDF/Office 抽取做架构级优化（消除逐文件 IPC/大批 barrier，先用 1 万/10 万样本测吞吐）；③回收常驻 worker、让构建不阻塞搜索；④拿 WinShun 同机同语料首建墙钟；⑤再 UAC 部署本轮与后续修复并重跑全量、验收 promote 与 `content-index-rollback` 实库回退。生产索引未迁移，旧 Tantivy 继续服务。

@@ -1706,7 +1706,7 @@ fn read_build_id(index_bin: &Path) -> String {
 fn save_resume(final_cdir: &Path, r: &BuildResume) {
     let st = &r.st;
     let body = format!(
-        "build_id={}\nschema={}\nscope={}\nphase={}\nstart={}\nentry_total={}\nattempts={}\ntmp={}\nordered={}\nscanned={}\nextracted={}\nskipped={}\nfailed={}\nbytes={}\ndocs={}\nencrypted={}\nrights_managed={}\nneeds_ocr={}\ntoo_large={}\ndamaged={}\npartial={}\nocr_docs={}\nocr_images={}\n",
+        "build_id={}\nschema={}\nscope={}\nphase={}\nstart={}\nentry_total={}\nattempts={}\ntmp={}\nordered={}\nscanned={}\nextracted={}\nskipped={}\nmissing={}\nfailed={}\nbytes={}\ndocs={}\nencrypted={}\nrights_managed={}\nneeds_ocr={}\ntoo_large={}\ndamaged={}\npartial={}\nocr_docs={}\nocr_images={}\n",
         r.build_id,
         r.schema,
         r.scope,
@@ -1719,6 +1719,7 @@ fn save_resume(final_cdir: &Path, r: &BuildResume) {
         st.scanned,
         st.extracted,
         st.skipped,
+        st.missing,
         st.failed,
         st.bytes,
         st.docs,
@@ -1995,6 +1996,7 @@ fn load_resume(final_cdir: &Path) -> Option<BuildResume> {
         scanned: num("scanned"),
         extracted: num("extracted"),
         skipped: num("skipped"),
+        missing: num("missing"),
         failed: num("failed"),
         bytes: num("bytes"),
         docs: num("docs"),
@@ -2500,7 +2502,7 @@ fn run_build(
             fn log_stage_summary(st: &findx2_content::BuildStats, mft: findx2_content::bulk::MftRawStats) {
                 let s = |us: u64| us as f64 / 1e6;
                 let line = format!(
-                    "[{}] 累计 | 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {} | bulk 直读 {} / 回退 {} | MFT raw 命中 {} / 回退 {} · 缓存条目 {} · 启用卷 {}/{}\n",
+                    "[{}] 累计 | 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}（含缺失路径 {}） | bulk 直读 {} / 回退 {} | MFT raw 命中 {} / 回退 {} · 缓存条目 {} · 启用卷 {}/{}\n",
                     chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
                     s(st.extract_us),
                     s(st.stat_us),
@@ -2513,6 +2515,7 @@ fn run_build(
                     st.extracted,
                     st.failed,
                     st.skipped,
+                    st.missing,
                     st.bulk_reads,
                     st.bulk_fallbacks,
                     mft.raw_reads,
@@ -2620,6 +2623,11 @@ fn run_build(
                 };
                 st.scanned += tmp_st.scanned;
                 st.failed += tmp_st.failed;
+                if st.failed_samples.len() < 100 && !tmp_st.failed_samples.is_empty() {
+                    let room = 100 - st.failed_samples.len();
+                    st.failed_samples
+                        .extend(tmp_st.failed_samples.into_iter().take(room));
+                }
                 // 规划阶段的预过滤跳过（扩展名不支持/锁文件/依赖目录/策略排除…）
                 // 以前不计入 st.skipped，导致「跳过」只剩抽取阶段那点零头。
                 st.skipped += tmp_st.skipped;
@@ -3705,6 +3713,7 @@ mod merged_search_tests {
             scanned: 561_796,
             extracted: 72_308,
             skipped: 3_901,
+            missing: 6,
             failed: 79,
             bytes: 2_860_000_000,
             docs: 72_308,
@@ -3745,6 +3754,7 @@ mod merged_search_tests {
         assert_eq!(back.build_id, "4a5253a01cef9f4af4034346060bc2c3");
         assert_eq!(back.st.scanned, 561_796);
         assert_eq!(back.st.extracted, 72_308);
+        assert_eq!(back.st.missing, 6);
         assert_eq!(back.st.bytes, 2_860_000_000);
         assert_eq!(back.st.ocr_images, 21);
         // 断点不保留失败样本（体积大且只是诊断用的前 100 条）。

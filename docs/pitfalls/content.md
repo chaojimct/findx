@@ -49,3 +49,13 @@
 - 约定：`PdfPool::extract_opt` 保留 `Result<Option<String>>`，`Ok(None)` 直接返回无文本层错误（走 NeedsOcr），不得再触发纯 Rust 回退；只有 worker 基础设施错误且文件 ≤ 8MiB 才允许 `extract_pdf_fallback`。改这段需跑 `findx2-content --lib`（含 `pdf_fallback_only_for_small_files`）。
 - 附带事实：阶段0 前两片扫描 PDF 被记为失败（8,591/124,073）是扫描型 PDF 仅含 `/Image` 无 `/Font` 的正常结果，不要误判成 worker 回归；但 `ContentBuilder::run` 仍按 `cfg.batch`（1024）整批 barrier 后才回传进度，阶段尾大文件收尾可能长时间无日志、取消只能在批边界生效，诊断时需结合服务日志与 CPU 判断，而不是直接判死锁。
 - 约定（2026-12-27 后续）：阶段尾 `large_backlog` 在服务层按 `large_tail_chunk_size(extract_threads)`（16 线程→32 条）切小批，每批前后落 `content.resume-tail.json` 边车；只保存分片 `start` 不会保存内存积压队列，续建必须复用该边车，否则阶段尾崩溃会漏掉整批大文件。`PlanItem` 已派生 serde。
+
+## 全量构建期间 C 盘满会触发检查点 5s 全量快照热循环
+
+- 现象（2026-12-27 SYSTEM 全量构建）：C 盘可用空间降到 ~2.1GB 后，服务日志从 14:05 起刷出约 5,588 条 `write generation file: 磁盘空间不足 (os error 112)`；失败批次被 `restore_persistence_batch` 补上 `FullResync`，各卷监听线程的心跳每 5s 看到 `ForceFold` 又触发全量快照，持续写 C 盘、放大系统卡顿。同时构建本身读 16 线程+21 个常驻 pdf-worker，搜索请求出现 75–97s 阻塞。
+- 约定：检查点 IO 失败必须走指数退避（`CheckpointRetryState`：5s→300s 封顶，成功清零），不能固定 5s 重试全量快照；下次全量构建前确认 C 盘（index.bin 所在盘）有足够余量（快照可能需要数 GB 临时空间），并优先把构建与搜索锁/worker 资源隔离验证。
+
+## 构建 failed 计数混入已删除索引残留路径
+
+- 现象（2026-12-27 全量构建 300k–400k / 400k–500k 分片 failed 分别 +64,582 / +29,100）：`content_bench_plan --slice-probe` 显示 300k–400k 段 100,000 条里 37,601 条在 `C:\named_entities.rs\` 下，而该目录已从磁盘删除；索引残留条目在抽取时返回 NotFound，旧代码把它计入 `failed`，让失败数虚高且掩盖真实 PDF/Office 失败。规划阶段的 `entry_display_path` 失败/不匹配卷也没有样本。
+- 约定：`Error::is_path_missing()` 识别 IO NotFound（2/3）及 worker 的 missing 文本，归入 `skipped` 并单独累计 `BuildStats.missing`（断点也持久化，日志显示「含缺失路径」）；规划失败样本并入 `failed_samples`。不要把缺失路径算成抽取失败；诊断分片用 `--slice-probe`，不要在探针里逐条 `Path::exists()`（冷 HDD 十万条极慢）。

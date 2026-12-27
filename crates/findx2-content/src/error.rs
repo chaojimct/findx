@@ -72,6 +72,26 @@ impl Error {
             Some(358 | 362..=366 | 374..=383 | 386..=398 | 404 | 426 | 434 | 475)
         )
     }
+
+    /// 索引残留条目指向已删除/移动的路径（USN 游标滞后或旧库遗留）。
+    /// 这是「文件已不在」而不是抽取器故障：构建统计应计入跳过/缺失，不能冒充抽取失败。
+    pub fn is_path_missing(&self) -> bool {
+        match self {
+            Error::Io(_, e) => {
+                e.kind() == std::io::ErrorKind::NotFound || matches!(e.raw_os_error(), Some(2 | 3))
+            }
+            Error::Extract(_, msg) => {
+                let m = msg.to_ascii_lowercase();
+                m.contains("系统找不到指定的文件")
+                    || m.contains("系统找不到指定的路径")
+                    || m.contains("文件不存在")
+                    || m.contains("no such file")
+                    || m.contains("os error 2")
+                    || m.contains("os error 3")
+            }
+            _ => false,
+        }
+    }
 }
 
 impl From<tantivy::TantivyError> for Error {
@@ -108,5 +128,17 @@ mod tests {
         assert!(!denied.is_cloud_unavailable());
         let extract = Error::Extract("p".into(), "x".into());
         assert!(!extract.is_cloud_unavailable());
+    }
+
+    #[test]
+    fn path_missing_only_matches_missing_file_errors() {
+        let io_missing = Error::Io("p".into(), std::io::Error::from_raw_os_error(2));
+        assert!(io_missing.is_path_missing());
+        let soft = Error::Extract("p".into(), "文本抽取失败: No such file or directory (os error 2)".into());
+        assert!(soft.is_path_missing());
+        let denied = Error::Io("p".into(), std::io::Error::from_raw_os_error(5));
+        assert!(!denied.is_path_missing());
+        let damaged = Error::Extract("p".into(), "PDF 损坏".into());
+        assert!(!damaged.is_path_missing());
     }
 }

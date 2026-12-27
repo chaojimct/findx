@@ -1130,13 +1130,13 @@ fn usn_watch_loop(
     let mut dirty_count: usize = 0;
 
     // Checkpoint coverage is independent of consistency; retries retain dirty state.
-    let mut checkpoint_retry_after = None;
+    let mut checkpoint_retry = CheckpointRetryState::default();
     let mut try_maybe_persist = |dirty_count: &mut usize,
                              last_save: &mut Instant,
                              engine: &Arc<SearchEngine>,
                              index_path: &PathBuf| -> anyhow::Result<()> {
         persist_periodic_checkpoint_retrying(engine, index_path, dirty_count, last_save,
-            &mut checkpoint_retry_after, save_every, fold_policy);
+            &mut checkpoint_retry, save_every, fold_policy);
         Ok(())
     };
 
@@ -2198,20 +2198,49 @@ fn persist_shutdown_best_effort(engine: &SearchEngine, path: &Path) -> anyhow::R
     })
 }
 
-// Disk failures are not namespace failures: keep the watcher alive and retry
-// independently of last successful save. Do not hot-loop full repair on ENOSPC.
+/// Per-watcher checkpoint IO retry backoff. Disk failures are not namespace
+/// failures: keep the watcher alive, but never hot-loop a 1+ GiB full-snapshot
+/// retry (or flood the log/service log on C: ENOSPC) — especially while a
+/// multi-minute content rebuild is already competing for disk and CPU.
+#[derive(Debug, Default, Clone, Copy)]
+struct CheckpointRetryState {
+    attempts: u32,
+    next: Option<Instant>,
+}
+
+impl CheckpointRetryState {
+    fn is_waiting(&self) -> bool {
+        self.next.is_some_and(|next| Instant::now() < next)
+    }
+
+    fn record_failure(&mut self, now: Instant) -> Duration {
+        const BASE_MS: u64 = 5_000;
+        const MAX_MS: u64 = 300_000;
+        self.attempts = self.attempts.saturating_add(1);
+        let shift = self.attempts.saturating_sub(1).min(6);
+        let delay = Duration::from_millis(BASE_MS.saturating_mul(1u64 << shift).min(MAX_MS));
+        self.next = Some(now + delay);
+        delay
+    }
+
+    fn reset(&mut self) {
+        self.attempts = 0;
+        self.next = None;
+    }
+}
+
 fn persist_periodic_checkpoint_retrying(
     engine: &Arc<SearchEngine>, path: &Path, dirty_count: &mut usize,
-    last_save: &mut Instant, retry_after: &mut Option<Instant>, save_every: Duration,
+    last_save: &mut Instant, retry: &mut CheckpointRetryState, save_every: Duration,
     fold_policy: FoldPolicy,
 ) {
-    if retry_after.is_some_and(|next| Instant::now() < next) { return; }
+    if retry.is_waiting() { return; }
     match persist_periodic_checkpoint(engine, path, dirty_count, last_save, save_every, fold_policy) {
-        Ok(()) => *retry_after = None,
+        Ok(()) => retry.reset(),
         Err(error) => {
-            *retry_after = Some(Instant::now() + Duration::from_secs(5));
+            let delay = retry.record_failure(Instant::now());
             tracing::warn!(%error, state="waiting", dirty=true, waiting="retry_backoff",
-                retry_after_ms=5000, durable=false,
+                attempts=retry.attempts, retry_after_ms=delay.as_millis() as u64, durable=false,
                 "Checkpoint IO failure does not terminate the namespace watcher");
         }
     }
@@ -2918,19 +2947,34 @@ allocated: 0,
         let mut dirty=1usize<<20;
         let mut last=std::time::Instant::now();
         let original=last;
-        let mut retry=None;
+        let mut retry=super::CheckpointRetryState::default();
         super::persist_periodic_checkpoint_retrying(&engine,&path,&mut dirty,&mut last,&mut retry,std::time::Duration::from_secs(30),super::FoldPolicy::default());
         findx2_core::clear_persist_fault();
-        assert!(retry.is_some());
+        assert!(retry.next.is_some());
+        assert_eq!(retry.attempts,1);
         assert_eq!(dirty,1usize<<20,"failed fold retains dirty");
         assert!(engine.has_pending_persistence());
         super::persist_periodic_checkpoint_retrying(&engine,&path,&mut dirty,&mut last,&mut retry,std::time::Duration::from_secs(30),super::FoldPolicy::default());
         assert_eq!(restored_size(&path),10,"backoff holds the retry, disk untouched");
-        retry=Some(std::time::Instant::now()-std::time::Duration::from_secs(1));
+        retry.next=Some(std::time::Instant::now()-std::time::Duration::from_secs(1));
         super::persist_periodic_checkpoint_retrying(&engine,&path,&mut dirty,&mut last,&mut retry,std::time::Duration::from_secs(30),super::FoldPolicy::default());
-        assert_eq!(dirty,0);assert!(retry.is_none());
+        assert_eq!(dirty,0);assert!(retry.next.is_none());assert_eq!(retry.attempts,0);
         assert_eq!(restored_size(&path),456);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_retry_backoff_doubles_and_caps() {
+        let mut retry = super::CheckpointRetryState::default();
+        let now = std::time::Instant::now();
+        assert!(!retry.is_waiting());
+        for expected_secs in [5u64, 10, 20, 40, 80, 160, 300, 300] {
+            assert_eq!(retry.record_failure(now), std::time::Duration::from_secs(expected_secs));
+        }
+        assert!(retry.next.unwrap() > now);
+        retry.reset();
+        assert!(!retry.is_waiting());
+        assert_eq!(retry.attempts, 0);
     }
 
     #[test]

@@ -110,6 +110,8 @@ pub struct BuildStats {
     pub scanned: u64,
     pub extracted: u64,
     pub skipped: u64,
+    /// 索引残留但磁盘路径已不存在（计入 skipped，单独统计避免冒充抽取失败）。
+    pub missing: u64,
     pub failed: u64,
     pub bytes: u64,
     pub docs: u64,
@@ -918,6 +920,10 @@ fn plan_one_from_store(
         Ok(p) => p,
         Err(_) => {
             st.failed += 1;
+            if st.failed_samples.len() < 100 {
+                st.failed_samples
+                    .push(format!("规划失败：索引条目路径不可解析 idx={idx}"));
+            }
             return None;
         }
     };
@@ -951,6 +957,10 @@ fn plan_one_from_store(
     if slot >= vols.len() {
         if is_pdf { pdf_skip_note("volume", store, idx, pdf_n); }
         st.failed += 1;
+        if st.failed_samples.len() < 100 {
+            st.failed_samples
+                .push(format!("规划失败：路径不匹配任何卷 {p}"));
+        }
         return None;
     }
     if vols[slot].0.starts_with("\\\\") {
@@ -1268,6 +1278,7 @@ impl ContentBuilder {
         Doc(DocMeta, String, u64, bool),
         Batch {
             skipped: u64,
+            missing: u64,
             failed: u64,
             samples: Vec<String>,
             encrypted: u64,
@@ -1589,6 +1600,7 @@ impl ContentBuilder {
                     });
 
                 let mut skipped = 0u64;
+                let mut missing = 0u64;
                 let mut failed = 0u64;
                 let mut encrypted = 0u64;
                 let mut rights_managed = 0u64;
@@ -1624,6 +1636,10 @@ impl ContentBuilder {
                     vol.1 += item.extract_us;
                     match item.outcome {
                         None => skipped += 1,
+                        Some(Err(e)) if e.is_path_missing() => {
+                            skipped += 1;
+                            missing += 1;
+                        }
                         Some(Err(e)) => {
                             failed += 1;
                             match e.reason() {
@@ -1655,6 +1671,7 @@ impl ContentBuilder {
                 if tx
                     .send(BuildMsg::Batch {
                         skipped,
+                        missing,
                         failed,
                         samples,
                         encrypted,
@@ -1791,6 +1808,7 @@ impl ContentBuilder {
                 }
                 BuildMsg::Batch {
                     skipped,
+                    missing,
                     failed,
                     samples,
                     encrypted,
@@ -1826,6 +1844,7 @@ impl ContentBuilder {
                         e.1 += us;
                     }
                     st.skipped += skipped;
+                    st.missing += missing;
                     st.failed += failed;
                     st.encrypted += encrypted;
                     st.rights_managed += rights_managed;

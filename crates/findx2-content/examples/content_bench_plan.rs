@@ -98,6 +98,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let (n0, h0, v0, s0) = phase_stats(&p0);
         let (n1, h1, v1, s1) = phase_stats(&p1);
+        if let Some(probe_pos) = args.iter().position(|a| a == "--slice-probe") {
+            // 诊断指定有序分片的候选构成，区分规划阶段失败与真正抽取失败。
+            // 用法：--slice-probe <phase>:<start>:<end>（如 1:300000:400000）
+            let spec = args
+                .get(probe_pos + 1)
+                .map(String::as_str)
+                .unwrap_or("1:300000:400000");
+            let mut parts = spec.split(':');
+            let phase: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+            let start: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let end: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(start + 100_000);
+            let list = if phase == 0 { &p0 } else { &p1 };
+            let start = start.min(list.len());
+            let end = end.min(list.len());
+            let indices: Vec<usize> = list[start..end].iter().map(|e| e.idx).collect();
+            let mut probe_st = findx2_content::BuildStats::default();
+            let items = findx2_content::plan_indices_from_store(
+                &store, &vols, &indices, &mut probe_st, &compiled,
+            );
+            println!(
+                "[slice-probe] phase={} range={}..{} indices={} plan_scanned={} plan_skipped={} plan_failed={} items={}",
+                phase, start, end, indices.len(),
+                probe_st.scanned, probe_st.skipped, probe_st.failed, items.len(),
+            );
+            let mut raw_path_err = 0usize;
+            let mut raw_vol_miss = 0usize;
+            let mut raw_dirs = 0usize;
+            let mut roots: BTreeMap<String, usize> = BTreeMap::new();
+            let mut exts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut miss_samples = Vec::new();
+            for &idx in &indices {
+                if idx >= store.entries.len() { continue; }
+                let e = &store.entries[idx];
+                if e.is_dir_entry() || e.is_deleted() { raw_dirs += 1; continue; }
+                match store.entry_display_path(idx) {
+                    Err(_) => raw_path_err += 1,
+                    Ok(p) => {
+                        let pl = p.to_lowercase();
+                        let matched = vols.iter().any(|(pre, _)| !pre.is_empty() && pl.starts_with(pre));
+                        if !matched {
+                            raw_vol_miss += 1;
+                            if miss_samples.len() < 3 { miss_samples.push(p.clone()); }
+                        }
+                        let mut segs = pl.split(['\\', '/']);
+                        let root = format!("{}/{}/{}",
+                            segs.next().unwrap_or(""),
+                            segs.next().unwrap_or(""),
+                            segs.next().unwrap_or(""));
+                        *roots.entry(root.clone()).or_default() += 1;
+                        let ext = Path::new(&pl).extension().and_then(|s| s.to_str()).unwrap_or("(none)").to_string();
+                        *exts.entry(ext).or_default() += 1;
+                    }
+                }
+            }
+            let mut top = |m: BTreeMap<String, usize>| {
+                let mut v: Vec<_> = m.into_iter().collect();
+                v.sort_by(|a, b| b.1.cmp(&a.1));
+                v.into_iter().take(8).collect::<Vec<_>>()
+            };
+            println!(
+                "[slice-probe] raw path_err={} vol_miss={} dirs/deleted={} miss_samples={:?}",
+                raw_path_err, raw_vol_miss, raw_dirs, miss_samples,
+            );
+            println!("[slice-probe] top_roots={:?}", top(roots));
+            println!("[slice-probe] top_exts={:?}", top(exts));
+        }
         let total_bytes: u64 = desc.iter().map(|e| store.entries[e.idx].size as u64).sum();
         let p0_bytes: u64 = desc
             .iter()
