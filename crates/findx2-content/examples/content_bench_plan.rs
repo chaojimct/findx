@@ -191,6 +191,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "[plan-order] phase0={} hits={} vols={:?} sorted={} | phase1={} hits={} vols={:?} sorted={}",
             n0, h0, v0, s0, n1, h1, v1, s1
         );
+        // 相邻候选文件起点 LCN 间距分布（4K 簇）：预取合并读只桥接小间隙，
+        // 用真实分布决定 gap 阈值，避免为小文件读出几十倍空洞。
+        for (label, list) in [("phase0", &p0), ("phase1", &p1)] {
+            let thresholds = [0u64, 1, 4, 16, 64, 256];
+            let mut bridged = [0u64; 6];
+            let mut gap_bytes = [0u64; 6];
+            let mut total_bytes = 0u64;
+            let mut prev: Option<(u8, u64, u64)> = None;
+            for e in list.iter() {
+                let Some(lcn) = e.lcn else {
+                    prev = None;
+                    continue;
+                };
+                let size = store.entries[e.idx].size as u64;
+                total_bytes += size;
+                if let Some((pv, pl, pe)) = prev {
+                    if pv == e.volume && lcn >= pe {
+                        let gap = lcn - pe;
+                        for (ti, &t) in thresholds.iter().enumerate() {
+                            if gap <= t {
+                                bridged[ti] += size;
+                                gap_bytes[ti] += gap * 4096;
+                            }
+                        }
+                    }
+                }
+                let clusters_est = size.div_ceil(4096).max(1);
+                prev = Some((e.volume, lcn, lcn.saturating_add(clusters_est)));
+            }
+            let pct = |v: u64| if total_bytes == 0 { 0.0 } else { v as f64 * 100.0 / total_bytes as f64 };
+            println!(
+                "[plan-gap] {} total={:.1}MB bridged_bytes by gap clusters {:?}: {:?}",
+                label,
+                total_bytes as f64 / 1048576.0,
+                thresholds,
+                thresholds.iter().zip(bridged.iter()).map(|(t, b)| (*t, format!("{:.1}%", pct(*b)))).collect::<Vec<_>>()
+            );
+            println!(
+                "[plan-gap] {} extra_gap_MB by threshold: {:?}",
+                label,
+                thresholds.iter().zip(gap_bytes.iter()).map(|(t, g)| (*t, g / 1048576)).collect::<Vec<_>>()
+            );
+        }
         println!(
             "[plan-order] tables={:?}",
             tables

@@ -126,6 +126,16 @@ pub enum BulkFetch {
     Fallback(&'static str),
 }
 
+/// 批量预取请求：`key` 为调用方批次内下标，路径/属性来自索引规划项。
+pub struct PrefetchRequest<'a> {
+    pub key: usize,
+    pub path: &'a str,
+    pub frn: u64,
+    pub size: u64,
+    pub attrs: u32,
+    pub mtime: u64,
+}
+
 /// 本会话已打开的卷读取器上的 MFT `$DATA` 直读累计统计（验收诊断用）。
 /// `active_volumes` 是成功加载 MFT 缓存并启用 raw 直读的卷数；`volumes` 是已打开读取器的卷数。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -200,6 +210,99 @@ impl BulkSession {
 
     /// 尝试 bulk 直读。任何不受支持场景返回 `Fallback(reason)`，由调用方走原路径。
     #[cfg(windows)]
+    fn reader_for(&self, volume_root: &str) -> Option<std::sync::Arc<findx2_windows::BulkReader>> {
+        let mut guard = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        let key = volume_root.to_ascii_uppercase();
+        if !guard.contains_key(&key) {
+            let r = std::sync::Arc::new(findx2_windows::BulkReader::open(volume_root));
+            let r = if r.mode() == findx2_windows::BulkMode::Disabled {
+                None
+            } else {
+                Some(r)
+            };
+            guard.insert(key.clone(), r);
+        }
+        guard.get(&key).cloned().flatten()
+    }
+
+    /// 一批纯文本小文件的顺序预取：按卷合并成连续物理区段一次大块读，返回
+    /// `key -> bytes`；未命中的条目由调用方走 `fetch`（保留原有回退原因与统计）。
+    #[cfg(windows)]
+    pub fn prefetch(&self, reqs: &[PrefetchRequest<'_>]) -> HashMap<usize, Vec<u8>> {
+        let mut out = HashMap::new();
+        if !self.enabled || reqs.is_empty() {
+            return out;
+        }
+        let now_ft = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() * 10_000_000 + 116_444_736_000_000_000)
+            .unwrap_or(0);
+        let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, req) in reqs.iter().enumerate() {
+            if req.size == 0 {
+                continue;
+            }
+            let ext = std::path::Path::new(req.path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !bytes_extractable(&ext) {
+                continue;
+            }
+            if let Some(root) = drive_root(req.path) {
+                groups.entry(root.to_ascii_uppercase()).or_default().push(i);
+            }
+        }
+        const BATCH_PREFETCH_BUDGET: u64 = 64 * 1024 * 1024;
+        for (root, idxs) in groups {
+            let Some(reader) = self.reader_for(&root) else {
+                continue;
+            };
+            let mut prep = Vec::new();
+            let mut keys = Vec::new();
+            let mut total = 0u64;
+            for i in idxs {
+                let req = &reqs[i];
+                if total.saturating_add(req.size) > BATCH_PREFETCH_BUDGET {
+                    break;
+                }
+                total += req.size;
+                let mtime_ft = if req.mtime == 0 {
+                    0
+                } else {
+                    req.mtime
+                        .saturating_mul(10_000_000)
+                        .saturating_add(116_444_736_000_000_000)
+                };
+                prep.push(findx2_windows::BulkPrefetchReq {
+                    frn: req.frn,
+                    size: req.size,
+                    attrs: win_attrs_from_packed(req.attrs),
+                    mtime_ft,
+                    max_bytes: self.max_bytes_for(req.path),
+                });
+                keys.push(req.key);
+            }
+            if prep.is_empty() {
+                continue;
+            }
+            let got = reader.prefetch_mft(&prep, now_ft);
+            for (slot, key) in got.into_iter().zip(keys) {
+                if let Some(bytes) = slot {
+                    out.insert(key, bytes);
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(not(windows))]
+    pub fn prefetch(&self, _reqs: &[PrefetchRequest<'_>]) -> HashMap<usize, Vec<u8>> {
+        HashMap::new()
+    }
+
+    #[cfg(windows)]
     pub fn fetch(
         &self,
         volume_root: &str,
@@ -220,21 +323,7 @@ impl BulkSession {
         if !bytes_extractable(&ext) {
             return BulkFetch::Fallback("rich_or_image");
         }
-        let reader = {
-            let mut guard = self.readers.lock().unwrap_or_else(|e| e.into_inner());
-            let key = volume_root.to_ascii_uppercase();
-            if !guard.contains_key(&key) {
-                let r = std::sync::Arc::new(findx2_windows::BulkReader::open(volume_root));
-                let r = if r.mode() == findx2_windows::BulkMode::Disabled {
-                    None
-                } else {
-                    Some(r)
-                };
-                guard.insert(key.clone(), r);
-            }
-            guard.get(&key).cloned()
-        };
-        let Some(reader) = reader.flatten() else {
+        let Some(reader) = self.reader_for(volume_root) else {
             return BulkFetch::Fallback("volume_disabled");
         };
         // 索引/PlanItem 的 mtime 是 Unix 秒；bulk 安全门用 FILETIME（100ns）。

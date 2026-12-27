@@ -48,7 +48,7 @@ mod volumes;
 pub use full_index_build::{build_full_disk_index, metadata_is_complete, resolve_volume_list};
 pub use bulk_read::{
     check_bulk_safe, file_frn_of_path, mft_data_cache_env_disabled, BulkMode, BulkOutcome,
-    BulkReader, MFT_DATA_CACHE_TTL_SECS,
+    BulkPrefetchReq, BulkReader, MFT_DATA_CACHE_TTL_SECS,
 };
 pub use metadata_fill::{fill_metadata_by_id_pooled, MetaUpdate};
 pub use mft::{scan_volume, scan_volume_fast, scan_volume_from_frn, MftScanner, SCAN_LIVE_ENTRIES};

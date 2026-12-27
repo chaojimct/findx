@@ -79,6 +79,16 @@ mod imp {
         Fallback(&'static str),
     }
 
+    /// 批量预取的单个文件请求（`attrs` 为 Win32 原始属性）。
+    #[derive(Clone, Copy, Debug)]
+    pub struct BulkPrefetchReq {
+        pub frn: u64,
+        pub size: u64,
+        pub attrs: u32,
+        pub mtime_ft: u64,
+        pub max_bytes: u64,
+    }
+
     /// 纯函数安全判定：属性 / 大小 / 最近修改（不碰 IO，可单测）。
     pub fn check_bulk_safe(
         attrs: u32,
@@ -696,6 +706,246 @@ mod imp {
             }
         }
 
+        /// 批量读取：把一批按 LCN 排序的小文件合并成连续物理区段，用单卷句柄大块顺序读，
+        /// 再把字节切回各文件。返回与 `reqs` 等长的槽位：`Some(bytes)` 表示已从 MFT
+        /// `$DATA` 缓存直读成功；`None` 表示调用方应回退 `read_file`（原因/统计在那边记）。
+        /// 仅处理 RawVolume + 有效 MFT 缓存；常驻小文件直接拷贝；总请求字节上限 128MiB。
+        pub fn prefetch_mft(
+            &self,
+            reqs: &[BulkPrefetchReq],
+            now_ft: u64,
+        ) -> Vec<Option<Vec<u8>>> {
+            let mut out: Vec<Option<Vec<u8>>> = (0..reqs.len()).map(|_| None).collect();
+            if reqs.is_empty() || self.mode != BulkMode::RawVolume || !mft_raw_enabled() {
+                return out;
+            }
+            let Some(cache) = self.mft.as_ref() else { return out; };
+            let bpc = self.bytes_per_cluster.max(1);
+            struct Seg { lcn: u64, len: u64, idx: usize, off: u64 }
+            let mut segs: Vec<Seg> = Vec::new();
+            let mut pending = vec![false; reqs.len()];
+            let mut work: Vec<Option<Vec<u8>>> = (0..reqs.len()).map(|_| None).collect();
+            let mut filled = vec![0u64; reqs.len()];
+            const PREFETCH_BUDGET: u64 = 128 * 1024 * 1024;
+            let mut budget_used = 0u64;
+            for (i, req) in reqs.iter().enumerate() {
+                if check_bulk_safe(req.attrs, req.size, req.mtime_ft, now_ft, req.max_bytes).is_err() {
+                    continue;
+                }
+                let Some(e) = cache.find(req.frn) else { continue; };
+                if self.mft_dirty.contains(&req.frn) || e.is_unsupported() {
+                    continue;
+                }
+                if check_bulk_safe(e.attrs, e.size, e.mtime_ft, now_ft, req.max_bytes).is_err() {
+                    continue;
+                }
+                if e.size != req.size {
+                    continue;
+                }
+                if e.is_resident() {
+                    if let Some(b) = cache.resident_bytes(e).filter(|b| b.len() as u64 == req.size) {
+                        out[i] = Some(b.to_vec());
+                        self.mft_raw_reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                if budget_used.saturating_add(req.size) > PREFETCH_BUDGET {
+                    continue;
+                }
+                let Some(runs) = cache.runs_for(e) else { continue; };
+                let total_clusters: u64 = match runs
+                    .iter()
+                    .try_fold(0u64, |acc, &(_, len)| acc.checked_add(len))
+                {
+                    Some(v) => v,
+                    None => continue,
+                };
+                if total_clusters.checked_mul(bpc).map_or(true, |b| b < req.size) {
+                    continue;
+                }
+                let mut vcn_clusters = 0u64;
+                let before = segs.len();
+                for &(lcn, len) in runs {
+                    if len == 0 {
+                        continue;
+                    }
+                    let off = match vcn_clusters.checked_mul(bpc) {
+                        Some(v) if v < req.size => v,
+                        _ => break,
+                    };
+                    segs.push(Seg { lcn, len, idx: i, off });
+                    vcn_clusters = match vcn_clusters.checked_add(len) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                }
+                if vcn_clusters.checked_mul(bpc).map_or(true, |b| b < req.size)
+                    || segs.len() == before
+                {
+                    segs.truncate(before);
+                    continue;
+                }
+                let Ok(buf_len) = usize::try_from(req.size) else {
+                    segs.truncate(before);
+                    continue;
+                };
+                work[i] = Some(vec![0u8; buf_len]);
+                pending[i] = true;
+                budget_used += req.size;
+            }
+            if segs.is_empty() {
+                return out;
+            }
+            let mut failed = vec![false; reqs.len()];
+            let Some(lease) = self.raw.checkout() else { return out; };
+            let handle = lease.handle();
+            segs.sort_unstable_by_key(|s| s.lcn);
+            let align = usize::try_from(bpc.max(4096)).unwrap_or(4096);
+            let max_span_clusters = (16 * 1024 * 1024u64 / bpc).max(1);
+            // 只桥接小空洞：按真实全局物理序统计，phase1 约 49% 字节与前文件物理连续，
+            // 桥接 ≤16KB 空洞可覆盖约 54% 字节而额外读放大仅约 10%（64KB 阈值会放大 38%，
+            // 256KB 阈值放大 130%）。更大的空洞不预取，交给 rayon 并行逐文件读保留并发。
+            let max_gap_clusters = (16 * 1024u64 / bpc).max(1);
+            let mut pos = 0usize;
+            while pos < segs.len() {
+                let start = segs[pos].lcn;
+                let mut end = start.saturating_add(segs[pos].len);
+                let mut next = pos + 1;
+                while next < segs.len() {
+                    let s = &segs[next];
+                    let s_end = s.lcn.saturating_add(s.len);
+                    let new_end = end.max(s_end);
+                    if s.lcn <= end.saturating_add(max_gap_clusters)
+                        && new_end.saturating_sub(start) <= max_span_clusters
+                    {
+                        end = new_end;
+                        next += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // 只处理真正合并了 ≥2 个文件的区段；单文件区段不在这里串行读，留给调用方
+                // 的并行逐文件 fetch（否则会把 8 线程随机读退化成单线程串行读）。
+                let mut first_idx = usize::MAX;
+                let mut multi_file = false;
+                for s in &segs[pos..next] {
+                    if first_idx == usize::MAX {
+                        first_idx = s.idx;
+                    } else if s.idx != first_idx {
+                        multi_file = true;
+                        break;
+                    }
+                }
+                if !multi_file {
+                    pos = next;
+                    continue;
+                }
+                let span_clusters = end.saturating_sub(start);
+                let span_bytes = span_clusters
+                    .checked_mul(bpc)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|&v| v > 0);
+                let Some(span_bytes) = span_bytes else {
+                    for s in &segs[pos..next] { failed[s.idx] = true; }
+                    pos = next;
+                    continue;
+                };
+                let Some(mut tmp) = AlignedBuf::zeroed(span_bytes, align) else {
+                    for s in &segs[pos..next] { failed[s.idx] = true; }
+                    pos = next;
+                    continue;
+                };
+                let read_buf = tmp.as_mut();
+                let file_pos = match start.checked_mul(bpc) {
+                    Some(v) => v,
+                    None => {
+                        for s in &segs[pos..next] { failed[s.idx] = true; }
+                        pos = next;
+                        continue;
+                    }
+                };
+                let mut seek_ok = true;
+                unsafe {
+                    let mut np: i64 = 0;
+                    if SetFilePointerEx(handle, file_pos as i64, Some(&mut np), FILE_BEGIN).is_err() {
+                        seek_ok = false;
+                    }
+                }
+                let mut cur = 0usize;
+                let mut ok = seek_ok;
+                while ok && cur < span_bytes {
+                    let want = (span_bytes - cur).min(16 * 1024 * 1024);
+                    let got = unsafe {
+                        let mut n: u32 = 0;
+                        if ReadFile(handle, Some(&mut read_buf[cur..cur + want]), Some(&mut n), None).is_err() {
+                            0
+                        } else {
+                            n as usize
+                        }
+                    };
+                    if got == 0 || got > want {
+                        ok = false;
+                        break;
+                    }
+                    cur += got;
+                }
+                if ok {
+                    for s in &segs[pos..next] {
+                        if failed[s.idx] || s.off >= reqs[s.idx].size {
+                            continue;
+                        }
+                        let Some(seg_bytes) = s.len.checked_mul(bpc).and_then(|v| usize::try_from(v).ok()) else {
+                            failed[s.idx] = true;
+                            continue;
+                        };
+                        let share = s
+                            .lcn
+                            .saturating_sub(start)
+                            .checked_mul(bpc)
+                            .and_then(|v| usize::try_from(v).ok());
+                        let Some(share) = share else {
+                            failed[s.idx] = true;
+                            continue;
+                        };
+                        let copy_len = (seg_bytes as u64).min(reqs[s.idx].size - s.off) as usize;
+                        let Some(share_end) = share.checked_add(copy_len) else {
+                            failed[s.idx] = true;
+                            continue;
+                        };
+                        if share_end > read_buf.len() {
+                            failed[s.idx] = true;
+                            continue;
+                        }
+                        if let Some(dst) = work[s.idx].as_mut() {
+                            let d0 = s.off as usize;
+                            let Some(d1) = d0.checked_add(copy_len) else {
+                                failed[s.idx] = true;
+                                continue;
+                            };
+                            if d1 > dst.len() {
+                                failed[s.idx] = true;
+                                continue;
+                            }
+                            dst[d0..d1].copy_from_slice(&read_buf[share..share_end]);
+                            filled[s.idx] += copy_len as u64;
+                        }
+                    }
+                } else {
+                    for s in &segs[pos..next] { failed[s.idx] = true; }
+                }
+                pos = next;
+            }
+            for i in 0..reqs.len() {
+                if pending[i] && !failed[i] && filled[i] == reqs[i].size {
+                    if let Some(buf) = work[i].take() {
+                        out[i] = Some(buf);
+                        self.mft_raw_reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            out
+        }
+
         fn open_data(&self, frn: u64) -> std::result::Result<HANDLE, u32> {
             unsafe {
                 let mut desc = FILE_ID_DESCRIPTOR::default();
@@ -1040,6 +1290,14 @@ mod imp {
         Read(Vec<u8>),
         Fallback(&'static str),
     }
+    #[derive(Clone, Copy, Debug)]
+    pub struct BulkPrefetchReq {
+        pub frn: u64,
+        pub size: u64,
+        pub attrs: u32,
+        pub mtime_ft: u64,
+        pub max_bytes: u64,
+    }
     pub fn check_bulk_safe(
         _attrs: u32,
         _size: u64,
@@ -1075,6 +1333,13 @@ mod imp {
         pub fn mft_raw_fallbacks(&self) -> u64 {
             0
         }
+        pub fn prefetch_mft(
+            &self,
+            reqs: &[BulkPrefetchReq],
+            _now_ft: u64,
+        ) -> Vec<Option<Vec<u8>>> {
+            (0..reqs.len()).map(|_| None).collect()
+        }
         pub fn read_file(
             &self,
             _frn: u64,
@@ -1089,7 +1354,7 @@ mod imp {
     }
 }
 
-pub use imp::{check_bulk_safe, BulkMode, BulkOutcome, BulkReader};
+pub use imp::{check_bulk_safe, BulkMode, BulkOutcome, BulkPrefetchReq, BulkReader};
 
 /// 取真实 NTFS 文件 FRN（64-bit FileId 低 64 位）；测试与夹具生成用。
 #[cfg(windows)]
@@ -1347,6 +1612,119 @@ mod tests {
         }
         assert_eq!(reader.mft_raw_reads(), 0);
         assert_eq!(reader.mft_raw_fallbacks(), 1);
+    }
+
+    #[test]
+    fn mft_prefetch_batch_reads_adjacent_fragmented_and_resident_files() {
+        use crate::mft_extents::{encode_mft_data_cache, MftDataRecord};
+        use crate::decode_mft_data_cache;
+        use std::os::windows::io::IntoRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        let now_ft = 133_000_000_000_000_000u64;
+        let old_ft = now_ft - 600 * 10_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake_volume_prefetch.bin");
+        let mut vol = vec![0u8; 16 * 4096];
+        let make = |seed: u32, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|j| ((j as u32 * 31 + seed * 17) % 251) as u8)
+                .collect()
+        };
+        let a = make(1, 6000);
+        let b = make(2, 3500);
+        let c = make(3, 6000);
+        let resident = b"resident prefetch payload".to_vec();
+        let put = |vol: &mut [u8], cluster: usize, data: &[u8]| {
+            let off = cluster * 4096;
+            vol[off..off + data.len()].copy_from_slice(data);
+        };
+        put(&mut vol, 1, &a[..4096]);
+        put(&mut vol, 2, &a[4096..]);
+        put(&mut vol, 4, &b);
+        put(&mut vol, 7, &c[..4096]);
+        put(&mut vol, 9, &c[4096..]);
+        std::fs::write(&fake, &vol).unwrap();
+
+        let fa = (10u64 << 48) | 1;
+        let fb = (11u64 << 48) | 2;
+        let fc = (12u64 << 48) | 3;
+        let fd = (13u64 << 48) | 4;
+        let blob = encode_mft_data_cache(
+            &[
+                MftDataRecord {
+                    file_id: fa,
+                    size: a.len() as u64,
+                    mtime_ft: old_ft,
+                    attrs: 0x20,
+                    resident: None,
+                    runs: vec![(1, 2)],
+                    reason_code: 0,
+                },
+                MftDataRecord {
+                    file_id: fb,
+                    size: b.len() as u64,
+                    mtime_ft: old_ft,
+                    attrs: 0x20,
+                    resident: None,
+                    runs: vec![(4, 1)],
+                    reason_code: 0,
+                },
+                MftDataRecord {
+                    file_id: fc,
+                    size: c.len() as u64,
+                    mtime_ft: old_ft,
+                    attrs: 0x20,
+                    resident: None,
+                    runs: vec![(7, 1), (9, 1)],
+                    reason_code: 0,
+                },
+                MftDataRecord {
+                    file_id: fd,
+                    size: resident.len() as u64,
+                    mtime_ft: old_ft,
+                    attrs: 0x80,
+                    resident: Some(resident.clone()),
+                    runs: vec![],
+                    reason_code: 0,
+                },
+            ],
+            4096,
+            1,
+            2,
+        )
+        .unwrap();
+        let cache = decode_mft_data_cache(&blob).unwrap();
+        let f = std::fs::File::open(&fake).unwrap();
+        let reader = super::imp::test_reader_with_mft_cache(HANDLE(f.into_raw_handle()), cache, 4096);
+        let req = |frn: u64, size: u64, attrs: u32| super::imp::BulkPrefetchReq {
+            frn,
+            size,
+            attrs,
+            mtime_ft: old_ft,
+            max_bytes: 1 << 20,
+        };
+        let reqs = [
+            req(fc, c.len() as u64, 0x20),
+            req(fd, resident.len() as u64, 0x80),
+            req(fb, b.len() as u64 + 1, 0x20),
+            req(fa, a.len() as u64, 0x20),
+            req(fb, b.len() as u64, 0x20),
+        ];
+        let got = reader.prefetch_mft(&reqs, now_ft);
+        assert_eq!(got.len(), 5);
+        assert_eq!(got[0].as_deref(), Some(c.as_slice()));
+        assert_eq!(got[1].as_deref(), Some(resident.as_slice()));
+        assert!(got[2].is_none(), "size mismatch must fallback");
+        assert_eq!(got[3].as_deref(), Some(a.as_slice()));
+        assert_eq!(got[4].as_deref(), Some(b.as_slice()));
+        assert_eq!(reader.mft_raw_reads(), 4);
+        // 超出 max_bytes 的安全门不预取。
+        let over = [super::imp::BulkPrefetchReq {
+            max_bytes: 100,
+            ..req(fb, b.len() as u64, 0x20)
+        }];
+        assert!(reader.prefetch_mft(&over, now_ft)[0].is_none());
+        assert_eq!(reader.mft_raw_reads(), 4);
     }
 
     struct ConcurrentFixture {

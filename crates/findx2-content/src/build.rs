@@ -1391,6 +1391,36 @@ impl ContentBuilder {
             if !preserve_batch_order && std::env::var_os("FINDX_BUILD_PRESERVE_ORDER").is_none() {
                 cost_order.sort_unstable_by(|&a, &b| batch[b].size.cmp(&batch[a].size));
             }
+            // 卷批量顺序预取：把本批按 LCN 排好序的纯文本小文件交给卷读取器合并成大块
+            // 顺序读，避免 16 个线程逐文件随机读把机械盘 IOPS 打满。
+            let prefetched = if bulk_ref.enabled {
+                let mut reqs = Vec::new();
+                for (idx, item) in batch.iter().enumerate() {
+                    if item.size == 0
+                        || crowded_ref.contains(&parent_dir_key(&item.path))
+                        || should_extract_known(Path::new(&item.path), item.size, item.attrs).is_none()
+                    {
+                        continue;
+                    }
+                    let ext = ext_lower_of(&item.path);
+                    if !crate::bulk::bytes_extractable(&ext) {
+                        continue;
+                    }
+                    reqs.push(crate::bulk::PrefetchRequest {
+                        key: idx,
+                        path: &item.path,
+                        frn: item.frn,
+                        size: item.size,
+                        attrs: item.attrs,
+                        mtime: item.mtime,
+                    });
+                }
+                bulk_ref.prefetch(&reqs)
+            } else {
+                HashMap::new()
+            };
+            let prefetched = Mutex::new(prefetched);
+            let prefetched_ref = &prefetched;
             let extracted: Vec<ExtractOutcome> =
                     extract_pool.install(|| {
                         cost_order
@@ -1441,7 +1471,19 @@ impl ContentBuilder {
                                 let mut bulk_read_bytes = 0u64;
                                 let mut bulk_fallback: Option<&'static str> = None;
                                 let t0 = std::time::Instant::now();
-                                if bulk_ref.enabled {
+                                let prefetched_bytes = if bulk_ref.enabled {
+                                    prefetched_ref
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&idx)
+                                } else {
+                                    None
+                                };
+                                if let Some(bytes) = prefetched_bytes {
+                                    bulk_read_bytes = bytes.len() as u64;
+                                    fp = Some(crate::doctext::fingerprint_bytes(&bytes));
+                                    pre = Some(bytes);
+                                } else if bulk_ref.enabled {
                                     if !plain_bytes {
                                         bulk_fallback = Some("rich_or_image");
                                     } else if crowded_ref.contains(&parent_dir_key(&item.path)) {
