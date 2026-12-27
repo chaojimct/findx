@@ -1242,7 +1242,8 @@ impl ContentBuilder {
     /// 跑一片：抽取 + 入库。**不** commit、**不**等段合并、**不**关 writer，
     /// 所以同一片之后可以继续跑下一片，固定开销只在 `open` / `finish` 各付一次。
     ///
-    /// `progress` 每 ~1024 文件回调一次，返回 false 即中止（`Err(Error::Cancelled)`）。
+    /// 普通通道每批 `cfg.batch`（默认 ~1024）回调一次；低速大文件通道按线程数切小批，
+    /// 使峰值内存与取消延迟都受线程数约束。`progress` 返回 false 即中止（`Err(Error::Cancelled)`）。
     /// `st` 跨分片累加（调用方持有）。
     pub fn run(
         &self,
@@ -1354,9 +1355,10 @@ impl ContentBuilder {
         // 注意必须 move：tx 的所有权随闭包一起结束，消费者才能看到通道关闭；
         // 否则 tx 活到 scope 结束，消费者会永远等不到 EOF（实测卡死）。
         let cancel_ref = &cancel;
+        let chunk_size = run_chunk_size(cfg.batch, extract_threads_override);
         let producer = scope.spawn(move || {
             let mut throttle = IoThrottle::new(cfg.read_mbps);
-            for batch in items.chunks(cfg.batch) {
+            for batch in items.chunks(chunk_size) {
                 if cancel_ref.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1376,6 +1378,18 @@ impl ContentBuilder {
                             .par_iter()
                             .map(|&idx| {
                                 let item = &batch[idx];
+                                if cancel_ref.load(Ordering::Relaxed) {
+                                    // 取消后不再启动新文件；正在解析的单个大文件仍等其线程返回。
+                                    return ExtractOutcome {
+                                        outcome: None,
+                                        stat_us: 0,
+                                        extract_us: 0,
+                                        volume: item.volume_key.clone(),
+                                        dedup_hit: false,
+                                        bulk_read_bytes: 0,
+                                        bulk_fallback: None,
+                                    };
+                                }
                                 let path = Path::new(&item.path);
                                 // 用索引里的 size/attrs 判定，免掉这次 stat：
                                 // 冷盘上 metadata() 13–18ms/篇，10 万篇就是 1800s
@@ -1979,9 +1993,31 @@ pub fn build_from_store(
     Ok(st)
 }
 
+/// `run` 的批大小：低速大文件通道（ `extract_threads_override = Some(n)` ）把整批大文件
+/// 一次性全部送进 rayon；大 PDF 会让 1024 篇批同时驻留数十亿字节文本，且取消/进度要等
+/// 整批 barrier 才生效。改为每次只投一轮线程数（上限 16）的文件，控内存并缩短取消延迟。
+fn run_chunk_size(batch: usize, extract_threads_override: Option<usize>) -> usize {
+    let batch = batch.max(1);
+    match extract_threads_override {
+        Some(n) => n.clamp(1, 16).min(batch),
+        None => batch,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_concurrency_channel_chunks_by_thread_count() {
+        assert_eq!(run_chunk_size(1024, None), 1024);
+        assert_eq!(run_chunk_size(1024, Some(2)), 2);
+        assert_eq!(run_chunk_size(1024, Some(8)), 8);
+        assert_eq!(run_chunk_size(4, Some(8)), 4);
+        assert_eq!(run_chunk_size(0, None), 1);
+        assert_eq!(run_chunk_size(1024, Some(0)), 1);
+        assert_eq!(run_chunk_size(1024, Some(64)), 16);
+    }
 
     fn plan_item(volume: &str, path: &str) -> PlanItem {
         PlanItem {

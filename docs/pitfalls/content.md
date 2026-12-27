@@ -27,3 +27,8 @@
 - `promote_dir` 遇到旧 Tantivy 内容索引会保留到 `<content>.tantivy-backup`（不再成功后删除），旧拼音辅库在内容目录同级（`<content>.pinyin-*`），必须一并挪到 `<backup>.pinyin-*`，否则随后 `build_aux_from_index(rebuild=true)` 会清掉旧辅库。
 - `promote_side` 指针切换兜底不改旧目录；回退只需删除 `<index>.content-dir` 指针。
 - `findx2 content-index-rollback` 需要先停服务（释放 mmap/句柄）；回退后当前轻量库仍在 `<content>.light-rollback-*`，确认无误后再手动清理。
+
+## 低速大文件通道必须按线程数切小批，不能整批 1024 篇塞进 rayon
+
+- 现象（2026-12-27 SYSTEM 真实全量构建）：阶段0 富文档积压 3,734 个大文件走低速通道时，`run` 仍按 `cfg.batch=1024` 一次性把整批大 PDF 送进 `par_iter`，等整批 barrier 收齐才回调 `progress`；取消 `content_cancel` 迟迟不生效，进程 WorkingSet 涨到 ~1.45GB、PageFileUsage ~5.7GB，只能强停服务中止；同批期间搜索请求出现 113 秒阻塞。
+- 约定：`extract_threads_override = Some(n)` 的低速/大文件通道用 `run_chunk_size` 把批大小限制为 `n`（上限 16），普通通道保持 `cfg.batch`；`par_iter` 每项启动前检查取消标志，取消后不再启动新文件（已在解析的单个大文件仍等该线程返回）。改这段必须跑 `findx2-content --lib`、`--test cancel`、`--test full_pipeline`。
