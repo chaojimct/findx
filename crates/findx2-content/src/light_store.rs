@@ -2341,6 +2341,46 @@ mod tests {
     }
 
     #[test]
+    fn build_pipeline_double_buffers_across_many_small_batches() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mut items = Vec::new();
+        for i in 0..7u64 {
+            let path = data.join(format!("batch_{i}.txt"));
+            fs::write(
+                &path,
+                format!("双缓冲管线 第{i}篇 唯一标记 mark{i} 青松数赋"),
+            )
+            .unwrap();
+            let size = fs::metadata(&path).unwrap().len();
+            items.push(crate::build::PlanItem {
+                frn: i + 1,
+                dir_frn: 1,
+                volume_key: "v".into(),
+                path: path.to_string_lossy().into_owned(),
+                mtime: 1,
+                size,
+                attrs: 0,
+                tags: Vec::new(),
+            });
+        }
+        let cdir = dir.path().join("content");
+        let mut st = crate::build::BuildStats::default();
+        let mut b = crate::build::ContentBuilder::open(&cdir, true, &mut st).unwrap();
+        // Some(2) 把 7 篇切成 4 个小批，覆盖后台预取线程与当前批抽取/入库重叠的
+        // 多批流水线路径（包括最后一批没有下一批请求时的线程收尾）。
+        b.run(&items, &mut st, Some(2), |_| true).unwrap();
+        b.finish(false, &mut st).unwrap();
+        assert_eq!(st.extracted, 7);
+        let idx = open_or_create(&cdir).unwrap();
+        assert_eq!(idx.num_docs(), 7);
+        for i in 0..7u64 {
+            assert_eq!(idx.search_ids(&format!("mark{i}"), 10).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
     fn snapshot_persistence_and_optimize_merges_small_store() {
         let dir = tempdir().unwrap();
         {

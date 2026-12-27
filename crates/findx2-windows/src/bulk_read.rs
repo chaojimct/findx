@@ -13,6 +13,9 @@
 /// MFT `$DATA` 缓存文件默认按 30 天过期（与 lcn-cache 一致）；预生成与加载侧共用。
 pub const MFT_DATA_CACHE_TTL_SECS: u64 = 30 * 86400;
 
+/// 单次批量 MFT 顺序预取的请求字节上限（findx2-content 批次窗口与本值对齐）。
+pub const MFT_PREFETCH_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+
 /// MFT `$DATA` 缓存环境开关（预生成与加载侧共用）：
 /// `FINDX_NO_MFT_DATA_CACHE` 任意值或 `FINDX_MFT_RAW=0/off/false` 均完全停用缓存
 /// （既不重新生成，也不加载已有文件），全部退回旧句柄路径。
@@ -726,7 +729,7 @@ mod imp {
             let mut pending = vec![false; reqs.len()];
             let mut work: Vec<Option<Vec<u8>>> = (0..reqs.len()).map(|_| None).collect();
             let mut filled = vec![0u64; reqs.len()];
-            const PREFETCH_BUDGET: u64 = 128 * 1024 * 1024;
+            const PREFETCH_BUDGET: u64 = super::MFT_PREFETCH_BUDGET_BYTES;
             let mut budget_used = 0u64;
             for (i, req) in reqs.iter().enumerate() {
                 if check_bulk_safe(req.attrs, req.size, req.mtime_ft, now_ft, req.max_bytes).is_err() {

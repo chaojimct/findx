@@ -77,6 +77,41 @@ fn crowded_dirs(items: &[PlanItem], th: &crate::bulk::BulkThresholds) -> HashSet
         .collect()
 }
 
+/// 单批的顺序预取请求：只包含可整文件读入的纯文本条目（富文档走 worker，
+/// 拥挤目录与超限条目保留原回退路径和统计）。抽出来便于生产者在后台线程里
+/// 为下一批做预取，与当前批抽取/入库重叠。
+fn prefetch_batch(
+    batch: &[PlanItem],
+    bulk: &crate::bulk::BulkSession,
+    crowded: &HashSet<String>,
+) -> HashMap<usize, Vec<u8>> {
+    if !bulk.enabled {
+        return HashMap::new();
+    }
+    let mut reqs = Vec::new();
+    for (idx, item) in batch.iter().enumerate() {
+        if item.size == 0
+            || crowded.contains(&parent_dir_key(&item.path))
+            || should_extract_known(Path::new(&item.path), item.size, item.attrs).is_none()
+        {
+            continue;
+        }
+        let ext = ext_lower_of(&item.path);
+        if !crate::bulk::bytes_extractable(&ext) {
+            continue;
+        }
+        reqs.push(crate::bulk::PrefetchRequest {
+            key: idx,
+            path: &item.path,
+            frn: item.frn,
+            size: item.size,
+            attrs: item.attrs,
+            mtime: item.mtime,
+        });
+    }
+    bulk.prefetch(&reqs)
+}
+
 /// PDF 抽取诊断：全盘只有几千个 PDF，却出现「索引里搜得到文件名、搜不到正文」
 /// 且失败样本里看不到一条 PDF 的情况，说明它们在某个环节被静默吞掉了。
 /// 这里按条数限流打前 30 条，三条路径（跳过/失败/成功）各记一行，一轮构建就能定论。
@@ -1377,12 +1412,43 @@ impl ContentBuilder {
         let chunk_size = run_chunk_size(cfg.batch, extract_threads_override);
         let producer = scope.spawn(move || {
             let mut throttle = IoThrottle::new(cfg.read_mbps);
-            for batch in items.chunks(chunk_size) {
-                if cancel_ref.load(Ordering::Relaxed) {
-                    break;
-                }
-                // S4：交互搜索活跃时在批边界让路（最多 150 ms），搜索静默后自动继续。
-                crate::guard::yield_to_search(150);
+            let chunks: Vec<&[PlanItem]> = items.chunks(chunk_size).collect();
+            if chunks.is_empty() {
+                return;
+            }
+            let (pf_req_tx, pf_req_rx) = mpsc::sync_channel::<usize>(0);
+            let (pf_res_tx, pf_res_rx) = mpsc::sync_channel::<(usize, HashMap<usize, Vec<u8>>)>(0);
+            // 双缓冲预取：后台线程在当前批抽取/入库期间按 LCN 顺序预取下一批。
+            // 此前预取、抽取、入库串行，机械盘大块读时 CPU 全池空等；重叠后
+            // 下一批的顺序读成本由当前批的抽取时间掩盖，取消则靠关闭请求通道退出。
+            std::thread::scope(|pf| {
+                let chunks_for_pf = &chunks;
+                let bulk_for_pf = bulk_ref;
+                let crowded_for_pf = crowded_ref;
+                let pf_handle = pf.spawn(move || {
+                    for ci in pf_req_rx {
+                        let map = prefetch_batch(chunks_for_pf[ci], bulk_for_pf, crowded_for_pf);
+                        if pf_res_tx.send((ci, map)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let mut pending_prefetch: HashMap<usize, Vec<u8>> = if pf_req_tx.send(0).is_ok() {
+                    pf_res_rx.recv().map(|(_, m)| m).unwrap_or_default()
+                } else {
+                    HashMap::new()
+                };
+                for (ci, &batch) in chunks.iter().enumerate() {
+                    if cancel_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // S4：交互搜索活跃时在批边界让路（最多 150 ms），搜索静默后自动继续。
+                    crate::guard::yield_to_search(150);
+                    let next_requested = if ci + 1 < chunks.len() {
+                        pf_req_tx.send(ci + 1).is_ok()
+                    } else {
+                        false
+                    };
                 // LPT 调度：当前批按文件大小降序投入 rayon，大文件/大 PDF 先跑，
             // 避免 1024 篇一批里最后一篇巨型文档拖住整批 barrier 形成长尾。
             let mut cost_order: Vec<usize> = (0..batch.len()).collect();
@@ -1391,35 +1457,8 @@ impl ContentBuilder {
             if !preserve_batch_order && std::env::var_os("FINDX_BUILD_PRESERVE_ORDER").is_none() {
                 cost_order.sort_unstable_by(|&a, &b| batch[b].size.cmp(&batch[a].size));
             }
-            // 卷批量顺序预取：把本批按 LCN 排好序的纯文本小文件交给卷读取器合并成大块
-            // 顺序读，避免 16 个线程逐文件随机读把机械盘 IOPS 打满。
-            let prefetched = if bulk_ref.enabled {
-                let mut reqs = Vec::new();
-                for (idx, item) in batch.iter().enumerate() {
-                    if item.size == 0
-                        || crowded_ref.contains(&parent_dir_key(&item.path))
-                        || should_extract_known(Path::new(&item.path), item.size, item.attrs).is_none()
-                    {
-                        continue;
-                    }
-                    let ext = ext_lower_of(&item.path);
-                    if !crate::bulk::bytes_extractable(&ext) {
-                        continue;
-                    }
-                    reqs.push(crate::bulk::PrefetchRequest {
-                        key: idx,
-                        path: &item.path,
-                        frn: item.frn,
-                        size: item.size,
-                        attrs: item.attrs,
-                        mtime: item.mtime,
-                    });
-                }
-                bulk_ref.prefetch(&reqs)
-            } else {
-                HashMap::new()
-            };
-            let prefetched = Mutex::new(prefetched);
+            // 当前批的预取结果由后台线程提前备好（首批为同步等待，避免额外线程空转）。
+            let prefetched = Mutex::new(std::mem::take(&mut pending_prefetch));
             let prefetched_ref = &prefetched;
             let extracted: Vec<ExtractOutcome> =
                     extract_pool.install(|| {
@@ -1752,7 +1791,16 @@ impl ContentBuilder {
                 {
                     return;
                 }
-            }
+                if next_requested {
+                    pending_prefetch = pf_res_rx
+                        .recv()
+                        .map(|(_, map)| map)
+                        .unwrap_or_default();
+                }
+                }
+                drop(pf_req_tx);
+                let _ = pf_handle.join();
+            });
         });
 
         // 消费者（主线程）：写倒排 + 汇报进度。抽取在别的线程并行推进。

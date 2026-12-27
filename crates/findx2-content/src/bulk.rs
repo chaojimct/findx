@@ -225,6 +225,24 @@ impl BulkSession {
         guard.get(&key).cloned().flatten()
     }
 
+    /// 预取预算内挑选请求下标：单个超大文件跳过但不阻塞后续小文件（旧的 `break`
+    /// 会让 LCN 顺序里排在前面的一个大文件把整批小文件的预取全部挡掉）。
+    fn select_prefetch_indices(
+        candidates: impl IntoIterator<Item = (usize, u64)>,
+        budget: u64,
+    ) -> Vec<usize> {
+        let mut selected = Vec::new();
+        let mut total = 0u64;
+        for (idx, size) in candidates {
+            if size == 0 || total.saturating_add(size) > budget {
+                continue;
+            }
+            total += size;
+            selected.push(idx);
+        }
+        selected
+    }
+
     /// 一批纯文本小文件的顺序预取：按卷合并成连续物理区段一次大块读，返回
     /// `key -> bytes`；未命中的条目由调用方走 `fetch`（保留原有回退原因与统计）。
     #[cfg(windows)]
@@ -254,20 +272,23 @@ impl BulkSession {
                 groups.entry(root.to_ascii_uppercase()).or_default().push(i);
             }
         }
-        const BATCH_PREFETCH_BUDGET: u64 = 64 * 1024 * 1024;
+        // 预算从 64MiB 提到 512MiB（与 findx2-windows 的 MFT 预取上限对齐）：
+        // 阶段0 1024 批的平均纯文本字节接近 256MiB，旧预算只预取前 1/4 批，
+        // 其余文件仍走逐文件随机读；提取与预取现已双缓冲重叠，整批预取的成本
+        // 被当前批的抽取/入库掩盖。
+        const BATCH_PREFETCH_BUDGET: u64 = findx2_windows::MFT_PREFETCH_BUDGET_BYTES;
         for (root, idxs) in groups {
             let Some(reader) = self.reader_for(&root) else {
                 continue;
             };
+            let selected = BulkSession::select_prefetch_indices(
+                idxs.into_iter().map(|i| (i, reqs[i].size)),
+                BATCH_PREFETCH_BUDGET,
+            );
             let mut prep = Vec::new();
             let mut keys = Vec::new();
-            let mut total = 0u64;
-            for i in idxs {
+            for i in selected {
                 let req = &reqs[i];
-                if total.saturating_add(req.size) > BATCH_PREFETCH_BUDGET {
-                    break;
-                }
-                total += req.size;
                 let mtime_ft = if req.mtime == 0 {
                     0
                 } else {
@@ -419,6 +440,22 @@ mod tests {
         assert_eq!(drive_root(r"c:/x").as_deref(), Some("C:\\"));
         assert!(drive_root(r"\\server\share\a.txt").is_none());
         assert!(drive_root("/home/a").is_none());
+    }
+
+    #[test]
+    fn prefetch_selection_skips_oversized_item_without_blocking_later_files() {
+        let selected = BulkSession::select_prefetch_indices(
+            [
+                (0usize, 0u64),
+                (1, 60),
+                (2, 50),
+                (3, 30),
+                (4, 10),
+            ],
+            100,
+        );
+        // 0 字节不计；1(60) 入选；2(50) 超预算跳过但不能 break，3(30) 和 4(10) 仍应入选。
+        assert_eq!(selected, vec![1, 3, 4]);
     }
 
     #[test]
