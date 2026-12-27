@@ -37,6 +37,10 @@ fn load_lcn_tables() -> HashMap<u8, HashMap<u64, u64>> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--winshun-caps") {
+        findx2_content::set_size_limit_profile(findx2_content::SizeLimitProfile::WinShun);
+        println!("[limits] profile=winshun (general=2MB code=1MB data=2MB document=50MB)");
+    }
     let src = Path::new(&args[1]);
     let mut store = findx2_core::load_store_auto(src)?;
     let mut policy = findx2_core::policy_io::load_or_migrate(src, &[]);
@@ -69,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .count();
         let mut p0 = Vec::new();
         let mut p1 = Vec::new();
-        for e in desc {
+        for &e in &desc {
             if e.phase == 0 {
                 p0.push(e);
             } else {
@@ -94,6 +98,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let (n0, h0, v0, s0) = phase_stats(&p0);
         let (n1, h1, v1, s1) = phase_stats(&p1);
+        let total_bytes: u64 = desc.iter().map(|e| store.entries[e.idx].size as u64).sum();
+        let p0_bytes: u64 = desc
+            .iter()
+            .filter(|e| e.phase == 0)
+            .map(|e| store.entries[e.idx].size as u64)
+            .sum();
+        let p1_bytes = total_bytes.saturating_sub(p0_bytes);
+        println!(
+            "[plan-order] bytes={:.1}GB phase0={:.1}GB phase1={:.1}GB",
+            total_bytes as f64 / 1073741824.0,
+            p0_bytes as f64 / 1073741824.0,
+            p1_bytes as f64 / 1073741824.0
+        );
         println!(
             "[plan-order] entries={} candidates={} lcn_hits={} ({:.1}%) plan={:.2}s sort={:.2}s total={:.2}s",
             store.entries.len(),

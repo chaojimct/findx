@@ -18,9 +18,8 @@ use findx2_core::{volume_key_for, IndexStore};
 use rayon::prelude::*;
 
 use crate::{
-    extract_text, index::ContentIndex, lower_name_supported, open_or_create,
-    should_extract_known,
-    DocMeta, Error, Result,
+    extract_text, index::ContentIndex, lower_name_supported, max_bytes_for_lower_name,
+    open_or_create, should_extract_known, DocMeta, Error, Result,
 };
 
 /// W5 去重缓存单条：同指纹只做一次抽取（`OnceLock` 让并发重复文件等待首个完成）。
@@ -893,6 +892,15 @@ fn plan_one_from_store(
     }
     if !lower_name_supported(&lower) {
         if is_pdf { pdf_skip_note("ext", store, idx, pdf_n); }
+        st.skipped += 1;
+        return None;
+    }
+    // 1b) 体积上限在规划阶段就剪掉（与 should_extract_known 同一套上限），
+    // 避免超大文件进入 MFT 缓存生成/全局排序/抽取队列后才被逐个跳过。
+    // size==0 可能是老索引未回填，保留到抽取阶段 stat 判定，不能误杀。
+    let known_size = e.size as u64;
+    if known_size > 0 && known_size > max_bytes_for_lower_name(&lower) {
+        if is_pdf { pdf_skip_note("large", store, idx, pdf_n); }
         st.skipped += 1;
         return None;
     }

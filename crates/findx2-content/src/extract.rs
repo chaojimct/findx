@@ -24,6 +24,39 @@ pub const INDEX_ALL: u8 = INDEX_OFFICE | INDEX_PDF | INDEX_TEXT;
 
 static INDEX_KINDS: AtomicU8 = AtomicU8::new(INDEX_ALL);
 
+/// 内容抽取体积上限口径。
+///
+/// `FindxDefault` 保持 FindX 自己的历史口径（纯文本/代码 64MB，富文档 512MB）；
+/// `WinShun` 对齐本机 WinShun 0.99.27 的 `WinShun.ini [Content]` 默认值：
+/// 通用 2MB / 代码 1MB / 数据 2MB / 文档 50MB。用于同机同语料对标验收；
+/// 分类按扩展名近似映射 WinShun 的四档（PDF/Office 等归文档，源码归代码，
+/// json/xml/csv/yaml 等归数据，txt/md 等归通用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SizeLimitProfile {
+    FindxDefault = 0,
+    WinShun = 1,
+}
+
+static SIZE_LIMIT_PROFILE: AtomicU8 = AtomicU8::new(SizeLimitProfile::FindxDefault as u8);
+
+pub fn set_size_limit_profile(profile: SizeLimitProfile) {
+    SIZE_LIMIT_PROFILE.store(profile as u8, Ordering::Relaxed);
+}
+
+pub fn size_limit_profile() -> SizeLimitProfile {
+    if SIZE_LIMIT_PROFILE.load(Ordering::Relaxed) == SizeLimitProfile::WinShun as u8 {
+        SizeLimitProfile::WinShun
+    } else {
+        SizeLimitProfile::FindxDefault
+    }
+}
+
+pub const WINSHUN_GENERAL_MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub const WINSHUN_CODE_MAX_BYTES: u64 = 1 * 1024 * 1024;
+pub const WINSHUN_DATA_MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub const WINSHUN_DOCUMENT_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
 /// 由 GUI/设置传下来的索引类型掩码（0 视为全部，避免全关后建空库）。
 pub fn set_index_kinds(mask: u8) {
     INDEX_KINDS.store(if mask == 0 { INDEX_ALL } else { mask }, Ordering::Relaxed);
@@ -152,10 +185,67 @@ pub fn max_text_bytes() -> u64 {
 
 /// 某扩展名的抽取体积上限（纯文本与富格式分开）。
 pub fn max_bytes_for_ext(ext: &str) -> u64 {
+    max_bytes_for_ext_with_profile(ext, size_limit_profile())
+}
+
+/// 按指定口径取扩展名体积上限（无全局状态，便于单测与同口径基准）。
+pub fn max_bytes_for_ext_with_profile(ext: &str, profile: SizeLimitProfile) -> u64 {
+    if profile == SizeLimitProfile::WinShun {
+        if is_rich_ext(ext) {
+            return WINSHUN_DOCUMENT_MAX_BYTES;
+        }
+        if is_winshun_code_ext(ext) {
+            return WINSHUN_CODE_MAX_BYTES;
+        }
+        if is_winshun_data_ext(ext) {
+            return WINSHUN_DATA_MAX_BYTES;
+        }
+        return WINSHUN_GENERAL_MAX_BYTES;
+    }
     if is_rich_ext(ext) {
         MAX_RICH_BYTES
     } else {
         max_text_bytes()
+    }
+}
+
+fn is_winshun_code_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "rs" | "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx" | "css" | "scss"
+            | "less" | "sass" | "py" | "pyi" | "go" | "java" | "kt" | "kts" | "c" | "h" | "hpp"
+            | "hxx" | "cpp" | "cc" | "cxx" | "cs" | "swift" | "rb" | "php" | "lua" | "r" | "pl"
+            | "pm" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "psd1" | "bat" | "cmd"
+            | "sql" | "vue" | "svelte" | "astro" | "html" | "htm" | "xhtml" | "gradle" | "cmake"
+            | "make" | "mk" | "ninja" | "proto" | "thrift" | "graphql" | "gql" | "tex" | "bib"
+            | "rst" | "adoc" | "org" | "vim" | "el" | "ex" | "exs" | "erl" | "hrl" | "hs" | "ml"
+            | "mli" | "fs" | "fsx" | "dart" | "scala" | "groovy" | "jl" | "nim" | "zig" | "v"
+            | "sv" | "vhd" | "tcl" | "awk" | "sed" | "diff" | "patch" | "gitignore"
+            | "gitattributes" | "gitmodules" | "editorconfig" | "dockerignore" | "npmignore"
+    )
+}
+
+fn is_winshun_data_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "json" | "json5" | "xml" | "yaml" | "yml" | "toml" | "csv" | "tsv" | "ini" | "cfg"
+            | "env" | "properties" | "lock" | "log"
+    )
+}
+
+/// 小写字节文件名对应的体积上限（规划热循环用，无分配）。
+/// 语义与 `lower_name_supported` 的切分一致：无点/点在首位视作无扩展名。
+pub fn max_bytes_for_lower_name(lower: &[u8]) -> u64 {
+    max_bytes_for_lower_name_with_profile(lower, size_limit_profile())
+}
+
+pub fn max_bytes_for_lower_name_with_profile(lower: &[u8], profile: SizeLimitProfile) -> u64 {
+    match lower.iter().rposition(|&b| b == b'.') {
+        None | Some(0) => max_bytes_for_ext_with_profile("", profile),
+        Some(i) => {
+            let ext = std::str::from_utf8(&lower[i + 1..]).unwrap_or("");
+            max_bytes_for_ext_with_profile(ext, profile)
+        }
     }
 }
 
@@ -893,6 +983,45 @@ mod tests {
         assert_eq!(max_bytes_for_ext("txt"), MAX_EXTRACT_BYTES);
         assert_eq!(max_bytes_for_ext("rs"), MAX_EXTRACT_BYTES);
         assert!(MAX_RICH_BYTES > MAX_EXTRACT_BYTES);
+    }
+
+    #[test]
+    fn winshun_size_profile_matches_ini_limits() {
+        let p = SizeLimitProfile::WinShun;
+        assert_eq!(max_bytes_for_ext_with_profile("pdf", p), 50 * 1024 * 1024);
+        assert_eq!(max_bytes_for_ext_with_profile("docx", p), 50 * 1024 * 1024);
+        assert_eq!(max_bytes_for_ext_with_profile("rs", p), 1024 * 1024);
+        assert_eq!(max_bytes_for_ext_with_profile("py", p), 1024 * 1024);
+        assert_eq!(max_bytes_for_ext_with_profile("json", p), 2 * 1024 * 1024);
+        assert_eq!(max_bytes_for_ext_with_profile("csv", p), 2 * 1024 * 1024);
+        assert_eq!(max_bytes_for_ext_with_profile("txt", p), 2 * 1024 * 1024);
+        assert_eq!(max_bytes_for_ext_with_profile("md", p), 2 * 1024 * 1024);
+        // 默认口径不受 WinShun 常量影响。
+        assert_eq!(
+            max_bytes_for_ext_with_profile("pdf", SizeLimitProfile::FindxDefault),
+            MAX_RICH_BYTES
+        );
+        assert_eq!(
+            max_bytes_for_ext_with_profile("rs", SizeLimitProfile::FindxDefault),
+            MAX_EXTRACT_BYTES
+        );
+        // 规划热循环同一套判定（含无扩展名文件）。
+        assert_eq!(
+            max_bytes_for_lower_name_with_profile(b"report.pdf", p),
+            WINSHUN_DOCUMENT_MAX_BYTES
+        );
+        assert_eq!(
+            max_bytes_for_lower_name_with_profile(b"main.rs", p),
+            WINSHUN_CODE_MAX_BYTES
+        );
+        assert_eq!(
+            max_bytes_for_lower_name_with_profile(b"data.json", p),
+            WINSHUN_DATA_MAX_BYTES
+        );
+        assert_eq!(
+            max_bytes_for_lower_name_with_profile(b"readme", p),
+            WINSHUN_GENERAL_MAX_BYTES
+        );
     }
 
     /// 稀疏文件验证门槛：65MB 的 .txt 跳过，65MB 的 .docx 仍会抽取。

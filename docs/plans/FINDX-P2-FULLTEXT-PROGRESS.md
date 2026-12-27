@@ -208,3 +208,17 @@
 - [x] **本机 WinShun 0.99.27 线索**：本机装有 `C:\Program Files\WinShun`；`C:\Users\Mact\AppData\Roaming\WinShun\WinShun.ini` 的 `[Content]` 配置为 `MaxFileSizeMB=2 / MaxCodeFileSizeMB=1 / MaxDataFileSizeMB=2 / MaxDocumentFileSizeMB=50 / Index=true`。上次 FindX 生产构建传入的是 `max_file_mb=0`（不限大小），把 27GB PDF/44.9GB 富文档全部纳入；口径不一致，不能直接对比，也不能拿「全量不限制大小」去套 WinShun 的 38 万文件/16 s。
 - [x] **新验收口径（用户确认）**：以 WinShun 为唯一对标，在**同机（MACT-HOME）、同语料范围/文件大小上限/类型过滤、同冷热条件**下，首建墙钟和吞吐达到或超过 WinShun；同时保持 FindX 的 `content:` 查询/摘要/高亮/拼音辅库/脏文档直读/在线增量兼容、旧索引可迁移可回退，常驻内存 300–400MB 量级。绝对吞吐（如 1070 MB/s）受磁盘物理上限影响（本机 D:/E: 是 SATA HDD），必须同盘实测对比或用相对倍率，不能拿别的机器的 SSD 数值硬套。
 - [ ] 下一步：先按 WinShun 的 `[Content]` 大小上限/类型口径算出 FindX 对应候选集并做同机 A/B；需要实测 WinShun 本机首建墙钟（安装目录未见 `wsbench`，需确认其 38 万/16 s 原始口径或构造同规模语料两边同跑），再针对阶段0/PDF 抽取与 RawVolume 直读优化，达到或超过 WinShun 后再做生产迁移与回退演练。
+
+## 2026-12-27 WinShun 同口径大小上限落地与真实候选集实测
+
+- [x] **内容抽取大小口径可切换**（`crates/findx2-content/src/extract.rs`）：新增 `SizeLimitProfile::{FindxDefault, WinShun}` 与 `max_bytes_for_ext_with_profile` / `max_bytes_for_lower_name_with_profile`；`WinShun` 按本机 WinShun 0.99.27 `WinShun.ini [Content]` 设置映射：通用 2MB、代码 1MB、数据 2MB、富文档/PDF 50MB（扩展名近似分组；默认口径保持 FindX 历史 64MB 文本 / 512MB 富文档不变）。
+- [x] **规划阶段前置剪枝**（`crates/findx2-content/src/build.rs::plan_one_from_store`）：`size > 0 && size > max_bytes_for_lower_name(&lower)` 直接在规划阶段计入 skipped，不再进入 MFT 缓存生成/全局物理序/抽取队列；`size == 0` 仍留到抽取阶段 stat 判定，避免误杀老索引未回填条目。与 `should_extract_known` 共用同一套上限。
+- [x] **基准工具支持同口径开关**（`examples/content_bench_plan.rs`）：新增 `--winshun-caps`，`--plan-order` 追加载候选总字节与 phase0/phase1 字节分布。
+- [x] **真实生产 index.bin 只读实测（MACT-HOME，13,764,822 条目）**：
+  - 默认口径：候选 **1,286,496** / **57.6GB**（phase0 123,775 / 31.2GB，phase1 1,162,721 / 26.4GB），LCN 命中 1,070,652 (83.2%)，规划+排序 1.84s。
+  - WinShun 上限口径：候选 **1,283,776** / **31.9GB**（phase0 122,521 / 16.0GB，phase1 1,161,255 / 15.9GB），LCN 命中 1,068,516 (83.2%)，规划+排序 2.03s。
+  - 结论：WinShun 上限把候选字节几乎砍半（-44.6%），但候选文件数只少 2,720（-0.2%）；瓶颈仍是 ~128 万文件的逐文件抽取/元数据与 HDD 冷读，下一轮优化重点必须放在提升每文件吞吐（RawVolume 直读命中率、MFT raw 覆盖、并行/队列与 PDF 积压收敛），不能只靠大小上限。
+- [x] **测试与构建**：`cargo test -p findx2-content --lib` **126 passed / 0 failed / 1 ignored**（+1 `winshun_size_profile_matches_ini_limits`）；release `content_bench_plan.exe` 重建完成。
+- [ ] 下一步：核对 WinShun 38 万/16 s 的原始语料/硬件/冷热口径（本机 WinShun 0.99.27 已安装但服务停止、`ws` 需在 GUI 开启连接且无 `wsbench` 基准子命令），优先用同机可控语料构造 A/B；同时继续优化阶段0/PDF 积压与 phase1 每文件吞吐，以 WinShun 同条件实测为验收线；生产仍为旧 Tantivy，未迁移。
+
+- 当前整体：**P2 约 98%**（新增 WinShun 同口径上限开关与候选集实测；生产迁移/回退与同机 WinShun A/B 仍未完成）。
