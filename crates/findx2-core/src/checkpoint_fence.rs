@@ -34,10 +34,16 @@ impl<T> AdmissionStore<T> {
         }
     }
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, T> {
-        self.inner.read()
+        // 搜索/只读扫描用递归读：parking_lot 的普通 read 在 writer 已占
+        // WRITER_BIT 等待旧读者退出时会把后续读者全部排队。全量快照会在
+        // IndexStore 读锁内压缩写 ~1.6GB（可长达数十秒），此时只要 USN
+        // watcher 尝试写一次，所有交互搜索都会被挂到快照结束（实测 75–97s）。
+        // 递归读允许新读者越过排队 writer 读取同一份不可变快照；数据互斥
+        // 仍由 RwLock 保证，只是不再为了 writer 公平性牺牲交互搜索可用性。
+        self.inner.read_recursive()
     }
     pub(crate) fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
-        self.inner.try_read()
+        self.inner.try_read_recursive()
     }
     pub(crate) fn write(&self) -> TrackedWriteGuard<'_, T> {
         let mut s = self.gate.state.lock();
@@ -585,5 +591,39 @@ allocated: 0,
         rx.recv_timeout(Duration::from_secs(1)).unwrap();
         other.join().unwrap();
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// 回归：长快照读锁 + 等锁 writer 时，新读者必须还能进入（搜索不能被
+    /// 75–97s 的全量快照/写锁排队拖死）。旧 `RwLock::read()` 在 writer 置
+    /// WRITER_BIT 后会阻塞后续读者，直到快照读锁释放。
+    #[test]
+    fn reader_bypasses_waiting_writer_during_long_snapshot_read() {
+        let store = Arc::new(AdmissionStore::new(7usize));
+        let snapshot = store.read();
+        assert_eq!(*snapshot, 7);
+
+        let writer_store = Arc::clone(&store);
+        let writer = std::thread::spawn(move || {
+            let mut g = writer_store.write();
+            *g = 9;
+        });
+        // 给 writer 时间进入 write() 并设置 WRITER_BIT 等待旧读者释放。
+        std::thread::sleep(Duration::from_millis(100));
+
+        let reader_store = Arc::clone(&store);
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let value = *reader_store.read();
+            let _ = tx.send(value);
+        });
+        let observed = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("新读者不应被等待中的 writer 挡住");
+        assert_eq!(observed, 7);
+        reader.join().unwrap();
+
+        drop(snapshot);
+        writer.join().unwrap();
+        assert_eq!(*store.read(), 9);
     }
 }

@@ -79,3 +79,9 @@
 
 - 现象（2026-12-27 实测）：`pdf_worker::load_doc` 用 `std::fs::read` + `load_pdf_from_byte_vec` 规避中文路径，但每次抽取和预览都把 3–50MB PDF 整文件读入并驻留；10 个 28–38MB 真实 PDF 首次读取 4.435s，其中 7 个无文本层扫描/图册仅逐页查文本也要 0.2–0.44s/个。
 - 约定：`pdfium.load_pdf_from_file(path, None)` 是先由 Rust `File::open`（Unicode 路径 OK）再走 `FPDF_LoadCustomDocument` 回调按需读块，不是直传路径的 `FPDF_LoadDocument`，中文文件名/长路径不受影响；无文本层大 PDF 不再读图片流（实测降到 0.014–0.019s/个），有文本层输出逐字节一致（SHA-256 一致）。新增 `pdf_pool` 中文路径与无文本层 `Ok(None)` 回归单测；不要把「扫描件变快」误当成加载失败——可用 `--boxes` 的 `pagelens` 核对页数。
+## 构建期间全量快照持锁 + parking_lot writer 排队会卡死搜索
+
+- 现象：构建期间 `service.log` 出现 Search `blocking_ms=59602/97181/94097`，系统卡顿；同一窗口有 `Checkpoint requires full repair/snapshot` / `Checkpoint full snapshot`。
+- 根因：`AdmissionStore::read()` 用 `parking_lot::RwLock::read()`；parking_lot writer 在 `lock_exclusive_slow` 先置 `WRITER_BIT` 再等旧读者退出。`persist_index_locked` 的 `NeedFull` 分支 `let store = engine.index_store(); v6_save_full_at(...)` 持 IndexStore 读锁做 1.6 GiB 压缩写盘，期间任一 USN watcher `write()` 置 `WRITER_BIT` 后，后续搜索 `read()` 全部排队到快照结束。
+- 约定：只读搜索/快照用 `read_recursive()` / `try_read_recursive()`（允许新读者越过等待中的 writer，数据互斥不变）；全量快照取锁前必须检查索引卷余量 ≥3 GiB（`MIN_FULL_SNAPSHOT_FREE_BYTES`），不足交给检查点退避，不要在 ENOSPC 盘上反复启动 1.6 GiB 快照。
+- 注意：`findx2-core` 的磁盘满注入测试会污染并行写盘测试，跑 core lib 用 `-- --test-threads=1`。

@@ -2418,6 +2418,36 @@ pub(crate) fn last_persistence_error() -> Option<String> {
 }
 
 // Retain a drained batch on error AND unwinding. Recover the writer mutex after
+/// 全量快照至少需要 3 GiB 余量：v6 一代快照实测约 1.6 GiB，加上临时文件/
+/// 并发写入与 WAL 保留，低于该值会写到一半 ENOSPC（曾导致 C 盘仅剩
+/// 0.2 GiB、连续重试冲击磁盘）。检查失败时宁可让检查点退避，也不要启动
+/// 一次注定失败、且会长时间占住 IndexStore 读锁的 1.6 GiB 快照。
+const MIN_FULL_SNAPSHOT_FREE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+fn full_snapshot_space_ok(free: Option<u64>) -> bool {
+    free.is_none_or(|b| b >= MIN_FULL_SNAPSHOT_FREE_BYTES)
+}
+
+fn volume_free_bytes_for(path: &Path) -> Option<u64> {
+    for a in path.ancestors() {
+        if a.as_os_str().is_empty() {
+            break;
+        }
+        if a.exists() {
+            #[cfg(windows)]
+            {
+                return findx2_windows::free_bytes(a);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = a;
+                return None;
+            }
+        }
+    }
+    None
+}
+
 // poison so a panic cannot silently disable all future persistence attempts.
 struct UnacknowledgedBatch<'a> {
     engine: &'a SearchEngine,
@@ -2514,6 +2544,13 @@ fn persist_index_locked(
                 crate::win_service::append_service_log(&format!(
                     "checkpoint FULL snapshot ({reason})"
                 ));
+                let free = volume_free_bytes_for(path);
+                if !full_snapshot_space_ok(free) {
+                    return Err(anyhow::anyhow!(
+                        "索引卷可用空间不足，暂缓全量快照：仅 {:.2} GiB，至少需要 3.00 GiB",
+                        free.unwrap_or(0) as f64 / 1073741824.0
+                    ));
+                }
                 let store = engine.index_store();
                 // Snapshot coverage = exactly the take tip: the snapshot
                 // folds RAM (a superset of the drained batch), while newer
@@ -3139,6 +3176,16 @@ allocated: 0,
             first as u64
         );
         assert_eq!(resume_usn_after_rebuild(fresh, 1, fresh, 9, first), fresh);
+    }
+
+    #[test]
+    fn full_snapshot_space_guard_requires_three_gibibytes() {
+        assert!(super::full_snapshot_space_ok(None));
+        assert!(super::full_snapshot_space_ok(Some(3 * 1024 * 1024 * 1024)));
+        assert!(!super::full_snapshot_space_ok(Some(
+            3 * 1024 * 1024 * 1024 - 1
+        )));
+        assert!(!super::full_snapshot_space_ok(Some(2_100_000_000)));
     }
 }
 
