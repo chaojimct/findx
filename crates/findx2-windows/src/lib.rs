@@ -55,10 +55,10 @@ pub use mft::{scan_volume, scan_volume_fast, scan_volume_from_frn, MftScanner, S
 pub use mft_extents::{file_lcn_map, open_file_by_id, FileIdOpener, scan_volume_extents};
 #[cfg(windows)]
 pub use mft_extents::{
-    decode_mft_data_cache, encode_mft_data_cache, mft_data_reason_str,
-    parse_mft_data_record, scan_mft_data_wanted, write_mft_data_cache, MftDataCache,
-    MftDataEntry, MftDataRecord, MFT_DATA_CACHE_MAGIC, MFT_DATA_FLAG_RESIDENT,
-    MFT_DATA_FLAG_UNSUPPORTED,
+    decode_mft_data_cache, decode_mft_data_cache_header, encode_mft_data_cache,
+    mft_data_reason_str, parse_mft_data_record, scan_mft_data_wanted, write_mft_data_cache,
+    MftDataCache, MftDataCacheHeader, MftDataEntry, MftDataRecord, MFT_DATA_CACHE_MAGIC,
+    MFT_DATA_FLAG_RESIDENT, MFT_DATA_FLAG_UNSUPPORTED,
 };
 pub use nt_dir_query::{fetch_dir_meta_batched, DirMetaRec};
 #[cfg(windows)]

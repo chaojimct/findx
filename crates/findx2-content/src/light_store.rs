@@ -2369,18 +2369,6 @@ mod tests {
 
     #[test]
     fn byte_capped_async_commit_keeps_all_docs() {
-        struct EnvGuard(Option<std::ffi::OsString>);
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => std::env::set_var("FINDX_LIGHT_COMMIT_MB", v),
-                    None => std::env::remove_var("FINDX_LIGHT_COMMIT_MB"),
-                }
-            }
-        }
-        let _guard = EnvGuard(std::env::var_os("FINDX_LIGHT_COMMIT_MB"));
-        std::env::set_var("FINDX_LIGHT_COMMIT_MB", "8");
-
         let dir = tempdir().unwrap();
         let data = dir.path().join("data");
         fs::create_dir_all(&data).unwrap();
@@ -2412,16 +2400,12 @@ mod tests {
         }
         let cdir = dir.path().join("content");
         let mut st = crate::build::BuildStats::default();
-        crate::build::build_from_plan(
-            &items,
-            &cdir,
-            true,
-            &mut st,
-            false,
-            Some(4),
-            |_| true,
-        )
-        .unwrap();
+        // 直接设置本构建器的字节阈值（8MiB），不改进程级环境变量，避免并行单测
+        // 先初始化旧的进程级 OnceLock 导致本用例随执行顺序波动。
+        let mut b = crate::build::ContentBuilder::open(&cdir, true, &mut st).unwrap();
+        b.set_light_commit_bytes_for_test(8 * 1024 * 1024);
+        b.run(&items, &mut st, Some(4), |_| true).unwrap();
+        b.finish(false, &mut st).unwrap();
         assert_eq!(st.extracted, 12);
         let idx = open_or_create(&cdir).unwrap();
         assert_eq!(idx.num_docs(), 12);

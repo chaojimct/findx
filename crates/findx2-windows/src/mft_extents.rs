@@ -1178,6 +1178,57 @@ mod imp {
         }
     }
 
+    /// `FXDMAP01` 的 64B 文件头（不含条目/游程/常驻池），用于不分配大 Vec 的快速
+    /// 复用校验与诊断；完整解码见 [`decode_mft_data_cache`]。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct MftDataCacheHeader {
+        pub entries: usize,
+        pub runs: usize,
+        pub resident_len: usize,
+        pub bytes_per_cluster: u64,
+        pub usn_journal_id: u64,
+        pub usn_next: u64,
+    }
+
+    impl MftDataCacheHeader {
+        pub fn expected_len(&self) -> Option<usize> {
+            MFT_DATA_HEADER_LEN
+                .checked_add(self.entries.checked_mul(MFT_DATA_ENTRY_LEN)?)
+                .and_then(|n| n.checked_add(self.runs.checked_mul(16)?))
+                .and_then(|n| n.checked_add(self.resident_len))
+        }
+    }
+
+    /// 只解析并校验 64B 头（magic/version/bpc）。服务端在决定是否跳过大缓存重建前
+    /// 用它检查 USN 水位与文件长度，避免每个卷都把几十 MB 缓存完整解码成 Vec。
+    pub fn decode_mft_data_cache_header(bytes: &[u8]) -> findx2_core::Result<MftDataCacheHeader> {
+        let bad = |m: &str| findx2_core::Error::Platform(format!("MFT DATA 缓存无效：{m}"));
+        if bytes.len() < MFT_DATA_HEADER_LEN || &bytes[0..8] != MFT_DATA_CACHE_MAGIC {
+            return Err(bad("magic/长度"));
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if version != MFT_DATA_CACHE_VERSION {
+            return Err(bad("version"));
+        }
+        let entries = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+        let runs = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+        let resident_len = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+        let bytes_per_cluster = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+        let usn_journal_id = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+        let usn_next = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
+        if bytes_per_cluster == 0 {
+            return Err(bad("bpc=0"));
+        }
+        Ok(MftDataCacheHeader {
+            entries,
+            runs,
+            resident_len,
+            bytes_per_cluster,
+            usn_journal_id,
+            usn_next,
+        })
+    }
+
     /// 紧凑的 FRN → `$DATA` 记录缓存：固定 48B 条目 + run/resident 池，按 FRN 升序二分。
     pub struct MftDataCache {
         bytes_per_cluster: u64,
@@ -1622,30 +1673,17 @@ mod imp {
 
     pub fn decode_mft_data_cache(bytes: &[u8]) -> findx2_core::Result<MftDataCache> {
         let bad = |m: &str| findx2_core::Error::Platform(format!("MFT DATA 缓存无效：{m}"));
-        if bytes.len() < MFT_DATA_HEADER_LEN || &bytes[0..8] != MFT_DATA_CACHE_MAGIC {
-            return Err(bad("magic/长度"));
-        }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if version != MFT_DATA_CACHE_VERSION {
-            return Err(bad("version"));
-        }
-        let count = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
-        let runs_count = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
-        let resident_len = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
-        let bytes_per_cluster = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
-        let usn_journal_id = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
-        let usn_next = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
-        if bytes_per_cluster == 0 {
-            return Err(bad("bpc=0"));
-        }
-        let expected = MFT_DATA_HEADER_LEN
-            .checked_add(count.checked_mul(MFT_DATA_ENTRY_LEN).ok_or_else(|| bad("count"))?)
-            .and_then(|n| n.checked_add(runs_count.checked_mul(16)?))
-            .and_then(|n| n.checked_add(resident_len))
-            .ok_or_else(|| bad("size overflow"))?;
+        let header = decode_mft_data_cache_header(bytes)?;
+        let expected = header.expected_len().ok_or_else(|| bad("size overflow"))?;
         if bytes.len() != expected {
             return Err(bad("文件长度与头不符"));
         }
+        let count = header.entries;
+        let runs_count = header.runs;
+        let resident_len = header.resident_len;
+        let bytes_per_cluster = header.bytes_per_cluster;
+        let usn_journal_id = header.usn_journal_id;
+        let usn_next = header.usn_next;
         let entries_end = MFT_DATA_HEADER_LEN + count * MFT_DATA_ENTRY_LEN;
         let runs_end = entries_end + runs_count * 16;
         let mut entries = Vec::with_capacity(count);
@@ -2824,6 +2862,21 @@ mod imp {
             assert_eq!(cache.len(), 3);
             assert_eq!(cache.usn_watermark(), (11, 222));
             assert_eq!(cache.bytes_per_cluster(), 4096);
+            let header = decode_mft_data_cache_header(&blob).expect("header");
+            assert_eq!(header.entries, 3);
+            assert_eq!(header.bytes_per_cluster, 4096);
+            assert_eq!((header.usn_journal_id, header.usn_next), (11, 222));
+            assert_eq!(header.expected_len(), Some(blob.len()));
+            assert!(decode_mft_data_cache_header(&blob[..63]).is_err());
+            let mut badmagic = blob.clone();
+            badmagic[0] = b'X';
+            assert!(decode_mft_data_cache_header(&badmagic).is_err());
+            let mut badversion = blob.clone();
+            badversion[8] ^= 1;
+            assert!(decode_mft_data_cache_header(&badversion).is_err());
+            let mut zerobpc = blob.clone();
+            zerobpc[40..48].fill(0);
+            assert!(decode_mft_data_cache_header(&zerobpc).is_err());
             let e1 = cache.find(d.file_id).unwrap();
             assert!(e1.is_resident());
             assert_eq!(cache.resident_bytes(e1).unwrap().len(), 12);
@@ -2837,8 +2890,6 @@ mod imp {
 
             // 截断/坏 magic/乱序必须拒绝。
             assert!(decode_mft_data_cache(&blob[..blob.len() - 1]).is_err());
-            let mut badmagic = blob.clone();
-            badmagic[0] = b'X';
             assert!(decode_mft_data_cache(&badmagic).is_err());
         }
 

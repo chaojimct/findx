@@ -1803,8 +1803,24 @@ fn mft_data_cache_path(letter: u8) -> Option<std::path::PathBuf> {
     Some(dir.join(format!("mft-data-{}.bin", letter as char)))
 }
 
-fn mft_data_cache_reusable(letter: u8, root: &str, path: &Path) -> bool {
-    let _ = letter;
+/// 环境开关布尔语义：未设置 / 空 / 0 / false / off / no 视为关闭，其余视为开启。
+/// 避免 `FINDX_MFT_DATA_FORCE=0` 仍强制重建缓存。
+fn env_flag_enabled(v: Option<&str>) -> bool {
+    match v.map(str::trim) {
+        None => false,
+        Some(s) if s.is_empty() => false,
+        Some(s) => !matches!(
+            s.to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+    }
+}
+
+fn mft_data_force_enabled() -> bool {
+    env_flag_enabled(std::env::var("FINDX_MFT_DATA_FORCE").ok().as_deref())
+}
+
+fn mft_data_cache_reusable(root: &str, path: &Path) -> bool {
     let Ok(md) = std::fs::metadata(path) else {
         return false;
     };
@@ -1820,25 +1836,31 @@ fn mft_data_cache_reusable(letter: u8, root: &str, path: &Path) -> bool {
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
-    let Ok(cache) = findx2_windows::decode_mft_data_cache(&bytes) else {
+    // 只解析 64B 头校验文件长度与 USN 水位，不把几十 MB 缓存完整解码分配。
+    let Ok(header) = findx2_windows::decode_mft_data_cache_header(&bytes) else {
         return false;
     };
-    if cache.is_empty() {
+    if header.entries == 0 || header.expected_len() != Some(bytes.len()) {
         return false;
     }
     let Ok((id, first, next)) = findx2_windows::query_journal_state(root) else {
         return false;
     };
-    let (cid, cnext) = cache.usn_watermark();
     // 与 BulkReader 加载侧共用同一判定（journal id/水位范围/256MiB 增量上限），
     // 之后的写入由加载时读取 USN 增量按 FRN 标脏回退，无需整表重扫。
-    findx2_windows::mft_cache_usn_reusable(cid, cnext, id, first, next)
+    findx2_windows::mft_cache_usn_reusable(
+        header.usn_journal_id,
+        header.usn_next,
+        id,
+        first,
+        next,
+    )
 }
 
 fn mft_data_cache_disabled() -> bool {
     findx2_windows::mft_data_cache_env_disabled(
         std::env::var("FINDX_MFT_RAW").ok().as_deref(),
-        std::env::var_os("FINDX_NO_MFT_DATA_CACHE").is_some(),
+        env_flag_enabled(std::env::var("FINDX_NO_MFT_DATA_CACHE").ok().as_deref()),
     )
 }
 
@@ -1850,7 +1872,7 @@ fn mft_data_cache_needs_build(letter: u8) -> bool {
     let Some(path) = mft_data_cache_path(letter) else {
         return false;
     };
-    std::env::var("FINDX_MFT_DATA_FORCE").is_ok() || !mft_data_cache_reusable(letter, &root, &path)
+    mft_data_force_enabled() || !mft_data_cache_reusable(&root, &path)
 }
 
 /// 在整轮构建开始前，为每个卷的候选 FRN 准备 `$MFT` 记录级 `$DATA` 缓存。
@@ -1874,8 +1896,8 @@ fn ensure_mft_data_cache(
             Some(p) => p,
             None => return,
         };
-        let force = std::env::var("FINDX_MFT_DATA_FORCE").is_ok();
-        if !force && mft_data_cache_reusable(letter, &root, &path) {
+        let force = mft_data_force_enabled();
+        if !force && mft_data_cache_reusable(&root, &path) {
             append_content_timing(&format!(
                 "[{}] MFT DATA 缓存 {}: 复用（USN 水位一致）\n",
                 chrono::Local::now().format("%H:%M:%S%.3f"),
@@ -3236,6 +3258,38 @@ mod fingerprint_tests {
         assert_eq!(classify(Some(&old), &now).0, StateKind::Ready);
         old.file_build_id = "old".into();
         assert_eq!(classify(Some(&old), &now).0, StateKind::Stale);
+    }
+
+    #[test]
+    fn env_flag_parsing_handles_falsey_values() {
+        assert!(!env_flag_enabled(None));
+        assert!(!env_flag_enabled(Some("")));
+        assert!(!env_flag_enabled(Some(" 0 ")));
+        assert!(!env_flag_enabled(Some("false")));
+        assert!(!env_flag_enabled(Some("OFF")));
+        assert!(!env_flag_enabled(Some("No")));
+        assert!(env_flag_enabled(Some("1")));
+        assert!(env_flag_enabled(Some("true")));
+        assert!(env_flag_enabled(Some("on")));
+    }
+
+    #[test]
+    fn mft_data_cache_reusable_rejects_invalid_file_without_allocating_entries() {
+        let case = tempfile::tempdir().unwrap();
+        let path = case.path().join("mft-data-Z.bin");
+        assert!(!mft_data_cache_reusable("Z:\\", &path));
+        std::fs::write(&path, b"not a cache").unwrap();
+        assert!(!mft_data_cache_reusable("Z:\\", &path));
+        // 合法 64B 头但声明 1 条 48B 条目、实际文件不足 → 长度校验直接拒绝。
+        let mut header = vec![0u8; 64];
+        header[0..8].copy_from_slice(findx2_windows::MFT_DATA_CACHE_MAGIC);
+        header[8..12].copy_from_slice(&1u32.to_le_bytes());
+        header[16..24].copy_from_slice(&1u64.to_le_bytes());
+        header[40..48].copy_from_slice(&4096u64.to_le_bytes());
+        header[48..56].copy_from_slice(&7u64.to_le_bytes());
+        header[56..64].copy_from_slice(&100u64.to_le_bytes());
+        std::fs::write(&path, &header).unwrap();
+        assert!(!mft_data_cache_reusable("Z:\\", &path));
     }
 
     #[test]

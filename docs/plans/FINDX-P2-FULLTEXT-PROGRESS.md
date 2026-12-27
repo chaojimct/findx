@@ -154,3 +154,12 @@
 - [ ] 未完成：管理员/SYSTEM 真实卷实测（缓存生成、RawVolume 命中/回退率、多句柄吞吐）与 107 万/116 万端到端 ≤3 分钟验收仍待 UAC 部署窗口；生产索引未改、服务未重启。
 
 - 当前整体：**P2 约 98%**（P2-1/2/3 完成，P2-4 验收上线约 95%；剩余为管理员权限实测与部署验收）。
+
+## 2026-12-27 构建阈值按实例化、MFT 缓存头快速校验与仓库卫生
+
+- [x] **修复 `byte_capped_async_commit_keeps_all_docs` 时序型失败**：根因是 `should_commit` 用进程级 `OnceLock` 缓存 `FINDX_LIGHT_COMMIT_MB`，并行单测中只要别的轻量测试先调用过就固定为默认 96MiB，本用例设置的 8MiB 不生效，导致 `segment_count() >= 2` 随执行顺序失败。改为 `ContentBuilder.light_commit_bytes` 每实例 `open` 时读取一次环境变量（`FINDX_LIGHT_COMMIT_MB`，最小 8MiB、默认 96MiB），并新增 `#[cfg(test)] set_light_commit_bytes_for_test`；测试直接设置本构建器阈值、不再改进程环境变量，消除跨测试污染。`findx2-content --lib` 连续两轮全量 **121 passed / 0 failed / 1 ignored**（此前并行整包首跑曾失败）。
+- [x] **MFT 缓存复用校验改为 64B 头快检**（`findx2-windows/src/mft_extents.rs`、`findx2-service/src/content_index.rs`）：新增公开 `MftDataCacheHeader` 与 `decode_mft_data_cache_header`（校验 magic/version/`bytes_per_cluster != 0`，`expected_len()` 校验完整文件长度），`decode_mft_data_cache` 复用同一头校验；服务端 `mft_data_cache_reusable` 不再把几十 MB 缓存完整解码分配成 entries/runs/resident，只读头校验 `entries > 0`、文件长度与 USN 水位，随后仍与 `BulkReader` 共用 `mft_cache_usn_reusable`。
+- [x] **环境开关布尔语义统一**：服务端新增 `env_flag_enabled`（未设置/空/`0`/`false`/`off`/`no` 为关闭），`FINDX_MFT_DATA_FORCE=0` 不再误触发强制重建、`FINDX_NO_MFT_DATA_CACHE=0` 不再误停用缓存。新增单测 `env_flag_parsing_handles_falsey_values`、`mft_data_cache_reusable_rejects_invalid_file_without_allocating_entries`；`mft_data_resident_nonresident_and_codec_roundtrip` 补头解析/坏版本/零簇大小断言。
+- [x] **仓库卫生脚本修复**（`scripts/clean-stale-target-dirs.ps1`）：`Measure-Object` 仅统计 `-File` 并显式 `-Property Length`，空目录 `Sum` 为 `$null` 时按 0 处理；剩余空间按仓库所在盘符输出。dry-run 实测输出 `no stale staging dirs`。
+- [x] **测试与构建**：`findx2-windows --lib` **91 passed / 0 failed / 1 ignored**；`findx2-content --lib` **121 passed / 0 failed / 1 ignored**（两轮全绿）；`findx2-service` `content_index` **15 passed**（+2）；`cargo check -p findx2-service --tests` 通过。release 重建：`D:\build\findx2-target\release\findx2-service.exe` 60,807,168 字节 / 2026-12-27 09:41:20，`examples\content_bench_plan.exe` 17,114,624 字节 / 09:42:02，均未部署。
+- [ ] 未完成（同前）：管理员/SYSTEM 真实卷实测与 107 万/116 万端到端 ≤3 分钟验收、生产部署/迁移/回退演练仍待 UAC 窗口；本轮未改生产索引、未重启服务。

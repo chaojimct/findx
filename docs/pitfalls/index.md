@@ -125,3 +125,6 @@
 - **预生成与加载侧 USN 判定必须同源**：服务端 `mft_data_cache_reusable` 与 `BulkReader::load_valid_mft_cache` 曾各写一份 journal id/水位/256MiB 增量判断；任一边改动会导致预生成判复用、加载判失效，整轮静默退回旧句柄。现统一用 `findx2_windows::mft_cache_usn_reusable`，TTL 用公开常量 `MFT_DATA_CACHE_TTL_SECS`，环境开关用 `mft_data_cache_env_disabled`（`FINDX_NO_MFT_DATA_CACHE` 也同时停用已有缓存加载）。
 - **USN 增量读不完整必须报 JournalGap**：`read_usn_changed_frns` 循环因返回字节不足/游标不前进提前 break 时，若 `cursor < end_usn` 必须返回 `JournalGap` 而不是 `Ok(dirty)`，否则漏标脏 FRN、raw 路径会拿旧缓存正文。
 - **构建验收看 content-timing.log 累计行**：已追加 `bulk 直读/回退` 与 `MFT raw 命中/回退 · 缓存条目 · 启用卷 x/y`；管理员部署后先确认启用卷数与命中数，再判断是否需要回退旧路径排查。
+- **环境阈值不要用进程级 `OnceLock` 缓存**：`FINDX_LIGHT_COMMIT_MB` 曾被 `OnceLock` 固化，并行单测先跑别的轻量构建后会忽略测试设置的 8MiB，造成 `byte_capped_async_commit_keeps_all_docs` 随顺序偶发失败；改为构建器实例字段，测试直接注入实例阈值。
+- **环境布尔开关要识别 `0/false/off/no`**：`FINDX_MFT_DATA_FORCE=0`、`FINDX_NO_MFT_DATA_CACHE=0` 曾分别被 `.is_ok()` / `.is_some()` 误判为开启/停用；服务端统一走 `env_flag_enabled`。
+- **`scripts/clean-stale-target-dirs.ps1` `Measure-Object` 必须限定 `-File -Property Length`**：否则目录对象参与统计会异常，空目录求和为 `$null` 需按 0 处理。

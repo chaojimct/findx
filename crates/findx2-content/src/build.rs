@@ -1126,6 +1126,9 @@ pub struct ContentBuilder {
     /// 自上次 commit 以来累计入队的正文字节数（轻量引擎按字节限批，避免 5 万篇
     /// 长代码文件把几百 MB 原文常驻在 pending 里）。
     since_commit_bytes: std::cell::Cell<u64>,
+    /// 轻量引擎按字节限批的阈值（`FINDX_LIGHT_COMMIT_MB`，最小 8MiB，默认 96MiB）。
+    /// 每个 `ContentBuilder` 打开时读取一次，避免进程级 `OnceLock` 让测试/多会话互相污染。
+    light_commit_bytes: u64,
     last_commit: std::cell::Cell<std::time::Instant>,
     /// W5：内容指纹 → 一次性抽取结果（跨批次/并发共享）。
     dedupe: Mutex<DedupeMap>,
@@ -1165,6 +1168,13 @@ impl ContentBuilder {
             .thread_name(|i| format!("findx-extract-{i}"))
             .build()
             .map_err(|e| Error::Index(format!("抽取线程池创建失败: {e}")))?;
+        let light_commit_bytes = std::env::var("FINDX_LIGHT_COMMIT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v >= 8)
+            .unwrap_or(96)
+            * 1024
+            * 1024;
         Ok(Self {
             cidx,
             cfg,
@@ -1174,6 +1184,7 @@ impl ContentBuilder {
             fresh,
             since_commit: std::cell::Cell::new(0),
             since_commit_bytes: std::cell::Cell::new(0),
+            light_commit_bytes,
             last_commit: std::cell::Cell::new(std::time::Instant::now()),
             dedupe: Mutex::new(HashMap::new()),
             bulk: crate::bulk::BulkSession::new(),
@@ -1195,6 +1206,13 @@ impl ContentBuilder {
         self.preserve_batch_order = yes;
     }
 
+    /// 测试用：直接指定轻量引擎按字节限批阈值，避免测试修改进程级环境变量
+    /// 与其他并行单测互相影响。
+    #[cfg(test)]
+    pub(crate) fn set_light_commit_bytes_for_test(&mut self, bytes: u64) {
+        self.light_commit_bytes = bytes;
+    }
+
     /// 当前 `ContentBuilder` 会话内 MFT `$DATA` 缓存直读/回退累计（用于构建日志验收）。
     pub fn mft_raw_stats(&self) -> crate::bulk::MftRawStats {
         self.bulk.mft_raw_stats()
@@ -1212,16 +1230,7 @@ impl ContentBuilder {
             (COMMIT_DOCS, COMMIT_SECS)
         };
         let bytes_limit = if self.cidx.is_light() {
-            static BYTES_LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            *BYTES_LIMIT.get_or_init(|| {
-                std::env::var("FINDX_LIGHT_COMMIT_MB")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .filter(|v| *v >= 8)
-                    .unwrap_or(96)
-                    * 1024
-                    * 1024
-            })
+            self.light_commit_bytes
         } else {
             u64::MAX
         };

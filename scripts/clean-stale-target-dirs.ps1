@@ -28,8 +28,9 @@ $thresholdMB = 500
 $cands = @()
 foreach ($d in Get-ChildItem $target -Directory -Force) {
   if ($protected -contains $d.Name) { continue }
-  $sum = (Get-ChildItem $d.FullName -Recurse -ErrorAction SilentlyContinue |
-    Measure-Object Length -Sum).Sum
+  $sum = (Get-ChildItem -LiteralPath $d.FullName -Recurse -File -Force -ErrorAction SilentlyContinue |
+    Measure-Object -Property Length -Sum).Sum
+  if ($null -eq $sum) { $sum = 0 }
   $mb = [math]::Round($sum / 1MB, 1)
   if ($mb -ge $thresholdMB) { $cands += [pscustomobject]@{ Name = $d.Name; MB = $mb } }
 }
@@ -45,5 +46,6 @@ foreach ($c in $cands) {
   Remove-Item -Recurse -Force (Join-Path $target $c.Name)
   Write-Host "deleted $($c.Name) ($($c.MB)MB)"
 }
-$free = (Get-PSDrive C).Free
-Write-Host ("C: free now {0:N1}GB" -f ($free / 1GB))
+$drive = (Split-Path -Qualifier $repo).TrimEnd(':')
+$free = (Get-PSDrive -Name $drive).Free
+Write-Host ("{0}: free now {1:N1}GB" -f $drive, ($free / 1GB))
