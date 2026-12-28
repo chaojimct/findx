@@ -859,3 +859,54 @@
 - 分页一致性：`limit ∈ {1,7,60,150}` 的前缀必须与全量结果前缀逐项相同（页间不丢不重）。
 
 **实测**：`cargo test -p findx2-content --lib` → **147 passed / 1 ignored**；`cargo test -p findx2-core --lib` → **145 passed / 12 ignored**；`findx2-service` release 构建通过。生产生效仍需部署（待用户在场 UAC）。
+## 03:10–04:55（12-29）排除策略去全表化收口：目录层判据从「只认绝对 DirPrefix」扩到生产真实的 glob 形状
+
+**上一版的实际覆盖缺口**：`4b8ea7a` 的目录层查表只接受 `DirPrefix{base:Absolute}`，而生产
+`index.bin.policy.json` 里 **22 条规则有 16 条是 `**\node_modules\**` 这类 glob**（`\Windows`、
+`\Program Files` 等 6 条才是 AllVolumes DirPrefix）。也就是说用户最常见的「加一条 node_modules
+排除」仍然走逐条目判定 —— 这一步把判据换成 needle，把这类 glob 全部纳入目录层。
+
+**判据（可证）**：文件条目路径 `p = S + 名字`，`S` = 父目录前缀 + `'\'`，名字里不含分隔符。
+目录子树型规则的 needle 一定**以分隔符收尾**，所以 needle 的出现位置不可能跨进名字，
+「该文件是否命中」只由 `S` 决定：
+
+| 规则形状 | needle | 判据 |
+|---|---|---|
+| glob `**\lit\**` | `\lit\` | `S.contains(needle)`（任意深度） |
+| DirPrefix 绝对 `C:\a\b` | `c:\a\b\` | `S.starts_with(needle)` |
+| DirPrefix 全卷 `\Windows` | `\windows\` | `S[2..].starts_with(needle)`（`X:\` 形式卷） |
+
+三种情况都可以在**目录层**（本机约 210 万）算一遍 3-bit 结论，文件条目按 `FileEntry.dir_idx`
+（dirs 下标）查表；两边字节相等即判定相同，直接跳过，连路径拼接都不做。
+
+**必须逐条目兜底的两类**（否则就是漏排除 = 该删的内容文档没删）：名字本身能让规则命中 ——
+1) 名为 `node_modules` 的文件（`**\lit\**` 的 stem 形式也匹配目录名本身）；
+2) 文件路径恰好等于 DirPrefix。判据：`needle.last_comp` 以该名字结尾即不下结论，退回精确判定
+（超集保守判定，宁可多判一次）。非盘符卷（UNC / 挂载点）下全卷 DirPrefix 无法对齐卷根，
+整目录标 UNKNOWN 退回逐条目。形状不支持的规则（`**\*.tmp`、正则、单卷限定）整批退回，
+行为与改造前一致。
+
+**等价性单测**：
+- `policy_needle_diff_table_matches_full_scan`：13 个目录 + 12 个文件的夹具，9 条规则（含只排
+  内容作用域的、scopes 各不相同的、needle 最后一段恰好等于文件名的），**参照值由测试内独立
+  oracle 直接调 `CompiledPolicy::excluded_scopes` 逐条目算出**，不经过任何快路径；断言 delta
+  六个列表逐项相等 + 每条目 `ATTR_POLICY_EXCLUDED` / `policy_excluded` 位图一致；加规则、删规则
+  两个方向都验，并断言参照确实产生了文件与内容两层排除（防空跑假绿）。
+- `dir_needle_predicate_matches_policy_matcher`：20 个探针目录 × 2 个探针名，把 needle 判据
+  与真匹配器逐条比对（含 `xnode_modules`、`node_modules_backup`、`c:\root\windows` 这类近似坑、
+  `AppData\Local` 与 `AppData\Roaming` 的区分、全卷 `\Windows` 与 `c:\root\windows` 的区别）。
+
+**实测（release，20 线程，`bench_policy_dir_needle_scale`，新增基准）**：
+
+| 规模 | 改造前全表复核（拼路径 + 旧/新各 23 条规则） | 目录层 needle 查表 | 倍数 |
+|---|---|---|---|
+| 2,201,001 条目 / 201,001 目录 | 1,639 ms | **45 ms** | ~36× |
+| 16,002,001 条目 / 2,002,001 目录（≈生产 1425 万 / 210 万） | 11,946 ms | **358 ms** | ~33× |
+
+同一规模下「差集里有无法表达成 needle 的规则（`**\*.dat`）」这一档是 1,130 ms（delta matcher
+逐条目比对），即最坏情况也只回到秒级的一半以内。生产 35s 那一档还包含 IPC + 边车写入 +
+下游内容删除，属上线后才能在真机拆开的阶段耗时 —— **本轮不编造生产数字，待用户在场部署后
+用 `p2-policy-timing.ps1` 复测（用完 `-Mode remove`）**。
+
+`cargo test -p findx2-core --lib` → **147 passed / 13 ignored**；`findx2-content` → **147 / 1**；
+`findx2-policy` → **8 passed**；`findx2-service` release 构建通过。
