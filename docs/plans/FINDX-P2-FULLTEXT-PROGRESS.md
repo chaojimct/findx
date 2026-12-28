@@ -597,3 +597,11 @@
   - 抽出 `direct_text_matches_lower()`（正文已小写化时不再重复 `to_lowercase()`），`direct_text_matches()` 保留原语义供既有测试使用。
 - **实测（118 万篇，重启后）**：`content:空调` **314ms → 258ms**（首次）/ **38ms**（`报表` 第二次，overlay 全命中缓存）；`content:系统`（25,254 命中）838ms → 513ms。
 - P2 整体 **约 97%**。
+
+### 17:40–17:50 阶段：增量段数失控（15 → 437）的根因与自动合并
+
+- **现象**：收尾核对发现 `light_manifest.json` 已经是 **gen 2110 / 437 段**（早上合并完是 gen 329 / 15 段），查询延迟也从稳定 20–40ms 抖到几十~几百 ms。
+- **根因（读码确认）**：增量 worker 为了「保存即搜」**每批 commit 一次**（`content_index.rs` S5 注释写明不再等 500 条/30s），而 commit 必然落一个新段；**增量路径从来没有跑过 `optimize()`**（只有全量构建收尾的 `finish(optimize=true)` 会跑）。今天多次重启触发的增量构建 + 编辑，就把 15 个段滚成了 437 个。
+- **修复（`content_index.rs`）**：新增 `maybe_spawn_segment_merge()`——每次增量 commit 成功后检查段数，超过 `CONTENT_MERGE_TRIGGER_SEGMENTS = 48` 就在后台线程跑一次 `optimize()`（分层 + 单轮 ≤10 万文档 / ≤32 源段，不会一次吃整库），用 `CONTENT_MERGE_IN_FLIGHT` 互斥保证同一时刻只有一个合并任务，结束后 `tracing::info!` 记 `segments_before/after/elapsed_ms`。
+- **状态**：已构建并部署（PID 97672）。现存 437 段会在下一次真实内容变更触发 commit 后自动收敛；若要立刻收敛，需要停服务跑一次 `content-optimize`（下一轮做，避免在服务运行时并发写同一索引）。
+- P2 整体 **约 97%**。

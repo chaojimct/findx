@@ -107,6 +107,49 @@ const CLOSE_SETTLE_MS: u64 = 1200;
 /// 单次搜索最多直读的脏文档数 / 总时间预算 / 单文件大小上限（避免慢盘长尾拖死搜索）。
 const DIRTY_DIRECT_MAX_FILES: usize = 32;
 const DIRTY_DIRECT_BUDGET_MS: u64 = 250;
+
+/// 增量每批 commit 都会落一个新段。段数超过这个阈值就后台做一次分层合并，
+/// 否则一天编辑下来段数会从十几涨到几百（实测 15 → 437），冷启动触页与
+/// mmap 数量随之恶化。合并本身是分层 + 单轮限额的，不会一次吃掉整库。
+const CONTENT_MERGE_TRIGGER_SEGMENTS: usize = 48;
+static CONTENT_MERGE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn maybe_spawn_segment_merge(index: &Arc<findx2_content::ContentIndex>) {
+    if index.segment_count() < CONTENT_MERGE_TRIGGER_SEGMENTS {
+        return;
+    }
+    if CONTENT_MERGE_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let idx = Arc::clone(index);
+    let spawned = std::thread::Builder::new()
+        .name("content-merge".into())
+        .spawn(move || {
+            let t0 = Instant::now();
+            let before = idx.segment_count();
+            let res = idx.optimize();
+            let after = idx.segment_count();
+            CONTENT_MERGE_IN_FLIGHT.store(false, Ordering::SeqCst);
+            match res {
+                Ok(()) => tracing::info!(
+                    kind = "content_segment_merge",
+                    segments_before = before,
+                    segments_after = after,
+                    elapsed_ms = t0.elapsed().as_millis() as u64,
+                    "增量段合并完成"
+                ),
+                Err(e) => tracing::warn!(
+                    kind = "content_segment_merge",
+                    error = %e,
+                    segments = after,
+                    "增量段合并失败"
+                ),
+            }
+        });
+    if spawned.is_err() {
+        CONTENT_MERGE_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
 const DIRTY_DIRECT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 fn dirty_map() -> &'static Mutex<HashMap<(u8, u64), DirtyDoc>> {
@@ -3347,6 +3390,9 @@ fn worker_loop(
                 if let Some(a) = aux_full.as_ref() {
                     let _ = a.commit();
                 }
+                // 增量每批都 commit（保存即搜），每批都会落一个新段；不收敛的话
+                // 一天下来段数能涨到几百（实测 15 → 437），冷启动与内存都会恶化。
+                maybe_spawn_segment_merge(&index);
                 // W6：成功 commit 后才清 dirty（期间搜索仍可直读兜底）。
                 dirty_clear_before(cutoff, &touched);
                 if last_gc.elapsed() >= Duration::from_secs(600) {
