@@ -329,7 +329,34 @@ pub(crate) fn run_foreground(
         })
         .map_err(|e| anyhow::anyhow!("spawn named pipe 线程失败: {e}"))?;
 
-    let policy = findx2_core::policy_io::load_or_migrate(&index, &flags.extra_excluded_dirs);
+    let mut policy = findx2_core::policy_io::load_or_migrate(&index, &flags.extra_excluded_dirs);
+    // 自身数据目录自排除：内容库段文件（content\seg-*.fxlight）、manifest、备份、
+    // spill 都在用户盘上，不排掉就会「索引索引自己」——段合并写新段 → USN 事件 →
+    // 增量再收一遍 → 再合并，形成自我喂养的抖动，搜索结果里还会冒出 fxlight 之类垃圾命中。
+    // 幂等：已有覆盖同一目录的规则时返回 false，不会每次启动都改策略、触发全表复核。
+    {
+        let content_dir = findx2_content::content_dir_for(&index);
+        let mut changed = policy.ensure_auto_exclude_dir(
+            "auto:findx-self-data",
+            content_dir.to_string_lossy().to_string(),
+            findx2_policy::Scopes::ALL,
+            "FindX 自身内容索引目录（不索引自己）",
+        );
+        if let Some(parent) = content_dir.parent().filter(|p| p.file_name().is_some()) {
+            changed |= policy.ensure_auto_exclude_dir(
+                "auto:findx-self-root",
+                parent.to_string_lossy().to_string(),
+                findx2_policy::Scopes::ALL,
+                "FindX 自身数据目录（备份 / spill / 索引文件）",
+            );
+        }
+        if changed {
+            info!(
+                content_dir = %content_dir.display(),
+                "排除策略补齐「自身数据目录自排除」；本次启动会做一次全表排除位复核"
+            );
+        }
+    }
     if needs_initial_build {
         // 首个实例持锁建库；第二个实例直接失败，不并发扫描/写同一 index。
         let _build_lock = acquire_initial_build_lock(&index)?;

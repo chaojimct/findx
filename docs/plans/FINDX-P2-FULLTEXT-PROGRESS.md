@@ -669,3 +669,13 @@
 - **关于「服务自己拒绝被强杀」**：`run.rs` 里 `for h in usn_handles { h.join() }` 的无界等待是有意为之（不丢 USN 游标）。本轮不改服务停机语义，改在**部署侧**把等待变成有界 + 可观测：正常情况下 3.2s 就停完，只有重活（backfill / 拼音全量重建）在跑时才可能久；那时脚本按 20s 上限收尾，靠 USN 重放补齐，不会让安装器无限挂住。
 - **未做（说明原因）**：`installer/FindX.iss -ServiceStopSeconds 180` 未改——本机没装 Inno Setup（`ISCC.exe` 不存在），改 `.iss` 无法编译验证；且停服真实耗时已是 3–4s，180s 只是上限。要改的是「安装器期间显示阶段进度」，需要能编译的 Inno 环境另起一轮。
 - P2 整体 **约 98%**；剩余：拼音辅库全量重建、增量误索引 `D:\FindX\content\seg-*` 自身、856 条失败未分类、WinShun 同机 A/B、收尾清理、安装器进度页。
+### 18:40–19:00 阶段：索引不再「索引自己」（自身数据目录自排除）
+- **现象（上一轮遗留）**：增量把内容库自己的段文件当普通文件收进文件索引——`fxlight` 命中 68 条、`light_manifest` 5 条。内容库在 `D:\FindX\content`，不在 `\ProgramData` 自动排除范围内，所以 `index.bin` 被排掉了，段文件却没被排掉。
+- **为什么必须修**（不只是搜索噪声）：段合并会不断产出新段文件 → USN 事件 → 增量把它们当新文档收一遍 → 又触发合并，形成**自我喂养的抖动**（日志里 `content_segment_merge` 每 40–50s 一次、段数反复涨到 48 就是这条回路的表征），白烧 CPU/磁盘，也污染文件搜索结果。
+- **改动**：
+  - `crates/findx2-policy/src/lib.rs`：新增 `IndexPolicy::ensure_auto_exclude_dir(id, dir, scopes, note)`——把绝对目录补成自动排除规则（`Base::Absolute` + 指定作用域），**幂等**（已有覆盖同目录的规则就返回 false，不重复写策略、不触发全表复核），非绝对路径直接拒绝（避免误把整盘排掉）。
+  - `crates/findx2-service/src/run.rs`：启动加载策略后补两条自排除——`auto:findx-self-data`（内容库目录 `content_dir_for(index)`，`Scopes::ALL`）与 `auto:findx-self-root`（其父目录，含 `.tantivy-backup` / spill，`Scopes::ALL`；仅当父目录不是盘根时添加）。变更走既有链路：策略变了 → `apply_policy` 全表复核排除位 → 保存策略 + `mark_applied`，无需额外代码。
+- **单测**：`cargo test -p findx2-policy --lib` → **8 passed**，新增 `self_data_dir_is_excluded_and_idempotent` 覆盖：新增规则、二次调用幂等、`D:\FindX\content\seg-0001.fxlight` / `light_manifest.json` 被排除、兄弟目录 `D:\FindX\docs`、`D:\FindX\content2` 不被误伤、相对路径被拒。
+- **构建/护栏**：`cargo build -p findx2-service --release` 通过；`pwsh -File scripts/check_repo.ps1` → **全部通过**。
+- **未完成**：生产部署与实测（`fxlight` 命中应从 68 → 0、启动日志应出现「排除策略应用到现有索引」与新的排除条数）被 **UAC 阻塞**——提权 `Start-Process -Verb RunAs` 连续三次返回「The operation was canceled by the user」，需要用户点一次 UAC 同意。代码已提交，未部署即不影响生产。
+- P2 整体 **约 98%**。

@@ -310,6 +310,57 @@ impl IndexPolicy {
         self.revision = self.revision.saturating_add(1);
     }
 
+    /// 补一条「自身数据目录」自动排除规则（绝对路径）。
+    ///
+    /// 为什么需要：内容索引库（`content/seg-*.fxlight`、`light_manifest.json`）、
+    /// spill、`.tantivy-backup` 都落在用户数据盘上。不排掉就会把自己的段文件当普通
+    /// 文件收进索引，于是段合并写新段 → USN 事件 → 增量再收一遍 → 再合并，形成
+    /// 自我喂养的抖动，搜索结果里还会冒出 `fxlight` 这种垃圾命中。
+    ///
+    /// 返回 `true` 表示策略确实变了，调用方需要重新标记排除位并保存策略文件。
+    pub fn ensure_auto_exclude_dir(
+        &mut self,
+        id: &str,
+        dir: impl Into<String>,
+        scopes: Scopes,
+        note: &str,
+    ) -> bool {
+        let dir = dir.into();
+        if !is_absolute_rule_path(&dir) {
+            return false;
+        }
+        let want = normalize_path(&dir);
+        // 已经有任意一条覆盖同一目录的绝对规则（用户手动加过也算）就不再重复添加。
+        let covered = self.rules.iter().any(|r| {
+            r.enabled
+                && match &r.pattern {
+                    RulePattern::DirPrefix {
+                        base: Base::Absolute,
+                        path,
+                    } => normalize_path(path) == want,
+                    _ => false,
+                }
+        });
+        if covered {
+            return false;
+        }
+        // 同 id 的旧规则（数据目录搬家过）先移除，避免同一 id 出现多条。
+        self.rules.retain(|r| r.id != id);
+        self.rules.push(ExcludeRule {
+            id: id.to_string(),
+            pattern: RulePattern::DirPrefix {
+                base: Base::Absolute,
+                path: want,
+            },
+            scopes,
+            source: RuleSource::Auto,
+            enabled: true,
+            note: note.to_string(),
+        });
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
     /// 兼容旧版 `.exclude.json`：收集绝对路径目录规则。
     pub fn legacy_excluded_dirs(&self) -> Vec<String> {
         self.rules
@@ -1051,6 +1102,32 @@ mod tests {
             )
             .is_none());
         }
+    }
+
+    #[test]
+    fn self_data_dir_is_excluded_and_idempotent() {
+        let mut p = IndexPolicy::with_defaults();
+        let before = p.rules.len();
+        #[cfg(windows)]
+        let dir = r"D:\FindX\content";
+        #[cfg(not(windows))]
+        let dir = "/var/lib/findx/content";
+        assert!(p.ensure_auto_exclude_dir("auto:findx-self-data", dir, Scopes::ALL, "自排除"));
+        assert_eq!(p.rules.len(), before + 1);
+        // 第二次调用必须幂等（否则每次启动都会把新规则写进策略文件、触发全表复核）。
+        assert!(!p.ensure_auto_exclude_dir("auto:findx-self-data", dir, Scopes::ALL, "自排除"));
+        let c = CompiledPolicy::compile(&p, &roots(), None).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(c.is_excluded(r"D:\FindX\content\seg-0001.fxlight", Scope::FileIndex));
+            assert!(c.is_excluded(r"D:\FindX\CONTENT\light_manifest.json", Scope::Content));
+            assert!(c.is_excluded(r"D:\FindX\content", Scope::FileIndex));
+            // 兄弟目录不能被误伤
+            assert!(!c.is_excluded(r"D:\FindX\docs\a.txt", Scope::Content));
+            assert!(!c.is_excluded(r"D:\FindX\content2\a.txt", Scope::Content));
+        }
+        // 相对/非绝对路径一律忽略，避免把用户整盘排掉。
+        assert!(!p.ensure_auto_exclude_dir("auto:bad", r"content", Scopes::ALL, "x"));
     }
 
     #[test]
