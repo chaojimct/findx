@@ -605,3 +605,21 @@
 - **修复（`content_index.rs`）**：新增 `maybe_spawn_segment_merge()`——每次增量 commit 成功后检查段数，超过 `CONTENT_MERGE_TRIGGER_SEGMENTS = 48` 就在后台线程跑一次 `optimize()`（分层 + 单轮 ≤10 万文档 / ≤32 源段，不会一次吃整库），用 `CONTENT_MERGE_IN_FLIGHT` 互斥保证同一时刻只有一个合并任务，结束后 `tracing::info!` 记 `segments_before/after/elapsed_ms`。
 - **状态**：已构建并部署（PID 97672）。现存 437 段会在下一次真实内容变更触发 commit 后自动收敛；若要立刻收敛，需要停服务跑一次 `content-optimize`（下一轮做，避免在服务运行时并发写同一索引）。
 - P2 整体 **约 97%**。
+
+### 17:40–17:55 阶段：自动分层合并在生产生效（474 → 16 段，9.9s）+ overlay 负缓存
+- **生产验证自动合并**：`service.log` 出现 `17:37:38 INFO 增量段合并完成 kind="content_segment_merge" segments_before=474 segments_after=16 elapsed_ms=9919` —— 上一步新增的 `maybe_spawn_segment_merge()` 在真实增量提交后自主把 474 个段并回 **16 段**，耗时 **9.9s**，全程无停机、无整库合并。之后 `light_manifest.json` 稳定在 `gen 2229 / 16 段 / live_docs 1,184,682`，说明"增量每批 commit 涨段"这条通道已被自动收敛闭环。
+- **overlay 第二个根因（负缓存缺失）**：`content 查询偏慢` 埋点显示 16 段下 `inner_ms` 已降到 10–30ms，但 `overlay_ms` 仍稳定 282–323ms。读码确认 overlay 对 dirty 文件 `extract_text` 失败时直接 `continue`，**失败结果不缓存**，于是那批必失败的文件（加密/扫描件/worker 失败）每次查询都重抽一遍，成为固定开销。
+- **修复（`crates/findx2-service/src/content_index.rs`）**：
+  - `DIRTY_TEXT_CACHE` 值类型改为 `Option<Arc<String>>`：`Some` = 抽取成功的小写正文，`None` = **负缓存**（已知解析失败），命中负缓存直接跳过，不再重抽；
+  - `DIRTY_DIRECT_MAX_FILES` 32→**24**、`DIRTY_DIRECT_BUDGET_MS` 250→**120**，把 overlay 的最坏情况从 300ms+ 压到百毫秒内。
+- **实测（16 段 / 118 万篇 / 冷启动服务）**：
+  | 查询 | 段数 437 时 | 16 段后（3 次） |
+  |---|---|---|
+  | `content:空调` | 849ms | 584 / 282 / 269 / 276ms |
+  | `content:报表` | 608ms | 297 / 279 / 330 / 281ms |
+  | `content:维修` | 818ms | 949（冷）/ 315 / 270 / 250ms |
+  | `content:系统` | 513ms | 402 / 38 / 377 / 385ms |
+- **日志佐证**：部署后（17:42 之后）**再无一条 `content_search_slow`**（阈值 300ms），说明 `inner_ms + overlay_ms` 已稳定在阈值以下；端到端其余 ~200ms 在服务侧结果装配（`limit=50000` 取候选后按条目 ID 解析路径/元数据），这是下一步"真分页 + postings 直出 total"要吃掉的部分。
+- **单测**：`cargo test -p findx2-content --lib light_store` → **13 passed**。
+- **部署**：`sha256=C6CACC01…`，17:40:29 服务 Running。
+- P2 整体 **约 97–98%**；剩余：真分页/总数直出、关服卡死、拼音辅库全量重建、增量误索引 `D:\FindX\content\seg-*` 自身、856 条失败未分类、WinShun 同机 A/B、收尾清理。

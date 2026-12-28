@@ -105,8 +105,8 @@ const DIRTY_CAP: usize = 8192;
 /// CLOSE 后等待写句柄完全落稳再 commit（1–2 s settle 口径内）。
 const CLOSE_SETTLE_MS: u64 = 1200;
 /// 单次搜索最多直读的脏文档数 / 总时间预算 / 单文件大小上限（避免慢盘长尾拖死搜索）。
-const DIRTY_DIRECT_MAX_FILES: usize = 32;
-const DIRTY_DIRECT_BUDGET_MS: u64 = 250;
+const DIRTY_DIRECT_MAX_FILES: usize = 24;
+const DIRTY_DIRECT_BUDGET_MS: u64 = 120;
 
 /// 增量每批 commit 都会落一个新段。段数超过这个阈值就后台做一次分层合并，
 /// 否则一天编辑下来段数会从十几涨到几百（实测 15 → 437），冷启动触页与
@@ -648,16 +648,16 @@ fn direct_text_matches_lower(hay: &str, query: &str, mode: findx2_core::ContentM
 ///
 /// 每次查询都要对最多 32 个 dirty 文件 `extract_text` 重新抽取，实测 overlay
 /// 段固定吃掉 300–440ms —— 文件没变（mtime/长度一致）就没理由重抽。
-static DIRTY_TEXT_CACHE: Mutex<Option<HashMap<(PathBuf, u64, u64), Arc<String>>>> =
+static DIRTY_TEXT_CACHE: Mutex<Option<HashMap<(PathBuf, u64, u64), Option<Arc<String>>>>> =
     Mutex::new(None);
 const DIRTY_TEXT_CACHE_MAX: usize = 64;
 
-fn dirty_cached_text(path: &Path, mtime: u64, len: u64) -> Option<Arc<String>> {
+fn dirty_cached_text(path: &Path, mtime: u64, len: u64) -> Option<Option<Arc<String>>> {
     let g = DIRTY_TEXT_CACHE.lock().ok()?;
     g.as_ref()?.get(&(path.to_path_buf(), mtime, len)).cloned()
 }
 
-fn dirty_store_text(path: &Path, mtime: u64, len: u64, text: Arc<String>) {
+fn dirty_store_text(path: &Path, mtime: u64, len: u64, text: Option<Arc<String>>) {
     let Ok(mut g) = DIRTY_TEXT_CACHE.lock() else {
         return;
     };
@@ -721,15 +721,20 @@ fn apply_dirty_overlay(
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let lower = match dirty_cached_text(path, mtime_ticks, md.len()) {
-            Some(t) => t,
-            None => {
-                let Ok(t) = findx2_content::extract_text(path) else {
+            Some(Some(t)) => t,
+            Some(None) => continue,
+            None => match findx2_content::extract_text(path) {
+                Ok(t) => {
+                    let lower = Arc::new(t.text.to_lowercase());
+                    dirty_store_text(path, mtime_ticks, md.len(), Some(lower.clone()));
+                    lower
+                }
+                Err(_) => {
+                    // 负缓存：解析失败的文件（加密/扫描件/worker 失败）不要每次查询都重抽一遍。
+                    dirty_store_text(path, mtime_ticks, md.len(), None);
                     continue;
-                };
-                let lower = Arc::new(t.text.to_lowercase());
-                dirty_store_text(path, mtime_ticks, md.len(), lower.clone());
-                lower
-            }
+                }
+            },
         };
         checked += 1;
         if direct_text_matches_lower(&lower, query, mode) {
