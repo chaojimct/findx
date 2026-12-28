@@ -703,3 +703,21 @@
 - **段抖动**：改动前 `content_segment_merge` 每 40–50s 触发一次（segments 48→16 反复），19:23 之后**至今零次**，当前 `gen=6723 / 26 段 / live 1,184,686`——「索引自己产生新文件 → 又被当文档收 → 再合并」的自我喂养回路已断。
 - **单测**：`cargo test -p findx2-policy --lib` → **8 passed**（新增 glob 幂等与匹配断言：`C:\findx\content.pinyin-full\seg-*.fxlight`、`D:\FindX\content\seg-*.fxlight` 均被排除）。
 - P2 整体 **约 98%**；下一项：策略增量复核（消掉 2–3 分钟首启窗口）、拼音辅库重建优化、856 条失败分类、WinShun 同机 A/B。
+## 21:05–21:45 阶段：策略全表复核并行化（改排除规则/升级首启不再卡 2–3 分钟）
+
+**病灶定位**：日志两次实测 `排除策略应用到现有索引` 分别耗时 119s（19:15:31，+70447/-343295）与约 160s（19:23:10，+347090/-196）。14,226,203 条 × 18 条规则串行跑 `encodings::path_resolve` + `paths_excluded`，是「保存策略/升级后首启 2–3 分钟不可用」的真因。此前只对 `mark_excluded_entries_for_scope` 做过并行，`apply_policy` 主路径仍是串行单线程。
+
+**改法**（`crates/findx2-core/src/index.rs`）：
+- 新增模块级 `struct PolicyScan`，只装 6 个「下标清单」（file/content/archive × excluded/included），带 `merge()` 和 `sort_all()`。
+- `apply_policy` 的判定阶段改成 `(0..entries.len()).into_par_iter().fold(PolicyScan::default, …).reduce(PolicyScan::merge)`，**只收有变化的条目下标**，不做任何库结构写；判定完成后顺序落位（`policy_excluded.insert` / `attrs |= ATTR_POLICY_EXCLUDED` / `revive_policy_entry`），最后 `sort_all()` 恢复下标升序，保证 bitmap/墓碑顺序确定。
+- `mark_full_resync()`、内容索引搬迁、delta 语义全部保持原样（并行段只做只读判定）。
+
+**实测（本机，release）**：新增 `#[ignore]` 规模基准 `bench_apply_policy_full_scan`（20 万条目、4 层目录、2000 个目录、每次复核 1 万条命中）：
+- `RAYON_NUM_THREADS=1`：pass1 172ms / pass2 206ms
+- 默认（20 线程）：pass1 **17ms** / pass2 **22ms** → 约 **10×**
+
+按同样缩放折算生产 1422 万条目：串行 120–160s → 并行预计 **15–20s** 量级。生产实测待部署（本机 UAC 连续 3 次被取消，未提权成功）。
+
+**新增回归测试**（`apply_policy_deltas_are_ascending_and_second_pass_is_noop`）：并行版必须等价于旧串行语义 —— 增量下标升序、同一策略重复应用 delta 必须为空（否则每次保存策略/每次启动都会重复触发内容索引搬迁）。
+
+**测试结果**：`cargo test -p findx2-core --lib -- --test-threads=1` → **142 passed / 0 failed / 11 ignored**（原 141 + 新增 1）。

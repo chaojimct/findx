@@ -627,6 +627,39 @@ pub struct IndexStore {
     pub legacy_global_scope: bool,
 }
 
+/// 策略复核的并行中间结果：只收「有变化的条目下标」，不含每条的判定细节，
+/// 所以合并/落位几乎零成本（大库 1420 万条目实测只产出几万到几十万个 u32）。
+#[derive(Default)]
+struct PolicyScan {
+    file_excluded: Vec<u32>,
+    file_included: Vec<u32>,
+    content_excluded: Vec<u32>,
+    content_included: Vec<u32>,
+    archive_excluded: Vec<u32>,
+    archive_included: Vec<u32>,
+}
+
+impl PolicyScan {
+    fn merge(mut self, mut other: Self) -> Self {
+        self.file_excluded.append(&mut other.file_excluded);
+        self.file_included.append(&mut other.file_included);
+        self.content_excluded.append(&mut other.content_excluded);
+        self.content_included.append(&mut other.content_included);
+        self.archive_excluded.append(&mut other.archive_excluded);
+        self.archive_included.append(&mut other.archive_included);
+        self
+    }
+
+    fn sort_all(&mut self) {
+        self.file_excluded.sort_unstable();
+        self.file_included.sort_unstable();
+        self.content_excluded.sort_unstable();
+        self.content_included.sort_unstable();
+        self.archive_excluded.sort_unstable();
+        self.archive_included.sort_unstable();
+    }
+}
+
 /// 一次策略应用对各索引产生变化的条目下标。
 #[derive(Debug, Default, Clone)]
 pub struct PolicyDelta {
@@ -1578,51 +1611,72 @@ impl IndexStore {
             }
         };
         let mut delta = PolicyDelta::default();
-        for idx in 0..self.entries.len() {
-            let is_dir = self.entries[idx].is_dir_entry();
-            let was_deleted = self.entries[idx].is_deleted();
-            let was_policy = self.entries[idx].attrs & FileEntry::ATTR_POLICY_EXCLUDED != 0;
-            let Ok(path) = self.entry_display_path(idx) else {
-                continue;
-            };
-            let (old_f, old_c, old_a) = old_matcher
-                .as_ref()
-                .map(|m| m.excluded_scopes(&path, is_dir))
-                .unwrap_or((false, false, false));
-            let (new_f, new_c, new_a) = new_matcher.excluded_scopes(&path, is_dir);
-            // 文件索引排除意味着全文/压缩包也不应保留。
-            if !is_dir {
-                let old_content = old_f || old_c;
-                let new_content = new_f || new_c;
-                let old_archive = old_f || old_a;
-                let new_archive = new_f || new_a;
-                if old_content != new_content {
-                    if new_content {
-                        delta.content_excluded.push(idx as u32);
-                    } else {
-                        delta.content_included.push(idx as u32);
+        // 全表复核要逐条解析路径（实测 1420 万条目 ≈ 60–80s 单线程），是「改排除策略
+        // 后首启 2–3 分钟不可用」的主因。这里只并行化**判定**，落位仍顺序做：
+        // 判定是只读 + 纯 CPU，落位要改 attrs / policy_excluded（不能并行）。
+        let scan = (0..self.entries.len())
+            .into_par_iter()
+            .fold(PolicyScan::default, |mut acc, idx| {
+                let e = &self.entries[idx];
+                let is_dir = e.is_dir_entry();
+                let was_deleted = e.is_deleted();
+                let was_policy = e.attrs & FileEntry::ATTR_POLICY_EXCLUDED != 0;
+                let Ok(path) = self.entry_display_path(idx) else {
+                    return acc;
+                };
+                let (old_f, old_c, old_a) = old_matcher
+                    .as_ref()
+                    .map(|m| m.excluded_scopes(&path, is_dir))
+                    .unwrap_or((false, false, false));
+                let (new_f, new_c, new_a) = new_matcher.excluded_scopes(&path, is_dir);
+                // 文件索引排除意味着全文/压缩包也不应保留。
+                if !is_dir {
+                    let old_content = old_f || old_c;
+                    let new_content = new_f || new_c;
+                    let old_archive = old_f || old_a;
+                    let new_archive = new_f || new_a;
+                    if old_content != new_content {
+                        if new_content {
+                            acc.content_excluded.push(idx as u32);
+                        } else {
+                            acc.content_included.push(idx as u32);
+                        }
+                    }
+                    if old_archive != new_archive {
+                        if new_archive {
+                            acc.archive_excluded.push(idx as u32);
+                        } else {
+                            acc.archive_included.push(idx as u32);
+                        }
                     }
                 }
-                if old_archive != new_archive {
-                    if new_archive {
-                        delta.archive_excluded.push(idx as u32);
-                    } else {
-                        delta.archive_included.push(idx as u32);
-                    }
-                }
-            }
 
-            if !was_deleted && !was_policy && new_f {
-                self.policy_excluded.insert(idx as u32);
-                self.entries[idx].attrs |=
-                    FileEntry::ATTR_POLICY_EXCLUDED;
-                delta.file_excluded.push(idx as u32);
-            } else if was_policy && !new_f {
-                if self.revive_policy_entry(idx as u32) {
-                    delta.file_included.push(idx as u32);
+                if !was_deleted && !was_policy && new_f {
+                    acc.file_excluded.push(idx as u32);
+                } else if was_policy && !new_f {
+                    acc.file_included.push(idx as u32);
                 }
+                acc
+            })
+            .reduce(PolicyScan::default, PolicyScan::merge);
+        let mut scan = scan;
+        // 并行 fold 的合并顺序不定；恢复成下标升序，保持与旧实现一致的确定性。
+        scan.sort_all();
+
+        for idx in scan.file_excluded {
+            self.policy_excluded.insert(idx);
+            self.entries[idx as usize].attrs |= FileEntry::ATTR_POLICY_EXCLUDED;
+            delta.file_excluded.push(idx);
+        }
+        for idx in scan.file_included {
+            if self.revive_policy_entry(idx) {
+                delta.file_included.push(idx);
             }
         }
+        delta.content_excluded = scan.content_excluded;
+        delta.content_included = scan.content_included;
+        delta.archive_excluded = scan.archive_excluded;
+        delta.archive_included = scan.archive_included;
         self.matcher = Some(new_matcher);
         if !delta.file_excluded.is_empty() || !delta.file_included.is_empty() {
             self.mark_full_resync();
@@ -4218,5 +4272,148 @@ allocated: 0,
         assert!(delta.file_excluded.is_empty());
         assert!(delta.content_excluded.contains(&idx));
         assert!(!store.entries[idx as usize].is_deleted());
+    }
+
+    /// 并行复核（rayon fold/reduce）必须与旧串行实现等价：增量下标升序、
+    /// 同一策略重复应用无 delta（否则每次启动/每次保存策略都会重复触发内容索引搬迁）。
+    #[test]
+    fn apply_policy_deltas_are_ascending_and_second_pass_is_noop() {
+        let mut store = fixture();
+        let policy = findx2_policy::IndexPolicy {
+            rules: vec![findx2_policy::ExcludeRule {
+                id: "test-parallel".into(),
+                pattern: findx2_policy::RulePattern::Glob {
+                    base: findx2_policy::Base::AllVolumes,
+                    pattern: r"**\target\debug\**".into(),
+                },
+                scopes: findx2_policy::Scopes::ALL,
+                source: findx2_policy::RuleSource::User,
+                enabled: true,
+                note: String::new(),
+            }],
+            ..findx2_policy::IndexPolicy::default()
+        };
+        let first = store.apply_policy(policy.clone()).unwrap();
+        assert!(!first.file_excluded.is_empty(), "首次应用应打上策略墓碑");
+        for (name, list) in [
+            ("file_excluded", &first.file_excluded),
+            ("content_excluded", &first.content_excluded),
+            ("archive_excluded", &first.archive_excluded),
+        ] {
+            let mut sorted = list.clone();
+            sorted.sort_unstable();
+            assert_eq!(list, &sorted, "{name} 必须升序（并行合并后要排序）");
+        }
+        let second = store.apply_policy(policy).unwrap();
+        assert!(
+            second.is_empty(),
+            "同一策略重复应用必须无 delta，实际 {second:?}"
+        );
+    }
+
+    /// 手动跑的规模基准（`--ignored`）：测量 `apply_policy` 全表复核在真实路径深度下的
+    /// 吞吐，用来对比并行化前后/不同 RAYON_NUM_THREADS 的开销。
+    /// 用法：`RAYON_NUM_THREADS=1 cargo test -p findx2-core --release --lib -- --ignored --nocapture bench_apply_policy`
+    #[test]
+    #[ignore]
+    fn bench_apply_policy_full_scan() {
+        let n_files: usize = std::env::var("BENCH_FILES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200_000);
+        let mk_dir = |id: u64, parent: u64, name: String| RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name,
+            size: 0,
+            allocated: 0,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0,
+            is_dir: true,
+        };
+        let mk_file = |id: u64, parent: u64, name: String, size: u64| RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name,
+            size,
+            allocated: size,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0,
+            is_dir: false,
+        };
+        let mut dirs = vec![mk_dir(1, 0, "root".to_string())];
+        let mut files = Vec::with_capacity(n_files);
+        let mut next_id: u64 = 10;
+        // 4 层目录：20 × 10 × 10 = 2000 个目录，模拟真实盘的深度与扇出。
+        for a in 0..20u64 {
+            let da = next_id;
+            next_id += 1;
+            dirs.push(mk_dir(da, 1, format!("proj{a:02}")));
+            for b in 0..10u64 {
+                let db = next_id;
+                next_id += 1;
+                dirs.push(mk_dir(db, da, format!("src{b:02}")));
+                for c in 0..10u64 {
+                    let dc = next_id;
+                    next_id += 1;
+                    dirs.push(mk_dir(dc, db, format!("mod{c:02}")));
+                }
+            }
+        }
+        let leaf_dirs: Vec<u64> = dirs
+            .iter()
+            .filter(|d| d.name.starts_with("mod"))
+            .map(|d| d.file_id)
+            .collect();
+        for i in 0..n_files {
+            let parent = leaf_dirs[i % leaf_dirs.len()];
+            let id = next_id;
+            next_id += 1;
+            files.push(mk_file(
+                id,
+                parent,
+                format!("file{i:07}.txt"),
+                (i % 4096) as u64 * 3,
+            ));
+        }
+        let mut store = IndexBuilder::new(b'C', 1, 7, 3)
+            .build_from_raw(files, dirs, true)
+            .unwrap();
+        let mk = |pat: &str| findx2_policy::IndexPolicy {
+            rules: vec![findx2_policy::ExcludeRule {
+                id: "bench".into(),
+                pattern: findx2_policy::RulePattern::Glob {
+                    base: findx2_policy::Base::AllVolumes,
+                    pattern: pat.into(),
+                },
+                scopes: findx2_policy::Scopes::ALL,
+                source: findx2_policy::RuleSource::User,
+                enabled: true,
+                note: String::new(),
+            }],
+            ..findx2_policy::IndexPolicy::default()
+        };
+        let threads = rayon::current_num_threads();
+        let t0 = std::time::Instant::now();
+        let d1 = store.apply_policy(mk(r"**\proj03\**")).unwrap();
+        let pass1 = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let d2 = store.apply_policy(mk(r"**\proj07\**")).unwrap();
+        let pass2 = t1.elapsed();
+        println!(
+            "BENCH entries={} threads={} pass1={}ms(排除 {}) pass2={}ms(+{} -{})",
+            store.entries.len(),
+            threads,
+            pass1.as_millis(),
+            d1.file_excluded.len(),
+            pass2.as_millis(),
+            d2.file_included.len(),
+            d2.file_excluded.len()
+        );
+        assert!(!d1.file_excluded.is_empty());
     }
 }
