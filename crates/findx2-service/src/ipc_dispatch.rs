@@ -370,8 +370,13 @@ pub(crate) fn process_request_with_caller(
         (IpcRequest::PolicySet { policy }, Some(eng)) => {
             let mut policy = policy;
             policy.revision = policy.revision.saturating_add(1);
+            // 阶段计时：策略复核（1425 万条目）与边车写入是两个数量级完全不同的开销，
+            // 出问题时要能直接从日志分清是哪一段，别再靠猜。
+            let t_apply = std::time::Instant::now();
             match eng.update_policy(policy.clone()) {
                 Ok(delta) => {
+                    let apply_ms = t_apply.elapsed().as_millis();
+                    let t_sidecar = std::time::Instant::now();
                     if let Some(index) = crate::rebuild_health::current_index_path() {
                         if let Err(e) = findx2_core::policy_io::save(&index, &policy) {
                             tracing::warn!("排除策略边车写入失败：{e}");
@@ -379,6 +384,20 @@ pub(crate) fn process_request_with_caller(
                         let excluded_count = eng.index_store().policy_excluded.len();
                         findx2_core::policy_io::mark_applied(&index, &policy, excluded_count);
                     }
+                    let sidecar_ms = t_sidecar.elapsed().as_millis();
+                    tracing::info!(
+                        revision = policy.revision,
+                        rules = policy.rules.len(),
+                        apply_ms,
+                        sidecar_ms,
+                        file_excl = delta.file_excluded.len(),
+                        file_incl = delta.file_included.len(),
+                        content_excl = delta.content_excluded.len(),
+                        content_incl = delta.content_included.len(),
+                        archive_excl = delta.archive_excluded.len(),
+                        archive_incl = delta.archive_included.len(),
+                        "policy_set 完成"
+                    );
                     crate::content_index::spawn_policy_delta(eng.clone(), delta.clone());
                     if !delta.archive_excluded.is_empty() || !delta.archive_included.is_empty() {
                         crate::archive_index::on_policy_changed();

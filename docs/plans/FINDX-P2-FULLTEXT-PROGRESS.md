@@ -909,4 +909,8 @@
 用 `p2-policy-timing.ps1` 复测（用完 `-Mode remove`）**。
 
 `cargo test -p findx2-core --lib` → **147 passed / 13 ignored**；`findx2-content` → **147 / 1**；
-`findx2-policy` → **8 passed**；`findx2-service` release 构建通过。
+`findx2-policy` → **8 passed**；`findx2-service` release 构建通过。## 05:00（12-29）policy_set 阶段计时落日志（上线后一眼看清 35s 花在哪一段）
+
+`ipc_dispatch` 的 `PolicySet` 分支现在打印一行 `policy_set 完成`：`apply_ms`（策略复核，含目录层
+查表）、`sidecar_ms`（`policy_io::save` + `mark_applied`）、以及六个 delta 长度。生产 35s 到底
+是复核还是边车/下游，部署后看这一行即可，不再靠猜。纯观测改动，行为不变。
