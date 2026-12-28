@@ -661,14 +661,27 @@ impl findx2_core::ContentSearch for DirtyContentSearch {
         limit: usize,
         mode: findx2_core::ContentMatchMode,
     ) -> Result<Vec<(String, u64)>, findx2_core::Error> {
+        let t0 = std::time::Instant::now();
         let mut hits = self.inner.search_content(query, limit, mode)?;
+        let inner_ms = t0.elapsed().as_millis();
         if limit == 0 {
             return Ok(hits);
         }
         let dirty = dirty_snapshot();
         if dirty.is_empty() {
+            if inner_ms >= 300 {
+                tracing::info!(
+                    kind = "content_search_slow",
+                    query = query,
+                    limit,
+                    inner_ms,
+                    dirty = 0usize,
+                    "content 查询偏慢"
+                );
+            }
             return Ok(hits);
         }
+        let t1 = std::time::Instant::now();
         let mut candidates = Vec::new();
         for ((vol, frn), _) in dirty {
             if candidates.len() >= DIRTY_DIRECT_MAX_FILES {
@@ -683,11 +696,25 @@ impl findx2_core::ContentSearch for DirtyContentSearch {
             }
             // 解析不到路径（已删除/已移动/索引无条目）不加入候选：旧索引命中原样保留。
         }
+        let t1 = std::time::Instant::now();
         if !candidates.is_empty() {
             apply_dirty_overlay(&mut hits, &candidates, query, mode, limit);
         }
         // 搜索结束后触发一次提前 commit（不重抽，只唤醒 worker）。
         request_commit_wake();
+        let overlay_ms = t1.elapsed().as_millis();
+        if inner_ms + overlay_ms >= 300 {
+            tracing::info!(
+                kind = "content_search_slow",
+                query = query,
+                limit,
+                inner_ms,
+                overlay_ms,
+                dirty_candidates = candidates.len(),
+                hits = hits.len(),
+                "content 查询偏慢"
+            );
+        }
         Ok(hits)
     }
 }

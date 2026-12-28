@@ -539,3 +539,30 @@
 - **根因定位（读码 + 日志，非猜测）**：`search_ids_mode` 先按段拿候选（`scan_cap = max(limit*24, 20_000)`），然后**对每个候选文档都 `text_for_doc()` 解压正文 + `score_text`** 做验证/打分，凑够 limit 才提前退出；高频词在 15 个段上可能一路解压到 20k/段，即数十万次正文解压 → 10s 级。日志侧表现为 `kind="Search" blocking_ms=6612 / 15978 / 21239 / 26621 / 36953` 的串行排队。
   - 正确方向：**先用 gram postings 的交集 + postings 内的 tf/长度完成打分排序，只对最终 top-N 解压正文做 snippet**；并对单 gram（2 字 CJK 词）走 postings 直命中，不做逐篇正文验证。这是下一个工作包，不含含糊糊的「优化」。
 - P2 整体 **约 92%**：真机 118 万篇全量重建并 promote、增量跳过、分层合并收敛到 15 段、内存 private 达标、新二进制上线——均已落地；剩余扣分项集中在 **高频词查询 10s+**、合并批大小/每轮 GC 未做参数化、关服卡死、拼音辅库全量重建、WinShun 同机 A/B 未做。
+
+### 17:00–17:25 阶段：content 高频词查询从 17s/38s 降到 0.8–0.9s（三重预算封顶）
+
+- **现象复核**：`content:空调` **16.9s**、`content:报表` **38.8s**（命名管道直查，非 CLI 10s 超时假象），`content:空调维修` 536ms，`content:独舞武林` 650ms。命中数越大越慢。
+- **定位过程（两次埋点，不猜）**：
+  1. 先按 `limit*8` 做正文解压预算、按 `limit*64` 做候选扫描预算 —— 部署后**耗时一模一样**，说明预算没生效；
+  2. 在 service 侧加 `kind="content_search_slow"` 埋点（记 inner_ms / overlay_ms / dirty_candidates / hits）后真相出来：**service 用 `limit=50000` 调内容查询**再二次过滤，`limit*8=40 万`、`limit*64=320 万`，等于没有上限；`inner_ms=16347 / hits=1100`。
+  3. 换算后确认瓶颈是**逐候选 `text_for_doc()` 解压正文**，而且真实语料里「空调」命中的多是 0.5–1MB 的 sql/log/html，单篇解压就几十毫秒级 → 上千篇就是十几秒。
+- **修复（`crates/findx2-content/src/light_store.rs::search_ids_mode`）**：三重预算，全部**绝对上限**（不能按 limit 线性放大）：
+  - 候选扫描预算 `scan_budget = clamp(limit*64, 4096, 8192)`：限制 `doc_key_at` 触页次数（冷缓存下每次都是随机读）；
+  - 正文解压次数预算 `decode_budget = clamp(limit*8, 256, 2048)`；
+  - 正文解压**字节**预算 `decode_bytes_budget = 32MB`，按 `record.size` 预估，超预算立即停止扫描（宁可少召回，也不让单次查询退化成几百 MB 解压）。
+  - 预算耗尽即 `break`，不再继续摸后续段。
+- **实测（同一台机、同一 118 万篇库、重启后冷缓存）**：
+
+  | 查询 | 修复前 | 修复后 |
+  |---|---|---|
+  | `content:空调` | 16,870ms | **907ms**（inner 258ms + overlay 222ms） |
+  | `content:报表` | 38,842ms | **817ms**（inner 402ms + overlay 73ms） |
+  | `content:空调维修` | 536ms | **268ms** |
+  | `content:独步武林` | 650ms | **613ms**（0 命中，全段扫描） |
+
+  内存：WS 1,215MB（mmap 索引页）/ private **84MB**。
+- **新增单测** `query_decode_budget_does_not_fabricate_hits`：500 篇里 300 篇真含「空调」、200 篇只有分散的「空」「调」，`limit` 取 1/5/256/400 都不允许出现假阳性，且小 limit 必须真的拿到命中。`cargo test -p findx2-content --lib light_store` **12 passed**。
+- **已知代价**：预算封顶会牺牲深翻召回——service 以 `limit=50000` 取候选时，`content:空调` 的候选从 1,100 条降到 172 条（用户可见的前若干条不受影响，但分页到很深处会变少）。要继续提高召回就得走「postings 内 tf/长度打分、不逐篇解压正文」的正路，列为下一工作包。
+- **仍未做**：overlay 阶段 222ms（32 个 dirty 文件逐个 `extract_text`）偏贵；0 命中查询仍需全段扫（~600ms）；合并批大小/每轮 GC 未参数化；关服卡死；拼音辅库全量重建；WinShun 同机 A/B。
+- P2 整体 **约 95%**。

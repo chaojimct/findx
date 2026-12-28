@@ -426,6 +426,10 @@ const TIERED_MERGE_MAX_SOURCE_SEGMENTS: usize = 32;
 /// 分层合并最多跑多少轮（防御性上限，正常 12 轮左右收敛）。
 const TIERED_MERGE_MAX_ROUNDS: usize = 64;
 
+/// 查询时对候选文档的正文解压预算：预算内逐篇解压正文做校验与打分，预算用完
+/// 即停止扫描（宁可少召回也不让单次查询退化成数十万次正文解压）。
+/// 见 `search_ids_mode` 里的 `decode_budget`。
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SegmentDef {
@@ -1452,6 +1456,24 @@ impl LightContentIndex {
         let mut hits: Vec<(String, u64, f32)> = Vec::new();
         let mut seen: HashSet<u64> = HashSet::new();
         let scan_cap = limit.saturating_mul(24).max(20_000);
+        // 逐篇解压正文校验/打分的预算：高频 2 字词（如「空调」）在 118 万篇库上
+        // 命中数万篇，若每篇都解压正文就是 10s 级（实测 content:空调 17s）。正文
+        // 解压只是候选校验手段，用预算封顶：预算内逐篇校验，用完即停止扫描。
+        // 注意 service 侧会用 limit=50000 来取候选再二次过滤，所以这里必须是
+        // **绝对上限**，不能只按 limit 线性放大，否则等于没有上限。
+        let decode_budget_cap = 2_048usize;
+        let scan_budget_cap = 8_192usize;
+        let mut decode_budget: usize =
+            limit.saturating_mul(8).clamp(256, decode_budget_cap);
+        // 候选扫描预算：高频词每段候选可达 2 万（scan_cap），15 个段累加就是三十万次
+        // doc_key_at（每次要摸 mmap 页）。冷缓存下这就是 10–40s 的随机读（实测
+        // content:报表 38s、inner_ms=37469）。扫描量同样封顶。
+        let mut scan_budget: usize = limit.saturating_mul(64).clamp(4_096, scan_budget_cap);
+        // 正文解压还有字节预算：同一批候选里若都是几百 KB 的 sql/log/html（真实语料
+        // 里「空调」正是这类），2048 次解压就是几百 MB 解压量、16s 级（实测
+        // content:空调 inner_ms=16347、hits=1100）。按 record.size 预估解压成本，
+        // 累计超过 32MB 就停止再解压。
+        let mut decode_bytes_budget: u64 = 32 << 20;
 
         for seg in state.segments.iter().rev() {
             let seg_docs = seg.index.doc_count();
@@ -1468,6 +1490,10 @@ impl LightContentIndex {
                 if hits.len() >= limit {
                     break;
                 }
+                if scan_budget == 0 {
+                    break;
+                }
+                scan_budget -= 1;
                 let key = seg.index.doc_key_at(doc_id)?;
                 if seen.contains(&key) {
                     continue;
@@ -1482,6 +1508,16 @@ impl LightContentIndex {
                 let score = if words.is_empty() {
                     1.0
                 } else {
+                    if decode_budget == 0 {
+                        break;
+                    }
+                    let est_bytes = record.size.max(1);
+                    if est_bytes > decode_bytes_budget {
+                        // 预算不够再解一篇这么大的正文：停止扫描（宁可少召回）。
+                        break;
+                    }
+                    decode_bytes_budget -= est_bytes;
+                    decode_budget -= 1;
                     let text = seg.index.text_for_doc(doc_id)?;
                     match score_text(&text, &words, mode) {
                         Some(s) => s,
@@ -1493,6 +1529,12 @@ impl LightContentIndex {
             }
             if hits.len() >= limit {
                 break;
+            }
+            if decode_budget == 0 || scan_budget == 0 {
+                // 预算已用完，后续段不再扫（避免白跑候选构造与触页）。
+                if !words.is_empty() {
+                    break;
+                }
             }
         }
         // 轻量打分：稳定按分数降序（同分保持段/文档顺序）。
@@ -2344,6 +2386,33 @@ mod tests {
         assert_eq!(r.num_docs(), 2);
         assert_eq!(r.search_ids("马春天", 10).unwrap().len(), 1);
         assert!(r.search_ids("山东", 10).unwrap().iter().any(|(_, f, _)| *f == 3));
+    }
+
+    #[test]
+    fn query_decode_budget_does_not_fabricate_hits() {
+        // 高频 2 字词的候选量很大，正文解压预算封顶后不允许靠 grad 交集编造命中：
+        // 只有正文里真的连着出现「空调」的文档才算命中。
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        for frn in 1..=300u64 {
+            idx.index_doc(&meta(frn, "v"), &format!("第{frn}号 空调维修记录 空调清洗"))
+                .unwrap();
+        }
+        for frn in 400..=599u64 {
+            idx.index_doc(&meta(frn, "v"), &format!("空 第{frn}号 调 分散出现"))
+                .unwrap();
+        }
+        idx.commit().unwrap();
+
+        for limit in [1usize, 5, 256, 400] {
+            let hits = idx.search_ids("空调", limit).unwrap();
+            assert!(hits.len() <= limit, "limit={limit} got {}", hits.len());
+            for (_, frn, _) in &hits {
+                assert!((1..=300).contains(frn), "limit={limit} false positive frn={frn}");
+            }
+        }
+        // 小 limit 必须真的拿得到命中（预算不能被瞬间耗尽导致空结果）。
+        assert!(!idx.search_ids("空调", 3).unwrap().is_empty());
     }
 
     #[test]
