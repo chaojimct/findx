@@ -1164,11 +1164,14 @@ impl LightContentIndex {
         if total_docs == 0 || (seg_count <= 1 && !has_tombstones) {
             return self.garbage_collect();
         }
-        if total_docs <= full_merge_max_docs || has_tombstones {
+        if total_docs <= full_merge_max_docs {
             self.merge_segments(None)?;
             return self.garbage_collect();
         }
-        // 大库：每轮挑最小的若干段合并，直到段数收敛。
+        // 大库即使有墓碑也只做分层合并：收集文档走的是 lookup()，墓碑隐藏的文档
+        // 根本进不来，所以并小段不会让已删文档复活；墓碑文件与内存映射原样保留。
+        // （2026-12-28 教训：早先这里把 has_tombstones 也算进整库合并条件，真实库
+        //  118 万篇一旦存在墓碑就退化成一次性全库合并，两个进程各吃 8GB、机器换页到卡死。）
         for _ in 0..TIERED_MERGE_MAX_ROUNDS {
             let Some(ids) = self.pick_merge_subset(target_segments, batch_docs, max_source_segments)?
             else {
@@ -1188,9 +1191,6 @@ impl LightContentIndex {
         max_source_segments: usize,
     ) -> Result<Option<Vec<u64>>> {
         let st = self.state.read();
-        if !st.tombstones.is_empty() {
-            return Ok(None);
-        }
         if st.segments.len() <= target_segments {
             return Ok(None);
         }
@@ -1227,7 +1227,7 @@ impl LightContentIndex {
 
     /// 把 `ids` 指定的段（`None` = 全部段）合并成一个新段。
     fn merge_segments(&self, ids: Option<&[u64]>) -> Result<()> {
-        let (old_manifest, snapshot, kept) = {
+        let (old_manifest, snapshot, kept, old_tombs) = {
             let old = self.state.read();
             let snapshot = SnapshotClone::from_state(&old);
             let kept: Vec<LoadedSegment> = match ids {
@@ -1243,7 +1243,7 @@ impl LightContentIndex {
                     })
                     .collect(),
             };
-            (old.manifest.clone(), snapshot, kept)
+            (old.manifest.clone(), snapshot, kept, old.tombstones.clone())
         };
         let docs = self.collect_active_docs_in_snapshot(&snapshot, ids)?;
         let generation = old_manifest.generation + 1;
@@ -1279,9 +1279,11 @@ impl LightContentIndex {
             kept.iter().map(|s| s.def.clone()).collect();
         segments.push(new_def.clone());
         segments.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-        let live_docs = match ids {
-            Some(_) => segments.iter().map(|s| s.docs).sum(),
-            None => doc_count,
+        // 子集合并：文档既没新增也没删除，live_docs 与墓碑都原样保留
+        //（墓碑隐藏的文档本来就没被收进新段，不会复活）。整库合并才重置。
+        let (live_docs, tombstone_file) = match ids {
+            Some(_) => (old_manifest.live_docs, old_manifest.tombstones.clone()),
+            None => (doc_count, None),
         };
         let new_manifest = LightManifest {
             format_version: 1,
@@ -1289,7 +1291,7 @@ impl LightContentIndex {
             next_segment_id: sid + 1,
             live_docs,
             segments,
-            tombstones: None,
+            tombstones: tombstone_file,
         };
         write_manifest_atomic(&self.dir, &new_manifest)?;
         write_meta_marker(&self.dir, generation)?;
@@ -1305,7 +1307,12 @@ impl LightContentIndex {
         *self.state.write() = LoadedState {
             manifest: new_manifest,
             segments: loaded,
-            tombstones: HashMap::new(),
+            // 子集合并保留墓碑（含内存映射）；整库合并后墓碑已无意义，清空。
+            tombstones: if ids.is_some() {
+                old_tombs
+            } else {
+                HashMap::new()
+            },
         };
         Ok(())
     }
@@ -2641,6 +2648,36 @@ mod tests {
         assert!(idx.segment_count() <= 2, "段数必须收敛到目标内");
         assert_eq!(idx.num_docs(), 24);
         assert_eq!(idx.search_ids("共同词", 50).unwrap().len(), 24);
+    }
+
+    /// 有墓碑时分集合并不许让已删文档复活、也不许丢活文档。
+    #[test]
+    fn tiered_merge_with_tombstones_does_not_resurrect_deleted_docs() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        let crate::ContentIndex::Light(light) = &idx else {
+            panic!("期望轻量引擎")
+        };
+        for seg in 0..6u64 {
+            for i in 0..3u64 {
+                let frn = seg * 10 + i;
+                idx.index_doc(&meta(frn, "v"), &format!("墓碑 共同词 文档 {frn}"))
+                    .unwrap();
+            }
+            idx.commit().unwrap();
+        }
+        idx.delete_by_frn("v", 20).unwrap();
+        idx.delete_by_frn("v", 21).unwrap();
+        idx.commit().unwrap();
+        assert_eq!(idx.num_docs(), 16);
+        light.optimize_with(5, 2, 7, 4).unwrap();
+        assert!(idx.segment_count() <= 2, "墓碑存在时也要走分层合并并收敛");
+        assert_eq!(idx.num_docs(), 16, "墓碑隐藏的文档不能复活");
+        assert_eq!(idx.search_ids("共同词", 50).unwrap().len(), 16);
+        drop(idx);
+        let idx = open_or_create(dir.path()).unwrap();
+        assert_eq!(idx.num_docs(), 16);
+        assert_eq!(idx.search_ids("共同词", 50).unwrap().len(), 16);
     }
 
     #[test]
