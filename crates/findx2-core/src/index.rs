@@ -680,6 +680,34 @@ impl Default for PolicyPathCache {
     }
 }
 
+/// 新策略里有、旧策略里没有的**有效**规则（规则集合是纯 OR，所以只有差集能改变判定）。
+fn added_rules(
+    old: &findx2_policy::IndexPolicy,
+    new: &findx2_policy::IndexPolicy,
+) -> Vec<findx2_policy::ExcludeRule> {
+    let old_enabled: Vec<findx2_policy::ExcludeRule> =
+        old.rules.iter().filter(|r| r.enabled).cloned().collect();
+    new.rules
+        .iter()
+        .filter(|r| r.enabled && !old_enabled.contains(r))
+        .cloned()
+        .collect()
+}
+
+/// 旧策略里有、新策略里已经没有的有效规则。
+fn removed_rules(
+    old: &findx2_policy::IndexPolicy,
+    new: &findx2_policy::IndexPolicy,
+) -> Vec<findx2_policy::ExcludeRule> {
+    let new_enabled: Vec<findx2_policy::ExcludeRule> =
+        new.rules.iter().filter(|r| r.enabled).cloned().collect();
+    old.rules
+        .iter()
+        .filter(|r| r.enabled && !new_enabled.contains(r))
+        .cloned()
+        .collect()
+}
+
 /// 一次策略应用对各索引产生变化的条目下标。
 #[derive(Debug, Default, Clone)]
 pub struct PolicyDelta {
@@ -1589,6 +1617,24 @@ impl IndexStore {
         true
     }
 
+    /// 只编译给定规则子集（用于「改动规则差集」的增量判定），不扫 `.gitignore` 候选。
+    fn compile_rules_subset(
+        &self,
+        rules: Vec<findx2_policy::ExcludeRule>,
+    ) -> std::result::Result<findx2_policy::CompiledPolicy, String> {
+        let roots: Vec<String> = self
+            .volumes
+            .iter()
+            .map(|v| v.root_prefix.clone())
+            .collect();
+        let policy = findx2_policy::IndexPolicy {
+            rules,
+            ..self.policy.clone()
+        };
+        let gitignore = findx2_policy::GitIgnoreSet::discover(&policy.gitignore, Vec::new());
+        findx2_policy::CompiledPolicy::compile(&policy, &roots, gitignore)
+    }
+
     /// 编译当前策略。`.gitignore` 候选从现有 `.gitignore` 条目发现。
     pub fn compile_policy(&self) -> std::result::Result<findx2_policy::CompiledPolicy, String> {
         let roots: Vec<String> = self
@@ -1662,6 +1708,29 @@ impl IndexStore {
             }
         };
         let mut delta = PolicyDelta::default();
+        // 判定函数是「规则集合的纯 OR」：old = U ∪ R（R=被删规则），new = U ∪ A（A=新增规则）。
+        // 于是只要 A 与 R 在某个条目上的结论一致，U 怎么算都消掉，三种作用域都不可能有 delta ——
+        // 可以只拿 A/R 这两个小 matcher 判一次就跳过全量 22–44 条规则的匹配。
+        let added_rules = added_rules(&old_policy, &self.policy);
+        let removed_rules = removed_rules(&old_policy, &self.policy);
+        // 差集为空（例如只改了 revision / note，或规则顺序变化）⇒ 判定函数没变，结论不可能变。
+        if added_rules.is_empty() && removed_rules.is_empty() {
+            return Ok(PolicyDelta::default());
+        }
+        let delta_matchers: Option<(
+            Arc<findx2_policy::CompiledPolicy>,
+            Arc<findx2_policy::CompiledPolicy>,
+        )> = if added_rules.len() + removed_rules.len() <= 6 {
+            match (
+                self.compile_rules_subset(added_rules),
+                self.compile_rules_subset(removed_rules),
+            ) {
+                (Ok(a), Ok(r)) => Some((Arc::new(a), Arc::new(r))),
+                _ => None,
+            }
+        } else {
+            None
+        };
         // 全表复核要逐条解析路径（实测 1420 万条目 ≈ 60–80s 单线程），是「改排除策略
         // 后首启 2–3 分钟不可用」的主因。这里只并行化**判定**，落位仍顺序做：
         // 判定是只读 + 纯 CPU，落位要改 attrs / policy_excluded（不能并行）。
@@ -1705,6 +1774,13 @@ impl IndexStore {
                     p
                 };
                 let path = path.as_str();
+                // 新增规则与删除规则在这个路径上判定相同 ⇒ 未改动的那批规则怎么判都会相消，
+                // 任何作用域都不产生 delta，直接跳过（等价于全表复核结果）。
+                if let Some((add_m, rem_m)) = delta_matchers.as_ref() {
+                    if add_m.excluded_scopes(path, is_dir) == rem_m.excluded_scopes(path, is_dir) {
+                        return (acc, cache);
+                    }
+                }
                 let (old_f, old_c, old_a) = old_matcher
                     .as_ref()
                     .map(|m| m.excluded_scopes(path, is_dir))
@@ -4415,6 +4491,81 @@ allocated: 0,
             checked += 1;
         }
         assert!(checked > 0, "fixture 里应有可走快路径的文件条目");
+    }
+
+    /// 「只算规则差集」的跳过必须与全表复核等价：同样一组规则，一路走增量（加一条规则），
+    /// 一路走全量（一次性套 8 条 → 超过 6 条阈值走全表），两者产生的 delta 与最终标记必须一致。
+    #[test]
+    fn policy_rule_diff_skip_matches_full_scan() {
+        let mut noisy = Vec::new();
+        for i in 0..7 {
+            noisy.push(findx2_policy::ExcludeRule {
+                id: format!("noise-{i}"),
+                pattern: findx2_policy::RulePattern::Glob {
+                    base: findx2_policy::Base::AllVolumes,
+                    pattern: format!("**\\__never_match_{i}__\\**"),
+                },
+                scopes: findx2_policy::Scopes::ALL,
+                source: findx2_policy::RuleSource::User,
+                enabled: true,
+                note: String::new(),
+            });
+        }
+        let empty = findx2_policy::IndexPolicy {
+            rules: Vec::new(),
+            ..Default::default()
+        };
+
+        // 参照组：一次性套 8 条规则（>6 ⇒ 走全表复核）
+        let mut full = fixture();
+        full.apply_policy(empty.clone()).unwrap();
+        let mut all_rules = noisy.clone();
+        all_rules.push(findx2_policy::ExcludeRule {
+            id: "real-prefix".into(),
+            pattern: findx2_policy::RulePattern::DirPrefix {
+                base: findx2_policy::Base::Absolute,
+                path: r"C:\projects\target\debug".into(),
+            },
+            scopes: findx2_policy::Scopes::ALL,
+            source: findx2_policy::RuleSource::User,
+            enabled: true,
+            note: String::new(),
+        });
+        let full_delta = full
+            .apply_policy(findx2_policy::IndexPolicy {
+                rules: all_rules.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 增量组：先 7 条噪规则（全表），再加那 1 条真规则（走差集跳过）
+        let mut incr = fixture();
+        incr.apply_policy(empty).unwrap();
+        incr.apply_policy(findx2_policy::IndexPolicy {
+            rules: noisy,
+            ..Default::default()
+        })
+        .unwrap();
+        let incr_delta = incr
+            .apply_policy(findx2_policy::IndexPolicy {
+                rules: all_rules,
+                ..Default::default()
+            })
+            .unwrap();
+
+                assert_eq!(incr_delta.file_excluded, full_delta.file_excluded, "file_excluded 必须一致");
+        assert_eq!(incr_delta.file_included, full_delta.file_included, "file_included 必须一致");
+        assert_eq!(incr_delta.content_excluded, full_delta.content_excluded, "content_excluded 必须一致");
+        assert_eq!(incr_delta.content_included, full_delta.content_included, "content_included 必须一致");
+        assert_eq!(incr_delta.archive_excluded, full_delta.archive_excluded, "archive_excluded 必须一致");
+        assert_eq!(incr_delta.archive_included, full_delta.archive_included, "archive_included 必须一致");
+        for idx in 0..full.entries.len() {
+            assert_eq!(
+                full.entries[idx].attrs & FileEntry::ATTR_POLICY_EXCLUDED,
+                incr.entries[idx].attrs & FileEntry::ATTR_POLICY_EXCLUDED,
+                "条目 {idx} 的排除标记必须一致"
+            );
+        }
     }
 
     /// 手动跑的规模基准（`--ignored`）：测量 `apply_policy` 全表复核在真实路径深度下的
