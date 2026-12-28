@@ -429,6 +429,16 @@ const TIERED_MERGE_MAX_ROUNDS: usize = 64;
 /// 查询时对候选文档的正文解压预算：预算内逐篇解压正文做校验与打分，预算用完
 /// 即停止扫描（宁可少召回也不让单次查询退化成数十万次正文解压）。
 /// 见 `search_ids_mode` 里的 `decode_budget`。
+/// 单词查询里能被单个 gram 精确表达的情形（此时 postings 命中 == 正文命中，
+/// 不需要解压正文校验）：2 个 CJK 字符（建库侧会产出相邻字对 gram）、
+/// ≤2 字节 ASCII 字母数字（查询侧走整词短 token）。
+fn is_exact_gram_word(word: &str) -> bool {
+    let chars: Vec<char> = word.chars().collect();
+    if chars.len() == 2 && chars.iter().all(|c| !c.is_ascii()) {
+        return true;
+    }
+    !word.is_empty() && word.len() <= 2 && word.bytes().all(|b| b.is_ascii_alphanumeric())
+}
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1455,10 +1465,55 @@ impl LightContentIndex {
         // 先按段构造候选（按段 id 降序，保证新版本优先）。
         let mut hits: Vec<(String, u64, f32)> = Vec::new();
         let mut seen: HashSet<u64> = HashSet::new();
-        let scan_cap = limit.saturating_mul(24).max(20_000);
-        // 逐篇解压正文校验/打分的预算：高频 2 字词（如「空调」）在 118 万篇库上
-        // 命中数万篇，若每篇都解压正文就是 10s 级（实测 content:空调 17s）。正文
-        // 解压只是候选校验手段，用预算封顶：预算内逐篇校验，用完即停止扫描。
+        // 精确 gram 快路径：单词查询且该词的 gram 恰好等于整词（2 字 CJK → 相邻
+        // 字对 gram；≤2 字节 ASCII → 短词 token）。此时 postings 命中就等于正文
+        // 命中，**不需要解压正文校验**，因此可以放开扫描预算做到不漏查。
+        let trusted_exact = words.len() == 1 && is_exact_gram_word(&words[0]);
+        if trusted_exact {
+            let mut hits: Vec<(String, u64, f32)> = Vec::new();
+            let mut seen: HashSet<u64> = HashSet::new();
+            // 2 字词的真实命中量级在千级（实测「空调」1100、「报表」3787），
+            // 单次查询扫 20 万条 key 足够覆盖，且不做任何正文解压。
+            let scan_cap = 200_000usize;
+            for seg in state.segments.iter().rev() {
+                let seg_docs = seg.index.doc_count();
+                if seg_docs == 0 {
+                    continue;
+                }
+                let candidates = self.candidate_docs_in_segment(
+                    seg,
+                    &words,
+                    mode,
+                    scan_cap.min(seg_docs as usize),
+                )?;
+                for doc_id in candidates {
+                    if hits.len() >= limit {
+                        break;
+                    }
+                    let key = seg.index.doc_key_at(doc_id)?;
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    if Self::lookup_in_state(&state, key) != Some((seg.def.id, doc_id)) {
+                        continue;
+                    }
+                    let record = seg.meta.record(doc_id)?;
+                    if !doc_matches_filters(&record, &parsed.filters) {
+                        continue;
+                    }
+                    seen.insert(key);
+                    hits.push((record.volume_id, record.frn, 1.0));
+                }
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+            hits.truncate(limit);
+            return Ok(hits);
+        }
+        // 逐篇解压正文校验/打分的预算：高频词命中多且正文大时，逐篇解压就是 10s 级
+        // （实测 content:空调 inner_ms=16347、hits=1100）。正文解压只是候选校验手段，
+        // 用预算封顶：预算内逐篇校验，用完即停止扫描。
         // 注意 service 侧会用 limit=50000 来取候选再二次过滤，所以这里必须是
         // **绝对上限**，不能只按 limit 线性放大，否则等于没有上限。
         let decode_budget_cap = 2_048usize;
@@ -1474,6 +1529,7 @@ impl LightContentIndex {
         // content:空调 inner_ms=16347、hits=1100）。按 record.size 预估解压成本，
         // 累计超过 32MB 就停止再解压。
         let mut decode_bytes_budget: u64 = 32 << 20;
+        let scan_cap = limit.saturating_mul(24).max(20_000);
 
         for seg in state.segments.iter().rev() {
             let seg_docs = seg.index.doc_count();
@@ -2413,6 +2469,30 @@ mod tests {
         }
         // 小 limit 必须真的拿得到命中（预算不能被瞬间耗尽导致空结果）。
         assert!(!idx.search_ids("空调", 3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn exact_gram_fast_path_keeps_full_recall_and_no_false_positives() {
+        // 2 字 CJK 词的 postings 命中 == 正文命中，走免解压快路径时必须
+        // 既能拿全（不漏查），也不能把「空」「调」分散出现的文档算命中（不误查）。
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        for frn in 1..=40u64 {
+            idx.index_doc(&meta(frn, "v"), &format!("第{frn}号 空调维修记录"))
+                .unwrap();
+        }
+        for frn in 400..=459u64 {
+            idx.index_doc(&meta(frn, "v"), &format!("空 第{frn}号 调 分散出现"))
+                .unwrap();
+        }
+        idx.commit().unwrap();
+
+        let all = idx.search_ids("空调", 5000).unwrap();
+        assert_eq!(all.len(), 40, "全量召回必须等于真命中数");
+        for (_, frn, _) in &all {
+            assert!((1..=40).contains(frn), "false positive frn={frn}");
+        }
+        assert_eq!(idx.search_ids("空调", 5).unwrap().len(), 5);
     }
 
     #[test]
