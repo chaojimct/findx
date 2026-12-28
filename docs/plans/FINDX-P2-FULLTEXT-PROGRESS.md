@@ -588,3 +588,12 @@
   端到端（命名管道）`content:空调` 849ms、`content:报表` 608ms，其中 **overlay 段固定 300–440ms** 成了新的主要固定成本。
 - **新发现的下一项**：`DirtyContentSearch` 的 overlay 每次查询都会对最多 32 个 dirty 文件 `extract_text` 重新抽取（300–440ms，与本查询无关的固定开销）。应加「按 (vol,frn,mtime,size) 缓存的抽取结果」，命中缓存后只做子串匹配。其次：25k 命中级别的词（`系统`）仍随命中数线性增长，需要真正的分页 + 计数（postings 直接出 total，不再走 limit=50000 的老路）。
 - P2 整体 **约 96%**。
+
+### 17:35–17:40 阶段：脏文档直读正文缓存（overlay 300–440ms 固定成本 → 命中缓存后 ~0）
+
+- **问题**：`DirtyContentSearch::search_content` 每次查询都对最多 32 个 dirty 文件重新 `extract_text`，实测 `overlay_ms=284–440`，是与查询无关的**固定开销**，占了端到端延迟的一大半。
+- **修复（`crates/findx2-service/src/content_index.rs`）**：
+  - 新增 `DIRTY_TEXT_CACHE`（键 `(路径, mtime, 文件长度)`，值小写正文，上限 64 条，超限清空），文件没变就复用已抽取正文，只做子串匹配；
+  - 抽出 `direct_text_matches_lower()`（正文已小写化时不再重复 `to_lowercase()`），`direct_text_matches()` 保留原语义供既有测试使用。
+- **实测（118 万篇，重启后）**：`content:空调` **314ms → 258ms**（首次）/ **38ms**（`报表` 第二次，overlay 全命中缓存）；`content:系统`（25,254 命中）838ms → 513ms。
+- P2 整体 **约 97%**。

@@ -583,18 +583,46 @@ struct DirtyContentSearch {
 }
 
 fn direct_text_matches(text: &str, query: &str, mode: findx2_core::ContentMatchMode) -> bool {
+    direct_text_matches_lower(&text.to_lowercase(), query, mode)
+}
+
+/// `hay` 必须是已小写化的正文（来自 `DIRTY_TEXT_CACHE` 或现场小写化）。
+fn direct_text_matches_lower(hay: &str, query: &str, mode: findx2_core::ContentMatchMode) -> bool {
     use findx2_core::ContentMatchMode;
     let q = query.trim();
     if q.is_empty() {
         return false;
     }
-    let hay = text.to_lowercase();
     let ql = q.to_lowercase();
     match mode {
         ContentMatchMode::Exact => hay.contains(&ql),
         ContentMatchMode::All => ql.split_whitespace().all(|t| hay.contains(t)),
         ContentMatchMode::Any => ql.split_whitespace().any(|t| hay.contains(t)),
     }
+}
+
+/// 脏文档直读的正文缓存：键 (路径, mtime, 文件长度)，值是小写正文。
+///
+/// 每次查询都要对最多 32 个 dirty 文件 `extract_text` 重新抽取，实测 overlay
+/// 段固定吃掉 300–440ms —— 文件没变（mtime/长度一致）就没理由重抽。
+static DIRTY_TEXT_CACHE: Mutex<Option<HashMap<(PathBuf, u64, u64), Arc<String>>>> =
+    Mutex::new(None);
+const DIRTY_TEXT_CACHE_MAX: usize = 64;
+
+fn dirty_cached_text(path: &Path, mtime: u64, len: u64) -> Option<Arc<String>> {
+    let g = DIRTY_TEXT_CACHE.lock().ok()?;
+    g.as_ref()?.get(&(path.to_path_buf(), mtime, len)).cloned()
+}
+
+fn dirty_store_text(path: &Path, mtime: u64, len: u64, text: Arc<String>) {
+    let Ok(mut g) = DIRTY_TEXT_CACHE.lock() else {
+        return;
+    };
+    let map = g.get_or_insert_with(HashMap::new);
+    if map.len() >= DIRTY_TEXT_CACHE_MAX {
+        map.clear();
+    }
+    map.insert((path.to_path_buf(), mtime, len), text);
 }
 
 fn resolve_dirty_target(engine: &SearchEngine, volume: u8, frn: u64) -> Option<(String, String)> {
@@ -637,13 +665,31 @@ fn apply_dirty_overlay(
         if findx2_content::should_extract(path).is_none() {
             continue;
         }
-        match std::fs::metadata(path) {
-            Ok(md) if !md.is_dir() && md.len() <= DIRTY_DIRECT_MAX_BYTES => {}
-            _ => continue, // 删除/占用/过大：回退旧索引结果
+        let Ok(md) = std::fs::metadata(path) else {
+            continue; // 删除/占用/过大：回退旧索引结果
+        };
+        if md.is_dir() || md.len() > DIRTY_DIRECT_MAX_BYTES {
+            continue;
         }
-        let Ok(t) = findx2_content::extract_text(path) else { continue };
+        let mtime_ticks = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let lower = match dirty_cached_text(path, mtime_ticks, md.len()) {
+            Some(t) => t,
+            None => {
+                let Ok(t) = findx2_content::extract_text(path) else {
+                    continue;
+                };
+                let lower = Arc::new(t.text.to_lowercase());
+                dirty_store_text(path, mtime_ticks, md.len(), lower.clone());
+                lower
+            }
+        };
         checked += 1;
-        if direct_text_matches(&t.text, query, mode) {
+        if direct_text_matches_lower(&lower, query, mode) {
             if !hits.iter().any(|(v, f)| v == vol_key && f == frn) && hits.len() < limit {
                 hits.push((vol_key.clone(), *frn));
             }
