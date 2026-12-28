@@ -845,3 +845,17 @@
 即条目侧成本已接近线性可忽略（200 万条目 21ms）；生产 1425 万条目 ≈ 150ms 量级，剩下的是 210 万目录各算一次前缀路径（fixture 目录少，故生产目录侧预计几秒）。**生产真实计时仍待用户在场上线后跑 `p2-policy-timing.ps1`，本轮不编造生产数字。**
 
 `cargo test -p findx2-core --lib` → **145 passed / 12 ignored**；`findx2-service` release 构建通过。
+## 02:35–03:05（12-29）内容检索：多词查询也吃免解压快路径（修掉一类真实漏查）
+
+**问题**：精确 gram 快路径原来只对**单词**查询生效（`words.len() == 1`）。多词查询（「空调 维修」这种最常见形态）即使每个词都能被单个 gram 精确表达，也仍走「解压正文校验 + 预算封顶」老路：`decode_budget = limit*8` 被 clamp 到 **2048**、`scan_budget` 被 clamp 到 8192。于是命中量一旦超过 2048，第四页之后就是空的 —— 用户说的「不可漏查」在这里确实不成立。
+
+**改动**（`crates/findx2-content/src/light_store.rs`）：
+`trusted_exact = words.len() == 1 && is_exact_gram_word(&words[0])` → `trusted_exact = !words.is_empty() && words.iter().all(|w| is_exact_gram_word(w))`。正确性依据：`candidate_docs_in_segment` 的 Any 并集 / All 交集都建立在「每个词的 postings 命中 == 正文命中」之上，逐词成立则整体成立；下游 `search_content` 只取 `(volume, frn)`、不依赖 score，故扫描顺序变化不影响结果与分页。
+
+**单测**（`multi_word_exact_gram_fast_path_full_recall`）：
+- 语料 50 条「空调 维修」、2900 条「空调 清洗」、50 条「维修 保养」、30 条「空…调…维…修」分散出现；
+- Any「空调 维修」全量必须 **2950 条**（> 2048 解码预算 ⇒ 旧实现必然截断，改前会失败）；All 必须恰好 50 条且无误报；
+- 分散出现的 30 条不得计入（不误查）；
+- 分页一致性：`limit ∈ {1,7,60,150}` 的前缀必须与全量结果前缀逐项相同（页间不丢不重）。
+
+**实测**：`cargo test -p findx2-content --lib` → **147 passed / 1 ignored**；`cargo test -p findx2-core --lib` → **145 passed / 12 ignored**；`findx2-service` release 构建通过。生产生效仍需部署（待用户在场 UAC）。

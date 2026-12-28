@@ -1466,10 +1466,15 @@ impl LightContentIndex {
         // 先按段构造候选（按段 id 降序，保证新版本优先）。
         let mut hits: Vec<(String, u64, f32)> = Vec::new();
         let mut seen: HashSet<u64> = HashSet::new();
-        // 精确 gram 快路径：单词查询且该词的 gram 恰好等于整词（2 字 CJK → 相邻
-        // 字对 gram；≤2 字节 ASCII → 短词 token）。此时 postings 命中就等于正文
-        // 命中，**不需要解压正文校验**，因此可以放开扫描预算做到不漏查。
-        let trusted_exact = words.len() == 1 && is_exact_gram_word(&words[0]);
+        // 精确 gram 快路径：**每个**查询词都能被单个 gram 精确表达（2 字 CJK → 相邻字对
+        // gram；≤2 字节 ASCII → 短词 token）。此时 postings 命中就等于正文命中，
+        // **不需要解压正文校验**，因此可以放开扫描预算做到不漏查。
+        //
+        // 多词同样成立：Any 的并集、All 的交集都建立在「每个词各自的 postings 命中 ==
+        // 正文命中」之上，所以「空调 维修」这类高频双词查询也不必走解压预算，
+        // 不会因为预算用尽而被截断成漏查（此前只有单词查询享受这条快路径）。
+        // 下游 `search_content` 只取 (volume, frn)、不依赖 score，故扫描序不影响结果。
+        let trusted_exact = !words.is_empty() && words.iter().all(|w| is_exact_gram_word(w));
         if trusted_exact {
             let mut hits: Vec<(String, u64, f32)> = Vec::new();
             let mut seen: HashSet<u64> = HashSet::new();
@@ -2512,6 +2517,57 @@ mod tests {
         assert_eq!(idx.search_ids("空调", 5).unwrap().len(), 5);
     }
 
+    #[test]
+    fn multi_word_exact_gram_fast_path_full_recall() {
+        // 多词查询的每个词都能被单个 gram 精确表达时，Any/All 都必须走免解压快路径：
+        // 全量召回不能被解压预算截断，也不能把「空」「调」分散出现的文档算命中。
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        for frn in 1..=50u64 {
+            idx.index_doc(&meta(frn, "v"), &format!("第{frn}号 空调 维修 记录"))
+                .unwrap();
+        }
+        // 单一词的命中量刻意压到 2900 条：超过解压预算（2048）——旧实现走「解压校验」
+        // 路径时会被预算截断成漏查，走快路径则必须一条不少。
+        for frn in 100..=2999u64 {
+            idx.index_doc(&meta(frn, "v"), &format!("第{frn}号 空调 清洗 记录"))
+                .unwrap();
+        }
+        for frn in 2500..=2549u64 {
+            idx.index_doc(&meta(frn, "v"), &format!("第{frn}号 维修 保养 记录"))
+                .unwrap();
+        }
+        for frn in 5000..=5029u64 {
+            idx.index_doc(&meta(frn, "v"), &format!("空 第{frn}号 调 维 修 分散出现"))
+                .unwrap();
+        }
+        idx.commit().unwrap();
+
+        let all = idx.search_ids_mode("空调 维修", 5000, MatchMode::All).unwrap();
+        assert_eq!(all.len(), 50, "All 必须精确召回同时含两词的文档");
+        for (_, frn, _) in &all {
+            assert!((1..=50).contains(frn), "All false positive frn={frn}");
+        }
+
+        let any = idx.search_ids_mode("空调 维修", 5000, MatchMode::Any).unwrap();
+        assert_eq!(any.len(), 2950, "Any 必须召回含任一词的全部文档（不得被解压预算截断）");
+        for (_, frn, _) in &any {
+            assert!(
+                (1..=50).contains(frn) || (100..=2999).contains(frn),
+                "Any false positive frn={frn}"
+            );
+        }
+        // 分页：同一查询不同 limit 的前缀必须一致（页间不丢不重）。
+        for lim in [1usize, 7, 60, 150] {
+            let page = idx.search_ids_mode("空调 维修", lim, MatchMode::Any).unwrap();
+            assert_eq!(page.len(), lim.min(2950), "limit={lim}");
+            assert_eq!(
+                page.iter().map(|x| x.1).collect::<Vec<_>>(),
+                any.iter().take(lim).map(|x| x.1).collect::<Vec<_>>(),
+                "limit={lim} 的前缀必须与全量结果一致"
+            );
+        }
+    }
     #[test]
     fn filters_short_ascii_modes_and_snippets() {
         let dir = tempdir().unwrap();
