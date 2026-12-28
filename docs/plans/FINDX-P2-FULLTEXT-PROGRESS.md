@@ -739,3 +739,12 @@
 **部署后状态**：`entry_count=14,237,418`、`content_docs=1,184,052`、`content_state=ready`、private 91.5MB、`fxlight` 命中仍为 0（仅剩 `preflight_manifest.py` 文件名子串误命中）。
 
 **下一个未完成项**：`apply_policy` 仍是全表 1423 万条复核（39s）。要再降到秒级，需要按「新增/删除规则的前缀」做**增量复核**（只扫受影响前缀下的条目），而不是全表；这需要 v6 分段按路径前序的范围信息，属于新工作包。
+## 22:05–22:30 阶段：内容查询冷态并行预取（提交 b8e3165）
+
+**病灶**：`search_ids_mode` 的可信短词快路径（2 字 CJK → postings 即精确命中，免解压）里，每个候选串行做 `doc_key_at` → `lookup_in_state`（O(段数) 次 mmap 二分）→ `record`（又一次 mmap 随机读）。生产实测冷态：`content:加密`(3044 命中) 2348ms、`content:合同`(5057) 2020ms、`content:系统`(25209) 5987ms；热态 72–162ms。成本随命中数线性，瓶颈就是每候选十几次 mmap 随机探测。
+
+**改法**：候选按 8192 一批 `par_iter` 并行预取成 `(key, volume_id, frn)`（`doc_key_at` + `lookup_in_state` + `doc_matches_filters` 全为只读 mmap 操作），再按原 doc 顺序串行去重落库、累计到 limit 就停。顺序、去重语义、filters 语义与旧串行实现完全一致；`par_iter` 批内失败照旧冒泡 `Result`。
+
+**验证**：`cargo test -p findx2-content --lib light_store` → **13 passed / 0 failed**；`cargo build -p findx2-service --release` 成功。生产实测待部署——本轮两次 UAC 均被取消（用户在移动端），exe 已就绪。
+
+**未做（下一项）**：`apply_policy` 仍是全表 1423 万条复核（39s）。设计已定：在 v6 分段里补“条目按路径排序后的前缀范围”，让新增/删除的 `dir_prefix`/绝对规则只扫受影响区间，glob 无法定位时回退全表。
