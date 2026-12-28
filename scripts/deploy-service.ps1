@@ -79,7 +79,9 @@ function Get-ServicePid {
     return [int]$c.ProcessId
 }
 
-# 真实可用性探针：发一条最小 search，只认带回 hits/total 的应答。
+# 真实可用性探针：只认「加载完成 + 元数据就绪 + 内容索引用」的状态回报。
+# 不能只看管道能连上：X7 两段式启动期间管道已经在监听、还能用上一代快照应答，
+# 此时 status.loading 仍为 true——按「能查询」判就绪会让安装器提前收工。
 function Test-PipeQueryReady([int]$connectMs = 1500) {
     try {
         $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $PipeName, [System.IO.Pipes.PipeDirection]::InOut)
@@ -87,17 +89,19 @@ function Test-PipeQueryReady([int]$connectMs = 1500) {
             $pipe.Connect($connectMs)
             $w = New-Object System.IO.StreamWriter($pipe)
             $w.AutoFlush = $true
-            $w.WriteLine('{"type":"search","query":"ext:fxnonexistentprobe","limit":1}')
+            $w.WriteLine('{"type":"status"}')
             $r = New-Object System.IO.StreamReader($pipe)
-            # 索引加载期间管道虽然已监听，但应答要等加载完；给每次探测设上限，
-            # 否则一次探测会把整个循环卡在加载上，看不出进度。
             $task = $r.ReadLineAsync()
             $line = if ($task.Wait(3000)) { $task.Result } else { $null }
         } finally { $pipe.Dispose() }
         if (-not $line) { return $false }
         $o = $line | ConvertFrom-Json
         $names = @($o.PSObject.Properties.Name)
-        return ($names -contains 'hits' -or $names -contains 'total')
+        if ($names -notcontains 'type' -or $o.type -ne 'status_result') { return $false }
+        if ($names -contains 'loading' -and $o.loading -eq $true) { return $false }
+        if ($names -contains 'metadata_ready' -and $o.metadata_ready -ne $true) { return $false }
+        if ($names -contains 'content_state' -and $o.content_state -and $o.content_state -ne 'ready') { return $false }
+        return $true
     } catch { return $false }
 }
 

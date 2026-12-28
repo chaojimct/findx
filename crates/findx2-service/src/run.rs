@@ -356,6 +356,41 @@ pub(crate) fn run_foreground(
                 "排除策略补齐「自身数据目录自排除」；本次启动会做一次全表排除位复核"
             );
         }
+        // 绝对目录只覆盖当前配置位置；历史遗留/搬家前的位置（实测拼音辅库还留在
+        // C:\findx\content.pinyin-*）只能按名字模式兜住，否则段文件还是会被当文档收进来。
+        let mut glob_changed = policy.ensure_auto_exclude_glob(
+            "auto:findx-self-segments",
+            r"**\*.fxlight",
+            findx2_policy::Scopes::ALL,
+            "FindX 轻量内容库段文件（不索引自己）",
+        );
+        for (id, pattern, note) in [
+            (
+                "auto:findx-self-pinyin-initials",
+                r"**\*.pinyin-initials\**",
+                "FindX 拼音辅库（首字母）",
+            ),
+            (
+                "auto:findx-self-pinyin-full",
+                r"**\*.pinyin-full\**",
+                "FindX 拼音辅库（全拼）",
+            ),
+            (
+                "auto:findx-self-tantivy-backup",
+                r"**\*.tantivy-backup\**",
+                "FindX 旧 Tantivy 索引备份",
+            ),
+        ] {
+            glob_changed |= policy.ensure_auto_exclude_glob(
+                id,
+                pattern,
+                findx2_policy::Scopes::ALL,
+                note,
+            );
+        }
+        if glob_changed {
+            info!("排除策略补齐「自身数据文件」模式规则（段文件/拼音辅库/旧索引备份）");
+        }
     }
     if needs_initial_build {
         // 首个实例持锁建库；第二个实例直接失败，不并发扫描/写同一 index。

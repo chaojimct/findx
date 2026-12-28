@@ -361,6 +361,47 @@ impl IndexPolicy {
         true
     }
 
+    /// 补一条「自身数据文件」自动排除 glob 规则（所有卷）。
+    ///
+    /// 与 [`Self::ensure_auto_exclude_dir`] 互补：绝对目录只能覆盖「当前配置的数据目录」，
+    /// 而历史遗留 / 搬家前的位置（例如拼音辅库还在 `C:\findx\content.pinyin-initials`）
+    /// 只有按文件名/目录名模式匹配才收得干净。同样幂等。
+    pub fn ensure_auto_exclude_glob(
+        &mut self,
+        id: &str,
+        pattern: &str,
+        scopes: Scopes,
+        note: &str,
+    ) -> bool {
+        let want = pattern.replace('/', "\\").to_ascii_lowercase();
+        let covered = self.rules.iter().any(|r| {
+            r.enabled
+                && match &r.pattern {
+                    RulePattern::Glob { pattern, .. } => {
+                        pattern.replace('/', "\\").to_ascii_lowercase() == want
+                    }
+                    _ => false,
+                }
+        });
+        if covered {
+            return false;
+        }
+        self.rules.retain(|r| r.id != id);
+        self.rules.push(ExcludeRule {
+            id: id.to_string(),
+            pattern: RulePattern::Glob {
+                base: Base::AllVolumes,
+                pattern: pattern.replace('/', "\\"),
+            },
+            scopes,
+            source: RuleSource::Auto,
+            enabled: true,
+            note: note.to_string(),
+        });
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
     /// 兼容旧版 `.exclude.json`：收集绝对路径目录规则。
     pub fn legacy_excluded_dirs(&self) -> Vec<String> {
         self.rules
@@ -1128,6 +1169,39 @@ mod tests {
         }
         // 相对/非绝对路径一律忽略，避免把用户整盘排掉。
         assert!(!p.ensure_auto_exclude_dir("auto:bad", r"content", Scopes::ALL, "x"));
+
+        // 名字模式：兜住历史遗留/搬家前的位置（实测拼音辅库留在 C:\findx\content.pinyin-*）。
+        assert!(p.ensure_auto_exclude_glob(
+            "auto:findx-self-segments",
+            r"**\*.fxlight",
+            Scopes::ALL,
+            "段文件"
+        ));
+        assert!(!p.ensure_auto_exclude_glob(
+            "auto:findx-self-segments",
+            r"**\*.fxlight",
+            Scopes::ALL,
+            "段文件"
+        ));
+        assert!(p.ensure_auto_exclude_glob(
+            "auto:findx-self-pinyin-full",
+            r"**\*.pinyin-full\**",
+            Scopes::ALL,
+            "拼音辅库"
+        ));
+        let c2 = CompiledPolicy::compile(&p, &roots(), None).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(c2.is_excluded(
+                r"C:\findx\content.pinyin-full\seg-0000000001.fxlight",
+                Scope::FileIndex
+            ));
+            assert!(c2.is_excluded(
+                r"C:\findx\content.pinyin-initials\seg-0000000001.fxlight",
+                Scope::FileIndex
+            ));
+            assert!(c2.is_excluded(r"D:\FindX\content\seg-0000000048.fxlight", Scope::FileIndex));
+        }
     }
 
     #[test]

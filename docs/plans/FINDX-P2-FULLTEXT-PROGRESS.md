@@ -679,3 +679,27 @@
 - **构建/护栏**：`cargo build -p findx2-service --release` 通过；`pwsh -File scripts/check_repo.ps1` → **全部通过**。
 - **未完成**：生产部署与实测（`fxlight` 命中应从 68 → 0、启动日志应出现「排除策略应用到现有索引」与新的排除条数）被 **UAC 阻塞**——提权 `Start-Process -Verb RunAs` 连续三次返回「The operation was canceled by the user」，需要用户点一次 UAC 同意。代码已提交，未部署即不影响生产。
 - P2 整体 **约 98%**。
+### 19:10–19:35 阶段：自索引彻底清零（glob 兜底 + 严格就绪判定）
+- **第一次只加绝对目录规则不够**：部署后 `light_manifest.json` 5→0 达标，但 `fxlight` 仍有 **71** 条命中。查命中路径发现全是 `C:\findx\content.pinyin-initials\seg-*.fxlight` 与 `C:\findx\content.pinyin-full\seg-*.fxlight`——拼音辅库在**搬家前的位置**（`aux_dir_for` = `<content_dir>.pinyin-initials`），当前绝对规则（`D:\FindX`）覆盖不到历史路径。
+- **补 glob 兜底**（`IndexPolicy::ensure_auto_exclude_glob`，同样幂等）：
+  `**\*.fxlight`、`**\*.pinyin-initials\**`、`**\*.pinyin-full\**`、`**\*.tantivy-backup\**`，全部 `Scopes::ALL`。
+- **部署脚本就绪判定修正**：上一版探针发一条 `search`，只要应答里有 `hits/total` 就算就绪——但 X7 两段式启动期间管道已监听、还能拿上一代快照应答，于是 19:13 那次 4.4s 就宣布「可用」，实际索引还在加载、策略复核还没跑完。改成发 `status` 并要求 `type=status_result` + `loading=false` + `metadata_ready=true` + `content_state=ready`。
+- **实测（19:13 与 19:21 两次真实提权部署）**：
+  | 项目 | 旧探针（19:13） | 新探针（19:21） |
+  |---|---|---|
+  | 停服 | 4.5s | 3.4s |
+  | 换名 | 71ms | 78ms |
+  | 就绪判定 | 4.4s（假的，时索引仍在加载） | **159.9s**（等到策略复核跑完，真就绪） |
+  | 全流程 | 9.9s（不可信） | 164.3s（真实） |
+- **策略复核代价（新发现）**：`apply_policy` 对 14,226,203 条目做一次全表排除位复核，实测 **约 120–160s**。日志：`19:23:10 排除策略应用到现有索引：命中 5374439 条（此前 5027545 条），+347090 / -196 条`。只在策略变化时触发，但意味着「改排除规则/升级后首启」会有 2–3 分钟不可用窗口。这是下一步该优化的点（按新增前缀增量复核，而不是全表）。
+- **效果（生产实测）**：
+  | 查询 | 修改前 | 修改后 |
+  |---|---|---|
+  | `fxlight`（文件名） | 71 | **0** |
+  | `seg-`（文件名） | 144 | **2**（剩的是仓库构建产物，非索引自身） |
+  | `light_manifest` | 5 | **2**（均为 `preflight_manifest.py` 的子串误命中，不含自身文件） |
+  | `content:空调` | 1102/1103 | 1103（133ms，冷启动首查） |
+  | `空调`（文件名） | — | 540（5ms） |
+- **段抖动**：改动前 `content_segment_merge` 每 40–50s 触发一次（segments 48→16 反复），19:23 之后**至今零次**，当前 `gen=6723 / 26 段 / live 1,184,686`——「索引自己产生新文件 → 又被当文档收 → 再合并」的自我喂养回路已断。
+- **单测**：`cargo test -p findx2-policy --lib` → **8 passed**（新增 glob 幂等与匹配断言：`C:\findx\content.pinyin-full\seg-*.fxlight`、`D:\FindX\content\seg-*.fxlight` 均被排除）。
+- P2 整体 **约 98%**；下一项：策略增量复核（消掉 2–3 分钟首启窗口）、拼音辅库重建优化、856 条失败分类、WinShun 同机 A/B。
