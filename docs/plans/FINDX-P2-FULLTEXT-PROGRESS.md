@@ -721,3 +721,21 @@
 **新增回归测试**（`apply_policy_deltas_are_ascending_and_second_pass_is_noop`）：并行版必须等价于旧串行语义 —— 增量下标升序、同一策略重复应用 delta 必须为空（否则每次保存策略/每次启动都会重复触发内容索引搬迁）。
 
 **测试结果**：`cargo test -p findx2-core --lib -- --test-threads=1` → **142 passed / 0 failed / 11 ignored**（原 141 + 新增 1）。
+## 21:36–21:57 阶段：并行复核版已上线 + 生产实测
+
+**部署（UAC 通过后一次成功）**：`DEPLOY_OK total_ms=60229 stop_ms=4646 swap_ms=72 ready_ms=53779`。停服 4.6s、换名 72ms，冷启动到 `status` 真就绪 53.8s（同一探针在 19:23 那次是 159.9s——自排除断掉内容自我喂养后，首启真的降下来了）。新 exe 59807744 B / 2026-12-28 21:29:17，服务进程 46984（21:39:56 起），Everything 兼容宿主 69184 为其子进程。
+
+**生产实测并行复核耗时**：用 `policy_set` IPC（`policy.revision+1` + 一条永不匹配的探针规则 `**\__p2_probe_never_match__\**`）触发一次完整 `apply_policy`，跑完再撤回，两次测量：
+
+| 轮次 | 规则数 | 条目数 | 实测 |
+|---|---|---|---|
+| 加探针规则（revision 8→9） | 23 | 14,237,418 | **39,297ms** |
+| 撤回探针规则（revision 10→11） | 22 | 14,237,418 | **39,710ms** |
+
+对照历史串行全表复核：`19:15:31` 119s（+70447/-343295）、`19:23:10` 约 160s（+347090/-196）→ **约 3–4× 改善**。比基准里 10× 小，是因为生产 1423 万条目（≈28GB 目录名池 + 条目数组）是内存带宽瓶颈，而 20 万条目基准基本在缓存里。
+
+测量入口是 `policy_set` IPC（`crates/findx2-service/src/ipc_dispatch.rs:370` → `eng.update_policy`），该路径**不打**「排除策略应用到现有索引」日志（那条只在启动路径），耗时以 `请求处理偏慢 sid=154 kind="PolicySet" blocking_ms=39297` 为准。探针脚本 `D:\build\p2-policy-timing.ps1 -Mode add|remove`。测完策略已复原：revision=11、22 条规则、无 probe 残留。
+
+**部署后状态**：`entry_count=14,237,418`、`content_docs=1,184,052`、`content_state=ready`、private 91.5MB、`fxlight` 命中仍为 0（仅剩 `preflight_manifest.py` 文件名子串误命中）。
+
+**下一个未完成项**：`apply_policy` 仍是全表 1423 万条复核（39s）。要再降到秒级，需要按「新增/删除规则的前缀」做**增量复核**（只扫受影响前缀下的条目），而不是全表；这需要 v6 分段按路径前序的范围信息，属于新工作包。
