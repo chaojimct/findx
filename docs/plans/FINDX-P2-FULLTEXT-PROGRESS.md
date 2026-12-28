@@ -647,3 +647,25 @@
 - **单测**：`cargo test -p findx2-core --lib -- --test-threads=1` → **141 passed**（并发跑会偶发 checkpoint/wal 相关 flake，串行全绿）。
 - **部署**：`18:10:43` 服务 Running，private 内存仍在 300–400MB 带内。
 - P2 整体 **约 98%**；剩余：关服卡死、拼音辅库全量重建、增量误索引 `D:\FindX\content\seg-*` 自身、856 条失败未分类、WinShun 同机 A/B、收尾清理。
+### 18:15–18:30 阶段：更新/安装丝滑化（停服窗口 3.2s，换名 84ms，就绪 3.9s）
+- **用户诉求**：不接受「关服卡死是设计如此」——更新/安装不能「半天不动」。要求重新设计更新路径。
+- **先测量，再动手**（本机生产实测）：
+  - 非提权的 `sc stop` 会被拒绝（exit code 5），之前把「我的停服命令被拒」误读成「服务卡住 62s」。真正提权 `sc stop` 后：`Running → StopPending → Stopped` **3.2s**，service.log 里 `Shutdown requested` → `Shutdown checkpoint IO complete` 只差 **3.0s**。
+  - 冷启动到「真正可查询」：`18:17:57.653 加载索引` → `18:18:10.132 内容索引已挂载`，即 **约 12.5s**；但命名管道在 `+0.001s` 就已经在监听，**SCM 的 Running 不等于可服务**（旧脚本 `Start-Sleep 3` 后就宣布完成，界面此时必报错）。
+- **改动（`scripts/deploy-service.ps1` 重写）**：
+  1. **把复制挪出停机窗口**：服务还在跑时先把新 exe 复制成 `findx2-service.exe.next` 并校验 sha256；停服后只做两次同目录 rename（实测 **84ms**），不再在停服窗口里搬 57MB。
+  2. **停服有界且有序**：`sc stop` → 每 200ms 轮询、每秒打 `PHASE=stopping t=Ns state=…` → 超过 `-StopGraceSeconds`（默认 20）才清理残留进程，并明确记录「USN 游标已落盘，重启会重放未提交增量」。
+  3. **就绪判定改成真查询**：起服务后循环发一条最小 `search`（`ext:fxnonexistentprobe`，只认带回 `hits`/`total` 的应答，单次探测 3s 上限），成功才收工；超时则**自动回滚**到 `.prev` 并重启旧版本。
+  4. **进度可视化**：新增 `C:\ProgramData\FindX\deploy-progress.json`（`phase/detail/state/elapsed_ms`，每秒刷新），外层安装器或 GUI 可据此显示「正在停服 / 正在切换 / 正在等待就绪」，不再有界面长时间不动的观感。
+  5. 附加 `-SkipReadyWait`（CI 用）与 `-DryRun`（只预置与校验，不动服务）。
+- **实测（两次真实提权部署，同机生产）**：
+  | 项目 | 旧脚本 | 新脚本 |
+  |---|---|---|
+  | 停服 | 3–4s（20s 上限内轮询） | 3.2s / 4.3s |
+  | 换文件 | 停服窗口内复制 57MB | 预置在停服前，窗口内 **84ms / 70ms** |
+  | 就绪判定 | `Start-Sleep 3` 后直接宣布成功（不可用） | 真查询成功，**3.9s / 4.4s** |
+  | 全流程 | ~10s 且无可用性证明 | **8.1s / 9.8s**，`DEPLOY_OK total_ms=8100 stop_ms=3220 swap_ms=84 ready_ms=3924` |
+  | 失败处置 | 无 | 就绪超时自动回滚 `.prev` + 重启旧版本 |
+- **关于「服务自己拒绝被强杀」**：`run.rs` 里 `for h in usn_handles { h.join() }` 的无界等待是有意为之（不丢 USN 游标）。本轮不改服务停机语义，改在**部署侧**把等待变成有界 + 可观测：正常情况下 3.2s 就停完，只有重活（backfill / 拼音全量重建）在跑时才可能久；那时脚本按 20s 上限收尾，靠 USN 重放补齐，不会让安装器无限挂住。
+- **未做（说明原因）**：`installer/FindX.iss -ServiceStopSeconds 180` 未改——本机没装 Inno Setup（`ISCC.exe` 不存在），改 `.iss` 无法编译验证；且停服真实耗时已是 3–4s，180s 只是上限。要改的是「安装器期间显示阶段进度」，需要能编译的 Inno 环境另起一轮。
+- P2 整体 **约 98%**；剩余：拼音辅库全量重建、增量误索引 `D:\FindX\content\seg-*` 自身、856 条失败未分类、WinShun 同机 A/B、收尾清理、安装器进度页。
