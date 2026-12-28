@@ -1733,6 +1733,18 @@ impl ContentIndex {
         }
     }
 
+    /// 已入库文档的 `(size, mtime)`，用于增量构建跳过「完全没变」的文件。
+    /// 轻量引擎走 key→record 的元数据查询（不解码正文）；旧 Tantivy 引擎不提供，
+    /// 一律返回 `None`（等价于「没入库过」，只会让这次构建多做一次抽取，不会错）。
+    pub fn indexed_size_mtime(&self, volume_id: &str, frn: u64) -> Option<(u64, u64)> {
+        match self {
+            ContentIndex::Light(l) => l
+                .meta_for_key(doc_key(volume_id, frn))
+                .map(|r| (r.size, r.mtime)),
+            ContentIndex::Tantivy(_) => None,
+        }
+    }
+
     pub fn commit(&self) -> Result<()> {
         match self {
             ContentIndex::Light(l) => l.commit(),

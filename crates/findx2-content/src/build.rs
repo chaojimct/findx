@@ -290,6 +290,9 @@ pub struct BuildStats {
     /// 也就是省掉了多少次「worker 按路径二次 open」。这是可直接核对的事实计数，
     /// 不用时间来估。
     pub handle_reused: u64,
+    /// 增量构建里因为「(size, mtime) 与已入库记录完全一致」而整篇跳过抽取的篇数。
+    /// 这是把重复构建从「再抽一遍全盘」变成分钟级的核心计数，必须能一眼看到。
+    pub unchanged_reused: u64,
     /// bulk 回退原因样本（前 100 条）。
     pub bulk_fallback_reasons: Vec<String>,
     /// 前 100 个失败样本（路径 + 原因），供诊断失败构成用；多了不存。
@@ -297,8 +300,7 @@ pub struct BuildStats {
 }
 
 /// 规划项：解析好的待抽取文件（service 分片规划后脱离锁执行）。
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct PlanItem {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]pub struct PlanItem {
     pub frn: u64,
     /// 父目录的 FRN。排序用：真正贵的是打开目录（目录项随机读），所以主键是
     /// 目录在卷上的物理位置，文件的物理位置只是次键。
@@ -2301,6 +2303,28 @@ impl ContentBuilder {
 /// IO 与 CPU 混合主导）→ 同批并行入库（ASCII 快道/结巴分词/写入，纯 CPU 主导，
 /// tantivy 多线程 writer）。子批次定界内存；入库顺序不保证（doc id 仅内部使用，
 /// 搜索按分排序）。低配机自动降线程/堆/读盘速率，并把进程降为后台优先级。
+/// 增量复用：把「已经入库且 (size, mtime) 一字不差」的条目从待抽取列表里去掉，
+/// 返回被跳过的篇数。
+///
+/// 为什么要这一步：追加构建会在**同一目录**上 upsert，没变的文档本来就有正文和
+/// 倒排，重新抽一遍等于把同一段文本再解析、再压缩、再写一遍段。1.07M 文档里
+/// 每天真正变化的通常只有千分之几，所以「第二次之后的构建」能直接从小时级降到
+/// 分钟级，瓶颈回到规划与 commit。
+///
+/// 只在**追加**语义下安全：重建会走 tmp 目录 + promote，跳过就等于丢文档，因此
+/// 调用方必须先确认这次构建写的就是既有目录。
+pub fn retain_unchanged_skipped(
+    prev: &crate::index::ContentIndex,
+    items: &mut Vec<PlanItem>,
+) -> u64 {
+    let before = items.len();
+    items.retain(|it| match prev.indexed_size_mtime(&it.volume_key, it.frn) {
+        Some((size, mtime)) if size == it.size && mtime == it.mtime => false,
+        _ => true,
+    });
+    (before - items.len()) as u64
+}
+
 pub fn build_from_plan(
     items: &[PlanItem],
     cdir: &Path,
@@ -2614,6 +2638,81 @@ mod tests {
         // 真正跑完一轮构建，抽取与入库必须计到时间（断点续建才归零）。
         assert!(st.extract_us > 0, "抽取阶段没计到时间：{}", st.extract_us);
         assert!(st.index_us > 0, "入库阶段没计到时间：{}", st.index_us);
+    }
+
+    #[test]
+    fn unchanged_docs_are_skipped_on_append_build_and_changed_ones_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        // 规划项必须带真实的 frn / size / mtime：跳过判定就是按这三者比对，
+        // 沿用 `plan_item` 的 0/0/0 会让三个文件撞成同一个 doc_key（测试假通过）。
+        let mk = |p: &std::path::Path, frn: u64| {
+            let m = std::fs::metadata(p).unwrap();
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut it = plan_item("c", &p.display().to_string());
+            it.frn = frn;
+            it.size = m.len();
+            it.mtime = mtime;
+            it
+        };
+        let mut paths = Vec::new();
+        let mut items = Vec::new();
+        for i in 0..3u64 {
+            let p = src.join(format!("u{i}.txt"));
+            std::fs::write(&p, format!("unchanged reuse sample {i}\n")).unwrap();
+            items.push(mk(&p, i + 1));
+            paths.push(p);
+        }
+        let cdir = dir.path().join("c.content");
+        let mut st = BuildStats::default();
+        build_from_plan(&items, &cdir, true, &mut st, false, Some(2), |_| true).unwrap();
+        assert_eq!(st.extracted, 3, "首轮三篇都应入库");
+
+        let idx = crate::index::open_or_create(&cdir).expect("回读刚建好的内容索引");
+        // 第一轮全部未变 → 全部跳过，一条都不用抽。
+        let mut again = items.clone();
+        assert_eq!(
+            retain_unchanged_skipped(&idx, &mut again),
+            3,
+            "完全没变的文档必须全部跳过"
+        );
+        assert!(again.is_empty(), "跳过的条目不该留在待抽取列表里");
+
+        // 改一篇的内容（size 变了）→ 只有它要重抽。模拟「重新规划后的新 PlanItem」。
+        std::fs::write(&paths[1], "changed content, definitely longer than before\n").unwrap();
+        let mut changed_items = items.clone();
+        changed_items[1] = mk(&paths[1], 2);
+        assert_ne!(
+            changed_items[1].size, items[1].size,
+            "测试前提：改写后大小必须变化"
+        );
+        let mut changed = changed_items.clone();
+        let skipped = retain_unchanged_skipped(&idx, &mut changed);
+        assert_eq!(skipped, 2, "只有被改的那一篇要重抽");
+        assert_eq!(changed.len(), 1);
+        assert!(
+            changed[0].path.ends_with("u1.txt"),
+            "重抽的必须是被改动的那篇：{:?}",
+            changed[0].path
+        );
+
+        // 同 size + 同 mtime 但换了 FRN（文件被删后重建）：不命中，必须重抽，
+        // 否则会拿旧 FRN 的正文冒充新文件。
+        let mut other_frn = items.clone();
+        for it in other_frn.iter_mut() {
+            it.frn += 900_000;
+        }
+        assert_eq!(
+            retain_unchanged_skipped(&idx, &mut other_frn),
+            0,
+            "FRN 不同不能算「没变」"
+        );
     }
 
     #[test]

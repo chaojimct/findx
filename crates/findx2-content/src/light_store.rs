@@ -1269,6 +1269,17 @@ impl LightContentIndex {
         self.lookup_doc(key).map(|(_, t)| t.as_str().to_owned())
     }
 
+    /// 只取元数据（size/mtime/path/flags），**不解码正文**。
+    ///
+    /// 增量构建要对 100 万级条目做「这篇变了吗」的判定，如果走 `lookup_doc`
+    /// 就得为每条把压缩文本解出来——判定本身会变成比抽取还贵的事。
+    pub fn meta_for_key(&self, key: u64) -> Option<DocMetaRecord> {
+        let state = self.state.read();
+        let (sid, doc_id) = Self::lookup_in_state(&state, key)?;
+        let seg = Self::find_segment(&state, sid)?;
+        seg.meta.record(doc_id).ok()
+    }
+
     // -----------------------------------------------------------------------
     // Search
     // -----------------------------------------------------------------------

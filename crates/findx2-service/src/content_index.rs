@@ -2286,6 +2286,17 @@ fn run_build(
     // 复用追加可直接写 final（增量 worker 已停，无 writer 冲突）；
     // 重建/新建走 tmp + promote，旧索引构建期间照常服务。
     let use_tmp = rebuild || !final_cdir.join("meta.json").is_file();
+    // 增量复用开关：追加构建（写既有目录）时才可能跳过没变的文档；
+    // 重建/新建一律全抽（tmp + promote 的语义就是「从零来一遍」）。
+    // `FINDX_CONTENT_REUSE_UNCHANGED=0` 用来做同条件 A/B，默认开。
+    let reuse_unchanged = !use_tmp
+        && scope == BuildScope::All
+        && !matches!(
+            std::env::var("FINDX_CONTENT_REUSE_UNCHANGED")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off") | Ok("false")
+        );
     // 上次重建没跑完（进程被杀 / 断电 / 服务崩溃 / 构建报错）时接着跑：
     // 断点里的分片偏移可复用（entry 下标只追加不移动），要求文件索引 build id、
     // schema、条目数、scope 全部一致，否则当过期断点丢弃。
@@ -2548,7 +2559,7 @@ fn run_build(
             fn log_stage_summary(st: &findx2_content::BuildStats, mft: findx2_content::bulk::MftRawStats) {
                 let s = |us: u64| us as f64 / 1e6;
                 let line = format!(
-                    "[{}] 累计 | 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}（含缺失路径 {}） | bulk 直读 {} / 回退 {} | MFT raw 命中 {} / 回退 {} · 缓存条目 {} · 启用卷 {}/{}\n",
+                    "[{}] 累计 | 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}（含缺失路径 {}）· 未变复用 {} | bulk 直读 {} / 回退 {} | MFT raw 命中 {} / 回退 {} · 缓存条目 {} · 启用卷 {}/{}\n",
                     chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
                     s(st.extract_us),
                     s(st.stat_us),
@@ -2560,8 +2571,8 @@ fn run_build(
                     s(st.tail_us),
                     st.extracted,
                     st.failed,
-                    st.skipped,
-                    st.missing,
+                    st.skipped, st.missing,
+                    st.unchanged_reused,
                     st.bulk_reads,
                     st.bulk_fallbacks,
                     mft.raw_reads,
@@ -2700,6 +2711,19 @@ fn run_build(
             // 全局物理序模式下列表已按阶段分好并全局排序，不再逐片 retain/重排。
             if scope == BuildScope::All && order_tables.is_none() {
                 items.retain(|i| findx2_content::plan_class(&i.path) == phase);
+            }
+            // 增量复用：追加构建（写的就是既有目录）时，(size, mtime) 与已入库记录
+            // 完全一致的文档根本不用再抽一遍——正文已经在索引里，重抽只是把同一段文本
+            // 重新解析、重新压一遍。这一步把「第二次之后的构建」从全盘解析降到分钟级。
+            // 只在追加路径成立：重建走 tmp 目录 + promote，跳过就等于丢文档。
+            if reuse_unchanged {
+                if let Some(idx) = prev.as_ref() {
+                    let skipped =
+                        findx2_content::retain_unchanged_skipped(idx.as_ref(), &mut items);
+                    if skipped > 0 {
+                        st.unchanged_reused += skipped;
+                    }
+                }
             }
             // 同一阶段内部按物理位置聚拢：机械盘上把每篇一次随机读变成相邻簇连续读。
             // 本机实测随机序 40–41 ms/篇（16 并发也只到 62 篇/秒），纯顺序读可达 177 MB/s。
