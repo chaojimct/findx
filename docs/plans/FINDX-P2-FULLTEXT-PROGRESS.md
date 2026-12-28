@@ -522,3 +522,20 @@
 - `cargo test -p findx2-content --lib light_store`：**10 passed / 0 failed**（原 7 + 新增 3）。
 - **线上应用未完成**：`findx2 content-optimize`（停服务 → 合并 → 起服务）已用 `D:\build\findx2-p2-optimize.ps1` 发起 UAC，**当前卡在用户确认**（`consent.exe` 两个待点，日志 `C:\ProgramData\FindX\uac-optimize-p2.log` 尚未生成）。service 新版（12:14:48）也待同批部署。
 - 提交：`e00168a perf(content): optimize 在百万级库上做分层合并（不再超过 10 万文档就放弃合并）` 已推 main。
+
+### 13:00–17:10 阶段：段合并落地（311→15 段）、墓碑修复、新二进制上线，并定位「content 查询仍在 10s+」的真实原因
+
+- **墓碑导致的整库合并事故（已修）**：初版分层合并把「库里有墓碑」也算进整体合并条件，而生产库存在 `tombstones-312.bin`，一跑就变成 118 万篇整库合并；两个并发实例各吃 7–8GB，机器换页到卡死、环境掉线（用户手动关掉两个 `findx2.exe`）。
+  - 修复：有墓碑**也走分层合并**——候选收集走 `lookup()`（墓碑隐藏的文档天然进不来）；子集合并保留墓碑文件与内存映射、`live_docs` 沿用旧值不重算。
+  - 新增单测 `tiered_merge_with_tombstones_does_not_resurrect_deleted_docs`（6 段×3 篇，删 2 篇 → 段数 ≤2、可见 16 篇不丢、重开一致）。`cargo test -p findx2-content --lib light_store` **11 passed**。
+  - 提交 `48d8c09 fix(content): 有墓碑时也走分层合并，子集合并保留墓碑与 live_docs（不再退化成整库合并）` 已推 main。
+- **生产段合并实际执行（非提权，因索引目录对当前用户可写）**：两轮运行，第一轮 6 个 merge round 把 311→125 段，第二轮自然收敛到 **gen 329 / 15 段 / live_docs 1,184,687 / 墓碑保留 / missing=0 / GC 清掉孤儿文件**；content 体积 5,698.8→**5,295.4MB**（最大段 1,946MB，其余 400/366/362/317MB…）。过程中我主动杀过一轮进程（内存已到 17GB），合并逻辑本身可中断可续。
+- **新 service 二进制上线（UAC）**：16:46:10 构建（含分层合并 + 墓碑修复），16:46:26 部署脚本提权成功，`target_sha256 == source_sha256 = A7D00186…`，服务 Running，PID 3856；旧二进制备份 `C:\ProgramData\FindX\backup\findx2-service-20261228-164626.exe`（`F3728B66…`）。之后 `finish()` 的自动收敛在新二进制上才具备。
+- **内存（合并后、重启后实测）**：private **71–82MB**（合并结束时）/ 重启后 256–279MB；WS 1.33→1.85GB（mmap 索引页计入 WS，不属私有提交）。**300–400MB 目标在 private 口径上已达标**，WS 口径需按 mmap 解释，不能当泄漏。
+- **查询实测（同一台机、15 段库）**：
+  - 拼音 `ktwx`（`--pinyin`）**22ms** 命中；`content:独步武林`（罕见词）**780–1003ms**，命中 0–1 条不稳定；
+  - `content:空调`、`content:报表`（高频 2 字词）**超过 CLI 默认 10s 超时**，CLI 报 0 命中是**假象**：改用命名管道直查（`D:\build\p2-search.ps1`）得到 **elapsed 17,086ms 且确实有命中**（snippet 正常）。
+  - 早先（旧二进制、刚合并完、页缓存热）同一查询 `limit=1` **18ms**、`limit=200` **32ms** 可命中；说明结果正确性没问题，**慢在查询路径随「候选数 × 段数」放大**。
+- **根因定位（读码 + 日志，非猜测）**：`search_ids_mode` 先按段拿候选（`scan_cap = max(limit*24, 20_000)`），然后**对每个候选文档都 `text_for_doc()` 解压正文 + `score_text`** 做验证/打分，凑够 limit 才提前退出；高频词在 15 个段上可能一路解压到 20k/段，即数十万次正文解压 → 10s 级。日志侧表现为 `kind="Search" blocking_ms=6612 / 15978 / 21239 / 26621 / 36953` 的串行排队。
+  - 正确方向：**先用 gram postings 的交集 + postings 内的 tf/长度完成打分排序，只对最终 top-N 解压正文做 snippet**；并对单 gram（2 字 CJK 词）走 postings 直命中，不做逐篇正文验证。这是下一个工作包，不含含糊糊的「优化」。
+- P2 整体 **约 92%**：真机 118 万篇全量重建并 promote、增量跳过、分层合并收敛到 15 段、内存 private 达标、新二进制上线——均已落地；剩余扣分项集中在 **高频词查询 10s+**、合并批大小/每轮 GC 未做参数化、关服卡死、拼音辅库全量重建、WinShun 同机 A/B 未做。
