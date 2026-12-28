@@ -708,6 +708,24 @@ fn removed_rules(
         .collect()
 }
 
+/// 差集规则是否全是「目录前缀」型（`DirPrefix` + 绝对路径基准）。
+///
+/// 这类规则「某路径是否命中」只取决于它是否以某个绝对前缀开头，与 is_dir 无关，
+/// 且命中一个目录必然命中它的全部子孙。于是**文件条目的结论完全由父目录的结论决定**：
+/// 可以在目录层（本机约 210 万）判一次，再用 `FileEntry.dir_idx`（dirs 下标）查表，
+/// 不必给 1400 万条目各拼一条完整路径 —— 后者才是策略复核剩余的主要开销。
+fn rules_are_dir_prefix_only(rules: &[findx2_policy::ExcludeRule]) -> bool {
+    rules.iter().all(|r| {
+        matches!(
+            &r.pattern,
+            findx2_policy::RulePattern::DirPrefix {
+                base: findx2_policy::Base::Absolute,
+                ..
+            }
+        )
+    })
+}
+
 /// 一次策略应用对各索引产生变化的条目下标。
 #[derive(Debug, Default, Clone)]
 pub struct PolicyDelta {
@@ -1717,6 +1735,9 @@ impl IndexStore {
         if added_rules.is_empty() && removed_rules.is_empty() {
             return Ok(PolicyDelta::default());
         }
+        // 差集是否全是绝对 DirPrefix：决定能否只在目录层判定（见下面的 dir_scope_bits）。
+        let dir_prefix_diff =
+            rules_are_dir_prefix_only(&added_rules) && rules_are_dir_prefix_only(&removed_rules);
         let delta_matchers: Option<(
             Arc<findx2_policy::CompiledPolicy>,
             Arc<findx2_policy::CompiledPolicy>,
@@ -1731,6 +1752,30 @@ impl IndexStore {
         } else {
             None
         };
+        // 目录层预判（仅当差集规则全是绝对 DirPrefix 时启用）：给每个目录算出「新增规则」与
+        // 「删除规则」的三作用域结论各一个 3-bit 字节，文件条目直接按 dir_idx 查表比对。
+        // 这样把 1400 万次路径拼接降到 210 万次（目录数），且判定结论与逐条目判定等价
+        // （前缀规则命中目录 ⇒ 命中其全部子孙，且与 is_dir 无关）。
+        const DIR_SCOPE_UNKNOWN: u8 = 0xFF;
+        let dir_scope_bits: Option<(Vec<u8>, Vec<u8>)> = match delta_matchers.as_ref() {
+            Some((add_m, rem_m)) if dir_prefix_diff => {
+                let n = self.dirs.len();
+                let pack = |m: &findx2_policy::CompiledPolicy| -> Vec<u8> {
+                    (0..n)
+                        .into_par_iter()
+                        .map(|d| match self.dir_prefix_for_policy(d as u32) {
+                            Some(p) => {
+                                let (f, c, a) = m.excluded_scopes(&p, true);
+                                (f as u8) | ((c as u8) << 1) | ((a as u8) << 2)
+                            }
+                            None => DIR_SCOPE_UNKNOWN,
+                        })
+                        .collect()
+                };
+                Some((pack(add_m), pack(rem_m)))
+            }
+            _ => None,
+        };
         // 全表复核要逐条解析路径（实测 1420 万条目 ≈ 60–80s 单线程），是「改排除策略
         // 后首启 2–3 分钟不可用」的主因。这里只并行化**判定**，落位仍顺序做：
         // 判定是只读 + 纯 CPU，落位要改 attrs / policy_excluded（不能并行）。
@@ -1743,6 +1788,18 @@ impl IndexStore {
                 let is_dir = e.is_dir_entry();
                 let was_deleted = e.is_deleted();
                 let was_policy = e.attrs & FileEntry::ATTR_POLICY_EXCLUDED != 0;
+                // 目录层查表：前缀型差集规则下，文件的结论 == 父目录的结论，直接比 3-bit 字节，
+                // 相同即跳过（连同路径拼接一起省掉）。
+                if !is_dir {
+                    if let Some((add_bits, rem_bits)) = dir_scope_bits.as_ref() {
+                        let d = e.dir_idx as usize;
+                        if let (Some(a), Some(r)) = (add_bits.get(d), rem_bits.get(d)) {
+                            if *a != DIR_SCOPE_UNKNOWN && a == r {
+                                return (acc, cache);
+                            }
+                        }
+                    }
+                }
                 // 同目录的普通文件共用一次目录解析（卷归属 + 目录路径），
                 // 避免 1400 万次祖先链回溯 —— 这是本函数剩余耗时的主项。
                 if !is_dir && (cache.key != e.dir_idx || !cache.hit) {
@@ -4568,6 +4625,83 @@ allocated: 0,
         }
     }
 
+    /// 目录层查表路径（绝对 DirPrefix 差集）必须与「全表复核」结果完全一致。
+    #[test]
+    fn policy_dir_prefix_diff_table_matches_full_scan() {
+        let noise: Vec<findx2_policy::ExcludeRule> = (0..7)
+            .map(|i| findx2_policy::ExcludeRule {
+                id: format!("noise-{i}"),
+                pattern: findx2_policy::RulePattern::Glob {
+                    base: findx2_policy::Base::AllVolumes,
+                    pattern: format!("**\\__never_match_{i}__\\**"),
+                },
+                scopes: findx2_policy::Scopes::ALL,
+                source: findx2_policy::RuleSource::User,
+                enabled: true,
+                note: String::new(),
+            })
+            .collect();
+        let real = findx2_policy::ExcludeRule {
+            id: "real-prefix".into(),
+            pattern: findx2_policy::RulePattern::DirPrefix {
+                base: findx2_policy::Base::Absolute,
+                path: r"C:\projects\target\debug".into(),
+            },
+            scopes: findx2_policy::Scopes::ALL,
+            source: findx2_policy::RuleSource::User,
+            enabled: true,
+            note: String::new(),
+        };
+        let empty = findx2_policy::IndexPolicy {
+            rules: Vec::new(),
+            ..Default::default()
+        };
+
+        // 参照：一次性套 8 条（>6 ⇒ 全表复核）
+        let mut full = fixture();
+        full.apply_policy(empty.clone()).unwrap();
+        let mut all = noise.clone();
+        all.push(real.clone());
+        let full_delta = full
+            .apply_policy(findx2_policy::IndexPolicy {
+                rules: all.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 增量：先 7 条噪规则，再加 1 条绝对 DirPrefix ⇒ 走目录层查表
+        let mut incr = fixture();
+        incr.apply_policy(empty).unwrap();
+        incr.apply_policy(findx2_policy::IndexPolicy {
+            rules: noise,
+            ..Default::default()
+        })
+        .unwrap();
+        let incr_delta = incr
+            .apply_policy(findx2_policy::IndexPolicy {
+                rules: all,
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert!(
+            !full_delta.file_excluded.is_empty(),
+            "参照组必须真的产生排除，否则本单测没有验证力"
+        );
+        assert_eq!(incr_delta.file_excluded, full_delta.file_excluded);
+        assert_eq!(incr_delta.file_included, full_delta.file_included);
+        assert_eq!(incr_delta.content_excluded, full_delta.content_excluded);
+        assert_eq!(incr_delta.content_included, full_delta.content_included);
+        assert_eq!(incr_delta.archive_excluded, full_delta.archive_excluded);
+        assert_eq!(incr_delta.archive_included, full_delta.archive_included);
+        for idx in 0..full.entries.len() {
+            assert_eq!(
+                full.entries[idx].attrs & FileEntry::ATTR_POLICY_EXCLUDED,
+                incr.entries[idx].attrs & FileEntry::ATTR_POLICY_EXCLUDED,
+                "条目 {idx} 的排除标记必须一致"
+            );
+        }
+    }
     /// 手动跑的规模基准（`--ignored`）：测量 `apply_policy` 全表复核在真实路径深度下的
     /// 吞吐，用来对比并行化前后/不同 RAYON_NUM_THREADS 的开销。
     /// 用法：`RAYON_NUM_THREADS=1 cargo test -p findx2-core --release --lib -- --ignored --nocapture bench_apply_policy`
@@ -4672,5 +4806,127 @@ allocated: 0,
             d2.file_excluded.len()
         );
         assert!(!d1.file_excluded.is_empty());
+    }
+
+    /// 目录层查表 vs 全表复核的规模对比（手动跑）：
+    /// `BENCH_FILES=200000 cargo test -p findx2-core --release --lib -- --ignored --nocapture bench_policy_dir_prefix`
+    #[test]
+    #[ignore]
+    fn bench_policy_dir_prefix_diff() {
+        let n_files: usize = std::env::var("BENCH_FILES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200_000);
+        let mk_dir = |id: u64, parent: u64, name: String| RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name,
+            size: 0,
+            allocated: 0,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0,
+            is_dir: true,
+        };
+        let mk_file = |id: u64, parent: u64, name: String, size: u64| RawEntry {
+            file_id: id,
+            file_id_128: None,
+            parent_id: parent,
+            name,
+            size,
+            allocated: size,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0,
+            is_dir: false,
+        };
+        let mut dirs = vec![mk_dir(1, 0, "proj00".to_string())];
+        let mut files = Vec::with_capacity(n_files);
+        let mut next_id: u64 = 10;
+        for a in 0..20u64 {
+            let da = next_id;
+            next_id += 1;
+            dirs.push(mk_dir(da, 1, format!("proj{a:02}")));
+            for b in 0..10u64 {
+                let db = next_id;
+                next_id += 1;
+                dirs.push(mk_dir(db, da, format!("src{b:02}")));
+                for c in 0..10u64 {
+                    let dc = next_id;
+                    next_id += 1;
+                    dirs.push(mk_dir(dc, db, format!("mod{c:02}")));
+                }
+            }
+        }
+        let leaf_dirs: Vec<u64> = dirs
+            .iter()
+            .filter(|d| d.name.starts_with("mod"))
+            .map(|d| d.file_id)
+            .collect();
+        for i in 0..n_files {
+            let parent = leaf_dirs[i % leaf_dirs.len()];
+            let id = next_id;
+            next_id += 1;
+            files.push(mk_file(
+                id,
+                parent,
+                format!("file{i:07}.txt"),
+                (i % 4096) as u64 * 3,
+            ));
+        }
+        let mut store = IndexBuilder::new(b'C', 1, 7, 3)
+            .build_from_raw(files, dirs, true)
+            .unwrap();
+        let rule = |id: String, pat: findx2_policy::RulePattern| findx2_policy::ExcludeRule {
+            id,
+            pattern: pat,
+            scopes: findx2_policy::Scopes::ALL,
+            source: findx2_policy::RuleSource::User,
+            enabled: true,
+            note: String::new(),
+        };
+        let glob = |i: usize| {
+            rule(
+                format!("nm{i}"),
+                findx2_policy::RulePattern::Glob {
+                    base: findx2_policy::Base::AllVolumes,
+                    pattern: format!("**\\__nm_{i}__\\**"),
+                },
+            )
+        };
+        // 与生产同规模：22 条规则。
+        let base: Vec<_> = (0..22).map(glob).collect();
+        let pol = |rules: Vec<findx2_policy::ExcludeRule>| findx2_policy::IndexPolicy {
+            rules,
+            ..findx2_policy::IndexPolicy::default()
+        };
+        store.apply_policy(pol(base.clone())).unwrap();
+        // A：新增一条绝对 DirPrefix（差集 1 条 ⇒ 目录层查表）
+        let mut with_prefix = base.clone();
+        with_prefix.push(rule(
+            "dir-prefix".into(),
+            findx2_policy::RulePattern::DirPrefix {
+                base: findx2_policy::Base::Absolute,
+                path: r"C:\proj00\src03".into(),
+            },
+        ));
+        let t = std::time::Instant::now();
+        let d_dir = store.apply_policy(pol(with_prefix)).unwrap();
+        let dir_ms = t.elapsed().as_millis();
+        // B：换成另一套 22 条规则（差集 44 条 ⇒ 全表复核基线）
+        let swapped: Vec<_> = (100..122).map(glob).collect();
+        let t = std::time::Instant::now();
+        let _ = store.apply_policy(pol(swapped)).unwrap();
+        let full_ms = t.elapsed().as_millis();
+        println!(
+            "BENCH_DIR_PREFIX entries={} dirs={} threads={} dir_table={}ms(排除 {}) full_scan={}ms",
+            store.entries.len(),
+            store.dirs.len(),
+            rayon::current_num_threads(),
+            dir_ms,
+            d_dir.file_excluded.len(),
+            full_ms
+        );
     }
 }

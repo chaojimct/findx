@@ -822,3 +822,26 @@
 **等价性单测（新增 `policy_rule_diff_skip_matches_full_scan`）**：同一组 8 条规则，一路「7 条噪规则 + 后加 1 条真规则」（走差集跳过），一路「一次性套 8 条」（>6 走全表），断言 6 个 delta 列表逐项相等、且每条目 `ATTR_POLICY_EXCLUDED` 完全一致。
 
 **实测**：`cargo test -p findx2-core --lib` → **144 passed / 11 ignored**；`findx2-service` release 构建通过。生产部署与探针计时**待用户在场（UAC）**，本轮不编造生产数字。
+## 02:00–02:35（12-29）策略复核再降一档：目录层查表（绝对 DirPrefix 差集不再拼 1400 万条路径）
+
+上一轮的「只算规则差集」解决了「不必匹配 22–44 条规则」，但**每条目仍要拼一条完整路径**（卷前缀 + 目录 + 名字），这才是剩余的主项。
+
+**关键观察**：`DirPrefix + Base::Absolute` 这类规则的命中判定与 `is_dir` 无关，且「命中某目录 ⇒ 命中其全部子孙」（`under_prefix` 按分隔符边界判断）。所以**文件条目的结论完全等于它父目录（`entries[].dir_idx`，即 `dirs` 下标）的结论**。于是可以只在 **210 万目录**层判一次，把结果打成 3-bit 字节（file / content / archive），文件条目直接查表比字节 —— 一方面差集结论相等即跳过，另一方面连路径拼接都省了。这正是此前「受影响范围用 dirs 父链位图定位」那条思路的可用形态（不需要真的建子树位图，因为前缀规则天然对子孙成立）。
+
+**改动**（`crates/findx2-core/src/index.rs`）：
+- `rules_are_dir_prefix_only()`：判定差集规则是否全是 `DirPrefix{base: Absolute}`。
+- `apply_policy`：差集 ≤6 条且全是绝对 DirPrefix 时，先对 `0..dirs.len()` 并行算出新增/删除两个 matcher 的 3-bit 结论（`DIR_SCOPE_UNKNOWN=0xFF` 表示该目录取不到快路径，退回逐条目）；fold 内文件条目先按 `dir_idx` 查表，两边字节相等（且非 0xFF）即直接跳过。
+- 其余情况（glob、regex、混合、差集>6）行为完全不变，仍走逐条目路径判定。
+
+**等价性单测**：`policy_dir_prefix_diff_table_matches_full_scan` —— 参照组一次性套 8 条（>6 ⇒ 全表复核），增量组先 7 条噪规则再加 1 条绝对 DirPrefix（⇒ 走目录层查表），断言 6 个 delta 列表逐项相等、且每条目 `ATTR_POLICY_EXCLUDED` 一致，并断言参照组确实产生了排除（否则单测没有验证力）。
+
+**实测（release，20 线程，`bench_policy_dir_prefix_diff`）**：
+
+| 规模 | 全表复核 | 目录层查表 | 倍数 |
+|---|---|---|---|
+| 202,221 条目 / 2,221 目录（排除 1,011） | 159 ms | 4 ms | ~40× |
+| 2,002,221 条目 / 2,221 目录（排除 10,011） | 1,502 ms | 21 ms | ~71× |
+
+即条目侧成本已接近线性可忽略（200 万条目 21ms）；生产 1425 万条目 ≈ 150ms 量级，剩下的是 210 万目录各算一次前缀路径（fixture 目录少，故生产目录侧预计几秒）。**生产真实计时仍待用户在场上线后跑 `p2-policy-timing.ps1`，本轮不编造生产数字。**
+
+`cargo test -p findx2-core --lib` → **145 passed / 12 ignored**；`findx2-service` release 构建通过。
