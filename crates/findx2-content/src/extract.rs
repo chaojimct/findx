@@ -648,8 +648,49 @@ pub fn extract_text(path: &Path) -> Result<ExtractedText> {
     }
 }
 
-fn extract_text_inner(path: &Path) -> Result<ExtractedText> {
+/// 带句柄的抽取入口：调用方已经把文件打开（构建期的顺序预热本来就要打开一次），
+/// 这里把同一个句柄交给抽取器，避免「预热一次 open + worker 再 open 一次」。
+///
+/// 只有 PDF 走这条路：worker 是独立进程，靠 `DuplicateHandle` 收句柄后整篇读入
+/// 再交给 pdfium；Office/ODF 由 `office_pool` 自己复制句柄（它已有同款机制），
+/// 其它格式（纯文本/图片）本来就整读字节，句柄用不上。
+pub fn extract_text_with_file(path: &Path, file: Option<std::fs::File>) -> Result<ExtractedText> {
     let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let Some(file) = file else {
+        return extract_text(path);
+    };
+    if ext != "pdf" {
+        // 句柄在这里无价值（Office 池自己复制句柄），直接关掉走原路径。
+        drop(file);
+        return extract_text(path);
+    }
+    let ext2 = ext.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        use std::io::Seek;
+        let mut file = file;
+        // 预热已把整个文件顺序读过一次，读位置停在末尾；worker 侧要从头读。
+        let _ = file.seek(std::io::SeekFrom::Start(0));
+        crate::office::extract_pdf_with_file(path, Some(file)).map(|text| {
+            let raw = text.len() as u64;
+            finish(path, &ext2, text, raw, (0, 0))
+        })
+    }));
+    match result {
+        Ok(Ok(t)) => Ok(t),
+        Ok(Err(e)) => sniff_retry(path, &ext, e),
+        Err(_) => sniff_retry(
+            path,
+            &ext,
+            Error::Extract(path.display().to_string(), "extractor panic".into()),
+        ),
+    }
+}
+
+fn extract_text_inner(path: &Path) -> Result<ExtractedText> {    let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())

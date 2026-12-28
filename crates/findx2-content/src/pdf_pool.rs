@@ -195,6 +195,30 @@ impl PdfPool {
         })
     }
 
+    /// 用**调用方已经打开的句柄**抽取：worker 不再按路径二次打开。
+    ///
+    /// 为什么值这个复杂度：冷盘上按路径打开要逐级解析目录项（实测 30 ms/篇，
+    /// 是预热阶段 read 的 3.7 倍），而构建侧为了顺序预热本来就要打开一次。
+    /// 一次 open 复用给 worker，等于把每篇 PDF 的握手成本砍掉一半。
+    /// 句柄以只读方式复制进 worker（`DuplicateHandle`），worker 只读它不持有路径。
+    pub fn extract_opt_handle(&self, path: &Path, file: std::fs::File) -> Result<Option<String>> {
+        let mut worker = self.checkout()?;
+        let handle = match crate::sandbox::duplicate_file_to_child(&worker.child, &file) {
+            Ok(h) => h,
+            Err(e) => {
+                self.checkin(worker, true);
+                return Err(Error::Extract(
+                    path.display().to_string(),
+                    format!("句柄传入 pdf worker 失败: {e}"),
+                ));
+            }
+        };
+        let job = format!("\x01{handle:016x}").into_bytes();
+        let r = run_job(&mut worker, &job);
+        self.checkin(worker, r.is_ok());
+        r
+    }
+
     fn checkout(&self) -> Result<Worker> {
         let mut st = self.inner.lock().expect("pdf pool 锁中毒");
         if st.disabled {
@@ -409,6 +433,40 @@ trailer<</Root 1 0 R>>";
         let pool = global().expect("worker 存在时池应可用");
         let text = pool.extract(&p).expect("最小 PDF 应解出文本");
         assert!(text.contains("hello pool"), "{text:?}");
+    }
+
+    #[test]
+    fn pool_handle_path_matches_path_path_even_after_warm_read() {
+        if worker_exe_for_test().is_none() {
+            eprintln!("SKIP: pdf-worker 未构建（先 cargo build -p findx2-cli --bin pdf-worker）");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("tiny-handle.pdf");
+        std::fs::write(&p, TINY_PDF).unwrap();
+        let pool = global().expect("worker 存在时池应可用");
+        let by_path = pool.extract(&p).expect("路径主路径应解出文本");
+
+        // 模拟构建期的预热：整篇读到 EOF 后才把句柄交出去。
+        // 若 worker 侧没有 seek(0)，read_to_end 会立刻 EOF，这里必然拿不到文本。
+        use std::io::Read;
+        let mut f = std::fs::File::open(&p).unwrap();
+        let mut sink = Vec::new();
+        f.read_to_end(&mut sink).unwrap();
+        assert_eq!(sink.len(), TINY_PDF.len());
+
+        let by_handle = pool
+            .extract_opt_handle(&p, f)
+            .expect("句柄路径不应返回基础设施错误")
+            .expect("读到 EOF 后仍应解出文本（worker 必须 seek 回 0）");
+        assert!(
+            by_handle.contains("hello pool"),
+            "句柄路径解出的文本应与路径路径一致: {by_handle:?}"
+        );
+        assert_eq!(
+            by_handle, by_path,
+            "同一篇 PDF 的句柄路径与路径路径必须给出完全一致的结果"
+        );
     }
 
     #[test]

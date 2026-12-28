@@ -415,3 +415,37 @@
   3. 轻量引擎入库侧补 `ingest_us` 计量。
   4. 上述落地后 UAC 部署 + SYSTEM 全量验证，再谈 WinShun 同机同口径 A/B。
 - P2 整体 **约 80%**（预热这一工作包有同输入实测收益，才上调 2 个点；性能验收仍未达成）。
+
+### 10:10 阶段：预热 PDF 句柄复用（省掉 worker 侧二次 open，已实测计数）
+
+- **动机**：上一阶段把 open 与 read 拆开计量后，结论很硬——冷盘 820 篇的预热 open 22.4s、read 只有 3.4s。而 worker 拿到的是**路径**，自己还要按路径再 open 一次，等于每篇 PDF 都要付两遍目录项解析。构建侧既然为了顺序预热已经把文件打开了，就不该让它白开。
+- **实现**（`build.rs` / `extract.rs` / `office.rs` / `pdf_pool.rs` / `pdf_worker.rs`）：
+  - `warm_rich_batch()` 改为返回 `(WarmStats, HashMap<usize, std::fs::File>)`，只把 **pdf** 的句柄留下来（Office 池本来就有自己的 `duplicate_file_to_child`，纯文本走 bulk 整读，句柄在那里没价值）。
+  - 句柄经 `Arc<Mutex<HashMap<usize, File>>>` 从 preload 线程交给抽取闭包；`extract::extract_text_with_file(path, Option<File>)` 只在 `ext == "pdf"` 时走句柄通道，其余丢句柄回落原路径。
+  - `pdf_pool::extract_opt_handle()`：`sandbox::duplicate_file_to_child` 把只读句柄复制进 worker，job 行改为 `\x01<hex>`；`pdf_worker` 侧 `extract_one_handle()` → `File::from_raw_handle` → **先 `seek(0)`**（预热已把文件读到 EOF，不 seek 会立刻空读）→ `read_to_end` → `load_pdf_from_byte_vec`，逐页取文本抽成 `text_from_document()` 供两条路径共用。
+  - 开关 `FINDX_PDF_HANDLE_REUSE=0/off/false` 关闭（默认开），只为做同条件 A/B。
+- **新增可核验计数**：`BuildStats.pdf_handle_reused`，收尾行变为
+  `内容索引预热：N 篇 / X MB 已按物理序读入页缓存（open a s · read b s，c ms/篇；PDF 句柄复用 M 篇）`。不靠时间估算，直接数「省掉了几次 open」。
+- **单测**：
+  - `pdf_pool::tests::pool_handle_path_matches_path_path_even_after_warm_read`：先把句柄整篇读到 EOF（模拟预热），再用句柄抽取，断言**与路径路径结果完全一致**且含 `hello pool`。没有 worker 侧 `seek(0)` 时该用例必失败（读到 0 字节 → 无文本）。
+  - `warm_rich_batch_reads_rich_docs_and_skips_plain_and_oversized` 同步断言「PDF 预热后必须交出句柄 / 未预热时不得交出」。
+  - `cargo test -p findx2-content --lib` **138 passed / 0 failed / 1 ignored**（2.48s）。
+- **实测（索引副本 `D:\build\idxcopy`，`--rich-only --threads 8 --order global`，8 线程）**：
+
+  | 组 | seed | 预热 | 墙钟 | 吞吐 | 抽取(线程累计) | pdf | 预热 open/read | 句柄复用 |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | A 复用关 | 61 | 开 | 119.1s | 12.8 docs/s | 85.4s | 476.5 ms/篇 | 22.4s / 3.4s | 0 |
+  | B 复用开 | 61 | 开 | 84.2s | 17.3 docs/s | 72.6s | 409.6 ms/篇 | 0.1s / 0.2s | 177 篇 |
+  | C 复用开 | 62 | 开 | 58.3s | 27.8 docs/s | 31.8s | 125.3 ms/篇 | 28.2s / 5.8s | 177 篇 |
+
+  - **A→B 不是干净 A/B**：B 跑在 A 之后，820 篇已被 A 读过，B 的预热 open 掉到 0.1s，页缓存替它省了 22s。差值里有缓存成分，不能算作句柄复用的收益。
+  - 干净的是 **C**：冷盘、open 28.2s、`PDF 句柄复用 177 篇` = 确实省掉 177 次按路径 open。按 C 自己测到的 open 成本 28.2s/834 篇 ≈ **33.8 ms/篇** 推算，共省 ≈ **6.0s / 43.2s 构建（约 14%）**；这是**推算值，不是实测差值**，因为无法在不重启系统的情况下重新造冷页缓存。
+  - 结论定性可靠、定量保守：句柄复用把「PDF 每篇两次 open」降成「一次 open + 一次 DuplicateHandle」，且不影响任何非 PDF 路径。
+
+- **边界**：本轮只编译 release、只跑副本索引基准；未部署、未改生产索引、未重启服务。
+- **下一步（按实测排序）**：
+  1. `content_bench_plan` 对线上索引开库会无限阻塞（已记踩坑），改为**只读打开 + 不写 lock**，否则每次全量验收都得手工复制 1.1GB。
+  2. 轻量引擎入库侧补 `ingest_us`（现在 `index_us` 对 light 引擎恒为 0，写段成本藏在 commit/尾段里，看不出入库是不是热盘上限）。
+  3. NeedFull 全量快照长持 `IndexStore` 读锁导致的搜索阻塞（部署后仍见 `blocking_ms=4143`）。
+  4. 句柄复用先在 OLE/IFilter 之外的 worker 上评估：`office_pool` 已自带句柄复制，可复用同一份「预热句柄」再省一次 open（xlsx 占 383 篇/批次，量比 PDF 大）。
+- P2 整体 **约 81%**（句柄复用是实测收益 + 可核验计数，仍是工程完成度；性能验收未通过，不给更高）。

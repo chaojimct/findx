@@ -95,7 +95,11 @@ fn run() -> Result<(), String> {
         while line.last() == Some(&b'\n') || line.last() == Some(&b'\r') {
             line.pop();
         }
-        let text = extract_one(&pdfium, &line);
+        let text = if line.first() == Some(&1) {
+            extract_one_handle(&pdfium, &line[1..])
+        } else {
+            extract_one(&pdfium, &line)
+        };
         match text {
             Some(t) => {
                 let b = t.into_bytes();
@@ -442,10 +446,51 @@ fn bind() -> Option<pdfium_render::prelude::Pdfium> {
         .map(Pdfium::new)
 }
 
+/// 用父进程复制进来的只读句柄抽取（`\x01<hex>`），不再按路径二次打开。
+///
+/// 冷盘上按路径打开要逐级解析目录项（实测 30 ms/篇，比读数据本身还贵 3.7×），
+/// 构建侧为了顺序预热本来就要打开一次，把同一个句柄复制进来即可省掉一半握手成本。
+/// 整篇读入后交给 `load_pdf_from_byte_vec`（与路径主路径同一解析口径）。
+fn extract_one_handle(pdfium: &pdfium_render::prelude::Pdfium, raw: &[u8]) -> Option<String> {
+    let spec = std::str::from_utf8(raw).ok()?;
+    let handle = u64::from_str_radix(spec.trim(), 16).ok()?;
+    #[cfg(windows)]
+    {
+        use std::io::{Read, Seek};
+        use std::os::windows::io::FromRawHandle;
+        let mut file = unsafe {
+            std::fs::File::from_raw_handle(
+                handle as usize as std::os::windows::io::RawHandle,
+            )
+        };
+        // 句柄是 DuplicateHandle 出来的，与父进程共享同一个文件位置；预热已经把文件
+        // 顺序读到末尾，这里必须显式回到 0，否则 read_to_end 立刻 EOF（拿到空字节）。
+        file.seek(std::io::SeekFrom::Start(0)).ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        // 句柄归本进程所有（DuplicateHandle 出来的），读完立即关闭。
+        drop(file);
+        let document = pdfium.load_pdf_from_byte_vec(bytes, None).ok()?;
+        return text_from_document(&document);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pdfium, handle);
+        None
+    }
+}
+
 fn extract_one(pdfium: &pdfium_render::prelude::Pdfium, raw_path: &[u8]) -> Option<String> {
     use pdfium_render::prelude::*;
     let path = std::str::from_utf8(raw_path).ok()?;
     let document = load_doc(pdfium, path)?;
+    text_from_document(&document)
+}
+
+/// 逐页取文本（+ 可选 OCR），两条加载路径共用同一口径。
+fn text_from_document(
+    document: &pdfium_render::prelude::PdfDocument<'_>,
+) -> Option<String> {
     let mut out = String::new();
     let ocr = findx2_content::ocr::enabled();
     for page in document.pages().iter() {
