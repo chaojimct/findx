@@ -5625,4 +5625,287 @@ allocated: 0,
             full_ms
         );
     }
+
+    // -----------------------------------------------------------------------
+    // 真实生产库上的等价性 / 耗时实测（手动跑，绝不改生产）
+    // -----------------------------------------------------------------------
+
+    /// 用生产索引的**副本**验证「差集增量 == 全表复核」并打印真实耗时。
+    ///
+    /// 用法（先拷副本，绝不动生产库）：
+    /// ```text
+    /// Copy-Item C:\ProgramData\FindX\index.bin D:\build\p2-real-store\index.bin
+    /// Copy-Item C:\ProgramData\FindX\index.bin.policy.json D:\build\p2-real-store\index.bin.policy.json
+    /// $env:FINDX_P2_REAL_INDEX='D:\build\p2-real-store\index.bin'
+    /// cargo test -p findx2-core --release --lib -- --ignored --nocapture verify_policy_real_store_equivalence
+    /// ```
+    /// 只在内存里 apply，函数返回即丢弃，不写任何文件。
+    #[test]
+    #[ignore]
+    fn verify_policy_real_store_equivalence() {
+        let Ok(raw) = std::env::var("FINDX_P2_REAL_INDEX") else {
+            eprintln!("未设置 FINDX_P2_REAL_INDEX，跳过真实库实测");
+            return;
+        };
+        let path = std::path::PathBuf::from(raw);
+        let policy_old = crate::policy_io::load(&path).expect("读策略边车 index.bin.policy.json");
+        let t = std::time::Instant::now();
+        let mut store = crate::persist::load_index_bin(&path).expect("加载真实索引副本");
+        let load_ms = t.elapsed().as_millis();
+        let entries = store.entries.len();
+        let dirs = store.dirs.len();
+        // 真实快照里**没有**带 ATTR_POLICY_EXCLUDED 的条目（load 后 policy_excluded=0），
+        // 即持久化时并不落策略排除位；生产的做法是启动时用边车策略 apply 一遍。所以这里
+        // 先做同样的一件事，把状态带到「旧策略已生效」，再测增量 —— 否则 oracle 会把
+        // 现有 22 条规则命中的 400 万条目全算成「新增排除」，得出的对比没有意义。
+        let t = std::time::Instant::now();
+        let warm = store
+            .apply_policy(policy_old.clone())
+            .expect("首次应用基线策略");
+        let warm_ms = t.elapsed().as_millis();
+        let base_excl = store.policy_excluded.len();
+        println!(
+            "REAL entries={entries} dirs={dirs} rules={} load_ms={load_ms} baseline_apply_ms={warm_ms} \
+             baseline_file_excl={} policy_excluded={base_excl}",
+            policy_old.rules.len(),
+            warm.file_excluded.len()
+        );
+
+        // 从「旧策略已生效」出发，按真实用法走三步：
+        // 先加 1 条（走 needle + 差集 matcher 档），再加 6 条（>6 条关掉差集 matcher，纯 needle），
+        // 最后把 7 条一起删掉（反向、走 removed 侧），并核对排除集精确回到基线。
+        let n_rules = policy_old.rules.len();
+        let add = |ids: &[&str]| -> Vec<findx2_policy::ExcludeRule> {
+            ids.iter()
+                .map(|id| {
+                    let name = id.trim_start_matches("probe:");
+                    findx2_policy::ExcludeRule {
+                        id: (*id).to_string(),
+                        pattern: findx2_policy::RulePattern::Glob {
+                            base: findx2_policy::Base::AllVolumes,
+                            pattern: format!("**\\{name}\\**"),
+                        },
+                        scopes: findx2_policy::Scopes::ALL,
+                        source: findx2_policy::RuleSource::User,
+                        enabled: true,
+                        note: "P2 真实库等价性实测".into(),
+                    }
+                })
+                .collect()
+        };
+
+        // T1 的规则名不硬编码：真实库里不一定有 obj/dist 这些目录，先挑一个在真机上确实能
+        // 命中的目录名（命中判据用独立 oracle 全表复核算，不依赖被测快路径），避免跑出空 delta 的假绿。
+        let candidates = [
+            "obj", "dist", "logs", ".idea", "venv", ".venv", "build", "out", "cache", ".gradle", "tmp",
+        ];
+        let mut chosen = None;
+        for c in candidates {
+            let id = format!("probe:{c}");
+            let mut probe = policy_old.clone();
+            probe.rules.extend(add(&[id.as_str()]));
+            let (d, _) = oracle_only(&mut store, &policy_old, &probe);
+            if !d.is_empty() {
+                println!("REAL 选中候选目录名 `{c}`（oracle 非空）");
+                chosen = Some(c);
+                break;
+            }
+        }
+        let chosen = chosen.expect("真实库里这些候选目录名都没命中，无法构造非空 delta");
+
+        let mut policy_1 = policy_old.clone();
+        policy_1.rules.extend(add(&[format!("probe:{chosen}").as_str()]));
+        policy_1.revision = policy_old.revision + 1;
+        assert_eq!(policy_1.rules.len(), n_rules + 1);
+        assert_real_store_transition(&mut store, &policy_old, &policy_1, "T1 加 1 条 glob 规则");
+
+        let mut policy_2 = policy_1.clone();
+        policy_2.rules.extend(add(&[
+            "probe:dist",
+            "probe:.venv",
+            "probe:venv",
+            "probe:.idea",
+            "probe:logs",
+            "probe:.gradle",
+        ]));
+        policy_2.revision = policy_old.revision + 2;
+        assert_eq!(policy_2.rules.len(), n_rules + 7);
+        assert_real_store_transition(&mut store, &policy_1, &policy_2, "T2 再加 6 条（>6 关闭差集 matcher）");
+
+        assert_real_store_transition(&mut store, &policy_2, &policy_old, "T3 全部删回原策略");
+        assert_eq!(
+            store.policy_excluded.len(),
+            base_excl,
+            "加规则再全部删掉后，排除集没回到基线（{} != {base_excl}）",
+            store.policy_excluded.len()
+        );
+        println!("REAL round_trip policy_excluded={base_excl} 已精确还原");
+    }
+
+    /// 在真实库上跑一次「oracle 全表复核 → apply_policy 增量」，断言两者逐项相等并打印耗时。
+    fn assert_real_store_transition(
+        store: &mut IndexStore,
+        old_policy: &findx2_policy::IndexPolicy,
+        new_policy: &findx2_policy::IndexPolicy,
+        tag: &str,
+    ) {
+        let old_m = matcher_for_policy(store, old_policy);
+        let new_m = matcher_for_policy(store, new_policy);
+        let t = std::time::Instant::now();
+        let oracle = real_store_full_scan(store, &old_m, &new_m);
+        let oracle_ms = t.elapsed().as_millis();
+        let t = std::time::Instant::now();
+        let fast = store.apply_policy(new_policy.clone()).expect("apply_policy");
+        let fast_ms = t.elapsed().as_millis();
+        println!(
+            "REAL [{tag}] entries={} oracle_full_scan={oracle_ms}ms delta_apply={fast_ms}ms \
+             file_excl={} file_incl={} content_excl={} content_incl={} archive_excl={} archive_incl={}",
+            store.entries.len(),
+            fast.file_excluded.len(),
+            fast.file_included.len(),
+            fast.content_excluded.len(),
+            fast.content_included.len(),
+            fast.archive_excluded.len(),
+            fast.archive_included.len()
+        );
+        assert!(
+            !fast.is_empty(),
+            "[{tag}] 增量结果为空（规则没带来任何变化），这条实测没有意义"
+        );
+        assert_delta_equal(store, tag, oracle, fast);
+    }
+
+    /// 只算 oracle，不 apply（用于挑一个在真实库里确实命中的候选规则）。
+    fn oracle_only(
+        store: &mut IndexStore,
+        old_policy: &findx2_policy::IndexPolicy,
+        new_policy: &findx2_policy::IndexPolicy,
+    ) -> (PolicyDelta, u128) {
+        let old_m = matcher_for_policy(store, old_policy);
+        let new_m = matcher_for_policy(store, new_policy);
+        let t = std::time::Instant::now();
+        let d = real_store_full_scan(store, &old_m, &new_m);
+        (d, t.elapsed().as_millis())
+    }
+
+    fn matcher_for_policy(
+        store: &mut IndexStore,
+        policy: &findx2_policy::IndexPolicy,
+    ) -> std::sync::Arc<findx2_policy::CompiledPolicy> {
+        let saved = store.policy.clone();
+        store.policy = policy.clone();
+        let m = store.compile_policy().expect("编译策略");
+        store.policy = saved;
+        std::sync::Arc::new(m)
+    }
+
+    /// 与全表复核完全同语义的参照实现（不经过差集/目录层/名字兜底任何一条快路径）。
+    fn real_store_full_scan(
+        store: &IndexStore,
+        old_m: &findx2_policy::CompiledPolicy,
+        new_m: &findx2_policy::CompiledPolicy,
+    ) -> PolicyDelta {
+        // 每条目一行结论，顺序回收后再拼 delta（并行只读，落位仍顺序）。
+        let rows: Vec<(u8, u8, u8)> = (0..store.entries.len())
+            .into_par_iter()
+            .map(|idx| {
+                let e = &store.entries[idx];
+                let is_dir = e.is_dir_entry();
+                let Ok(path) = store.entry_display_path(idx) else {
+                    return (0u8, 0u8, 0u8);
+                };
+                let (old_f, old_c, old_a) = old_m.excluded_scopes(&path, is_dir);
+                let (new_f, new_c, new_a) = new_m.excluded_scopes(&path, is_dir);
+                let (mut c, mut a) = (0u8, 0u8);
+                let mut f = 0u8;
+                if !is_dir {
+                    if (old_f || old_c) != (new_f || new_c) {
+                        c = if new_f || new_c { 1 } else { 2 };
+                    }
+                    if (old_f || old_a) != (new_f || new_a) {
+                        a = if new_f || new_a { 1 } else { 2 };
+                    }
+                }
+                let was_deleted = e.is_deleted();
+                let was_policy = e.attrs & FileEntry::ATTR_POLICY_EXCLUDED != 0;
+                if !was_deleted && !was_policy && new_f {
+                    f = 1;
+                } else if was_policy && !new_f {
+                    f = 2;
+                }
+                (f, c, a)
+            })
+            .collect();
+        let mut delta = PolicyDelta::default();
+        for (idx, (f, c, a)) in rows.into_iter().enumerate() {
+            let idx = idx as u32;
+            match f {
+                1 => delta.file_excluded.push(idx),
+                2 => delta.file_included.push(idx),
+                _ => {}
+            }
+            match c {
+                1 => delta.content_excluded.push(idx),
+                2 => delta.content_included.push(idx),
+                _ => {}
+            }
+            match a {
+                1 => delta.archive_excluded.push(idx),
+                2 => delta.archive_included.push(idx),
+                _ => {}
+            }
+        }
+        delta
+    }
+
+    fn assert_delta_equal(
+        store: &IndexStore,
+        tag: &str,
+        mut oracle: PolicyDelta,
+        mut fast: PolicyDelta,
+    ) {
+        let sort_all = |d: &mut PolicyDelta| {
+            d.file_excluded.sort_unstable();
+            d.file_included.sort_unstable();
+            d.content_excluded.sort_unstable();
+            d.content_included.sort_unstable();
+            d.archive_excluded.sort_unstable();
+            d.archive_included.sort_unstable();
+        };
+        sort_all(&mut oracle);
+        sort_all(&mut fast);
+        for (name, a, b) in [
+            ("file_excluded", &oracle.file_excluded, &fast.file_excluded),
+            ("file_included", &oracle.file_included, &fast.file_included),
+            ("content_excluded", &oracle.content_excluded, &fast.content_excluded),
+            ("content_included", &oracle.content_included, &fast.content_included),
+            ("archive_excluded", &oracle.archive_excluded, &fast.archive_excluded),
+            ("archive_included", &oracle.archive_included, &fast.archive_included),
+        ] {
+            if a == b {
+                continue;
+            }
+            // 只打差异摘要与几条样本路径，别把几万个下标刷进日志。
+            let sa: std::collections::BTreeSet<u32> = a.iter().copied().collect();
+            let sb: std::collections::BTreeSet<u32> = b.iter().copied().collect();
+            let only_oracle: Vec<u32> = sa.difference(&sb).copied().take(5).collect();
+            let only_fast: Vec<u32> = sb.difference(&sa).copied().take(5).collect();
+            println!(
+                "REAL [{tag}] {name} 不一致：oracle={} fast={} 仅oracle有={} 仅fast有={}",
+                a.len(),
+                b.len(),
+                sa.difference(&sb).count(),
+                sb.difference(&sa).count()
+            );
+            for (label, list) in [("仅oracle", &only_oracle), ("仅fast", &only_fast)] {
+                for idx in list {
+                    let p = store
+                        .entry_display_path(*idx as usize)
+                        .unwrap_or_else(|e| format!("<路径解析失败 {e}>"));
+                    println!("  {label}: {idx} {p}");
+                }
+            }
+            panic!("[{tag}] {name} 不一致");
+        }
+    }
 }

@@ -914,3 +914,35 @@
 `ipc_dispatch` 的 `PolicySet` 分支现在打印一行 `policy_set 完成`：`apply_ms`（策略复核，含目录层
 查表）、`sidecar_ms`（`policy_io::save` + `mark_applied`）、以及六个 delta 长度。生产 35s 到底
 是复核还是边车/下游，部署后看这一行即可，不再靠猜。纯观测改动，行为不变。
+## 05:40（12-29）真实生产快照上的等价性与耗时实测（不是合成语料）
+
+新增手动测试 `index::policy_tests::verify_policy_real_store_equivalence`（`#[ignore]`）：把生产
+`C:\ProgramData\FindX\index.bin` 拷一份到 `D:\build\p2-real-store`，加载后**只在内存里** apply，
+不写任何文件、不碰生产。用法写在测试注释里。
+
+**真实快照**：606.5 MiB / v7 / 条目 **9,578,285** / 目录 **1,477,121**，加载 1.33–1.40s。
+
+**一个之前没记档的真实语义**：持久化的 `index.bin` **不落策略排除位** —— 加载后
+`policy_excluded=0`，而边车 `policy-applied.json` 记的是 `excluded_count=4,950,229`。也就是说
+生产的排除状态是**启动时用边车策略 apply 出来**的，不是从文件里读回来的（这也解释了「首启慢」）。
+所以实测探针改策略时，起点是「旧策略已生效」；测试里也用一次 `apply_policy(旧策略)` 把状态带到
+同一水平（本机 958 万条目 **5,778 ms**，排除 3,961,529 条）。
+
+**三次转移，每次都与独立 oracle（逐条目 `entry_display_path` + `CompiledPolicy::excluded_scopes`
+全表复核，不走 needle / 差集 matcher / 名字兜底任何快路径）逐项比对**：
+
+| 转移 | 全表复核 | 增量 apply | 结果 | delta |
+|---|---|---|---|---|
+| T1 加 1 条 `**\obj\**`（needle + 差集 matcher） | 8,961 ms | **1,276 ms** | 逐项相等 | file_excl 13,708 / content_excl 11,518 |
+| T2 再加 6 条（>6 关闭差集 matcher，纯 needle） | 10,805 ms | **2,276 ms** | 逐项相等 | file_excl 270,378 / content_excl 165,315 |
+| T3 7 条全删（反向走 removed 侧） | 11,101 ms | **3,224 ms** | 逐项相等 | file_incl 284,086 / content_incl 176,833 |
+
+T3 之后 `policy_excluded` 精确回到 3,961,529（加规则→删规则完全可逆，等价性不是"看起来差不多"）。
+
+**结论**：真实 958 万条目上，改排除策略从全表复核 9–11s 降到 1.3–3.2s，且与全表复核**逐条目
+bit 级相等**。真实库比合成基准慢（合成 16M 条目表 358ms）是因为受影响子树要逐条精确判定
+（T2 就是 27 万条真实文件）并落 delta 向量，这部分开销是必要的、不可省的。
+
+顺带发现：条目口径不一致 —— status 报 `entry_count=14,255,243`，而文件里只有 9,578,285 条，
+差额 ≈ 被策略排除/墓碑的那部分（sidecar 4,950,229）。以文件为准做实测，勿用 status 数字当
+「参与复核的条目数」。
