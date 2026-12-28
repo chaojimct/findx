@@ -105,8 +105,8 @@ const DIRTY_CAP: usize = 8192;
 /// CLOSE 后等待写句柄完全落稳再 commit（1–2 s settle 口径内）。
 const CLOSE_SETTLE_MS: u64 = 1200;
 /// 单次搜索最多直读的脏文档数 / 总时间预算 / 单文件大小上限（避免慢盘长尾拖死搜索）。
-const DIRTY_DIRECT_MAX_FILES: usize = 24;
-const DIRTY_DIRECT_BUDGET_MS: u64 = 120;
+const DIRTY_DIRECT_MAX_FILES: usize = 8;
+const DIRTY_DIRECT_BUDGET_MS: u64 = 60;
 
 /// 增量每批 commit 都会落一个新段。段数超过这个阈值就后台做一次分层合并，
 /// 否则一天编辑下来段数会从十几涨到几百（实测 15 → 437），冷启动触页与
@@ -150,7 +150,9 @@ fn maybe_spawn_segment_merge(index: &Arc<findx2_content::ContentIndex>) {
         CONTENT_MERGE_IN_FLIGHT.store(false, Ordering::SeqCst);
     }
 }
-const DIRTY_DIRECT_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// 单文件直读上限。超过这个体积的脏文件不再现场解压：它必然早已被增量 worker 写进索引，
+/// 而现场解压一个 32MB 的 pdf/docx 就要几百毫秒，会把每条查询都拖慢。
+const DIRTY_DIRECT_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 fn dirty_map() -> &'static Mutex<HashMap<(u8, u64), DirtyDoc>> {
     static D: OnceLock<Mutex<HashMap<(u8, u64), DirtyDoc>>> = OnceLock::new();
@@ -762,8 +764,9 @@ impl findx2_core::ContentSearch for DirtyContentSearch {
             return Ok(hits);
         }
         let dirty = dirty_snapshot();
+        let dirty_len = dirty.len();
         if dirty.is_empty() {
-            if inner_ms >= 300 {
+            if inner_ms >= 120 {
                 tracing::info!(
                     kind = "content_search_slow",
                     query = query,
@@ -775,12 +778,18 @@ impl findx2_core::ContentSearch for DirtyContentSearch {
             }
             return Ok(hits);
         }
-        let t1 = std::time::Instant::now();
+        let t_resolve = std::time::Instant::now();
         let mut candidates = Vec::new();
+        // 解析上限：脏集合可能有几百上千条（今天编辑/重建的残留），逐条 `resolve_dirty_target`
+        // 是「查 FRN → 拼全路径」的随机访问，实测每条 0.2–1ms；只看前若干个就够，
+        // 否则每条查询都要为几十万条无关脏文件付固定成本。
+        const DIRTY_RESOLVE_ATTEMPTS: usize = 64;
+        let mut attempts = 0usize;
         for ((vol, frn), _) in dirty {
-            if candidates.len() >= DIRTY_DIRECT_MAX_FILES {
+            if candidates.len() >= DIRTY_DIRECT_MAX_FILES || attempts >= DIRTY_RESOLVE_ATTEMPTS {
                 break;
             }
+            attempts += 1;
             if let Some((vol_key, path)) = self
                 .engine
                 .as_ref()
@@ -790,6 +799,7 @@ impl findx2_core::ContentSearch for DirtyContentSearch {
             }
             // 解析不到路径（已删除/已移动/索引无条目）不加入候选：旧索引命中原样保留。
         }
+        let resolve_ms = t_resolve.elapsed().as_millis();
         let t1 = std::time::Instant::now();
         if !candidates.is_empty() {
             apply_dirty_overlay(&mut hits, &candidates, query, mode, limit);
@@ -797,14 +807,16 @@ impl findx2_core::ContentSearch for DirtyContentSearch {
         // 搜索结束后触发一次提前 commit（不重抽，只唤醒 worker）。
         request_commit_wake();
         let overlay_ms = t1.elapsed().as_millis();
-        if inner_ms + overlay_ms >= 300 {
+        if inner_ms + overlay_ms + resolve_ms >= 120 {
             tracing::info!(
                 kind = "content_search_slow",
                 query = query,
                 limit,
                 inner_ms,
+                resolve_ms,
                 overlay_ms,
                 dirty_candidates = candidates.len(),
+                dirty_total = dirty_len,
                 hits = hits.len(),
                 "content 查询偏慢"
             );

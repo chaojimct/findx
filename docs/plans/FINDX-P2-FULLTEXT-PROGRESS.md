@@ -623,3 +623,27 @@
 - **单测**：`cargo test -p findx2-content --lib light_store` → **13 passed**。
 - **部署**：`sha256=C6CACC01…`，17:40:29 服务 Running。
 - P2 整体 **约 97–98%**；剩余：真分页/总数直出、关服卡死、拼音辅库全量重建、增量误索引 `D:\FindX\content\seg-*` 自身、856 条失败未分类、WinShun 同机 A/B、收尾清理。
+### 17:55–18:15 阶段：纯 `content:` 查询 250ms → 30–60ms（候选直取 + 批量归并 + 脏集合限额）
+- **拆解依据（本轮先补埋点、再动手）**：`ipc_dispatch::search_ipc` 加 `kind="search_split"` 日志（parse/core/format 三段），`DirtyContentSearch::search_content` 增加 `resolve_ms`/`dirty_total` 字段并把慢阈值从 300ms 降到 120ms。实测 118 万篇下 `format_ms ≤ 2`（snippet 不是瓶颈），`core_ms` 才是全部。
+- **三个真实根因（逐个实测确认，不靠猜）**：
+  1. **纯 `content:` 走全表融合扫描**：没有名字谓词时 `trigram_candidate_ids` 返回 `None`，直接 `fused_scan` 扫 410 万条目（≈200ms）。对比实验支撑：`content:空调 ext:docx` 57ms、`content:空调 报告` 58ms、纯 `content:空调` 250ms；而 `空`（单字走 trigram）只有 6–17ms。
+  2. **FRN→entry 逐条二分**：`filter_content` 对每条命中调 `frn_to_entry.get_scoped`（410 万元素二分，冷页 ≈10µs/条），2.5 万命中就是 300ms。
+  3. **脏集合解析与直读无上限**：`dirty_snapshot()` 有 89–207 条，`resolve_dirty_target` 逐条查 FRN 拼路径（`resolve_ms` 未计时过，属于盲区）；直读允许单文件 32MB `extract_text`，`overlay_ms` 实测 319ms。
+- **改动**：
+  - `crates/findx2-core/src/search.rs`：新增 `content_candidate_ids()`——纯内容谓词直接把内容命中当候选，再走 `fused_scan_cand`（属性/大小/时间/路径过滤一个不少，语义等价于全表扫描后的交集）；`filter_content` 改用批量归并查表；交集由「正向 par_iter 扫全表」改为「匹配集在候选上二分」（候选升序且规模远大于匹配集时）。
+  - `crates/findx2-core/src/index.rs`：新增 `lookup_scoped_batch()`，对已排序的 `sorted` 做一次顺序归并，把 N 次随机二分换成 1 次线性扫描。
+  - `crates/findx2-service/src/content_index.rs`：脏集合解析加 `DIRTY_RESOLVE_ATTEMPTS=64` 上限（不再为几百条无关脏文件付固定成本）；`DIRTY_DIRECT_MAX_FILES` 24→**8**、`DIRTY_DIRECT_BUDGET_MS` 120→**60**、`DIRTY_DIRECT_MAX_BYTES` 32MB→**8MB**（大文件早已被增量 worker 写进索引，现场解压纯属浪费）；负缓存（解析失败的 `(路径,mtime,len)` 记 `None`，不再每次重抽）。
+  - `crates/findx2-service/src/ipc_dispatch.rs`：新增 `kind="search_split"` 分段耗时日志（≥120ms 才打）。
+- **实测（118 万篇 / 16 段 / 命名管道直查，limit=20，连续 4 次）**：
+  | 查询 | 改前 | 改后 |
+  |---|---|---|
+  | `content:空调` | 252/242/269ms | **43–51ms**（首查 177ms） |
+  | `content:报表` | 244–262ms | **55–61ms** |
+  | `content:维修` | 263–273ms | **55–71ms**（首查 876ms 冷） |
+  | `content:系统`（2.5 万命中） | 346–411ms | **134–175ms** |
+  | `content:空调维修` | 246–262ms | **29–42ms** |
+  | `空调`（名字） | 6–16ms | 6–16ms（未退化） |
+- **正确性核对**：总数与改动前一致 —— 空调 1101–1102、报表 3787、维修 2039、系统 25253、空调维修 10（±1 是脏 overlay 现场新增文件，属预期）；分页实测 offset 0/20/40 三页 entry_idx 无重叠、total 恒定。
+- **单测**：`cargo test -p findx2-core --lib -- --test-threads=1` → **141 passed**（并发跑会偶发 checkpoint/wal 相关 flake，串行全绿）。
+- **部署**：`18:10:43` 服务 Running，private 内存仍在 300–400MB 带内。
+- P2 整体 **约 98%**；剩余：关服卡死、拼音辅库全量重建、增量误索引 `D:\FindX\content\seg-*` 自身、856 条失败未分类、WinShun 同机 A/B、收尾清理。

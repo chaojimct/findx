@@ -1528,6 +1528,23 @@ impl SearchEngine {
         // 决策记录：硬跳（字面非空即跳）会丢 headline 拼音召回，见 pinyin_initials；
         // 故按"盖住首屏"阈值软跳。
         const PIN_SKIP_THRESHOLD: usize = PAGE_CACHE_TOP;
+        // 纯 `content:` 查询（没有任何名字谓词）的候选集就是「内容命中的条目」。
+        // 这里直接用内容倒排当候选，再交给同一套融合过滤（属性/大小/时间/路径都还在），
+        // 省掉一次百万级全表扫描（实测纯 content: 查询因此从 ~250ms 降到几十毫秒）。
+        if pin_res.is_empty()
+            && q.substring.is_none()
+            && q.name_terms.is_empty()
+            && q.regex_pattern.is_none()
+            && q.glob_pattern.is_none()
+            && q.starts_with.is_none()
+            && q.ends_with.is_none()
+            && no_complex_name
+            && (q.content_substring.is_some() || q.utf8content_substring.is_some())
+        {
+            if let Some(ids) = content_candidate_ids(store, q, opt) {
+                return fused_scan_cand(store, overlay, q, &ids, cancel);
+            }
+        }
         let mut hits = if !pin_res.is_empty() && no_ext_filter && no_complex_name {
             #[cfg(feature = "pinyin")]
             {
@@ -1800,7 +1817,18 @@ impl SearchEngine {
         }
 
         if q.content_substring.is_some() || q.utf8content_substring.is_some() {
+            let cand_n = hits.len();
+            let t_fc = std::time::Instant::now();
             hits = filter_content(store, &hits, q, opt)?;
+            let fc_ms = t_fc.elapsed().as_millis();
+            if fc_ms >= 30 {
+                crate::progress!(
+                    "filter_content_ms cand={} kept={} fc_ms={}",
+                    cand_n,
+                    hits.len(),
+                    fc_ms
+                );
+            }
         }
 
         Ok(hits)
@@ -4689,13 +4717,53 @@ fn filter_tags(
     Ok(out)
 }
 
+/// 内容谓词命中的 entry 下标（不带任何名字过滤）。
+///
+/// 纯 `content:` 查询的候选集就该是这些条目本身；返回 `None` 表示没有内容索引可用，
+/// 调用方回退全表扫描。返回的列表不排序、可能有重复，只当作候选集用。
+fn content_candidate_ids(
+    store: &IndexStore,
+    q: &ParsedQuery,
+    opt: &SearchOptions,
+) -> Option<Vec<u32>> {
+    let cs = opt.content.as_ref()?;
+    let ns = q
+        .content_substring
+        .as_ref()
+        .or(q.utf8content_substring.as_ref())?;
+    let mode = if q.or_mode {
+        ContentMatchMode::Any
+    } else if q.exact {
+        ContentMatchMode::Exact
+    } else {
+        ContentMatchMode::All
+    };
+    let matches = cs.search_content(ns, CONTENT_FAST_CAP, mode).ok()?;
+    let slot_of: HashMap<&str, u32> = store
+        .volumes
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.volume_id.as_str(), i as u32))
+        .collect();
+    let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(matches.len());
+    for (vol, frn) in &matches {
+        let slot = slot_of.get(vol.as_str()).copied().or_else(|| {
+            vol.strip_prefix("slot")
+                .and_then(|s| s.parse::<u32>().ok())
+        });
+        if let Some(slot) = slot {
+            pairs.push((*frn, slot));
+        }
+    }
+    Some(store.frn_to_entry.lookup_scoped_batch(&mut pairs))
+}
+
 fn filter_content(
     store: &IndexStore,
     hits: &[u32],
     q: &ParsedQuery,
     opt: &SearchOptions,
-) -> Result<Vec<u32>> {
-    let needle_opt = q
+) -> Result<Vec<u32>> {    let needle_opt = q
         .content_substring
         .as_ref()
         .or(q.utf8content_substring.as_ref());
@@ -4729,24 +4797,41 @@ fn filter_content(
             .map(|(i, v)| (v.volume_id.as_str(), i as u32))
             .collect();
         let mut set = HashSet::with_capacity(matches.len());
-        for (vol, frn) in &matches {
-            // 建库侧存的是归一化键；老库 volume_id 为空时按槽位合成键回查。
-            let slot = slot_of.get(vol.as_str()).copied().or_else(|| {
-                vol.strip_prefix("slot")
-                    .and_then(|s| s.parse::<u32>().ok())
-            });
-            if let Some(slot) = slot {
-                if let Some(idx) = store.frn_to_entry.get_scoped(*frn, slot) {
-                    set.insert(idx);
+        {
+            // 批量归并查表：逐条 `get_scoped` 是 4M 级二分，命中几万条时是主要成本。
+            let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(matches.len());
+            for (vol, frn) in &matches {
+                // 建库侧存的是归一化键；老库 volume_id 为空时按槽位合成键回查。
+                let slot = slot_of.get(vol.as_str()).copied().or_else(|| {
+                    vol.strip_prefix("slot")
+                        .and_then(|s| s.parse::<u32>().ok())
+                });
+                if let Some(slot) = slot {
+                    pairs.push((*frn, slot));
                 }
             }
+            for idx in store.frn_to_entry.lookup_scoped_batch(&mut pairs) {
+                set.insert(idx);
+            }
         }
-        // 纯 `content:` 查询 hits 常是数百万全表，并行求交（乱序无妨，下游重排）。
-        let mut out: Vec<u32> = hits
-            .par_iter()
-            .filter(|i| set.contains(*i))
-            .copied()
-            .collect();
+        // 纯 `content:` 查询 hits 常是数百万全表。
+        // 正向 `par_iter` 求交的成本随表线性增长（实测 4.1M 候选 ≈ 500ms）；
+        // 匹配集通常只有几千条，且候选按 entry_idx 升序，所以改成
+        // 「倒排匹配集 → 在候选上二分」：O(matches · log hits)，实测降到几毫秒。
+        let sorted_asc = hits.windows(2).all(|w| w[0] <= w[1]);
+        let mut out: Vec<u32>;
+        if sorted_asc && set.len().saturating_mul(8) < hits.len() {
+            let mut picked: Vec<u32> = set.iter().copied().collect();
+            picked.sort_unstable();
+            out = Vec::with_capacity(picked.len());
+            for idx in picked {
+                if hits.binary_search(&idx).is_ok() {
+                    out.push(idx);
+                }
+            }
+        } else {
+            out = hits.par_iter().filter(|i| set.contains(*i)).copied().collect();
+        }
         return Ok(out);
     }
     // 超过此大小的文件跳过内容搜索，避免内存爆炸和长时间阻塞

@@ -1045,6 +1045,19 @@ pub(crate) fn search_ipc(
     }
     let format_us = t_format.elapsed().as_micros() as u64;
     let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    if elapsed_ms >= 120 {
+        tracing::info!(
+            kind = "search_split",
+            query = %query,
+            hits = dtos.len(),
+            total = total,
+            parse_ms = parse_ms / 1000,
+            core_ms = search_us / 1000,
+            format_ms = format_us / 1000,
+            elapsed_ms = elapsed_ms,
+            "搜索分段耗时"
+        );
+    }
     findx2_core::progress!(
         "search [{}] -> {} hits / total {} : parse {}μs · core {}μs ({:.2}ms) · format {}μs · sum {}ms",
         query,

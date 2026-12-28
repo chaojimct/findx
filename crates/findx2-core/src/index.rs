@@ -156,6 +156,45 @@ impl FrnIdxMap {
             .map(|i| self.sorted[i].idx)
     }
 
+    /// 批量 `(frn, volume_slot)` → `entry_idx`：对已排序的 `sorted` 做一次顺序归并。
+    ///
+    /// 逐条 `get_scoped` 每条都是一次跨越数百万元素的二分，冷页时实测 ≈10µs；
+    /// 一次 `content:` 查询动辄几万命中就是几百毫秒。归并扫描是顺序访存，
+    /// 同规模可降到几毫秒。返回值不保证顺序、可能有重复（调用方按集合用）。
+    pub fn lookup_scoped_batch(&self, keys: &mut [(u64, u32)]) -> Vec<u32> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<u32> = Vec::with_capacity(keys.len());
+        let mut need: Vec<(u64, u32)> = Vec::with_capacity(keys.len());
+        for &(frn, slot) in keys.iter() {
+            match self.overlay.get(&(frn, slot)) {
+                Some(&idx) => out.push(idx),
+                None => need.push((frn, slot)),
+            }
+        }
+        if need.is_empty() || self.sorted.is_empty() {
+            return out;
+        }
+        need.sort_unstable();
+        need.dedup();
+        let sorted = &self.sorted[..];
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < need.len() && j < sorted.len() {
+            let s = &sorted[j];
+            match (s.frn, s.volume_slot).cmp(&need[i]) {
+                std::cmp::Ordering::Less => j += 1,
+                std::cmp::Ordering::Greater => i += 1,
+                std::cmp::Ordering::Equal => {
+                    out.push(s.idx);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        out
+    }
+
     /// 值版本，省去 `*x.get(...).unwrap_or(&0)` 写法。
     pub fn get_idx(&self, frn: u64) -> Option<u32> {
         self.get(&frn).copied()
