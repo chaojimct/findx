@@ -67,8 +67,18 @@ pub fn global() -> Option<&'static OfficePool> {
 
 /// 生产入口：worker 可用时走句柄沙箱池；worker 缺失（未构建/裁剪包）回退进程内解析。
 pub fn extract(path: &Path, ext: &str) -> Result<String> {
+    extract_handle(path, ext, None)
+}
+
+/// 带句柄的入口：调用方（构建期顺序预热）已经打开了文件，直接复制进 worker，
+/// 省掉 worker 侧按路径再 open 一次（冷盘实测 30 ms/篇）。
+pub fn extract_handle(
+    path: &Path,
+    ext: &str,
+    file: Option<std::fs::File>,
+) -> Result<String> {
     if let Some(pool) = global() {
-        return pool.extract_one(path, ext);
+        return pool.extract_one(path, ext, file);
     }
     match ext {
         "docx" | "docm" | "dotx" | "dotm" => crate::office::extract_docx(path),
@@ -140,9 +150,22 @@ impl OfficePool {
         Ok(())
     }
 
-    fn extract_one(&self, path: &Path, ext: &str) -> Result<String> {
+    fn extract_one(
+        &self,
+        path: &Path,
+        ext: &str,
+        file: Option<std::fs::File>,
+    ) -> Result<String> {
         let mut worker = self.checkout()?;
-        let file = std::fs::File::open(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+        let opened;
+        let file = match file {
+            Some(f) => f,
+            None => {
+                opened =
+                    std::fs::File::open(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+                opened
+            }
+        };
         let handle = match crate::sandbox::duplicate_file_to_child(&worker.child, &file) {
             Ok(h) => h,
             Err(e) => {
@@ -327,7 +350,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("tiny.docx");
         tiny_docx(&p);
-        assert!(pool.extract_one(&p, "docx").unwrap().contains("w7 handle office"));
+        assert!(pool.extract_one(&p, "docx", None).unwrap().contains("w7 handle office"));
         assert_eq!(pool.inner.lock().unwrap().workers.len(), 1);
         assert_eq!(pool.inner.lock().unwrap().spawned, 1);
         pool.reset();
@@ -336,7 +359,7 @@ mod tests {
         assert_eq!(st.spawned, 0);
         drop(st);
         // 回收后按需补位，池仍可正常抽取。
-        assert!(pool.extract_one(&p, "docx").unwrap().contains("w7 handle office"));
+        assert!(pool.extract_one(&p, "docx", None).unwrap().contains("w7 handle office"));
     }
 
     #[test]
@@ -353,12 +376,36 @@ mod tests {
         tiny_docx(&p);
         // 直接走句柄协议（有 worker_exe 时 global 必为 Some）。
         let pool = global().expect("worker 存在时池应可用");
-        let text = pool.extract_one(&p, "docx").expect("句柄模式应解出 docx 文本");
+        let text = pool.extract_one(&p, "docx", None).expect("句柄模式应解出 docx 文本");
         assert!(text.contains("w7 handle office"), "{text:?}");
         // 不存在的路径不会让 worker 崩溃/降级；错误是显式的。
         let missing = d.path().join("missing.docx");
-        assert!(pool.extract_one(&missing, "docx").is_err());
-        let text2 = pool.extract_one(&p, "docx").expect("池在失败后仍可用");
+        assert!(pool.extract_one(&missing, "docx", None).is_err());
+        let text2 = pool.extract_one(&p, "docx", None).expect("池在失败后仍可用");
         assert!(text2.contains("w7 handle office"));
+    }
+
+    #[test]
+    fn caller_handle_matches_path_and_survives_warm_read() {
+        if crate::pdf_pool::worker_exe().is_none() {
+            eprintln!("SKIP: pdf-worker 未构建（先 cargo build -p findx2-cli --bin pdf-worker）");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("tiny-handle.docx");
+        tiny_docx(&p);
+        let pool = global().expect("worker 存在时池应可用");
+        let by_path = pool.extract_one(&p, "docx", None).expect("路径路径应解出 docx");
+
+        // 模拟构建期预热：整篇读到 EOF 后再把句柄交出去，句柄路径必须给出同样结果。
+        use std::io::Read;
+        let mut f = std::fs::File::open(&p).unwrap();
+        let mut sink = Vec::new();
+        f.read_to_end(&mut sink).unwrap();
+        let by_handle = pool
+            .extract_one(&p, "docx", Some(f))
+            .expect("调用方句柄应解出 docx 文本");
+        assert!(by_handle.contains("w7 handle office"), "{by_handle:?}");
+        assert_eq!(by_handle, by_path, "句柄路径与路径路径必须一致");
     }
 }

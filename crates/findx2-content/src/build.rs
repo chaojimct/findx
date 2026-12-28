@@ -161,7 +161,7 @@ struct WarmStats {
 fn warm_rich_batch(batch: &[PlanItem]) -> (WarmStats, HashMap<usize, std::fs::File>) {
     let mut buf = vec![0u8; 1 << 20];
     let mut st = WarmStats::default();
-    let mut pdf_files: HashMap<usize, std::fs::File> = HashMap::new();
+    let mut handle_files: HashMap<usize, std::fs::File> = HashMap::new();
     for (idx, item) in batch.iter().enumerate() {
         if item.size == 0 || item.size > WARM_RICH_MAX_BYTES {
             continue;
@@ -193,11 +193,13 @@ fn warm_rich_batch(batch: &[PlanItem]) -> (WarmStats, HashMap<usize, std::fs::Fi
         st.read_us += t_read.elapsed().as_micros() as u64;
         st.docs += 1;
         st.bytes += total;
-        if ext == "pdf" {
-            pdf_files.insert(idx, f);
+        // 只给「吃句柄」的格式留句柄：PDF 与 Office 走 worker 进程（DuplicateHandle），
+        // 纯文本已整读进 pre、IFilter(.doc/.ppt/.rtf) 走 COM 按路径打开。
+        if crate::extract::supports_file_handle(&ext) {
+            handle_files.insert(idx, f);
         }
     }
-    (st, pdf_files)
+    (st, handle_files)
 }
 
 /// PDF 抽取诊断：全盘只有几千个 PDF，却出现「索引里搜得到文件名、搜不到正文」
@@ -284,10 +286,10 @@ pub struct BuildStats {
     /// `read_us` 是真正读数据的累计。两者对应的优化方向完全不同，不能合并。
     pub warm_open_us: u64,
     pub warm_read_us: u64,
-    /// 预热句柄复用命中数：多少个 PDF 的抽取是直接用预热时已打开的句柄完成的，
+    /// 预热句柄复用命中数：多少次抽取是直接用预热时已打开的句柄完成的（PDF + Office），
     /// 也就是省掉了多少次「worker 按路径二次 open」。这是可直接核对的事实计数，
     /// 不用时间来估。
-    pub pdf_handle_reused: u64,
+    pub handle_reused: u64,
     /// bulk 回退原因样本（前 100 条）。
     pub bulk_fallback_reasons: Vec<String>,
     /// 前 100 个失败样本（路径 + 原因），供诊断失败构成用；多了不存。
@@ -1518,7 +1520,7 @@ impl ContentBuilder {
         std::env::var("FINDX_WARM_RICH").as_deref().map(str::trim),
         Ok("0") | Ok("off") | Ok("false")
     );
-    // 预热句柄复用开关（默认开）：预热时打开的 PDF 句柄直接交给 worker，
+    // 预热句柄复用开关（默认开）：预热时打开的句柄（PDF/Office）直接交给 worker，
     // 省掉 worker 侧按路径二次 open。留这个开关只为做同条件的 A/B 基准。
     let pdf_handle_reuse = !matches!(
         std::env::var("FINDX_PDF_HANDLE_REUSE").as_deref().map(str::trim),
@@ -1526,7 +1528,7 @@ impl ContentBuilder {
     );
     let warm_docs = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let warm_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let pdf_handle_reused = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let handle_reused = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let warm_open_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let warm_read_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let warm_docs_pf = warm_docs.clone();
@@ -1534,11 +1536,11 @@ impl ContentBuilder {
     let warm_open_us_pf = warm_open_us.clone();
     let warm_read_us_pf = warm_read_us.clone();
     // 预热留下的 PDF 句柄：抽取侧取走后直接交给 pdf worker，不再二次按路径打开。
-    let pdf_files: std::sync::Arc<std::sync::Mutex<HashMap<usize, std::fs::File>>> =
+    let handle_files: std::sync::Arc<std::sync::Mutex<HashMap<usize, std::fs::File>>> =
         std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
-    let pdf_files_pf = pdf_files.clone();
-    let pdf_files_extract = pdf_files.clone();
-    let pdf_handle_reused_cnt = pdf_handle_reused.clone();
+    let handle_files_pf = handle_files.clone();
+    let handle_files_extract = handle_files.clone();
+    let handle_reused_cnt = handle_reused.clone();
 
     std::thread::scope(|scope| {
         // 生产者：分批并行抽取，结果入队。
@@ -1576,7 +1578,7 @@ impl ContentBuilder {
                                 warm_read_us_pf.fetch_add(w.read_us, Ordering::Relaxed);
                             }
                             if !files.is_empty() {
-                                pdf_files_pf
+                                handle_files_pf
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .extend(files);
@@ -1725,7 +1727,7 @@ impl ContentBuilder {
                                 // 用 RefCell 是因为下面 `extracted_one` 在多个互斥分支里
                                 // 各调用一次（去重槽 get_or_init / 直抽），闭包必须是 Fn。
                                 let warm_file = std::cell::RefCell::new(
-                                    pdf_files_extract
+                                    handle_files_extract
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .remove(&idx),
@@ -1739,7 +1741,7 @@ impl ContentBuilder {
                                             None
                                         };
                                         if h.is_some() {
-                                            pdf_handle_reused_cnt
+                                            handle_reused_cnt
                                                 .fetch_add(1, Ordering::Relaxed);
                                         }
                                         crate::extract::extract_text_with_file(path, h)
@@ -2186,7 +2188,7 @@ impl ContentBuilder {
     st.warm_bytes = warm_bytes.load(Ordering::Relaxed);
     st.warm_open_us = warm_open_us.load(Ordering::Relaxed);
     st.warm_read_us = warm_read_us.load(Ordering::Relaxed);
-    st.pdf_handle_reused = pdf_handle_reused.load(Ordering::Relaxed);
+    st.handle_reused = handle_reused.load(Ordering::Relaxed);
 
     // 阶段耗时汇总：调并发 / 批大小 / 排序顺序之前先看这两行，别再盲调。
     if st.stat_us + st.extract_us + st.send_us + st.index_us + st.commit_us + st.open_us > 0 {
@@ -2220,13 +2222,13 @@ impl ContentBuilder {
         // 预热覆盖到的格式（pdf/office）若仍慢，说明慢在解析不在读盘。
         if st.warm_docs > 0 {
             findx2_core::progress!(
-                "内容索引预热：{} 篇 / {:.1} MB 已按物理序读入页缓存（open {:.1}s · read {:.1}s，{:.1} ms/篇；PDF 句柄复用 {} 篇）",
+                "内容索引预热：{} 篇 / {:.1} MB 已按物理序读入页缓存（open {:.1}s · read {:.1}s，{:.1} ms/篇；句柄复用 {} 篇）",
                 st.warm_docs,
                 st.warm_bytes as f64 / (1024.0 * 1024.0),
                 st.warm_open_us as f64 / 1e6,
                 st.warm_read_us as f64 / 1e6,
                 (st.warm_open_us + st.warm_read_us) as f64 / 1000.0 / st.warm_docs as f64,
-                st.pdf_handle_reused
+                st.handle_reused
             );
         }
         // 按格式：一眼看出是 pdfium 池、IFilter 池还是纯文本读盘在吃掉墙钟。

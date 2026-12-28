@@ -449,3 +449,22 @@
   3. NeedFull 全量快照长持 `IndexStore` 读锁导致的搜索阻塞（部署后仍见 `blocking_ms=4143`）。
   4. 句柄复用先在 OLE/IFilter 之外的 worker 上评估：`office_pool` 已自带句柄复制，可复用同一份「预热句柄」再省一次 open（xlsx 占 383 篇/批次，量比 PDF 大）。
 - P2 整体 **约 81%**（句柄复用是实测收益 + 可核验计数，仍是工程完成度；性能验收未通过，不给更高）。
+### 10:18 阶段：句柄复用扩到 Office 全家族 + 同条件对照（无墙钟收益，但保留）
+
+- **做了什么**：把上一阶段只给 PDF 的句柄复用扩到所有「吃句柄的格式」。
+  - `extract::supports_file_handle(ext)` 统一判定：pdf / docx|xlsx|pptx 全家族 / odt|odp|otp / xls|xlsb|ods 返回 true；`.doc/.ppt/.rtf`（IFilter 走 COM 按路径开）、`.msg`（先嗅探）、纯文本/图片返回 false。
+  - `extract_text_inner(path, Option<File>)`：句柄进核心，Office 四类分支改走 `office_pool::extract_handle(path, ext, file)`；
+  - `office_pool::extract_handle` / `OfficePool::extract_one(path, ext, Option<File>)`：调用方给了句柄就不再 `File::open(path)`，直接 `duplicate_file_to_child` 送 worker；
+  - `warm_rich_batch` 只给 `supports_file_handle` 的格式留句柄，变量与计数改名为 `handle_files*` / `BuildStats.handle_reused`（不再叫 `pdf_*`）。
+  - `extract_text_with_file` 里统一在交给抽取器前 `seek(0)`（预热读到 EOF）。
+- **单测**：新增 `office_pool::tests::caller_handle_matches_path_and_survives_warm_read`（先把 docx 读到 EOF，再用调用方句柄抽取，断言与路径路径文本**完全一致**）；`cargo test -p findx2-content --lib` **139 passed / 0 failed / 1 ignored**。
+- **实测（副本索引，1200 篇富文档，8 线程，`--order global`，冷盘各一次）**：
+
+  | seed | 句柄复用 | 墙钟 | 构建 | 抽取(线程累计) | pdf | xlsx | docx | 预热 open/read | 复用篇数 |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 71 | 开 | 100.2s | 84.8s | 72.1s | 406.1 ms/篇 | 6.8 ms | 9.7 ms | 19.5s / 4.1s | **663** |
+  | 72 | 关 | 101.9s | 84.2s | 74.7s | 416.3 ms/篇 | 7.8 ms | 4.3 ms | 20.2s / 3.7s | 0 |
+
+- **结论（诚实版）**：**没有可测的墙钟收益**。两组样本里 pdfium 解析独占 66–70s（占线程累计 ~93%），句子复用省掉的 Office open（约 663 次 × 24 ms ≈ 16s 是**串行等价成本**，但被 8 线程与页缓存摊薄到噪声以下）。所以这条改动保留的理由是「零风险 + 在 open 主导的负载（大量小 Office/PDF、冷盘、少线程）上确定变快」，而不是「本轮变快」。不做夸大。
+- **真正的瓶颈已明确**：`pdf: 164–167 篇 / 406–416 ms/篇`。要压缩阶段 0 的墙钟，唯一有效方向是 PDF 解析本身（页数、是否渲染图像流、能否只抽前 N 页做索引文本），不是 IO。
+- P2 整体 **约 81%**（不因这条微调上浮）。

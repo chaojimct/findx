@@ -631,7 +631,7 @@ pub fn extract_text(path: &Path) -> Result<ExtractedText> {
         .unwrap_or_default();
     // A single damaged document must not take down a rayon extraction worker.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        extract_text_inner(path)
+        extract_text_inner(path, None)
     }));
     match result {
         Ok(Ok(t)) => Ok(t),
@@ -648,36 +648,58 @@ pub fn extract_text(path: &Path) -> Result<ExtractedText> {
     }
 }
 
+/// 这个扩展名的抽取器是否吃「调用方句柄」：PDF → pdfium worker，Office → office worker，
+/// 两者都在子进程里 `DuplicateHandle` 后自己读，省掉按路径二次 open。
+///
+/// 不吃句柄的：纯文本/图片（本来就整读字节）、.doc/.ppt/.rtf（IFilter 走 COM 按路径开）、
+/// .msg（先嗅探再分流）。给它们句柄只会白占一个文件对象。
+pub fn supports_file_handle(ext: &str) -> bool {
+    matches!(
+        ext,
+        "pdf"
+            | "docx"
+            | "docm"
+            | "dotx"
+            | "dotm"
+            | "xlsx"
+            | "xlsm"
+            | "xltx"
+            | "xltm"
+            | "xls"
+            | "xlsb"
+            | "ods"
+            | "odt"
+            | "odp"
+            | "otp"
+            | "pptx"
+            | "pptm"
+            | "potx"
+            | "potm"
+            | "ppsx"
+            | "ppsm"
+    )
+}
+
 /// 带句柄的抽取入口：调用方已经把文件打开（构建期的顺序预热本来就要打开一次），
 /// 这里把同一个句柄交给抽取器，避免「预热一次 open + worker 再 open 一次」。
 ///
-/// 只有 PDF 走这条路：worker 是独立进程，靠 `DuplicateHandle` 收句柄后整篇读入
-/// 再交给 pdfium；Office/ODF 由 `office_pool` 自己复制句柄（它已有同款机制），
-/// 其它格式（纯文本/图片）本来就整读字节，句柄用不上。
+/// PDF 与 Office(docx/xlsx/pptx/odf) 都走 worker 进程，都能靠 `DuplicateHandle`
+/// 收句柄后自己读；纯文本/图片/IFilter(.doc/.ppt/.rtf) 不吃句柄——纯文本本来整读
+/// 字节、IFilter 走 COM 按路径打开，句柄在这两类上没有价值，直接关掉走原路径。
 pub fn extract_text_with_file(path: &Path, file: Option<std::fs::File>) -> Result<ExtractedText> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    let Some(file) = file else {
-        return extract_text(path);
-    };
-    if ext != "pdf" {
-        // 句柄在这里无价值（Office 池自己复制句柄），直接关掉走原路径。
-        drop(file);
-        return extract_text(path);
-    }
-    let ext2 = ext.clone();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+    // 预热已把整个文件顺序读到 EOF，读位置停在末尾；worker 侧必须从 0 开始读。
+    let file = file.map(|mut f| {
         use std::io::Seek;
-        let mut file = file;
-        // 预热已把整个文件顺序读过一次，读位置停在末尾；worker 侧要从头读。
-        let _ = file.seek(std::io::SeekFrom::Start(0));
-        crate::office::extract_pdf_with_file(path, Some(file)).map(|text| {
-            let raw = text.len() as u64;
-            finish(path, &ext2, text, raw, (0, 0))
-        })
+        let _ = f.seek(std::io::SeekFrom::Start(0));
+        f
+    });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        extract_text_inner(path, file)
     }));
     match result {
         Ok(Ok(t)) => Ok(t),
@@ -690,7 +712,12 @@ pub fn extract_text_with_file(path: &Path, file: Option<std::fs::File>) -> Resul
     }
 }
 
-fn extract_text_inner(path: &Path) -> Result<ExtractedText> {    let ext = path
+fn extract_text_inner(
+    path: &Path,
+    file: Option<std::fs::File>,
+) -> Result<ExtractedText> {
+    let mut file = file;
+    let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
@@ -708,13 +735,14 @@ fn extract_text_inner(path: &Path) -> Result<ExtractedText> {    let ext = path
         let chars = text.chars().count() as u32;
         return Ok(finish(path, &ext, text, raw_bytes, (1, chars)));
     }
-    // M1 富格式走专用抽取器。
+    // M1 富格式走专用抽取器。`file` 若有值，是构建侧预热时已打开的句柄，
+    // 直接交给 worker，省掉它按路径再 open 一次（冷盘 30 ms/篇）。
     match ext.as_str() {
         "docx" | "docm" | "dotx" | "dotm" => {
             let (text, n, c) = with_embedded_ocr(
                 path,
                 &["word/media/"],
-                crate::office_pool::extract(path, &ext),
+                crate::office_pool::extract_handle(path, &ext, file.take()),
             )?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (n, c)));
@@ -723,24 +751,27 @@ fn extract_text_inner(path: &Path) -> Result<ExtractedText> {    let ext = path
             let (text, n, c) = with_embedded_ocr(
                 path,
                 &["xl/media/"],
-                crate::office_pool::extract(path, &ext),
+                crate::office_pool::extract_handle(path, &ext, file.take()),
             )?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (n, c)));
         }
         "odt" | "odp" | "otp" => {
-            let text = crate::office_pool::extract(path, &ext)?;
+            let text = crate::office_pool::extract_handle(path, &ext, file.take())?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (0, 0)));
         }
         "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => {
-            let (text, n, c) =
-                with_embedded_ocr(path, &["ppt/media/"], crate::office_pool::extract(path, &ext))?;
+            let (text, n, c) = with_embedded_ocr(
+                path,
+                &["ppt/media/"],
+                crate::office_pool::extract_handle(path, &ext, file.take()),
+            )?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (n, c)));
         }
         "pdf" => {
-            let text = crate::office::extract_pdf(path)?;
+            let text = crate::office::extract_pdf_with_file(path, file.take())?;
             let raw = text.len() as u64;
             return Ok(finish(path, &ext, text, raw, (0, 0)));
         }
