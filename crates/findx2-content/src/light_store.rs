@@ -415,6 +415,18 @@ fn load_tombstone_file(path: &Path) -> Result<HashMap<u64, u64>> {
 // Manifest
 // ---------------------------------------------------------------------------
 
+/// 小库整库合并上限：不超过这个有效文档数时一次性并成单段（原行为）。
+const FULL_MERGE_MAX_DOCS: u64 = 100_000;
+/// 分层合并单轮最多吃进来的文档数（控制峰值内存，与整库合并上限同量级）。
+const TIERED_MERGE_BATCH_DOCS: u64 = 100_000;
+/// 分层合并的收敛目标：段数降到这个值以下就停。
+const TIERED_MERGE_TARGET_SEGMENTS: usize = 16;
+/// 单轮最多合并多少个源段（避免一轮里挑太多小段、进度不可见）。
+const TIERED_MERGE_MAX_SOURCE_SEGMENTS: usize = 32;
+/// 分层合并最多跑多少轮（防御性上限，正常 12 轮左右收敛）。
+const TIERED_MERGE_MAX_ROUNDS: usize = 64;
+
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SegmentDef {
     id: u64,
@@ -1110,25 +1122,130 @@ impl LightContentIndex {
         Ok(())
     }
 
-    /// 小库（<=10 万有效文档）合并为单段并清墓碑；大库只做垃圾文件回收，避免
-    /// 常驻构建把百万文档 postings 一次性堆进内存（P2 的内存预算是硬指标）。
+    /// 合并段：小库（≤10 万有效文档）或有墓碑时整体并成单段；
+    /// 大库走**分层合并**（只并最小的若干段，每轮 ≤10 万文档），避免把百万文档
+    /// postings 一次性堆进内存（P2 的内存预算是硬指标），同时把构建尾段小批提交
+    /// 产生的大量小段收敛到 `TIERED_MERGE_TARGET_SEGMENTS` 以内。
+    ///
+    /// 背景（2026-12-28 实测）：真实 118 万文档全量重建后落了 311 个段，其中 100+
+    /// 个是阶段尾每 32 条小批提交产生的 ~2MB 小段；不改这里的话 `optimize` 在
+    /// 百万级库上直接 return（旧实现 `total_docs > 100_000` 即放弃合并），
+    /// 首查要触页 5.7GB、WS 冲到 2.1GB。
     pub fn optimize(&self) -> Result<()> {
+        self.optimize_with(
+            FULL_MERGE_MAX_DOCS,
+            TIERED_MERGE_TARGET_SEGMENTS,
+            TIERED_MERGE_BATCH_DOCS,
+            TIERED_MERGE_MAX_SOURCE_SEGMENTS,
+        )
+    }
+
+    /// `optimize` 的可参数化版本：阈值由调用方给，便于用小语料验证分层循环。
+    fn optimize_with(
+        &self,
+        full_merge_max_docs: u64,
+        target_segments: usize,
+        batch_docs: u64,
+        max_source_segments: usize,
+    ) -> Result<()> {
         if self.read_only {
             return Err(index_err("light reader 不可写"));
         }
         let _commit_guard = self.commit_lock.lock();
         self.reload()?;
-        let old = self.state.read();
-        let total_docs = old.manifest.live_docs;
-        let need_merge = old.segments.len() > 1 || !old.tombstones.is_empty();
-        if total_docs == 0 || !need_merge || total_docs > 100_000 {
-            drop(old);
+        let (total_docs, seg_count, has_tombstones) = {
+            let st = self.state.read();
+            (
+                st.manifest.live_docs,
+                st.segments.len(),
+                !st.tombstones.is_empty(),
+            )
+        };
+        if total_docs == 0 || (seg_count <= 1 && !has_tombstones) {
             return self.garbage_collect();
         }
-        let old_manifest = old.manifest.clone();
-        let snapshot = SnapshotClone::from_state(&old);
-        drop(old);
-        let docs = self.collect_active_docs_in_snapshot(&snapshot)?;
+        if total_docs <= full_merge_max_docs || has_tombstones {
+            self.merge_segments(None)?;
+            return self.garbage_collect();
+        }
+        // 大库：每轮挑最小的若干段合并，直到段数收敛。
+        for _ in 0..TIERED_MERGE_MAX_ROUNDS {
+            let Some(ids) = self.pick_merge_subset(target_segments, batch_docs, max_source_segments)?
+            else {
+                break;
+            };
+            self.merge_segments(Some(&ids))?;
+        }
+        self.garbage_collect()
+    }
+
+    /// 挑选本轮要合并的段：按文档数升序取最小的一批，累计不超过 `batch_docs`；
+    /// 段数已收敛到 `target_segments` 就不再合并。
+    fn pick_merge_subset(
+        &self,
+        target_segments: usize,
+        batch_docs: u64,
+        max_source_segments: usize,
+    ) -> Result<Option<Vec<u64>>> {
+        let st = self.state.read();
+        if !st.tombstones.is_empty() {
+            return Ok(None);
+        }
+        if st.segments.len() <= target_segments {
+            return Ok(None);
+        }
+        let mut segs: Vec<(u64, u64)> = st
+            .segments
+            .iter()
+            .filter(|s| s.def.docs > 0)
+            .map(|s| (s.def.id, s.def.docs))
+            .collect();
+        drop(st);
+        segs.sort_unstable_by_key(|(id, docs)| (*docs, *id));
+        let mut chosen: Vec<u64> = Vec::new();
+        let mut sum = 0u64;
+        for (id, docs) in segs {
+            if chosen.len() >= max_source_segments {
+                break;
+            }
+            if !chosen.is_empty() && sum + docs > batch_docs {
+                // 装不下了：若还只有一个源段，为了收敛必须再带一个（允许小幅超限），
+                // 否则最小段自己就占满配额，会永远停在「一轮只挑 1 个」的死循环。
+                if chosen.len() < 2 {
+                    chosen.push(id);
+                }
+                break;
+            }
+            chosen.push(id);
+            sum += docs;
+        }
+        if chosen.len() < 2 {
+            return Ok(None);
+        }
+        Ok(Some(chosen))
+    }
+
+    /// 把 `ids` 指定的段（`None` = 全部段）合并成一个新段。
+    fn merge_segments(&self, ids: Option<&[u64]>) -> Result<()> {
+        let (old_manifest, snapshot, kept) = {
+            let old = self.state.read();
+            let snapshot = SnapshotClone::from_state(&old);
+            let kept: Vec<LoadedSegment> = match ids {
+                None => Vec::new(),
+                Some(set) => old
+                    .segments
+                    .iter()
+                    .filter(|s| !set.contains(&s.def.id))
+                    .map(|s| LoadedSegment {
+                        def: s.def.clone(),
+                        index: s.index.clone(),
+                        meta: s.meta.clone(),
+                    })
+                    .collect(),
+            };
+            (old.manifest.clone(), snapshot, kept)
+        };
+        let docs = self.collect_active_docs_in_snapshot(&snapshot, ids)?;
         let generation = old_manifest.generation + 1;
         let sid = old_manifest.next_segment_id;
         let seg_file = format!("seg-{sid:010}.fxlight");
@@ -1150,53 +1267,63 @@ impl LightContentIndex {
         meta_builder.finish(&meta_path)?;
         let bytes = fs::metadata(&seg_path).map(|m| m.len()).unwrap_or(0)
             + fs::metadata(&meta_path).map(|m| m.len()).unwrap_or(0);
+        let new_def = SegmentDef {
+            id: sid,
+            file: seg_file,
+            meta: meta_file,
+            docs: doc_count,
+            prints,
+            bytes,
+        };
+        let mut segments: Vec<SegmentDef> =
+            kept.iter().map(|s| s.def.clone()).collect();
+        segments.push(new_def.clone());
+        segments.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        let live_docs = match ids {
+            Some(_) => segments.iter().map(|s| s.docs).sum(),
+            None => doc_count,
+        };
         let new_manifest = LightManifest {
             format_version: 1,
             generation,
             next_segment_id: sid + 1,
-            live_docs: doc_count,
-            segments: vec![SegmentDef {
-                id: sid,
-                file: seg_file.clone(),
-                meta: meta_file.clone(),
-                docs: doc_count,
-                prints,
-                bytes,
-            }],
+            live_docs,
+            segments,
             tombstones: None,
         };
         write_manifest_atomic(&self.dir, &new_manifest)?;
         write_meta_marker(&self.dir, generation)?;
-        let index = Arc::new(LightIndex::open(&seg_path)?);
-        let meta = Arc::new(SegmentMeta::open(&meta_path)?);
+        let index = Arc::new(LightIndex::open(&self.dir.join(&new_def.file))?);
+        let meta = Arc::new(SegmentMeta::open(&self.dir.join(&new_def.meta))?);
+        let mut loaded = kept;
+        loaded.push(LoadedSegment {
+            def: new_def,
+            index,
+            meta,
+        });
+        loaded.sort_unstable_by_key(|s| s.def.id);
         *self.state.write() = LoadedState {
             manifest: new_manifest,
-            segments: vec![LoadedSegment {
-                def: SegmentDef {
-                    id: sid,
-                    file: seg_file,
-                    meta: meta_file,
-                    docs: doc_count,
-                    prints,
-                    bytes,
-                },
-                index,
-                meta,
-            }],
+            segments: loaded,
             tombstones: HashMap::new(),
         };
-        let _ = self.garbage_collect();
         Ok(())
     }
 
     fn collect_active_docs_in_snapshot(
         &self,
         snapshot: &SnapshotClone,
+        only: Option<&[u64]>,
     ) -> Result<Vec<(u64, DocMetaRecord, String)>> {
         let mut out = Vec::new();
         // 旧段按 id 升序，通过 lookup_in_snapshot 只收当前有效文档。
         for idx in 0..snapshot.segment_handles.len() {
             let (sid, index, meta) = &snapshot.segment_handles[idx];
+            if let Some(only) = only {
+                if !only.contains(sid) {
+                    continue;
+                }
+            }
             for doc_id in 0..index.doc_count() {
                 let key = index.doc_key_at(doc_id)?;
                 if snapshot.lookup(key) != Some((*sid, doc_id)) {
@@ -2416,6 +2543,104 @@ mod tests {
         drop(idx);
         let idx = open_or_create(dir.path()).unwrap();
         assert_eq!(idx.search_ids("青松", 50).unwrap().len(), 19);
+    }
+
+    /// 分层合并的「只并一部分段」路径：合并后段数减少、其余段原样保留、
+    /// 文档一篇不丢（真实 118 万库优化时走的正是这条，必须钉住）。
+    #[test]
+    fn subset_merge_keeps_other_segments_and_all_docs() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        let crate::ContentIndex::Light(light) = &idx else {
+            panic!("期望轻量引擎")
+        };
+        for batch in 0..3u64 {
+            for i in 0..4u64 {
+                let frn = batch * 10 + i;
+                idx.index_doc(&meta(frn, "v"), &format!("分层合并 共同词 文档 {frn}"))
+                    .unwrap();
+            }
+            idx.commit().unwrap();
+        }
+        assert_eq!(idx.segment_count(), 3);
+        assert_eq!(idx.num_docs(), 12);
+        let picked: Vec<u64> = {
+            let st = light.state.read();
+            st.segments.iter().take(2).map(|s| s.def.id).collect()
+        };
+        light.merge_segments(Some(&picked)).unwrap();
+        assert_eq!(idx.segment_count(), 2, "只合并两个段，第三个段必须原样保留");
+        assert_eq!(idx.num_docs(), 12, "subset 合并不能丢文档");
+        assert_eq!(idx.search_ids("共同词", 50).unwrap().len(), 12);
+        // 活下去：重开也要能读到合并结果。
+        drop(idx);
+        let idx = open_or_create(dir.path()).unwrap();
+        assert_eq!(idx.num_docs(), 12);
+        assert_eq!(idx.segment_count(), 2);
+        assert_eq!(idx.search_ids("共同词", 50).unwrap().len(), 12);
+    }
+
+    /// 段数超过收敛目标时才挑批次合并；已经收敛就返回 None（避免无意义重写）。
+    #[test]
+    fn pick_merge_subset_respects_target_and_batch_cap() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        let crate::ContentIndex::Light(light) = &idx else {
+            panic!("期望轻量引擎")
+        };
+        idx.index_doc(&meta(1, "v"), "单独一段 青松").unwrap();
+        idx.commit().unwrap();
+        assert!(
+            light
+                .pick_merge_subset(
+                    TIERED_MERGE_TARGET_SEGMENTS,
+                    TIERED_MERGE_BATCH_DOCS,
+                    TIERED_MERGE_MAX_SOURCE_SEGMENTS
+                )
+                .unwrap()
+                .is_none(),
+            "单段无需合并"
+        );
+
+        for i in 0..(TIERED_MERGE_TARGET_SEGMENTS as u64 + 4) {
+            idx.index_doc(&meta(100 + i, "v"), &format!("第 {i} 段 青松"))
+                .unwrap();
+            idx.commit().unwrap();
+        }
+        let picked = light
+            .pick_merge_subset(
+                TIERED_MERGE_TARGET_SEGMENTS,
+                TIERED_MERGE_BATCH_DOCS,
+                TIERED_MERGE_MAX_SOURCE_SEGMENTS,
+            )
+            .unwrap()
+            .expect("段数超目标时必须给批次");
+        assert!(picked.len() >= 2);
+        assert!(picked.len() <= TIERED_MERGE_MAX_SOURCE_SEGMENTS);
+    }
+
+    /// 分层合并的循环：反复小批合并直到段数收敛，且文档一篇不丢。
+    #[test]
+    fn tiered_merge_loop_converges_and_keeps_all_docs() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        let crate::ContentIndex::Light(light) = &idx else {
+            panic!("期望轻量引擎")
+        };
+        for seg in 0..8u64 {
+            for i in 0..3u64 {
+                let frn = seg * 10 + i;
+                idx.index_doc(&meta(frn, "v"), &format!("收敛 共同词 文档 {frn}"))
+                    .unwrap();
+            }
+            idx.commit().unwrap();
+        }
+        assert_eq!(idx.segment_count(), 8);
+        // full_merge_max_docs=5 强制走分层路径；目标 2 段、每轮最多 7 篇 / 4 段。
+        light.optimize_with(5, 2, 7, 4).unwrap();
+        assert!(idx.segment_count() <= 2, "段数必须收敛到目标内");
+        assert_eq!(idx.num_docs(), 24);
+        assert_eq!(idx.search_ids("共同词", 50).unwrap().len(), 24);
     }
 
     #[test]
