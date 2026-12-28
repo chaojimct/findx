@@ -19,6 +19,7 @@ use crate::light::{analyze_query_grams, prefix_query_grams, LightIndex, LightInd
 use crate::{Error, Result};
 use memmap2::{Mmap, MmapOptions};
 use parking_lot::{Mutex, RwLock};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -1486,23 +1487,39 @@ impl LightContentIndex {
                     mode,
                     scan_cap.min(seg_docs as usize),
                 )?;
-                for doc_id in candidates {
-                    if hits.len() >= limit {
-                        break;
+                // 逐候选的 `doc_key_at` / `lookup_in_state` / `record` 都是只读 mmap 探测，
+                // 冷缓存下每次要摸多段页：串行时 5000 命中要 2s（实测 content:合同 2020ms、
+                // content:加密 2348ms）。按批并行预取，再按原 doc 顺序去重落库，顺序与结果不变。
+                let mut start = 0usize;
+                while start < candidates.len() && hits.len() < limit {
+                    let end = (start + 8192).min(candidates.len());
+                    let evaluated: Vec<Option<(u64, String, u64)>> = candidates[start..end]
+                        .par_iter()
+                        .map(|&doc_id| -> Result<Option<(u64, String, u64)>> {
+                            let key = seg.index.doc_key_at(doc_id)?;
+                            if Self::lookup_in_state(&state, key) != Some((seg.def.id, doc_id)) {
+                                return Ok(None);
+                            }
+                            let record = seg.meta.record(doc_id)?;
+                            if !doc_matches_filters(&record, &parsed.filters) {
+                                return Ok(None);
+                            }
+                            Ok(Some((key, record.volume_id, record.frn)))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    for item in evaluated {
+                        if hits.len() >= limit {
+                            break;
+                        }
+                        let Some((key, volume_id, frn)) = item else {
+                            continue;
+                        };
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                        hits.push((volume_id, frn, 1.0));
                     }
-                    let key = seg.index.doc_key_at(doc_id)?;
-                    if seen.contains(&key) {
-                        continue;
-                    }
-                    if Self::lookup_in_state(&state, key) != Some((seg.def.id, doc_id)) {
-                        continue;
-                    }
-                    let record = seg.meta.record(doc_id)?;
-                    if !doc_matches_filters(&record, &parsed.filters) {
-                        continue;
-                    }
-                    seen.insert(key);
-                    hits.push((record.volume_id, record.frn, 1.0));
+                    start = end;
                 }
                 if hits.len() >= limit {
                     break;
