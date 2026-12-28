@@ -1622,6 +1622,11 @@ impl IndexStore {
     ) -> std::result::Result<(), String> {
         let old_policy = self.policy.clone();
         let old_matcher = self.matcher.clone();
+        // 策略完全没变（启动重复套用同一份策略、或只改了不影响判定的字段）：判定函数与旧的一致，
+        // 任何条目的三作用域结论都不可能变，直接返回空 delta，不必扫全表（1425 万条约 36s）。
+        if old_policy == policy {
+            return Ok(());
+        }
         self.policy = policy;
         match self.compile_policy() {
             Ok(m) => {
@@ -1643,6 +1648,11 @@ impl IndexStore {
     ) -> std::result::Result<PolicyDelta, String> {
         let old_policy = self.policy.clone();
         let old_matcher = self.matcher.clone();
+        // 策略完全没变（启动重复套用同一份策略、或只改了不影响判定的字段）：判定函数与旧的一致，
+        // 任何条目的三作用域结论都不可能变，直接返回空 delta，不必扫全表（1425 万条约 36s）。
+        if old_policy == policy {
+            return Ok(PolicyDelta::default());
+        }
         self.policy = policy;
         let new_matcher = match self.compile_policy() {
             Ok(m) => Arc::new(m),
