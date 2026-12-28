@@ -660,6 +660,26 @@ impl PolicyScan {
     }
 }
 
+/// `apply_policy` 的每线程「目录前缀」缓存：同一个父目录下的连续条目只解析一次目录，
+/// 命中时文件路径 = `prefix + '\' + name`，与 `entry_display_path` 输出一致。
+struct PolicyPathCache {
+    key: u32,
+    hit: bool,
+    valid: bool,
+    prefix: String,
+}
+
+impl Default for PolicyPathCache {
+    fn default() -> Self {
+        Self {
+            key: u32::MAX,
+            hit: false,
+            valid: false,
+            prefix: String::new(),
+        }
+    }
+}
+
 /// 一次策略应用对各索引产生变化的条目下标。
 #[derive(Debug, Default, Clone)]
 pub struct PolicyDelta {
@@ -1312,6 +1332,27 @@ impl IndexStore {
         Cow::Owned(self.build_dir_path_lower_owned(dir_idx))
     }
 
+    /// 目录前缀快路径（供 `apply_policy` 全表复核用）：返回「盘符/卷前缀 + 目录路径」且
+    /// **不带结尾分隔符**，文件路径 = 前缀 + `'\\'` + 文件名，与 [`Self::entry_display_path`]
+    /// 对普通文件的输出逐字节一致。
+    ///
+    /// 为什么需要它：`entry_display_path` 每条目都要做一次 `volume_for_dir_idx`（祖先链回溯到
+    /// 根）再拼路径；全表 1400 万条里同目录文件往往连续，一次解析可复用成百上千次。
+    /// 返回 `None` 表示该目录走不了快路（unix 卷、或卷归属需按条目区间兜底），调用方退回原路径。
+    pub(crate) fn dir_prefix_for_policy(&self, dir_idx: u32) -> Option<String> {
+        let vol = self.volume_for_dir_idx(dir_idx)?;
+        if vol.is_unix() {
+            return None;
+        }
+        let pbytes = self.resolve_dir_path_lower(dir_idx);
+        let mut prefix = compose_volume_dir_path(vol, pbytes.as_ref());
+        // 根目录会得到 `D:\`，去掉结尾分隔符统一成 `前缀 + '\' + 名字`。
+        if prefix.ends_with('\\') {
+            prefix.pop();
+        }
+        Some(prefix)
+    }
+
     /// 沿 `parent_idx` 自底向上拼 `\a\b`（小写），不含盘符；与旧版物化逻辑一致。
     fn build_dir_path_lower_owned(&self, dir_idx: u32) -> Vec<u8> {
         let mut cur = dir_idx as usize;
@@ -1616,19 +1657,49 @@ impl IndexStore {
         // 判定是只读 + 纯 CPU，落位要改 attrs / policy_excluded（不能并行）。
         let scan = (0..self.entries.len())
             .into_par_iter()
-            .fold(PolicyScan::default, |mut acc, idx| {
+            .fold(
+                || (PolicyScan::default(), PolicyPathCache::default()),
+                |(mut acc, mut cache), idx| {
                 let e = &self.entries[idx];
                 let is_dir = e.is_dir_entry();
                 let was_deleted = e.is_deleted();
                 let was_policy = e.attrs & FileEntry::ATTR_POLICY_EXCLUDED != 0;
-                let Ok(path) = self.entry_display_path(idx) else {
-                    return acc;
+                // 同目录的普通文件共用一次目录解析（卷归属 + 目录路径），
+                // 避免 1400 万次祖先链回溯 —— 这是本函数剩余耗时的主项。
+                if !is_dir && (cache.key != e.dir_idx || !cache.hit) {
+                    cache.key = e.dir_idx;
+                    cache.hit = true;
+                    match self.dir_prefix_for_policy(e.dir_idx) {
+                        Some(p) => {
+                            cache.prefix = p;
+                            cache.valid = true;
+                        }
+                        None => cache.valid = false,
+                    }
+                }
+                let path = if !is_dir && cache.hit && cache.valid {
+                    match self.name_str(e) {
+                        Ok(name) => {
+                            let mut s = String::with_capacity(cache.prefix.len() + name.len() + 1);
+                            s.push_str(&cache.prefix);
+                            s.push('\\');
+                            s.push_str(name);
+                            s
+                        }
+                        Err(_) => return (acc, cache),
+                    }
+                } else {
+                    let Ok(p) = self.entry_display_path(idx) else {
+                        return (acc, cache);
+                    };
+                    p
                 };
+                let path = path.as_str();
                 let (old_f, old_c, old_a) = old_matcher
                     .as_ref()
-                    .map(|m| m.excluded_scopes(&path, is_dir))
+                    .map(|m| m.excluded_scopes(path, is_dir))
                     .unwrap_or((false, false, false));
-                let (new_f, new_c, new_a) = new_matcher.excluded_scopes(&path, is_dir);
+                let (new_f, new_c, new_a) = new_matcher.excluded_scopes(path, is_dir);
                 // 文件索引排除意味着全文/压缩包也不应保留。
                 if !is_dir {
                     let old_content = old_f || old_c;
@@ -1656,8 +1727,10 @@ impl IndexStore {
                 } else if was_policy && !new_f {
                     acc.file_included.push(idx as u32);
                 }
-                acc
-            })
+                (acc, cache)
+                },
+            )
+            .map(|(acc, _cache)| acc)
             .reduce(PolicyScan::default, PolicyScan::merge);
         let mut scan = scan;
         // 并行 fold 的合并顺序不定；恢复成下标升序，保持与旧实现一致的确定性。
@@ -4309,6 +4382,29 @@ allocated: 0,
             second.is_empty(),
             "同一策略重复应用必须无 delta，实际 {second:?}"
         );
+    }
+
+    /// 全表复核的「目录前缀快路径」必须与 `entry_display_path` 逐字节一致；
+    /// 拼错一个分隔符就会让策略判定漏判/错判（例如把目录名当文件名的一部分）。
+    #[test]
+    fn policy_dir_prefix_fast_path_matches_display_path() {
+        let store = fixture();
+        let mut checked = 0;
+        for idx in 0..store.entries.len() {
+            let e = &store.entries[idx];
+            if e.is_dir_entry() {
+                continue;
+            }
+            let Some(prefix) = store.dir_prefix_for_policy(e.dir_idx) else {
+                continue;
+            };
+            let name = store.name_str(e).unwrap();
+            let fast = format!("{prefix}\\{name}");
+            let full = store.entry_display_path(idx).unwrap();
+            assert_eq!(fast, full, "条目 {idx} 快路径与前缀路径不一致");
+            checked += 1;
+        }
+        assert!(checked > 0, "fixture 里应有可走快路径的文件条目");
     }
 
     /// 手动跑的规模基准（`--ignored`）：测量 `apply_policy` 全表复核在真实路径深度下的

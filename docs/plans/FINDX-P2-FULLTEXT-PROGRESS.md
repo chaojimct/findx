@@ -779,3 +779,17 @@
 即**只快了约 1–3%，等于没有收益**。说明“已排除文件”在 `entries` 里的可达性/命中率极低：`FileEntry.dir_idx` 很可能不是父条目下标（父链首跳即 `p.dir_idx == cur` 自环退出），缓存永远不被命中。该改动已 `git checkout` 回滚（生产上那版二进制与新源码行为等价：短路分支从未触发，判定结果不变）。
 
 **下一步（改成先测量再动手）**：在 `apply_policy` 里加阶段计时 —— (a) `entry_display_path` 耗时、(b) `excluded_scopes` 耗时、(c) 条目/目录/文件数量分布、(d) `was_policy` 命中数，用一次 `policy_set` 打出真实分解，再决定优化点（优先怀疑每条目 `normalize_path` + `replace('\\',"/")` 两次 String 分配 × 1425 万次）。先量后改，不再猜。
+## 00:30–00:45（12-29）策略复核：目录前缀缓存落地，39.5s → 35.8s（−9%）
+
+**根因修正**：`FileEntry.dir_idx` 是 **`dirs` 数组**下标，不是 `entries` 下标 —— 上一轮把父链在 `entries` 里回溯，首跳即自环，缓存永不命中，所以毫无收益。而 `entry_display_path` 每条非目录条目都要做一次 `volume_for_dir_idx`（沿 `dirs[].parent_idx` 回溯到根）+ 拼路径，1425 万条里同目录文件通常是连续的。
+
+**改法**（`crates/findx2-core/src/index.rs`）：
+- 新增 `IndexStore::dir_prefix_for_policy(dir_idx) -> Option<String>`：一次算出「卷前缀 + 目录物化路径」并去掉结尾分隔符（根目录 `D:\` → `D:`）；unix 卷或卷归属需按区间兜底时返回 `None`，调用方退回 `entry_display_path`（语义完全不变量）。
+- `apply_policy` 的并行 fold 改带每线程 `PolicyPathCache{key,hit,valid,prefix}`：同 `dir_idx` 连续命中的文件路径 = `prefix + '\' + name`，不再回溯祖先链。fold 初值/key 用 `u32::MAX`。
+- 新增单测 `policy_dir_prefix_fast_path_matches_display_path`：遍历 fixture 所有非目录条目，断言快路径拼出的字符串与 `entry_display_path` **逐字节相等**（拼错一个分隔符就会漏判/错判策略）。
+
+**生产实测（1425 万条目 / 22–23 规则，`policy_set` 探针）**：39,297 / 39,710ms → **35,605 / 36,020ms**，约 −9%（≈3.7s）。单测 143 passed / 11 ignored。
+
+**又试了一个被证伪的方向（未提交）**：对每个 `dir_idx` 判一次「旧新策略都三作用域全排除」就整目录跳过文件。实测 **40,474 / 41,746ms（反而更慢）** —— 每个目录多跑一次 44 条规则的匹配，而命中的全排除目录很少，净亏。已回退。
+
+**剩余耗时判断**：36s 基本就是 `excluded_scopes` 本身的匹配成本（14.25M × 新旧两个 matcher × 22 条规则 ≈ 6.3 亿次规则判定，且每次调用都 `normalize_path` + `replace('\\',"/")` 两次分配）。要进秒级必须改成「每条目只规范化一次、两个 matcher 共用」+「按目录预先算出 2.1M 个目录的排除掩码数组、文件只查表」的结构性改法，属下一步工作包。
