@@ -468,3 +468,18 @@
 - **结论（诚实版）**：**没有可测的墙钟收益**。两组样本里 pdfium 解析独占 66–70s（占线程累计 ~93%），句子复用省掉的 Office open（约 663 次 × 24 ms ≈ 16s 是**串行等价成本**，但被 8 线程与页缓存摊薄到噪声以下）。所以这条改动保留的理由是「零风险 + 在 open 主导的负载（大量小 Office/PDF、冷盘、少线程）上确定变快」，而不是「本轮变快」。不做夸大。
 - **真正的瓶颈已明确**：`pdf: 164–167 篇 / 406–416 ms/篇`。要压缩阶段 0 的墙钟，唯一有效方向是 PDF 解析本身（页数、是否渲染图像流、能否只抽前 N 页做索引文本），不是 IO。
 - P2 整体 **约 81%**（不因这条微调上浮）。
+### 10:36 阶段：增量构建跳过未变文档（P2 冲「分钟级重建」的关键一步）
+
+- **问题定位**：`start_build_scope` 里 `rebuild=false`（追加构建）虽然是写同一目录 upsert，但规划出来的 items **是全量**——没变的文档也会被重新抽一遍、重新压一遍、重新写段。也就是说：只要不改代码，第二次构建和第一次一样慢。而「≤3 分钟」这个目标在物理上不可能靠「每次全量重抽」达成：本机 12.4 万富文档仅 pdfium 解析就要 40–70 分钟量级。
+- **做法**：
+  - `light_store::LightContentIndex::meta_for_key(key)`：**只取元数据不解码正文**（`lookup_doc` 会顺手解压整篇文本，拿来做 107 万次判定等于把判定本身变成最贵的一步）。
+  - `ContentIndex::indexed_size_mtime(volume_id, frn) -> Option<(size, mtime)>`：轻量引擎走上面那条；旧 Tantivy 一律 `None`（=「当作没入库过」→ 只是多做一次抽取，不会错）。
+  - `findx2_content::retain_unchanged_skipped(prev, &mut items) -> u64`：把 size 与 mtime 都与已入库记录一致的条目摘掉，返回跳过篇数。
+  - service 侧在规划分片之后、排序之前调用它，**只在追加构建**（`!use_tmp`，即写的就是既有目录）且 `scope=All` 时启用；`FINDX_CONTENT_REUSE_UNCHANGED=0` 可关闭以便 A/B。重建（tmp + promote）绝不启用——跳过就等于丢文档。
+  - 新增 `BuildStats.unchanged_reused`，`content-timing.log` 的「累计」行增加「未变复用 N」。
+- **单测**：`unchanged_docs_are_skipped_on_append_build_and_changed_ones_are_kept`——真实建 3 篇 txt 入库，回读索引后：①三篇全跳过且列表被清空；②改写其中一篇（size 变化）后只留那 1 篇；③同 size/mtime 但 FRN 不同时 0 跳过（拿旧 FRN 正文冒充新文件是最危险的错法，必须被这条钉住）。
+  - **踩坑（已写进用例注释）**：测试里的 `plan_item()` 助手把 frn/size/mtime 全置 0，三条会撞成同一个 `doc_key`，第一版"全部跳过"是假通过；改成按 `std::fs::metadata` 填真实 frn/size/mtime 后才有意义。
+- **测试**：`findx2-content --lib` **140 passed / 0 failed / 1 ignored**；`findx2-service --bins -- --test-threads=1` **138 passed / 0 failed**（并行跑时 `run::tests`/`runtime_lifecycle` 有 5 个既有用例互相干扰失败，单独跑全部通过，与本改动无关）；`scripts/check_repo.ps1` 全绿。
+- **尚未验证（诚实标注）**：真实 107 万语料上的跳过率与耗时**还没有实测**——前提是先有一份轻量引擎全量索引（生产当前仍是旧 Tantivy，`indexed_size_mtime` 对它返回 `None`，即现在不会启用跳过）。这条改动是"把重复构建压到分钟级"的必要条件，不是已完成的全量验收。
+- **已知边界**：只按 `(frn, size, mtime)` 判定。若只改了抽取口径（如 `indexed_text_cap`、`index_kinds`）而文件没变，不会自动重抽——需要用户显式「重建」。这条要写进 UI 文案/文档，不能默默不一致。
+- P2 整体 **约 83%**（结构调整类落地：构建语义从"每次都全量重抽"变成"默认增量复用"）。
