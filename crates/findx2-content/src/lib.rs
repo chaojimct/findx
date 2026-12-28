@@ -64,6 +64,7 @@ pub use build::{
     plan_class, plan_indices_from_store, plan_order_from_store, plan_range_from_store,
     prioritize_plan, retain_unchanged_skipped, sort_order_entries_by_lcn, sort_plan_by_lcn,
     sort_plan_for_locality, BuildConfig, BuildStats, ContentBuilder, PlanItem, PlanOrderEntry,
+    ReuseSource,
 };
 pub use error::{Error, ExtractReason};
 pub use extract::{

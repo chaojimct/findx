@@ -1429,6 +1429,13 @@ impl LightContentIndex {
         seg.meta.record(doc_id).ok()
     }
 
+    /// 复用读：一次查表同时拿元数据与正文（重建时「搬正文」用，不必查两遍）。
+    ///
+    /// 返回 `Arc<String>` 而不是 `String`，调用方只读时不复制正文。
+    pub fn doc_for_key(&self, key: u64) -> Option<(DocMetaRecord, Arc<String>)> {
+        self.lookup_doc(key)
+    }
+
     // -----------------------------------------------------------------------
     // Search
     // -----------------------------------------------------------------------

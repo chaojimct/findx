@@ -2162,6 +2162,39 @@ fn append_content_timing(line: &str) {
     let _ = crate::log_file::append_line_rotating(&path, line, 8 << 20);
 }
 
+/// 全文重抽完成的世代标记：只有「本轮确实把正文全抽过一遍」的库，才允许
+/// 后续重建从它复用正文。
+///
+/// 由来：预热句柄曾按「批内下标」而不是「分片 + 下标」入表，预取的下一片会覆盖
+/// 当前片同下标的句柄，抽取于是串档——生产库里有一批文档的正文属于别的文件。
+/// 这种库不能当复用源，否则污染会被一轮轮复制下去；宁可先慢一轮，也不要错查。
+const EXTRACTOR_EPOCH: u32 = 2;
+
+fn full_extract_marker_path(final_cdir: &Path) -> PathBuf {
+    final_cdir.join("full-extract.txt")
+}
+
+/// 标记本轮把正文全抽过一遍（epoch 与抽取代际绑定）。
+fn mark_full_extract(final_cdir: &Path, docs: u64) {
+    let body = format!("epoch={EXTRACTOR_EPOCH}\ndocs={docs}\n");
+    if let Err(e) = std::fs::write(full_extract_marker_path(final_cdir), body) {
+        tracing::warn!("写全抽标记失败（下次重建会退化成全抽，不影响正确性）：{e}");
+    }
+}
+
+/// 这个库是否由「抽取代际一致的全抽」产出，可作为复用源。
+fn store_is_clean_for_reuse(final_cdir: &Path) -> bool {
+    let Ok(txt) = std::fs::read_to_string(full_extract_marker_path(final_cdir)) else {
+        return false;
+    };
+    txt.lines().any(|l| {
+        l.trim()
+            .strip_prefix("epoch=")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            == Some(EXTRACTOR_EPOCH)
+    })
+}
+
 fn load_resume(final_cdir: &Path) -> Option<BuildResume> {
     let txt = std::fs::read_to_string(resume_path(final_cdir)).ok()?;
     let mut map: HashMap<&str, &str> = HashMap::new();
@@ -2419,17 +2452,17 @@ fn run_build(
     // 复用追加可直接写 final（增量 worker 已停，无 writer 冲突）；
     // 重建/新建走 tmp + promote，旧索引构建期间照常服务。
     let use_tmp = rebuild || !final_cdir.join("meta.json").is_file();
-    // 增量复用开关：追加构建（写既有目录）时才可能跳过没变的文档；
-    // 重建/新建一律全抽（tmp + promote 的语义就是「从零来一遍」）。
+    // 增量复用开关：追加构建（写既有目录）跳过没变的文档；重建（tmp + promote）
+    // 不跳过，但会把没变文档的正文从旧库搬过来（见 `set_reuse_source`）——重建
+    // 语义仍是「从零写一份新库」，只是不再把 95% 的时间花在重解析同一批 PDF 上。
     // `FINDX_CONTENT_REUSE_UNCHANGED=0` 用来做同条件 A/B，默认开。
-    let reuse_unchanged = !use_tmp
-        && scope == BuildScope::All
-        && !matches!(
-            std::env::var("FINDX_CONTENT_REUSE_UNCHANGED")
-                .as_deref()
-                .map(str::trim),
-            Ok("0") | Ok("off") | Ok("false")
-        );
+    let reuse_enabled = !matches!(
+        std::env::var("FINDX_CONTENT_REUSE_UNCHANGED")
+            .as_deref()
+            .map(str::trim),
+        Ok("0") | Ok("off") | Ok("false")
+    );
+    let reuse_unchanged = !use_tmp && scope == BuildScope::All && reuse_enabled;
     // 上次重建没跑完（进程被杀 / 断电 / 服务崩溃 / 构建报错）时接着跑：
     // 断点里的分片偏移可复用（entry 下标只追加不移动），要求文件索引 build id、
     // schema、条目数、scope 全部一致，否则当过期断点丢弃。
@@ -2679,6 +2712,25 @@ fn run_build(
         if !lcn_tables.is_empty() {
             if let Some(b) = builder.as_mut() {
                 b.set_preserve_batch_order(true);
+            }
+        }
+        // 重建（tmp + promote）复用旧库正文：只看 (卷, frn) + (size, mtime) 是否一字不差，
+        // 变了一个字节就照旧重新抽取。旧库是 Tantivy 或没有旧库时不启用（退化成全抽）。
+        if use_tmp && reuse_enabled && scope == BuildScope::All {
+            if let (Some(p), Some(b)) = (prev.as_ref(), builder.as_mut()) {
+                // 只复用「全抽合格」的库：抽取代际不符（或没有标记）说明那批正文
+                // 可能来自有串档 bug 的旧构建，宁可这一轮全抽一遍，也不把污染带下去。
+                if store_is_clean_for_reuse(&final_cdir) {
+                    if p.is_light() {
+                        b.set_reuse_source(findx2_content::ReuseSource::new(p.clone()));
+                        tracing::info!("内容重建启用正文复用：未变文档不再重新解析，只从旧库搬正文");
+                    }
+                } else {
+                    tracing::info!(
+                        "内容重建不使用正文复用：旧库没有「全抽合格」标记（抽取代际 {}），本轮全量重抽并打标记",
+                        EXTRACTOR_EPOCH
+                    );
+                }
             }
         }
         let run = |b: &findx2_content::ContentBuilder,
@@ -3221,6 +3273,11 @@ fn run_build(
     }
     // 主库已经就位：断点作废（拼音辅库重建失败不影响主库）。
     clear_resume(&final_cdir);
+    // 整轮重建（tmp + promote）成功后打「全抽合格」标记：只有带标记的库以后才允许
+    // 被当作复用源。用复用建的库也带标记——它的复用源本身是合格的。
+    if use_tmp {
+        mark_full_extract(&final_cdir, final_docs.unwrap_or(0));
+    }
     let cidx = match findx2_content::open_if_exists(&index_bin) {
         Some(c) => Arc::new(c),
         None => {
@@ -4051,6 +4108,25 @@ mod merged_search_tests {
         save_resume_tail(&final_cdir, &items);
         clear_resume(&final_cdir);
         assert!(!resume_tail_path(&final_cdir).exists());
+    }
+
+    /// 复用源必须带「本代际全抽合格」标记：没有标记（旧库、串档库）一律不放行。
+    ///
+    /// 红线是「不可错查」：宁可这一轮全抽一遍慢 20 分钟，也不能把可能有别人的
+    /// 正文再复用到下一个库里。
+    #[test]
+    fn reuse_source_requires_full_extract_marker_of_current_epoch() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        assert!(!store_is_clean_for_reuse(dir), "没有标记的库不能当复用源");
+        mark_full_extract(dir, 7);
+        assert!(store_is_clean_for_reuse(dir), "刚打的本代际标记必须放行");
+        std::fs::write(full_extract_marker_path(dir), "epoch=1\ndocs=7\n").unwrap();
+        assert!(!store_is_clean_for_reuse(dir), "旧抽取代际的标记不能放行");
+        std::fs::write(full_extract_marker_path(dir), "epoch=2\n").unwrap();
+        assert!(store_is_clean_for_reuse(dir), "标记只认代际，不强制带 docs 行");
+        std::fs::write(full_extract_marker_path(dir), "garbage").unwrap();
+        assert!(!store_is_clean_for_reuse(dir), "坏标记按「不可复用」处理");
     }
 
     #[test]

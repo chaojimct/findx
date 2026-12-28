@@ -946,3 +946,50 @@ bit 级相等**。真实库比合成基准慢（合成 16M 条目表 358ms）是
 顺带发现：条目口径不一致 —— status 报 `entry_count=14,255,243`，而文件里只有 9,578,285 条，
 差额 ≈ 被策略排除/墓碑的那部分（sidecar 4,950,229）。以文件为准做实测，勿用 status 数字当
 「参与复核的条目数」。
+## 2026-12-29 重建不再全量重抽（未变文档搬正文）+ 查出并修掉「预热句柄串档」这个真·错查缺陷
+
+- [x] **本轮起点**：`e62ef6d` 已证明「改策略只算差集」在真实 958 万条目快照上 9–11s → 1.3–3.2s 且逐项相等，
+  但五个提交都还**没上线**（部署要 UAC）。于是转到能立刻量出收益、且不碰生产的那条线：
+  全量重建 26 分 47 秒里 95% 是 PDF/Office 抽取，而 107 万篇里绝大多数根本没变。
+- [x] **新增「重建复用正文」**（`crates/findx2-content/src/{build,index,light_store,lib}.rs`、
+  `crates/findx2-service/src/content_index.rs`）：
+  - `ReuseSource`：命中条件与追加构建的跳过条件**完全一致**——同 `(卷, frn)` 且 `(size, mtime)` 一字不差；
+    任一不同即 `rejected` 并照常重抽。命中时用旧库正文直接入库，跳过整条 IO/解析路径。
+  - `light_store::doc_for_key` / `ContentIndex::reused_doc`：一次查表同时取元数据与正文，正文用 `Arc<String>` 不复制。
+  - 徽标不丢：`extract_meta_from_record` 把持久化的位标志（宏/外部链接/签名/加密/旧格式/部分/批注/修订/
+    隐藏文本/嵌入/页眉/OCR）还原成 `ExtractMeta`，避免重建后安全标记集体归零。
+  - `st.unchanged_reused` 复用计数落到既有计时行的「未变复用」列。
+- [x] **查出真·错查缺陷：预热句柄按「批内下标」入表 → 抽取串档**（`build.rs`）
+  - 现象：真实语料 1500 篇富文档 A/B 里 **58 篇正文属于别的文件**（例：`民事起诉状.docx` 拿到一份“商家名称、分组、
+    开通日期…”的表格正文；`A.pdf` 拿到别的 PDF 正文），另有 **106 篇抽取失败**。
+  - 裁判：新增手动诊断（`diagnose_reuse_ab_mismatch`）用**单文件直抽** `extract_text` 做第三方，
+    对 3 篇不一致样本全部判定「复用侧=直抽结果」，即**全抽（生产路径）串了**。
+  - 根因：`handle_files` 以「批内下标 `idx`」为键，而预取线程会**提前把下一片也预热**进同一张表；
+    两片同下标的句柄互相覆盖（`HashMap::extend`），抽取侧 `remove(&idx)` 拿到的是另一篇文档的句柄。
+  - 修复：键改为 `(分片号, 批内下标)`，抽成 `merge_warm_handles()` 并加回归单测
+    `warm_handles_are_keyed_by_chunk_not_just_index`（两片同下标必须各留一份且各自读到自己文件）。
+  - 修复后同一 A/B：不一致 **58 → 0**，抽取失败 **106 → 0**。
+- [x] **连带发现：生产内容库已被污染**（修复后仍剩 6/1500 不一致，且**直抽结果站在全抽一侧**，
+  即旧库那 6 篇正文属于别的文件）。结论：这条 bug 的历史产物已经进了线上索引，必须靠**一轮全抽重建**清洗。
+- [x] **复用加门控，默认不用污染库**：新增 `EXTRACTOR_EPOCH = 2` 与 `full-extract.txt` 标记
+  （`mark_full_extract` / `store_is_clean_for_reuse`）。只有当旧库带**本代际**「全抽合格」标记时，
+  重建才允许复用正文；没有标记就本轮全量重抽并补标记。宁可先慢一轮（约 26 分钟），也不把串档正文
+  一轮轮复制下去。`FINDX_CONTENT_REUSE_UNCHANGED=0` 仍可强制全抽做同条件 A/B。
+- [x] **实测数字（真实生产库，只读）**：
+  - 全文流一遍（`bench_reuse_body_stream_real_store`，只读打开 `D:\FindX\content`）：
+    **1,184,108 篇 / 2,553,917,782 字符 / 68.06s 单线程 = 57.5 µs/篇 = 17,397 篇/s**。
+    这就是复用的全部成本（一次解压），对比抽取侧 676 篇/s 是 26× 的量级差。
+  - 真实语料 A/B（`bench_reuse_full_rebuild_real_subset`，1500 篇真实富文档：PDF 306 / xlsx 369 / docx 244 / OLE 其余）：
+    全抽 **1.99s**（PDF 33.1 ms/篇 · xlsx 4.7 · docx 3.0；抽取线程累计 pdf 10.1s）→ 复用 **0.35s**，**5.68×**；
+    逐篇比正文 1500 篇、复用库缺失 0 篇。
+  - 结论：全量重建的 95% 抽取段可以被这套复用拿掉，剩下的瓶颈回到入库（分词+postings+压缩）与 commit；
+    端到端 ≤3 分钟的最终验收仍需部署后真机跑一轮（本轮不做生产动作）。
+- [x] **测试**：`findx2-content --lib -- --test-threads=1` **151 passed / 4 ignored**；
+  `findx2-service --bin findx2-service -- --test-threads=1 content_index` **22 passed**；
+  全量服务单测串行 **138 passed**（并行跑时 `checkpoint_*`/`runtime_lifecycle::*` 等 28 项因共享临时目录偶发失败，
+  单跑与串行全绿，属既有 flake，与本轮改动无关）。release `findx2-service.exe` 已重建（**未部署**）。
+- [ ] **下一步 / 阻塞**：
+  - 部署（需用户在场点 UAC）：上线后可一次性解决三件事——策略改动 35s→秒级、重建复用（首轮全抽清洗污染）、
+    多词查询不再被 2048 解码预算截断。
+  - 首轮「全抽清洗」完成后 `full-extract.txt` 落盘，之后的重建才会走复用；届时再实测端到端墙钟与峰值内存。
+  - 拼音辅库每次全量重建约 4 分钟仍未优化（`build_aux_from_index` 的 `rebuild=true` 全删重建）。

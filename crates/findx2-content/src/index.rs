@@ -1745,6 +1745,21 @@ impl ContentIndex {
         }
     }
 
+    /// 复用读：取既有库里同一 (卷, frn) 的元数据与正文。
+    ///
+    /// 重建时的「未变文档搬正文」靠它：命中后不再打开文件、不再走 PDF/Office
+    /// 抽取，只需要一次解压。旧 Tantivy 引擎不提供（返回 `None`，退化成重新抽取）。
+    pub fn reused_doc(
+        &self,
+        volume_id: &str,
+        frn: u64,
+    ) -> Option<(crate::light_store::DocMetaRecord, std::sync::Arc<String>)> {
+        match self {
+            ContentIndex::Light(l) => l.doc_for_key(doc_key(volume_id, frn)),
+            ContentIndex::Tantivy(_) => None,
+        }
+    }
+
     pub fn commit(&self) -> Result<()> {
         match self {
             ContentIndex::Light(l) => l.commit(),

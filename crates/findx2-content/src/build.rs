@@ -202,6 +202,21 @@ fn warm_rich_batch(batch: &[PlanItem]) -> (WarmStats, HashMap<usize, std::fs::Fi
     (st, handle_files)
 }
 
+/// 把某一分片的预热句柄并入全表。
+///
+/// 键必须带分片号：预取线程会提前把下一片也预热进同一张表，只用批内下标做键时
+/// 两片同一下标会互相覆盖，抽取侧拿到的就是**另一篇文档的句柄**（正文张冠李戴）。
+fn merge_warm_handles(
+    table: &std::sync::Mutex<HashMap<(usize, usize), std::fs::File>>,
+    chunk: usize,
+    files: HashMap<usize, std::fs::File>,
+) {
+    table
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(files.into_iter().map(|(idx, f)| ((chunk, idx), f)));
+}
+
 /// PDF 抽取诊断：全盘只有几千个 PDF，却出现「索引里搜得到文件名、搜不到正文」
 /// 且失败样本里看不到一条 PDF 的情况，说明它们在某个环节被静默吞掉了。
 /// 这里按条数限流打前 30 条，三条路径（跳过/失败/成功）各记一行，一轮构建就能定论。
@@ -1299,7 +1314,90 @@ pub struct ContentBuilder {
     /// 上游已按物理位置（LCN/路径）排好序时，保持批内顺序交给抽取线程，
     /// 避免按大小 LPT 重排把顺序读打散回随机寻道（service 在 LCN 顺序生效时打开）。
     preserve_batch_order: bool,
+    /// 重建时的正文复用源（`None` = 全部重新抽取）。
+    reuse: Option<Arc<ReuseSource>>,
 }
+
+/// 全量重建（tmp + promote）时的正文复用源。
+///
+/// 重建语义是「从零写一份新库」，但 107 万篇里绝大多数根本没变；把它们已有的
+/// 正文从旧库搬过来，等于把整轮构建 95% 的 PDF/Office 抽取开销换成一次解压。
+///
+/// 命中条件与追加构建的跳过条件**完全一致**：同一 (卷, frn) 且 `(size, mtime)`
+/// 一字不差。任一不同都必须重新抽取——用旧正文就是「错查」。
+pub struct ReuseSource {
+    prev: Arc<ContentIndex>,
+    reused: std::sync::atomic::AtomicU64,
+    rejected: std::sync::atomic::AtomicU64,
+}
+
+impl ReuseSource {
+    pub fn new(prev: Arc<ContentIndex>) -> Arc<Self> {
+        Arc::new(Self {
+            prev,
+            reused: std::sync::atomic::AtomicU64::new(0),
+            rejected: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// 命中则返回（抽取元数据、正文）；未命中返回 `None`，调用方照常抽取。
+    pub fn take(
+        &self,
+        volume_key: &str,
+        frn: u64,
+        size: u64,
+        mtime: u64,
+    ) -> Option<(crate::extract::ExtractMeta, Arc<String>)> {
+        let (rec, text) = self.prev.reused_doc(volume_key, frn)?;
+        if rec.size != size || rec.mtime != mtime {
+            // 文件变了：绝不能用旧正文，必须重抽。
+            self.rejected
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        self.reused
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some((extract_meta_from_record(&rec), text))
+    }
+
+    pub fn reused(&self) -> u64 {
+        self.reused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn rejected(&self) -> u64 {
+        self.rejected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// 把持久化的位标志还原成抽取元数据。
+///
+/// 复用正文时不重新打开文件，但「含宏 / 加密 / 批注 / 隐藏内容」这些徽标必须
+/// 原样带过去，否则重建一轮之后安全标记会集体丢失（用户看到的就是错数据）。
+fn extract_meta_from_record(rec: &crate::light_store::DocMetaRecord) -> crate::extract::ExtractMeta {
+    let bit = |n: u32| rec.flags & (1u64 << n) != 0;
+    let mut facts = crate::facts::DocFacts::default();
+    facts.macros = bit(0);
+    facts.external_links = u32::from(bit(1));
+    facts.signatures = u32::from(bit(2));
+    facts.encrypted = bit(3);
+    facts.old_format = bit(4);
+    let mut flags = crate::facts::ContentFlags::default();
+    flags.partial = bit(5);
+    flags.has_comments = bit(6);
+    flags.has_revisions = bit(7);
+    flags.has_hidden_text = bit(8);
+    flags.has_embedded = bit(9);
+    flags.has_headers = bit(10);
+    let ocr = u32::from(bit(11));
+    crate::extract::ExtractMeta {
+        facts,
+        props: Default::default(),
+        flags,
+        ocr_images: ocr,
+        ocr_chars: 0,
+    }
+}
+
 
 /// 中途 commit 阈值：入库篇数到这个数就提交一次。
 /// 这只是「搜索能看到多少新东西」的粒度，和正确性无关；数据在 writer 内存段里，
@@ -1351,11 +1449,18 @@ impl ContentBuilder {
             dedupe: Mutex::new(HashMap::new()),
             bulk: crate::bulk::BulkSession::new(),
             preserve_batch_order: false,
+            reuse: None,
         })
     }
 
     pub fn cdir(&self) -> &Path {
         &self.cdir
+    }
+
+    /// 设置正文复用源：没变（同卷同 frn、size 与 mtime 一字不差）的文档直接搬
+    /// 旧库正文，跳过整条 IO/解析路径。重建（tmp + promote）时打开。
+    pub fn set_reuse_source(&mut self, src: Arc<ReuseSource>) {
+        self.reuse = Some(src);
     }
 
     pub fn is_fresh(&self) -> bool {
@@ -1471,6 +1576,8 @@ impl ContentBuilder {
     // 不加这行就会把 271s 的线程累计当成 23s 的实际耗时来读。
     let t_build = std::time::Instant::now();
     let cidx = &self.cidx;
+    // 重建复用源（`None` 时就等价于原来的「全部重新抽取」）。
+    let reuse_ref = self.reuse.as_deref();
     let mut cancelled = false;
     let mut fatal: Option<Error> = None;
 
@@ -1537,8 +1644,12 @@ impl ContentBuilder {
     let warm_bytes_pf = warm_bytes.clone();
     let warm_open_us_pf = warm_open_us.clone();
     let warm_read_us_pf = warm_read_us.clone();
-    // 预热留下的 PDF 句柄：抽取侧取走后直接交给 pdf worker，不再二次按路径打开。
-    let handle_files: std::sync::Arc<std::sync::Mutex<HashMap<usize, std::fs::File>>> =
+    // 预热留下的富文档句柄：抽取侧取走后直接交给 worker，不再二次按路径打开。
+    //
+    // 键必须是 **（分片号, 批内下标）**。预取线程会提前把下一片也预热并塞进同一张表，
+    // 只用批内下标做键时两片同一下标的句柄会互相覆盖——交给 worker 的就是**另一篇
+    // 文档的句柄**，抽取结果张冠李戴（实测 1500 篇里 58 篇正文串了别人的内容）。
+    let handle_files: std::sync::Arc<std::sync::Mutex<HashMap<(usize, usize), std::fs::File>>> =
         std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
     let handle_files_pf = handle_files.clone();
     let handle_files_extract = handle_files.clone();
@@ -1580,10 +1691,7 @@ impl ContentBuilder {
                                 warm_read_us_pf.fetch_add(w.read_us, Ordering::Relaxed);
                             }
                             if !files.is_empty() {
-                                handle_files_pf
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .extend(files);
+                                merge_warm_handles(&handle_files_pf, ci, files);
                             }
                         }
                         if pf_res_tx.send((ci, map)).is_err() {
@@ -1638,6 +1746,40 @@ impl ContentBuilder {
                                     };
                                 }
                                 let path = Path::new(&item.path);
+                                // 重建复用：没变的文档（同卷同 frn、size 与 mtime 一字不差）
+                                // 直接搬旧库正文，跳过本来最贵的 PDF/Office 抽取。
+                                // 命中判定必须在 IO 之前，否则省下来的只是解析、读盘照旧。
+                                if let Some(rs) = reuse_ref {
+                                    if let Some((meta, text)) =
+                                        rs.take(&item.volume_key, item.frn, item.size, item.mtime)
+                                    {
+                                        let fp = crate::doctext::fingerprint_bytes(text.as_bytes());
+                                        return ExtractOutcome {
+                                            outcome: Some(Ok((
+                                                DocMeta {
+                                                    frn: item.frn,
+                                                    volume_id: item.volume_key.clone(),
+                                                    path: item.path.clone(),
+                                                    mtime: item.mtime,
+                                                    size: item.size,
+                                                    meta,
+                                                    tags: item.tags.clone(),
+                                                    fingerprint: Some(fp),
+                                                },
+                                                text.as_str().to_owned(),
+                                                // 没有读盘，别把它记成读取字节（否则限速会误判）。
+                                                0u64,
+                                            ))),
+                                            stat_us: 0,
+                                            extract_us: 0,
+                                            volume: item.volume_key.clone(),
+                                            dedup_hit: false,
+                                            bulk_read_bytes: 0,
+                                            bulk_fallback: None,
+                                            kind: "reused",
+                                        };
+                                    }
+                                }
                                 // 用索引里的 size/attrs 判定，免掉这次 stat：
                                 // 冷盘上 metadata() 13–18ms/篇，10 万篇就是 1800s
                                 // 线程累计（占 42%），而它要的信息索引里全有。
@@ -1732,7 +1874,7 @@ impl ContentBuilder {
                                     handle_files_extract
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&idx),
+                                        .remove(&(ci, idx)),
                                 );
                                 let extracted_one = |pre: &Option<Vec<u8>>| match pre {
                                     Some(b) => crate::extract::extract_text_from_bytes(path, b),
@@ -2191,6 +2333,10 @@ impl ContentBuilder {
     st.warm_open_us = warm_open_us.load(Ordering::Relaxed);
     st.warm_read_us = warm_read_us.load(Ordering::Relaxed);
     st.handle_reused = handle_reused.load(Ordering::Relaxed);
+    // 重建复用计数由复用源自己累计（跨分片持续累加，取总数即可）。
+    if let Some(rs) = reuse_ref {
+        st.unchanged_reused = rs.reused();
+    }
 
     // 阶段耗时汇总：调并发 / 批大小 / 排序顺序之前先看这两行，别再盲调。
     if st.stat_us + st.extract_us + st.send_us + st.index_us + st.commit_us + st.open_us > 0 {
@@ -2713,6 +2859,424 @@ mod tests {
             0,
             "FRN 不同不能算「没变」"
         );
+    }
+
+    /// 真实语料端到端 A/B（手动运行）：同一批真实文档，全抽一遍 vs 复用正文，
+    /// 比墙钟并逐篇比正文——复用省下来的到底是哪一段，必须用真文件量出来。
+    ///
+    /// `FINDX_P2_REAL_CONTENT=D:\FindX\content FINDX_P2_BENCH_OUT=D:\build\p2-reuse-ab
+    /// FINDX_P2_BENCH_DOCS=20000 cargo test -p findx2-content --release --lib --
+    /// --ignored --nocapture --exact build::tests::bench_reuse_full_rebuild_real_subset`
+    #[test]
+    #[ignore]
+    fn bench_reuse_full_rebuild_real_subset() {
+        let (Ok(src), Ok(out)) = (
+            std::env::var("FINDX_P2_REAL_CONTENT"),
+            std::env::var("FINDX_P2_BENCH_OUT"),
+        ) else {
+            return;
+        };
+        let limit: usize = std::env::var("FINDX_P2_BENCH_DOCS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20_000);
+        let idx = Arc::new(crate::index::open_reader(Path::new(&src)).expect("打开真实内容库"));
+        // 采样只收「文件还在、size/mtime 与库内一致」的条目：变了的不该命中复用，
+        // 混进样本只会把复用命中率算低，测不出真实收益。
+        //
+        // 且必须收**富文档**：纯文本 0.3ms/篇，抽不抽都看不出差别；真实构建 95% 的时间
+        // 在 PDF/Office 上，样本里没有它们等于什么都没测。
+        let rich = ["pdf", "docx", "xlsx", "pptx", "doc", "xls", "ppt", "msg", "epub"];
+        let mut items: Vec<PlanItem> = Vec::new();
+        let mut stale = 0u64;
+        let mut missing = 0u64;
+        let _ = idx.for_each_light_doc(&mut |rec, _t| {
+            if items.len() >= limit {
+                return Err(Error::Extract(String::new(), "enough".into()));
+            }
+            let ext = std::path::Path::new(&rec.path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !rich.contains(&ext.as_str()) {
+                return Ok(());
+            }
+            let p = std::path::Path::new(&rec.path);
+            let Ok(m) = std::fs::metadata(p) else {
+                missing += 1;
+                return Ok(());
+            };
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if m.len() != rec.size || mtime != rec.mtime {
+                stale += 1;
+                return Ok(());
+            }
+            items.push(PlanItem {
+                frn: rec.frn,
+                dir_frn: 0,
+                volume_key: rec.volume_id.clone(),
+                path: rec.path.clone(),
+                mtime: rec.mtime,
+                size: rec.size,
+                attrs: 0,
+                tags: rec.tags.clone(),
+            });
+            Ok(())
+        });
+        println!(
+            "[reuse-ab] 采样完成 items={} 文件已消失={} 已变更={}",
+            items.len(),
+            missing,
+            stale
+        );
+        if items.is_empty() {
+            return;
+        }
+        let root = Path::new(&out);
+        let _ = std::fs::remove_dir_all(root);
+        std::fs::create_dir_all(root).unwrap();
+
+        // A：全抽（现状语义）
+        let cdir_a = root.join("a.content");
+        let mut st_a = BuildStats::default();
+        let t_a = std::time::Instant::now();
+        build_from_plan(&items, &cdir_a, true, &mut st_a, false, None, |_| true).unwrap();
+        let secs_a = t_a.elapsed().as_secs_f64();
+
+        // B：重建 + 复用正文
+        let cdir_b = root.join("b.content");
+        let mut st_b = BuildStats::default();
+        let rs = ReuseSource::new(idx.clone());
+        let t_b = std::time::Instant::now();
+        {
+            let mut builder = ContentBuilder::open(&cdir_b, true, &mut st_b).unwrap();
+            builder.set_reuse_source(rs.clone());
+            builder.run(&items, &mut st_b, None, |_| true).unwrap();
+            builder.finish(false, &mut st_b).unwrap();
+        }
+        let secs_b = t_b.elapsed().as_secs_f64();
+        println!(
+            "[reuse-ab] 全抽 {secs_a:.2}s（成功 {} 失败 {}）→ 复用 {secs_b:.2}s（复用 {} 拒绝 {}），提速 {:.2}×",
+            st_a.extracted,
+            st_a.failed,
+            rs.reused(),
+            rs.rejected(),
+            secs_a / secs_b.max(0.001)
+        );
+
+        // 等价性：A 收进去的每一篇，B 都必须有且正文逐字相同。
+        //
+        // B 可能比 A **多**几篇：有些文件抽取现在失败（扫描版无文本层等），但旧库里
+        // 有它当年抽成功的正文；复用保留这些带正文的文档（召回更好，不是错查）。
+        // 反过来少一篇都是 bug——那是复用在丢文档。
+        let ia = crate::index::open_reader(&cdir_a).unwrap();
+        let ib = crate::index::open_reader(&cdir_b).unwrap();
+        println!(
+            "[reuse-ab] 文档数：全抽 {} / 复用 {}（抽取失败 {}，失败样本 {:?}）",
+            ia.num_docs(),
+            ib.num_docs(),
+            st_a.failed,
+            st_a.failed_samples.iter().take(3).collect::<Vec<_>>()
+        );
+        let mut checked = 0usize;
+        let mut differ = 0usize;
+        let mut missing_in_b = 0usize;
+        for it in items.iter() {
+            let ta = ia.reused_doc(&it.volume_key, it.frn);
+            let tb = ib.reused_doc(&it.volume_key, it.frn);
+            let ta = ta.map(|(_, t)| t.as_str().to_owned());
+            let tb = tb.map(|(_, t)| t.as_str().to_owned());
+            match (ta, tb) {
+                (None, _) => continue, // A 本就没收进去，没什么可比
+                (Some(_), None) => {
+                    missing_in_b += 1;
+                    if missing_in_b <= 3 {
+                        println!("[reuse-ab] 复用库丢了文档：{}", it.path);
+                    }
+                }
+                (Some(a), Some(b)) => {
+                    checked += 1;
+                    if a != b {
+                        differ += 1;
+                        if differ <= 3 {
+                            println!(
+                                "[reuse-ab] 正文不一致 {} 全抽={:?} 复用={:?}",
+                                it.path,
+                                a.chars().take(40).collect::<String>(),
+                                b.chars().take(40).collect::<String>()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "[reuse-ab] 逐篇比对 {checked} 篇，不一致 {differ} 篇，复用库缺失 {missing_in_b} 篇"
+        );
+        assert_eq!(missing_in_b, 0, "复用的库绝不能比全抽少文档");
+        assert_eq!(differ, 0, "复用库与全抽库正文必须逐篇一致");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 诊断（手动运行）：A/B 里正文不一致的那几篇，到底是「复用拿到旧正文」还是
+    /// 「全抽抽错了」？用**单文件直抽**做第三个独立裁判。
+    #[test]
+    #[ignore]
+    fn diagnose_reuse_ab_mismatch() {
+        let Ok(store) = std::env::var("FINDX_P2_REAL_CONTENT") else {
+            return;
+        };
+        let Ok(list) = std::env::var("FINDX_P2_DIAG_PATHS") else {
+            return;
+        };
+        let idx = crate::index::open_reader(Path::new(&store)).unwrap();
+        for p in list.split('|').filter(|s| !s.is_empty()) {
+            let path = Path::new(p);
+            let direct = match crate::extract_text(path) {
+                Ok(t) => format!(
+                    "{} chars: {:?}",
+                    t.text.chars().count(),
+                    t.text.chars().take(40).collect::<String>()
+                ),
+                Err(e) => format!("ERR {e}"),
+            };
+            // 库里同一路径的正文（按路径找 doc_key 需要 frn，这里退化成按内容前缀比对）
+            println!("[diag] {p}\n  直抽 → {direct}");
+        }
+        let _ = idx;
+    }
+
+    /// 真实库测量（手动运行）：把整份正文流一遍的代价，就是重建复用要付的钱。
+    ///
+    /// 用法：`FINDX_P2_REAL_CONTENT=D:\FindX\content cargo test -p findx2-content
+    /// --release --lib -- --ignored --nocapture --exact
+    /// build::tests::bench_reuse_body_stream_real_store`
+    /// 只读打开，不写、不改、不锁生产索引。
+    #[test]
+    #[ignore]
+    fn bench_reuse_body_stream_real_store() {
+        let Ok(dir) = std::env::var("FINDX_P2_REAL_CONTENT") else {
+            return;
+        };
+        let idx = crate::index::open_reader(Path::new(&dir)).expect("只读打开内容库");
+        let (mut docs, mut chars) = (0u64, 0u64);
+        let t = std::time::Instant::now();
+        idx.for_each_light_doc(&mut |_rec, text| {
+            docs += 1;
+            chars += text.chars().count() as u64;
+            Ok(())
+        })
+        .expect("遍历正文");
+        let secs = t.elapsed().as_secs_f64();
+        if docs == 0 {
+            println!("[reuse-bench] 库里没有文档，跳过");
+            return;
+        }
+        println!(
+            "[reuse-bench] docs={docs} chars={chars} 墙钟={secs:.2}s 单篇={:.1}µs 吞吐={:.0} 篇/s",
+            secs * 1e6 / docs as f64,
+            docs as f64 / secs
+        );
+    }
+
+    /// 规划项带真实 frn / size / mtime：复用与跳过判定都按这三者比对，
+    /// 用 `plan_item` 的 0/0/0 会让不同文件撞成同一个 doc_key（测试假通过）。
+    fn plan_item_real(volume: &str, p: &std::path::Path, frn: u64) -> PlanItem {
+        let m = std::fs::metadata(p).unwrap();
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut it = plan_item(volume, &p.display().to_string());
+        it.frn = frn;
+        it.size = m.len();
+        it.mtime = mtime;
+        it
+    }
+
+    /// 重建（tmp + promote）时的正文复用，必须与「从零重抽一遍」逐项等价。
+    ///
+    /// 这是这条优化的正确性红线：复用判错就是拿旧正文冒充新文件（错查），
+    /// 所以参照值来自**另一条完全独立的构建路径**（不给复用源、全量重抽），
+    /// 逐篇比正文、逐词比命中集合，而不是拿复用结果自我对照。
+    #[test]
+    fn full_rebuild_reuse_is_equivalent_to_scratch_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        let words = ["alphaword", "bravoword", "charlieword"];
+        let mut items = Vec::new();
+        for (i, w) in words.iter().enumerate() {
+            let p = src.join(format!("r{i}.txt"));
+            std::fs::write(&p, format!("reuse equivalence {w}\n")).unwrap();
+            items.push(plan_item_real("c", &p, i as u64 + 1));
+        }
+        // A：旧库（这次全抽出来的）
+        let cdir_a = dir.path().join("a.content");
+        let mut st_a = BuildStats::default();
+        build_from_plan(&items, &cdir_a, true, &mut st_a, false, Some(2), |_| true).unwrap();
+        assert_eq!(st_a.extracted, 3);
+        let prev = Arc::new(crate::index::open_reader(&cdir_a).unwrap());
+
+        // B：重建 + 复用正文（三篇都没变，一条都不该重新解析）
+        let cdir_b = dir.path().join("b.content");
+        let mut st_b = BuildStats::default();
+        let mut builder = ContentBuilder::open(&cdir_b, true, &mut st_b).unwrap();
+        builder.set_reuse_source(ReuseSource::new(prev.clone()));
+        builder.run(&items, &mut st_b, Some(2), |_| true).unwrap();
+        builder.finish(false, &mut st_b).unwrap();
+        assert_eq!(st_b.unchanged_reused, 3, "三篇都没变，必须全部走复用");
+
+        // C：参照库，从零重抽（不给复用源）
+        let cdir_c = dir.path().join("c.content");
+        let mut st_c = BuildStats::default();
+        build_from_plan(&items, &cdir_c, true, &mut st_c, false, Some(2), |_| true).unwrap();
+        assert_eq!(st_c.unchanged_reused, 0, "参照路径不该有任何复用");
+
+        let idx_b = crate::index::open_reader(&cdir_b).unwrap();
+        let idx_c = crate::index::open_reader(&cdir_c).unwrap();
+        for (i, w) in words.iter().enumerate() {
+            let frn = i as u64 + 1;
+            let text_b = idx_b.reused_doc("c", frn).map(|(_, t)| t.as_str().to_owned()).expect("复用库必须有正文");
+            let text_c = idx_c.reused_doc("c", frn).map(|(_, t)| t.as_str().to_owned()).expect("参照库必须有正文");
+            assert_eq!(text_b, text_c, "第 {i} 篇复用正文与重抽正文必须逐字节相同");
+            let hits_b = idx_b.search_ids(w, 10).unwrap();
+            let hits_c = idx_c.search_ids(w, 10).unwrap();
+            assert_eq!(
+                hits_b
+                    .iter()
+                    .map(|(v, f, _)| (v.clone(), *f))
+                    .collect::<Vec<_>>(),
+                hits_c
+                    .iter()
+                    .map(|(v, f, _)| (v.clone(), *f))
+                    .collect::<Vec<_>>(),
+                "查询 {w} 的命中集合必须与全抽参照完全一致"
+            );
+            assert!(
+                hits_b.iter().any(|(_, f, _)| *f == frn),
+                "复用库里必须能搜到 {w}"
+            );
+        }
+        // 复用不能把文档「多算一份」：条目数必须与参照库一致。
+        assert_eq!(idx_b.num_docs(), idx_c.num_docs(), "复用库文档数必须与参照一致");
+    }
+
+    /// 复用只对「一字未变」成立：内容变了 / 只改 mtime，都必须重新抽取。
+    ///
+    /// 这两种情况一旦被复用命中，用户搜到的就是旧正文——即「错查」，
+    /// 所以这里既断言正文，也断言旧正文从倒排里彻底消失。
+    #[test]
+    fn reuse_never_serves_stale_text_for_changed_or_retimed_docs() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        let p1 = src.join("s1.txt");
+        let p2 = src.join("s2.txt");
+        std::fs::write(&p1, "staleorigin one keeps this line\n").unwrap();
+        std::fs::write(&p2, "untouched two stays identical\n").unwrap();
+        let items = vec![plan_item_real("c", &p1, 1), plan_item_real("c", &p2, 2)];
+
+        let cdir_a = dir.path().join("a.content");
+        let mut st_a = BuildStats::default();
+        build_from_plan(&items, &cdir_a, true, &mut st_a, false, Some(2), |_| true).unwrap();
+        let prev = Arc::new(crate::index::open_reader(&cdir_a).unwrap());
+
+        // s1 内容变了（size 变）；s2 文件没动，但规划里的 mtime 变了（模拟「被碰过」）。
+        std::fs::write(&p1, "freshcontent one is much longer than before here\n").unwrap();
+        let mut next = vec![plan_item_real("c", &p1, 1), plan_item_real("c", &p2, 2)];
+        assert_ne!(next[0].size, items[0].size, "测试前提：改写后大小必须变化");
+        next[1].mtime += 1;
+
+        let cdir_b = dir.path().join("b.content");
+        let mut st_b = BuildStats::default();
+        let rs = ReuseSource::new(prev.clone());
+        let mut builder = ContentBuilder::open(&cdir_b, true, &mut st_b).unwrap();
+        builder.set_reuse_source(rs.clone());
+        builder.run(&next, &mut st_b, Some(2), |_| true).unwrap();
+        builder.finish(false, &mut st_b).unwrap();
+
+        assert_eq!(rs.reused(), 0, "两篇都不能复用：一篇内容变了、一篇 mtime 变了");
+        assert_eq!(rs.rejected(), 2, "两篇都必须被判成「变了，要重抽」");
+
+        let idx_b = crate::index::open_reader(&cdir_b).unwrap();
+        let t = idx_b
+            .reused_doc("c", 1)
+            .map(|(_, t)| t.as_str().to_owned())
+            .expect("重抽后的正文必须存在");
+        assert!(t.contains("freshcontent"), "改过的文档必须用新正文：{t}");
+        assert!(
+            !idx_b
+                .search_ids("staleorigin", 10)
+                .unwrap()
+                .iter()
+                .any(|(_, f, _)| *f == 1),
+            "旧正文绝不能在倒排里残留"
+        );
+    }
+
+    /// 复用正文时徽标不能丢：沿用的位标志必须能还原成抽取元数据。
+    #[test]
+    fn reuse_meta_restores_badges_from_persisted_bits() {
+        let rec = crate::light_store::DocMetaRecord {
+            frn: 1,
+            volume_id: "c".into(),
+            path: r"c:\a.docx".into(),
+            mtime: 0,
+            size: 1,
+            flags: (1 << 0) | (1 << 3) | (1 << 6) | (1 << 11),
+            tags: Vec::new(),
+        };
+        let m = extract_meta_from_record(&rec);
+        assert!(m.facts.macros, "含宏位必须还原");
+        assert!(m.facts.encrypted, "加密位必须还原");
+        assert!(m.flags.has_comments, "批注位必须还原");
+        assert_eq!(m.ocr_images, 1, "OCR 位必须还原");
+        assert!(!m.facts.old_format);
+        assert!(!m.flags.partial);
+        assert!(!m.flags.has_hidden_text);
+    }
+
+    /// 预热句柄必须按（分片, 批内下标）存：只用批内下标时，后一片会把前一片同下标的
+    /// 句柄覆盖掉，抽取侧拿着「同号不同片」的句柄去解析，正文就串到别的文档上了。
+    ///
+    /// 回归点：两片各有一个 idx=0 的 docx，合并后两条都必须还在，且各自指向自己的文件。
+    #[test]
+    fn warm_handles_are_keyed_by_chunk_not_just_index() {
+        use std::io::{Read, Seek, SeekFrom};
+        let dir = tempfile::tempdir().unwrap();
+        let mk = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::create_dir_all(dir.path()).unwrap();
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        let p0 = mk("first.docx", "first document body");
+        let p1 = mk("second.docx", "second document body");
+        let table: std::sync::Mutex<HashMap<(usize, usize), std::fs::File>> =
+            std::sync::Mutex::new(HashMap::new());
+        for (ci, p) in [&p0, &p1].into_iter().enumerate() {
+            let mut one = HashMap::new();
+            one.insert(0usize, std::fs::File::open(p).unwrap());
+            merge_warm_handles(&table, ci, one);
+        }
+        let mut table = table.into_inner().unwrap();
+        assert_eq!(table.len(), 2, "两片同下标的句柄必须各留一份，不能互相覆盖");
+        for (ci, expect) in [(0usize, "first document body"), (1usize, "second document body")] {
+            let mut f = table.remove(&(ci, 0)).expect("该片的句柄必须还在");
+            f.seek(SeekFrom::Start(0)).unwrap();
+            let mut s = String::new();
+            f.read_to_string(&mut s).unwrap();
+            assert_eq!(s, expect, "第 {ci} 片拿到的必须是它自己的文件");
+        }
     }
 
     #[test]
