@@ -505,3 +505,20 @@
   4. 失败 856 条需分类落账（`office worker 解析失败` 值得单独查：同一批 .docx 在旧路径是否可抽）。
 - **未做**：`content-optimize` 段合并试跑已发起 UAC（`D:\build\findx2-p2-optimize.ps1`，日志 `C:\ProgramData\FindX\uac-optimize-p2.log`），本轮等待用户点击确认，未完成。
 - P2 整体 **约 88%**（真实 118 万篇全量已在生产跑通并 promote、增量跳过 118 万条实测有效，这两项是 P2 的核心验收项；扣分项为内存超目标、冷查询 24s、段数 311、WinShun 同机 A/B 仍未做）。
+
+### 12:00–12:25 阶段：段数膨胀根因定位并修掉（`optimize` 在百万级库上原来直接放弃合并）
+
+- **根因（读码确认，非猜测）**：`LightContentIndex::optimize` 里有一道 `if total_docs > 100_000 { return garbage_collect() }` 的守卫——真实库 118 万文档，`finish(optimize=true)` 调进来后**什么都没做**就返回了，所以构建尾段每 32 条小批提交产生的 ~100 个小段全部留下，最终 **311 段**。这也解释了冷查询 24s（触页 5.7GB）和查询后 WS 2.1GB。
+- **修复（`crates/findx2-content/src/light_store.rs`）**：
+  - `optimize()` 拆成 `optimize_with(full_merge_max_docs, target_segments, batch_docs, max_source_segments)`；
+  - 小库（≤10 万文档）或有墓碑 → 保持整体并成单段；**大库走分层合并**：`pick_merge_subset` 按文档数升序挑最小的一批（单轮 ≤10 万文档 / ≤32 个源段），`merge_segments(Some(ids))` 把这批并成一个新段、其余段原样保留，循环到段数 ≤16（防御上限 64 轮）；
+  - `merge_segments` 统一支持「全并」与「子集并」：写新段 → 原子写 manifest（generation+1）→ 刷新内存态（未参与合并的段复用原 Arc 句柄，不重新 mmap）→ `garbage_collect` 清旧文件。有墓碑时仍只走整库合并（避免墓碑边界错乱导致复活）。
+  - `finish()` 原本就在收尾调 `optimize()`，所以**下一次全量构建会自动收敛段数**，无需改调用方。
+- **新增 3 个单测（全绿）**：
+  - `subset_merge_keeps_other_segments_and_all_docs`：3 段合并其中 2 段 → 段数 2、文档 12 篇不变、重开后可搜；
+  - `pick_merge_subset_respects_target_and_batch_cap`：未超目标返回 None，超目标给 ≥2 段的批次且不超源段上限；
+  - `tiered_merge_loop_converges_and_keeps_all_docs`：8 段×3 篇，`optimize_with(5, 2, 7, 4)` 循环收敛到 ≤2 段且 24 篇不丢。
+  - 过程中真踩到一个收敛死角：最小段自己就占满批配额 → 一轮只挑到 1 个源段 → 循环空转；改成「装不下但还只有 1 个源段时，硬带一个（允许小幅超限）」才收敛，测试把它钉住。
+- `cargo test -p findx2-content --lib light_store`：**10 passed / 0 failed**（原 7 + 新增 3）。
+- **线上应用未完成**：`findx2 content-optimize`（停服务 → 合并 → 起服务）已用 `D:\build\findx2-p2-optimize.ps1` 发起 UAC，**当前卡在用户确认**（`consent.exe` 两个待点，日志 `C:\ProgramData\FindX\uac-optimize-p2.log` 尚未生成）。service 新版（12:14:48）也待同批部署。
+- 提交：`e00168a perf(content): optimize 在百万级库上做分层合并（不再超过 10 万文档就放弃合并）` 已推 main。
