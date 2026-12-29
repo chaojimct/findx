@@ -420,6 +420,25 @@ fn load_tombstone_file(path: &Path) -> Result<HashMap<u64, u64>> {
 const FULL_MERGE_MAX_DOCS: u64 = 100_000;
 /// 分层合并单轮最多吃进来的文档数（控制峰值内存，与整库合并上限同量级）。
 const TIERED_MERGE_BATCH_DOCS: u64 = 100_000;
+/// 分层合并单轮最多搬动的正文字节数。
+///
+/// 只按「篇数」限批是不够的：本机 118 万篇里正文长度差三个数量级（扫描版 PDF 抽出来
+/// 几十万字符，短 note 只有几十字符），同样是 10 万篇，正文可能差十几倍。合并期峰值
+/// 内存近似正比于「这一轮要重排的 gram-postings 总条数」，而 postings 条数近似正比于
+/// 正文字节数——2026-12-29 实测首轮全量重建收尾峰值 30.4 GB（整机 31.8 GB，free 1.0 GB）
+/// 就是 10 万篇 × 长正文堆出来的。改成「篇数 + 字节」双预算后，峰值由字节预算兜住，
+/// 段多时多跑几轮即可（每轮都是纯 IO，不再有炸机风险）。
+const TIERED_MERGE_BATCH_BYTES: u64 = 256 << 20;
+
+/// 读一个可选的 u64 环境变量（空串/非法值一律当未设置）。
+///
+/// 合并限批预算做成可覆盖：真实库调参不应该每次重编 + 重新部署，运维时设一个
+/// `FINDX_LIGHT_MERGE_BYTES` 就能现场验证「峰值内存 vs 合并轮数」的取舍。
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
 /// 分层合并的收敛目标：段数降到这个值以下就停。
 const TIERED_MERGE_TARGET_SEGMENTS: usize = 16;
 /// 单轮最多合并多少个源段（避免一轮里挑太多小段、进度不可见）。
@@ -1217,10 +1236,13 @@ impl LightContentIndex {
     /// 百万级库上直接 return（旧实现 `total_docs > 100_000` 即放弃合并），
     /// 首查要触页 5.7GB、WS 冲到 2.1GB。
     pub fn optimize(&self) -> Result<()> {
+        let batch_docs = env_u64("FINDX_LIGHT_MERGE_DOCS").unwrap_or(TIERED_MERGE_BATCH_DOCS);
+        let batch_bytes = env_u64("FINDX_LIGHT_MERGE_BYTES").unwrap_or(TIERED_MERGE_BATCH_BYTES);
         self.optimize_with(
             FULL_MERGE_MAX_DOCS,
             TIERED_MERGE_TARGET_SEGMENTS,
-            TIERED_MERGE_BATCH_DOCS,
+            batch_docs.max(1),
+            batch_bytes,
             TIERED_MERGE_MAX_SOURCE_SEGMENTS,
         )
     }
@@ -1231,6 +1253,7 @@ impl LightContentIndex {
         full_merge_max_docs: u64,
         target_segments: usize,
         batch_docs: u64,
+        batch_bytes: u64,
         max_source_segments: usize,
     ) -> Result<()> {
         if self.read_only {
@@ -1258,7 +1281,8 @@ impl LightContentIndex {
         // （2026-12-28 教训：早先这里把 has_tombstones 也算进整库合并条件，真实库
         //  118 万篇一旦存在墓碑就退化成一次性全库合并，两个进程各吃 8GB、机器换页到卡死。）
         for _ in 0..TIERED_MERGE_MAX_ROUNDS {
-            let Some(ids) = self.pick_merge_subset(target_segments, batch_docs, max_source_segments)?
+            let Some(ids) =
+                self.pick_merge_subset(target_segments, batch_docs, batch_bytes, max_source_segments)?
             else {
                 break;
             };
@@ -1267,33 +1291,38 @@ impl LightContentIndex {
         self.garbage_collect()
     }
 
-    /// 挑选本轮要合并的段：按文档数升序取最小的一批，累计不超过 `batch_docs`；
-    /// 段数已收敛到 `target_segments` 就不再合并。
+    /// 挑选本轮要合并的段：按文档数升序取最小的一批，累计不超过 `batch_docs` 篇、
+    /// 且正文合计不超过 `batch_bytes`（`0` = 不限字节）；段数已收敛到 `target_segments`
+    /// 就不再合并。
     fn pick_merge_subset(
         &self,
         target_segments: usize,
         batch_docs: u64,
+        batch_bytes: u64,
         max_source_segments: usize,
     ) -> Result<Option<Vec<u64>>> {
         let st = self.state.read();
         if st.segments.len() <= target_segments {
             return Ok(None);
         }
-        let mut segs: Vec<(u64, u64)> = st
+        let mut segs: Vec<(u64, u64, u64)> = st
             .segments
             .iter()
             .filter(|s| s.def.docs > 0)
-            .map(|s| (s.def.id, s.def.docs))
+            .map(|s| (s.def.id, s.def.docs, s.def.bytes))
             .collect();
         drop(st);
-        segs.sort_unstable_by_key(|(id, docs)| (*docs, *id));
+        segs.sort_unstable_by_key(|(id, docs, _)| (*docs, *id));
         let mut chosen: Vec<u64> = Vec::new();
-        let mut sum = 0u64;
-        for (id, docs) in segs {
+        let mut sum_docs = 0u64;
+        let mut sum_bytes = 0u64;
+        for (id, docs, bytes) in segs {
             if chosen.len() >= max_source_segments {
                 break;
             }
-            if !chosen.is_empty() && sum + docs > batch_docs {
+            let over_docs = sum_docs + docs > batch_docs;
+            let over_bytes = batch_bytes > 0 && sum_bytes + bytes > batch_bytes;
+            if !chosen.is_empty() && (over_docs || over_bytes) {
                 // 装不下了：若还只有一个源段，为了收敛必须再带一个（允许小幅超限），
                 // 否则最小段自己就占满配额，会永远停在「一轮只挑 1 个」的死循环。
                 if chosen.len() < 2 {
@@ -1302,7 +1331,8 @@ impl LightContentIndex {
                 break;
             }
             chosen.push(id);
-            sum += docs;
+            sum_docs += docs;
+            sum_bytes += bytes;
         }
         if chosen.len() < 2 {
             return Ok(None);
@@ -3616,6 +3646,7 @@ mod tests {
                 .pick_merge_subset(
                     TIERED_MERGE_TARGET_SEGMENTS,
                     TIERED_MERGE_BATCH_DOCS,
+                    TIERED_MERGE_BATCH_BYTES,
                     TIERED_MERGE_MAX_SOURCE_SEGMENTS
                 )
                 .unwrap()
@@ -3632,12 +3663,93 @@ mod tests {
             .pick_merge_subset(
                 TIERED_MERGE_TARGET_SEGMENTS,
                 TIERED_MERGE_BATCH_DOCS,
+                TIERED_MERGE_BATCH_BYTES,
                 TIERED_MERGE_MAX_SOURCE_SEGMENTS,
             )
             .unwrap()
             .expect("段数超目标时必须给批次");
         assert!(picked.len() >= 2);
         assert!(picked.len() <= TIERED_MERGE_MAX_SOURCE_SEGMENTS);
+    }
+
+    /// 合并限批必须同时守「篇数」和「正文字节」。
+    ///
+    /// 只按篇数限批时，10 万篇长正文（扫描版 PDF 抽出来的几十万字符）会把这一轮要
+    /// 重排的 gram-postings 全塞进内存——2026-12-29 首轮全量重建收尾实测峰值 30.4 GB
+    /// （整机 31.8 GB）。这里用小库把「字节预算生效」和「字节预算极小也能收敛」都钉住。
+    #[test]
+    fn pick_merge_subset_respects_byte_budget() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        let crate::ContentIndex::Light(light) = &idx else {
+            panic!("期望轻量引擎")
+        };
+        // 8 个段，每段 3 篇、正文长度一致（只有编号不同），便于算字节预算。
+        for seg in 0..8u64 {
+            for i in 0..3u64 {
+                let frn = seg * 10 + i;
+                idx.index_doc(&meta(frn, "v"), &format!("预算 文档 {frn} 同一段正文"))
+                    .unwrap();
+            }
+            idx.commit().unwrap();
+        }
+        let seg_bytes: Vec<u64> = {
+            let st = light.state.read();
+            st.segments.iter().map(|s| s.def.bytes).filter(|b| *b > 0).collect()
+        };
+        assert_eq!(seg_bytes.len(), 8, "应有 8 个非空段");
+        let max_seg = *seg_bytes.iter().max().unwrap();
+        let total: u64 = seg_bytes.iter().sum();
+        // 预算 = 总正文的一半：只装得下约 4 段。
+        let budget = total / 2;
+        let picked = light
+            .pick_merge_subset(2, 1_000_000, budget, 32)
+            .unwrap()
+            .expect("段数超目标时必须给批次");
+        assert!(picked.len() >= 2, "至少带两个段，否则永远收敛不了");
+        assert!(picked.len() < 8, "字节预算必须真的卡住批次，不许一次挑满");
+        let picked_bytes: u64 = {
+            let st = light.state.read();
+            st.segments
+                .iter()
+                .filter(|s| picked.contains(&s.def.id))
+                .map(|s| s.def.bytes)
+                .sum()
+        };
+        assert!(
+            picked_bytes <= budget + max_seg,
+            "挑出来的正文合计 {picked_bytes} 超了预算 {budget}（最多允许「至少两个」带来的一个段超限）"
+        );
+        // 字节预算 = 0 表示不限字节：只剩篇数/段数上限约束。
+        let unlimited = light
+            .pick_merge_subset(2, 1_000_000, 0, 32)
+            .unwrap()
+            .expect("段数超目标时必须给批次");
+        assert_eq!(unlimited.len(), 8, "不限字节时 8 段应一次全挑进来");
+    }
+
+    /// 字节预算极小（比任何一段都小）时也必须收敛：允许每轮只带两段的小幅超限。
+    #[test]
+    fn tiered_merge_converges_with_tiny_byte_budget() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        let crate::ContentIndex::Light(light) = &idx else {
+            panic!("期望轻量引擎")
+        };
+        for seg in 0..8u64 {
+            for i in 0..3u64 {
+                let frn = seg * 10 + i;
+                idx.index_doc(&meta(frn, "v"), &format!("小预算 共同词 文档 {frn}"))
+                    .unwrap();
+            }
+            idx.commit().unwrap();
+        }
+        assert_eq!(idx.segment_count(), 8);
+        // 每轮最多 7 篇 / 正文 1 字节（远小于任何一段）、最多 4 个源段。
+        light.optimize_with(5, 2, 7, 1, 4).unwrap();
+        assert!(idx.segment_count() <= 2, "段数必须收敛到目标内");
+        assert_eq!(idx.num_docs(), 24, "合并不许丢文档");
+        assert_eq!(idx.search_ids("共同词", 50).unwrap().len(), 24);
     }
 
     /// 分层合并的循环：反复小批合并直到段数收敛，且文档一篇不丢。
@@ -3658,7 +3770,7 @@ mod tests {
         }
         assert_eq!(idx.segment_count(), 8);
         // full_merge_max_docs=5 强制走分层路径；目标 2 段、每轮最多 7 篇 / 4 段。
-        light.optimize_with(5, 2, 7, 4).unwrap();
+        light.optimize_with(5, 2, 7, 0, 4).unwrap();
         assert!(idx.segment_count() <= 2, "段数必须收敛到目标内");
         assert_eq!(idx.num_docs(), 24);
         assert_eq!(idx.search_ids("共同词", 50).unwrap().len(), 24);
@@ -3684,7 +3796,7 @@ mod tests {
         idx.delete_by_frn("v", 21).unwrap();
         idx.commit().unwrap();
         assert_eq!(idx.num_docs(), 16);
-        light.optimize_with(5, 2, 7, 4).unwrap();
+        light.optimize_with(5, 2, 7, 0, 4).unwrap();
         assert!(idx.segment_count() <= 2, "墓碑存在时也要走分层合并并收敛");
         assert_eq!(idx.num_docs(), 16, "墓碑隐藏的文档不能复活");
         assert_eq!(idx.search_ids("共同词", 50).unwrap().len(), 16);
