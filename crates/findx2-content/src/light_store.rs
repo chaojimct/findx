@@ -2681,6 +2681,45 @@ mod tests {
         assert_eq!(hit_s, hit_i, "两条路径命中数必须一致");
     }
 
+    /// 手动基准：真实库副本上做一次子集合并，量「取正文 + 重写段」的吞吐。
+    ///
+    /// `FINDX_P2_REAL_STORE=D:\build\p2-real-store`（生产库的**可写副本**，跑完删掉），
+    /// 可选 `FINDX_P2_MERGE_SEGMENTS=6`（挑最小的几个段合并）。
+    #[test]
+    #[ignore]
+    fn bench_merge_subset_real_store() {
+        let Ok(dir) = std::env::var("FINDX_P2_REAL_STORE") else {
+            println!("跳过：未设 FINDX_P2_REAL_STORE");
+            return;
+        };
+        let want: usize = std::env::var("FINDX_P2_MERGE_SEGMENTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6);
+        let idx = open_or_create(Path::new(&dir)).unwrap();
+        let crate::ContentIndex::Light(light) = &idx else {
+            panic!("期望轻量引擎")
+        };
+        light.reload().unwrap();
+        let (picked, docs, all_docs, segs) = {
+            let st = light.state.read();
+            let mut v: Vec<(u64, u64)> = st.segments.iter().map(|s| (s.def.id, s.def.docs)).collect();
+            v.sort_unstable_by_key(|(_, d)| *d);
+            let picked: Vec<u64> = v.iter().take(want).map(|(id, _)| *id).collect();
+            let docs: u64 = v.iter().take(want).map(|(_, d)| *d).sum();
+            (picked, docs, st.manifest.live_docs, st.segments.len())
+        };
+        let t = Instant::now();
+        light.merge_segments(Some(&picked)).unwrap();
+        let ms = t.elapsed().as_millis();
+        let per_doc = ms as f64 * 1000.0 / docs.max(1) as f64;
+        println!(
+            "REAL_MERGE segs_before={segs} merged_segments={want} docs={docs} live_docs={all_docs} \
+             wall_ms={ms} docs_per_s={:.0} per_doc_us={per_doc:.1}",
+            docs as f64 * 1000.0 / ms.max(1) as f64
+        );
+    }
+
     /// 手动基准：真实生产库上的拼音辅库成本拆解（只读主库，辅库写临时目录）。
     ///
     /// `FINDX_P2_REAL_CONTENT=D:\FindX\content`（轻量主库目录），可选
