@@ -1003,10 +1003,12 @@ fn is_office_lock_name(lower: &[u8]) -> bool {
     lower.starts_with(b"~$") || lower.starts_with(b".~lock.")
 }
 
-/// PDF 规划诊断：记录 PDF 被哪道闸挡掉（限流 12 条）。
-fn pdf_skip_note(reason: &str, store: &IndexStore, idx: usize, n: &mut u32) {
-    if *n < 200 {
-        *n += 1;
+/// PDF 规划诊断：记录 PDF 被哪道闸挡掉（全轮限流 200 条）。
+///
+/// 计数必须是**全轮共享的原子量**：规划现在按块并行，若每处都给一个本地计数，
+/// 「最多 200 条」就退化成「每个条目最多 200 条」，日志会被打爆。
+fn pdf_skip_note(reason: &str, store: &IndexStore, idx: usize, n: &std::sync::atomic::AtomicU32) {
+    if n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
         if let Ok(p) = store.entry_display_path(idx) {
             pdf_diag_log(&format!("[pdf-plan] SKIP({reason}) {p}"));
         }
@@ -1034,7 +1036,7 @@ fn plan_one_from_store(
     tag_map: &std::collections::HashMap<String, Vec<String>>,
     policy: &findx2_core::policy::CompiledPolicy,
     st: &mut BuildStats,
-    pdf_n: &mut u32,
+    pdf_n: &std::sync::atomic::AtomicU32,
     with_tags: bool,
 ) -> Option<PlanItem> {
     let e = &store.entries[idx];
@@ -1134,8 +1136,7 @@ fn plan_one_from_store(
         Vec::new()
     };
     let dir_frn = store.dirs.get(e.dir_idx as usize).map(|d| d.frn).unwrap_or(0);
-    if is_pdf && *pdf_n < 200 {
-        *pdf_n += 1;
+    if is_pdf && pdf_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
         pdf_diag_log(&format!(
             "[pdf-plan] PLAN {} size={} attrs=0x{:x}",
             p, e.size, e.attrs
@@ -1153,6 +1154,61 @@ fn plan_one_from_store(
     })
 }
 
+/// 规划分片并行的块大小（条目数）。
+///
+/// 规划是纯内存只读工作（拼路径 + 策略判定 + 分类），条目之间互不依赖，但服务侧
+/// 一直是**单线程**跑：真实 118 万库实测每 10 万条要 2.4–36.7 s（`content-timing.log`
+/// 的 `规划 Nms`），12 片加起来 ≈2.6 min，是「全量重建 ≤3 min」里唯一还能靠并行直接
+/// 砍掉的串行段。这里按块交给 rayon，块内保持原顺序、块间按 collect 顺序拼回，
+/// 输出与串行**逐条等价**（顺序、统计都一样）。
+const PLAN_PAR_CHUNK: usize = 16 * 1024;
+
+/// 按块并行规划，结果按输入顺序拼回，并把各块统计合并回 `st`。
+///
+/// 等价性契约（见 `par_planner_matches_serial_order_and_stats` 单测）：
+/// 输出序列 == 串行对同一 indices 序列 `filter_map` 的结果；`st` 的
+/// scanned/skipped/failed 之和 == 串行累加值，失败样本仍只保留前 100 条。
+fn plan_parallel<F>(
+    indices: &[usize],
+    st: &mut BuildStats,
+    f: F,
+) -> Vec<PlanItem>
+where
+    F: Fn(usize, &mut BuildStats, &std::sync::atomic::AtomicU32) -> Option<PlanItem>
+        + Sync
+        + Send,
+{
+    use rayon::prelude::*;
+    // PDF 诊断限流计数：全轮共享一个原子量（否则并发下每个块各记 200 条，日志会被打爆）。
+    let pdf_n = std::sync::atomic::AtomicU32::new(0);
+    let parts: Vec<(Vec<PlanItem>, BuildStats)> = indices
+        .par_chunks(PLAN_PAR_CHUNK)
+        .map(|chunk| {
+            let mut cst = BuildStats::default();
+            let mut out = Vec::new();
+            for &idx in chunk {
+                if let Some(it) = f(idx, &mut cst, &pdf_n) {
+                    out.push(it);
+                }
+            }
+            (out, cst)
+        })
+        .collect();
+    let mut out = Vec::with_capacity(parts.iter().map(|(v, _)| v.len()).sum());
+    for (mut items, cst) in parts {
+        out.append(&mut items);
+        st.scanned += cst.scanned;
+        st.failed += cst.failed;
+        st.skipped += cst.skipped;
+        if st.failed_samples.len() < 100 {
+            let room = 100 - st.failed_samples.len();
+            st.failed_samples
+                .extend(cst.failed_samples.into_iter().take(room));
+        }
+    }
+    out
+}
+
 pub fn plan_range_from_store(
     store: &IndexStore,
     vols: &[(String, String)],
@@ -1162,18 +1218,19 @@ pub fn plan_range_from_store(
     policy: &findx2_core::policy::CompiledPolicy,
 ) -> Vec<PlanItem> {
     let tag_map = doc_tags_snapshot();
-    let mut out = Vec::new();
-    let mut pdf_n = 0u32;
-    for idx in start.min(store.entries.len())..end.min(store.entries.len()) {
-        if let Some(it) = plan_one_from_store(store, vols, idx, &tag_map, policy, st, &mut pdf_n, true) {
-            out.push(it);
-        }
-    }
-    out
+    let end = end.min(store.entries.len());
+    let start = start.min(end);
+    let indices: Vec<usize> = (start..end).collect();
+    plan_parallel(&indices, st, |idx, cst, pdf_n| {
+        plan_one_from_store(store, vols, idx, &tag_map, policy, cst, pdf_n, true)
+    })
 }
 
 /// 按给定条目下标列表重新规划（全局物理序分片使用）。索引条目只追加不移动，
 /// 第一遍扫描得到的下标在本轮内保持有效；统计只在这里计一次。
+///
+/// 1440 万条目 × 22 条策略规则在任何单核上都是几百微秒/条，所以这里按块并行、
+/// 结果顺序拼回（与串行逐条等价，见 `plan_parallel`）。
 pub fn plan_indices_from_store(
     store: &IndexStore,
     vols: &[(String, String)],
@@ -1182,18 +1239,13 @@ pub fn plan_indices_from_store(
     policy: &findx2_core::policy::CompiledPolicy,
 ) -> Vec<PlanItem> {
     let tag_map = doc_tags_snapshot();
-    let mut out = Vec::with_capacity(indices.len());
-    let mut pdf_n = 0u32;
-    for &idx in indices {
-        if idx < store.entries.len() {
-            if let Some(it) =
-                plan_one_from_store(store, vols, idx, &tag_map, policy, st, &mut pdf_n, true)
-            {
-                out.push(it);
-            }
+    let len = store.entries.len();
+    plan_parallel(indices, st, |idx, cst, pdf_n| {
+        if idx >= len {
+            return None;
         }
-    }
-    out
+        plan_one_from_store(store, vols, idx, &tag_map, policy, cst, pdf_n, true)
+    })
 }
 
 /// 对 [start,end) 做一遍轻量规划，输出每个候选的 (条目下标, 阶段, 卷, LCN) 描述符，
@@ -1223,11 +1275,11 @@ pub fn plan_order_from_store(
         .into_par_iter()
         .map(|(s, e)| {
             let mut st = BuildStats::default();
-            let mut pdf_n = 0u32;
+            let pdf_n = std::sync::atomic::AtomicU32::new(0);
             let mut out = Vec::new();
             for idx in s..e {
                 if let Some(it) =
-                    plan_one_from_store(store, vols, idx, &tag_map, policy, &mut st, &mut pdf_n, false)
+                    plan_one_from_store(store, vols, idx, &tag_map, policy, &mut st, &pdf_n, false)
                 {
                     let volume = it
                         .path
@@ -2537,6 +2589,83 @@ fn run_chunk_size(batch: usize, extract_threads_override: Option<usize>) -> usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 并行规划必须与串行**逐条等价**：顺序一致、scanned/skipped/failed 一致、
+    /// 失败样本仍只留前 100 条。
+    ///
+    /// 这是「规划并行化」唯一的正确性风险点：块间 collect 顺序、统计合并、
+    /// 诊断限流计数。任何一处错都会让候选集合或统计口径变样，而候选集合错了
+    /// 就是漏抽/多抽文件——宁可慢也不能错，所以用等价性单测钉死。
+    #[test]
+    fn par_planner_matches_serial_order_and_stats() {
+        // 跨多个 PLAN_PAR_CHUNK（16K），覆盖「尾部不足一块」的情形。
+        let indices: Vec<usize> = (0..70_013usize).collect();
+
+        // 串行参照实现（就是并行前的原逻辑）。
+        let mut serial_st = BuildStats::default();
+        let mut serial: Vec<PlanItem> = Vec::new();
+        for &idx in &indices {
+            let mut cst = BuildStats::default();
+            let item = fake_plan_one(idx, &mut cst);
+            serial_st.scanned += cst.scanned;
+            serial_st.failed += cst.failed;
+            serial_st.skipped += cst.skipped;
+            if serial_st.failed_samples.len() < 100 {
+                let room = 100 - serial_st.failed_samples.len();
+                serial_st
+                    .failed_samples
+                    .extend(cst.failed_samples.into_iter().take(room));
+            }
+            if let Some(it) = item {
+                serial.push(it);
+            }
+        }
+
+        // 并行实现
+        let mut par_st = BuildStats::default();
+        let par = plan_parallel(&indices, &mut par_st, |idx, cst, _pdf| {
+            fake_plan_one(idx, cst)
+        });
+
+        assert_eq!(par.len(), serial.len(), "候选条数必须与串行一致");
+        for (a, b) in par.iter().zip(serial.iter()) {
+            assert_eq!(a.path, b.path, "顺序必须与串行一致（否则 LCN 顺序读会被打乱）");
+            assert_eq!(a.frn, b.frn);
+        }
+        assert_eq!(par_st.scanned, serial_st.scanned, "scanned 必须一致");
+        assert_eq!(par_st.skipped, serial_st.skipped, "skipped 必须一致");
+        assert_eq!(par_st.failed, serial_st.failed, "failed 必须一致");
+        assert_eq!(
+            par_st.failed_samples, serial_st.failed_samples,
+            "失败样本的内容与 100 条上限都必须与串行一致"
+        );
+    }
+
+    /// 测试用的确定性「规划单条」：每 7 条跳过一条、每 997 条失败一条，其余产出。
+    fn fake_plan_one(idx: usize, st: &mut BuildStats) -> Option<PlanItem> {
+        st.scanned += 1;
+        if idx % 997 == 0 {
+            st.failed += 1;
+            if st.failed_samples.len() < 100 {
+                st.failed_samples.push(format!("fake fail {idx}"));
+            }
+            return None;
+        }
+        if idx % 7 == 0 {
+            st.skipped += 1;
+            return None;
+        }
+        Some(PlanItem {
+            frn: idx as u64,
+            dir_frn: (idx / 100) as u64,
+            volume_key: "D".to_string(),
+            path: format!("D:\\t\\{idx}.txt"),
+            mtime: idx as u64,
+            size: 16,
+            attrs: 0x20,
+            tags: Vec::new(),
+        })
+    }
 
     #[test]
     fn low_concurrency_channel_chunks_by_thread_count() {        assert_eq!(run_chunk_size(1024, None), 1024);
