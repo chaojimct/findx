@@ -1733,6 +1733,19 @@ impl ContentIndex {
         }
     }
 
+    /// 遍历当前有效文档的键与元数据（不解码正文）。resync 收尾对账用：
+    /// 库里存在但本轮计划里没有的条目必须打墓碑，否则「已删除的文件」会一直
+    /// 留在内容索引里被搜出来（假命中）。
+    pub fn for_each_active_meta(
+        &self,
+        f: impl FnMut(u64, &crate::light_store::DocMetaRecord) -> Result<()>,
+    ) -> Result<u64> {
+        match self {
+            ContentIndex::Light(l) => l.for_each_active_meta(f),
+            ContentIndex::Tantivy(_) => Ok(0),
+        }
+    }
+
     /// 已入库文档的 `(size, mtime)`，用于增量构建跳过「完全没变」的文件。
     /// 轻量引擎走 key→record 的元数据查询（不解码正文）；旧 Tantivy 引擎不提供，
     /// 一律返回 `None`（等价于「没入库过」，只会让这次构建多做一次抽取，不会错）。

@@ -1529,6 +1529,32 @@ impl LightContentIndex {
         &self.doctext
     }
 
+    /// 遍历当前有效文档的**键与元数据**（不解码正文）。
+    ///
+    /// 用途：resync 结束后找出「库里还有、但本轮计划里已经没有」的条目，
+    /// 逐条打墓碑。用 `for_each_active_doc` 会把 107 万篇正文全解一遍，
+    /// 光解码就比整个 resync 还贵。
+    pub fn for_each_active_meta(
+        &self,
+        mut f: impl FnMut(u64, &DocMetaRecord) -> Result<()>,
+    ) -> Result<u64> {
+        self.reload()?;
+        let state = self.state.read();
+        let mut count = 0u64;
+        for seg in state.segments.iter().rev() {
+            for doc_id in 0..seg.index.doc_count() {
+                let key = seg.index.doc_key_at(doc_id)?;
+                if Self::lookup_in_state(&state, key) != Some((seg.def.id, doc_id)) {
+                    continue;
+                }
+                let record = seg.meta.record(doc_id)?;
+                f(key, &record)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     pub fn gc_doctext(&self) -> Result<crate::doctext::DocTextGcStats> {
         self.doctext.gc()
     }

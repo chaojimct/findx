@@ -321,6 +321,10 @@ pub struct BuildStats {
     /// 增量构建里因为「(size, mtime) 与已入库记录完全一致」而整篇跳过抽取的篇数。
     /// 这是把重复构建从「再抽一遍全盘」变成分钟级的核心计数，必须能一眼看到。
     pub unchanged_reused: u64,
+    /// resync 模式下「命中原库且未变、因此整篇跳过」的篇数。
+    /// 正常重建里它应≈总篇数，而已入库/改写的篇数应≈0；两个数一起看才知道
+    /// 「这一轮到底重写了多少」。
+    pub resync_kept: u64,
     /// bulk 回退原因样本（前 100 条）。
     pub bulk_fallback_reasons: Vec<String>,
     /// 前 100 个失败样本（路径 + 原因），供诊断失败构成用；多了不存。
@@ -1384,6 +1388,10 @@ pub struct ContentBuilder {
     preserve_batch_order: bool,
     /// 重建时的正文复用源（`None` = 全部重新抽取）。
     reuse: Option<Arc<ReuseSource>>,
+    /// resync 模式：命中原库且 (size, mtime) 未变的文档**整篇跳过**（不抽、不搬、不写），
+    /// 只抽取新增/变化的条目。配合「构建前不清空目录」，就把「重建 = 从零重写
+    /// 4.66GB」变成「只打补丁」，这是对齐 WinShun（只增量、从不整库重写）的关键。
+    resync: bool,
 }
 
 /// 全量重建（tmp + promote）时的正文复用源。
@@ -1595,11 +1603,20 @@ impl ContentBuilder {
             bulk: crate::bulk::BulkSession::new(),
             preserve_batch_order: false,
             reuse: None,
+            resync: false,
         })
     }
 
     pub fn cdir(&self) -> &Path {
         &self.cdir
+    }
+
+    /// 打开 resync 模式：命中原库且未变的文档整篇跳过（不抽、不搬、不写）。
+    ///
+    /// 前提是构建目录**就是原库**（不清空、不换 tmp），否则跳过的文档在新库里
+    /// 根本不存在——那会变成「静默丢文档」。所以这里只在增量语义下开启。
+    pub fn set_resync(&mut self, on: bool) {
+        self.resync = on;
     }
 
     /// 设置正文复用源：没变（同卷同 frn、size 与 mtime 一字不差）的文档直接搬
@@ -1806,6 +1823,11 @@ impl ContentBuilder {
     let handle_reused = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let warm_open_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let warm_read_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // resync 模式：未变文档**整篇跳过**（既不抽也不搬），计数用于对外说明
+    // 「这一轮到底重写了多少篇」——resync 的理想值是 0。
+    let resync = self.resync;
+    let resync_kept = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let resync_kept_ref = resync_kept.clone();
     let warm_docs_pf = warm_docs.clone();
     let warm_bytes_pf = warm_bytes.clone();
     let warm_open_us_pf = warm_open_us.clone();
@@ -1930,6 +1952,23 @@ impl ContentBuilder {
                                     if let Some((meta, text)) =
                                         rs.take(&item.volume_key, item.frn, item.size, item.mtime)
                                     {
+                                        // resync 模式：这篇在旧库里已经是最新的，
+                                        // 既不用抽也不用搬——直接什么都不做。
+                                        // 这是「重建」能压进分钟级的唯一原因：
+                                        // 不变的文档**不产生任何写放大**。
+                                        if resync {
+                                            resync_kept_ref.fetch_add(1, Ordering::Relaxed);
+                                            return ExtractOutcome {
+                                                outcome: None,
+                                                stat_us: 0,
+                                                extract_us: 0,
+                                                volume: item.volume_key.clone(),
+                                                dedup_hit: false,
+                                                bulk_read_bytes: 0,
+                                                bulk_fallback: None,
+                                                kind: "unchanged",
+                                            };
+                                        }
                                         let fp = crate::doctext::fingerprint_bytes(text.as_bytes());
                                         return ExtractOutcome {
                                             outcome: Some(Ok((
@@ -2510,6 +2549,7 @@ impl ContentBuilder {
     st.warm_open_us = warm_open_us.load(Ordering::Relaxed);
     st.warm_read_us = warm_read_us.load(Ordering::Relaxed);
     st.handle_reused = handle_reused.load(Ordering::Relaxed);
+    st.resync_kept = resync_kept.load(Ordering::Relaxed);
     // 重建复用计数由复用源自己累计（跨分片持续累加，取总数即可）。
     if let Some(rs) = reuse_ref {
         st.unchanged_reused = rs.reused();
@@ -3496,6 +3536,97 @@ mod tests {
         }
         // 复用不能把文档「多算一份」：条目数必须与参照库一致。
         assert_eq!(idx_b.num_docs(), idx_c.num_docs(), "复用库文档数必须与参照一致");
+    }
+
+    /// resync 语义：**未变文档一篇都不写**，但库必须还是完整的。
+    ///
+    /// 这是「重建压进几分钟」的关键约束：老库 1.07M 篇里 99.9% 没变，如果重建还要
+    /// 把它们逐篇解压、重新编码写回新库，光写放大就 4.66GB（实测尾段 2,180 个大文件
+    /// 就吃掉 3,002s）。resync 的等价物是「打开旧库 + 只打补丁」。
+    ///
+    /// 这条测试同时钉三件事：
+    /// 1. 全未变时 `resync_kept == 全部`，且 `extracted == 0`（真的没重写）；
+    /// 2. 跳过后旧库仍能按 key 取到正文、仍能搜到（跳过 ≠ 丢文档）；
+    /// 3. 删除的文件能靠 `for_each_active_meta` 找出来并打墓碑（跳过 ≠ 留垃圾）。
+    #[test]
+    fn resync_skips_unchanged_docs_and_never_loses_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        let words = ["resyncone", "resynctwo", "resyncthree"];
+        let mut items = Vec::new();
+        for (i, w) in words.iter().enumerate() {
+            let p = src.join(format!("k{i}.txt"));
+            std::fs::write(&p, format!("resync body {w}\n")).unwrap();
+            items.push(plan_item_real("c", &p, i as u64 + 1));
+        }
+        let cdir = dir.path().join("live.content");
+        let mut st0 = BuildStats::default();
+        build_from_plan(&items, &cdir, true, &mut st0, false, Some(2), |_| true).unwrap();
+        assert_eq!(st0.extracted, 3);
+
+        // 先记下段数与文档数：resync 全未变时这两个数都不该变。
+        let before = crate::index::open_reader(&cdir).unwrap();
+        let docs_before = before.num_docs();
+        drop(before);
+
+        // ---- resync（全未变）----
+        let prev = Arc::new(crate::index::open_reader(&cdir).unwrap());
+        let mut st = BuildStats::default();
+        let mut builder = ContentBuilder::open(&cdir, false, &mut st).unwrap();
+        builder.set_resync(true);
+        builder.set_reuse_source(ReuseSource::new(prev));
+        builder.run(&items, &mut st, Some(2), |_| true).unwrap();
+        builder.finish(false, &mut st).unwrap();
+        assert_eq!(st.resync_kept, 3, "三篇都没变，必须整篇跳过");
+        assert_eq!(st.extracted, 0, "跳过就不该有任何重写");
+
+        let idx = crate::index::open_reader(&cdir).unwrap();
+        assert_eq!(idx.num_docs(), docs_before, "跳过不能把文档弄丢");
+        for (i, w) in words.iter().enumerate() {
+            let frn = i as u64 + 1;
+            let text = idx
+                .reused_doc("c", frn)
+                .map(|(_, t)| t.as_str().to_owned())
+                .expect("跳过后旧库正文必须还在");
+            assert!(text.contains(w), "正文 {w} 必须还在库里");
+            let hits = idx.search_ids(w, 10).unwrap();
+            assert!(
+                hits.iter().any(|(_, f, _)| *f == frn),
+                "跳过后仍然必须能搜到 {w}"
+            );
+        }
+
+        // ---- 删除对账：计划里只剩前两篇，第三篇必须能被找出来并打墓碑 ----
+        let keep: std::collections::HashSet<u64> = [1u64, 2u64].into_iter().collect();
+        let mut stale = Vec::new();
+        idx.for_each_active_meta(|_key, rec| {
+            if !keep.contains(&rec.frn) {
+                stale.push(rec.frn);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stale, vec![3], "计划外的第 3 篇必须被识别出来");
+        drop(idx);
+        // 删除必须走可写句柄（读句柄明确拒绝写，返回「light reader 不可写」）。
+        let w = crate::index::open_or_create(&cdir).unwrap();
+        for frn in stale {
+            w.delete_by_frn("c", frn).unwrap();
+        }
+        w.commit().unwrap();
+        drop(w);
+        let idx2 = crate::index::open_reader(&cdir).unwrap();
+        assert_eq!(idx2.num_docs(), 2, "打墓碑后只剩两篇");
+        assert!(
+            idx2.search_ids("resyncthree", 10).unwrap().is_empty(),
+            "删掉的文件不能还被搜出来（否则就是假命中）"
+        );
+        assert_eq!(
+            idx2.search_ids("resyncone", 10).unwrap().len(),
+            1,
+            "没被删的文档必须照旧可搜"
+        );
     }
 
     /// 复用只对「一字未变」成立：内容变了 / 只改 mtime，都必须重新抽取。
