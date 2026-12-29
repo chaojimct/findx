@@ -72,8 +72,9 @@ pub fn open_aux(index_bin: &std::path::Path) -> (Option<ContentIndex>, Option<Co
 // `plain()` 对 ü 返回 "lü"，而用户输入与索引都是 "lv" → 绿/女/吕/律/旅/略 全族
 // 「搜索能搜到、预览不高亮」。现在只有 `findx2-pinyin` 一份实现，两处共用。
 pub use findx2_pinyin::{
-    full_text, fuzzy_variants, initials_text, is_cjk, is_pinyin_syllable, pinyin_of,
-    pinyin_texts, plain_ascii, split_pinyin_query, CHUNK_SYLLABLES, MAX_FULL_CHARS,
+    full_text, fuzzy_variants, initials_text, is_cjk, is_pinyin_syllable, pinyin_of, pinyin_of_fast,
+    pinyin_texts, pinyin_texts_reference, plain_ascii, split_pinyin_query, CHUNK_SYLLABLES,
+    MAX_FULL_CHARS,
 };
 
 /// 从主索引倒排回填拼音辅库（initials + full 一次走完）。

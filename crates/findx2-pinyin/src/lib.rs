@@ -45,12 +45,96 @@ pub const CHUNK_SYLLABLES: usize = 20;
 pub const MAX_FULL_CHARS: usize = 500_000;
 
 /// 文本 → (initials 全文, 全拼全文)：增量路径共用（与回填同一算法）。
+///
+/// 单趟同时产出两条文本，逐字查 `pinyin_of_fast`（BMP 主 CJK 区命中只读表）。
+/// 与 [`pinyin_texts_reference`]（两趟 + 每字 `ch.to_string()`）**输出逐字节相同**，
+/// 由 `ascii_contract_tests::fast_path_matches_reference_on_corpus` 与
+/// `crates/findx2-content` 的辅库基准共同钉住。
 pub fn pinyin_texts(text: &str) -> (String, String) {
+    let mut ini = String::new();
+    let mut full = String::new();
+    let mut syllables = 0usize;
+    let mut full_syllables = 0usize;
+    for ch in text.chars() {
+        if !is_cjk(ch) {
+            continue;
+        }
+        let Some((plain, first)) = pinyin_of_fast(ch) else {
+            continue;
+        };
+        // initials：每 CHUNK_SYLLABLES 个音节一块（块内直连，控制 token 长度）。
+        if syllables > 0 && syllables % CHUNK_SYLLABLES == 0 {
+            ini.push(' ');
+        }
+        ini.push(first);
+        syllables += 1;
+        // 全拼：空格分隔，超 MAX_FULL_CHARS 截断（与 reference 的 break 等价：
+        // 截断后剩下的字既不查表也不写出）。
+        if full_syllables >= MAX_FULL_CHARS {
+            continue;
+        }
+        if !full.is_empty() {
+            full.push(' ');
+        }
+        for c in plain.chars() {
+            full.push(match c {
+                'ü' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' => 'v',
+                'Ü' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' => 'V',
+                _ => c,
+            });
+        }
+        full_syllables += 1;
+    }
+    (ini, full)
+}
+
+/// 改造前的实现（两趟：先 `initials_text` 再 `full_text`，每字 `ch.to_string()`）。
+/// 只用于等价性对照与基准，业务代码不许调用——这是「快路径不许悄悄改语义」的裁判。
+#[doc(hidden)]
+pub fn pinyin_texts_reference(text: &str) -> (String, String) {
     let chars: Vec<char> = text.chars().filter(|c| is_cjk(*c)).collect();
     if chars.is_empty() {
         return (String::new(), String::new());
     }
     (initials_text(&chars), full_text(&chars))
+}
+
+// ── BMP 主 CJK 区查表 ────────────────────────────────────────────────────────
+//
+// 为什么要有表：`pinyin_of` 每调一次都要 `ch.to_string()`（堆分配）+ 在 pinyin
+// crate 的表里查一次。辅库重建要过十亿级 CJK 字，实测「拼音辅库约 4 分钟」基本
+// 全是这一项。改成进程内一次构建的只读表（跨线程共享、无锁）后，单字查询退化
+// 成一次数组下标。表外的字（扩展 A~G、假名、谚文）走原 `pinyin_of`，语义不变。
+
+const CJK_BMP_START: u32 = 0x4E00;
+const CJK_BMP_END: u32 = 0x9FFF;
+
+/// 表单元：`None` = 该字在拼音表里没有读音（与 `pinyin_of` 返回 None 等价）。
+type CjkBmpCell = Option<(&'static str, char)>;
+
+static CJK_BMP_TABLE: std::sync::OnceLock<Box<[CjkBmpCell]>> = std::sync::OnceLock::new();
+
+fn cjk_bmp_table() -> &'static [CjkBmpCell] {
+    CJK_BMP_TABLE.get_or_init(|| {
+        let n = (CJK_BMP_END - CJK_BMP_START + 1) as usize;
+        let mut v = Vec::with_capacity(n);
+        for i in 0..n {
+            let ch = char::from_u32(CJK_BMP_START + i as u32).expect("BMP 区必是合法 char");
+            v.push(pinyin_of(ch));
+        }
+        v.into_boxed_slice()
+    })
+}
+
+/// `pinyin_of` 的查表快路径：BMP 主 CJK 区（U+4E00..=U+9FFF）命中只读表，
+/// 其余走原实现。返回值与 `pinyin_of` 完全一致。
+#[inline]
+pub fn pinyin_of_fast(ch: char) -> Option<(&'static str, char)> {
+    let c = ch as u32;
+    if (CJK_BMP_START..=CJK_BMP_END).contains(&c) {
+        return cjk_bmp_table()[(c - CJK_BMP_START) as usize];
+    }
+    pinyin_of(ch)
 }
 
 /// 把 `pinyin` crate 的 `plain()` 归一化成**纯 ASCII** 拼音（见下方 plain_ascii）。
@@ -375,5 +459,53 @@ mod ascii_contract_tests {
     fn initials_ignore_umlaut() {
         assert_eq!(pinyin_texts("绿证").0, "lz");
         assert_eq!(pinyin_texts("女装").0, "nz");
+    }
+
+    /// 快路径必须与改造前实现**逐字节相同**：不许因为提速悄悄改召回口径。
+    /// 覆盖 ASCII 夹杂、扩展 A 区、假名、谚文、生僻字、分块边界、超长截断。
+    #[test]
+    fn fast_path_matches_reference_on_corpus() {
+        let mut cases: Vec<String> = vec![
+            String::new(),
+            "纯 ASCII only no cjk 123".into(),
+            "绿证".into(),
+            "马加入春天采访文稿".into(),
+            "Windows 系统 设置 里 的 电源 选项".into(),
+            // 分块边界：CHUNK_SYLLABLES 前后各一字
+            "计".repeat(CHUNK_SYLLABLES - 1),
+            "计".repeat(CHUNK_SYLLABLES),
+            "计".repeat(CHUNK_SYLLABLES + 1),
+            // 扩展 A 区（走慢路径）+ BMP 区 + 假名 + 谚文 + 生僻字
+            "\u{3400}\u{4E00}\u{3042}\u{AC00}\u{9FFF}\u{4DBF}".into(),
+            "绿女略虐旅铝$x^2=1$".into(),
+            "\u{20000}".into(), // 扩展 B，超出 BMP 表
+        ];
+        // 每个 BMP 主 CJK 区的字都得对得上（20992 个），顺带压掉「表建歪了」的可能。
+        let all_bmp: String = (CJK_BMP_START..=CJK_BMP_END)
+            .filter_map(char::from_u32)
+            .collect();
+        cases.push(all_bmp);
+        // 全拼截断边界（MAX_FULL_CHARS ± 1）
+        cases.push("中".repeat(MAX_FULL_CHARS - 1));
+        cases.push("中".repeat(MAX_FULL_CHARS));
+        cases.push("中".repeat(MAX_FULL_CHARS + 3));
+
+        for (i, text) in cases.iter().enumerate() {
+            let fast = pinyin_texts(text);
+            let slow = pinyin_texts_reference(text);
+            assert_eq!(fast.0, slow.0, "case {i} initials 不一致（len {}）", text.chars().count());
+            assert_eq!(fast.1, slow.1, "case {i} full 不一致（len {}）", text.chars().count());
+        }
+    }
+
+    /// 查表快路径与 `pinyin_of` 必须逐字一致（含表外字符）。
+    #[test]
+    fn pinyin_of_fast_matches_pinyin_of() {
+        for c in (CJK_BMP_START..=CJK_BMP_END).filter_map(char::from_u32) {
+            assert_eq!(pinyin_of_fast(c), pinyin_of(c), "U+{:04X}", c as u32);
+        }
+        for c in ['A', '$', '\u{3400}', '\u{3042}', '\u{AC00}', '\u{20000}'] {
+            assert_eq!(pinyin_of_fast(c), pinyin_of(c), "U+{:04X}", c as u32);
+        }
     }
 }

@@ -993,3 +993,45 @@ bit 级相等**。真实库比合成基准慢（合成 16M 条目表 358ms）是
     多词查询不再被 2048 解码预算截断。
   - 首轮「全抽清洗」完成后 `full-extract.txt` 落盘，之后的重建才会走复用；届时再实测端到端墙钟与峰值内存。
   - 拼音辅库每次全量重建约 4 分钟仍未优化（`build_aux_from_index` 的 `rebuild=true` 全删重建）。
+## 2026-12-29 拼音辅库重建提速 2.00×（同机同语料 A/B 实测），等价性逐字节钉住
+
+- [x] **先量后改**：新增手动基准 `light_store::tests::bench_pinyin_aux_build_real_store`
+  （`FINDX_P2_REAL_CONTENT=D:\FindX\content`，只读主库；`FINDX_P2_AUX_SAMPLE` 控采样、
+  `FINDX_P2_AUX_FULL=1` 跑端到端、`FINDX_P2_AUX_LEGACY=1` 同一次运行里再跑旧实现做 A/B）。
+  真实库口径：**1,184,114 篇 / 25,539,165,271 字符 / CJK 916,726,445 字**；遍历一遍主库 61.5s。
+  采样（1/50 与 1/200 两次）都是**旧 `pinyin_texts` 59.0–69.2 µs/篇**，折算单线程全量 70–82s；
+  `index_doc` 只 0.8–0.9 µs/篇（轻量引擎在 commit 前只入缓冲，写库不是瓶颈）。
+- [x] **根因**：`pinyin_texts` 里每个字都走 `ch.to_string()`（**堆分配一次**）+ 在 pinyin crate
+  表里查两遍（initials 一趟、full 一趟），十亿级 CJK 字上就是辅库那几分钟的全部来源。
+- [x] **改动（`crates/findx2-pinyin`）**：
+  - 新增 BMP 主 CJK 区（U+4E00..=U+9FFF，20,992 字）**进程内只读查表** `pinyin_of_fast`
+    （`OnceLock<Box<[Option<(&'static str, char)>]>>`，跨线程共享、无锁、约 500KB），
+    表外字符（扩展 A~G / 假名 / 谚文）仍走原 `pinyin_of`。
+  - `pinyin_texts` 改**单趟同时产出** initials 与全拼，逐字走 `pinyin_of_fast`，不再分配中间 String、
+    不再构建 `Vec<char>`。
+  - 保留改造前实现为 `pinyin_texts_reference`（`#[doc(hidden)]`），只做等价性裁判。
+- [x] **改动（`crates/findx2-content/src/light_store.rs`）**：辅库重建改**分块并行**——
+  `PINYIN_AUX_CHUNK = 1024` 篇一块，块内 `par_iter` 换算拼音（纯 CPU、互不依赖），
+  块间串行 `index_doc`（写库要拿段锁，并行只会排队）。另抽 `flush_pinyin_chunk`。
+- [x] **等价性（宁可慢也不能错）**：
+  - `ascii_contract_tests::fast_path_matches_reference_on_corpus`：BMP 全区 20,992 字一次性跑完 +
+    扩展 A/B、假名、谚文、生僻字、`$x^2$`、`CHUNK_SYLLABLES±1`、`MAX_FULL_CHARS±1` 截断边界，
+    逐字节对比新旧实现。
+  - `ascii_contract_tests::pinyin_of_fast_matches_pinyin_of`：全区逐字等于原 `pinyin_of`。
+  - `light_store::tests::pinyin_aux_parallel_chunked_matches_serial_reference`：1,102 篇（跨两次分块边界）
+    + 50 篇纯 ASCII，并行分块结果必须与「串行 + 旧算法」**逐篇逐字节相同**，`AuxStats` 三项相等，
+    且 4 个拼音查询（`lv zheng`/`ma chun tian`/`nv zhuang`/`kong tiao`）两侧命中集合相同。
+  - 真实库抽样 5,920 篇：基准内部逐篇断言 `fast == reference`（initials 与全拼都必须完全相同）。
+- [x] **同机同语料 A/B 实测（同一次运行，先新后旧，写完整 517.5 MB 辅库）**：
+  - 新实现端到端 **63,925 ms**（docs 276,918 / ini 276,918 / full 276,918）→ 旧实现 **128,131 ms**，
+    **2.00×**。
+  - 拆开看：这 60s 是**重读主库**（遍历 1,184,114 篇正文），换算+写库从约 68s 压到约 4s
+    （单线程 82s → 并行 rayon + 查表）。
+  - 单篇换算：59.0→28.3 µs、69.2→34.0 µs（两次采样，2.03–2.09×）。
+- [x] **测试**：`findx2-pinyin --lib` **5 passed**；`findx2-content --lib --test-threads=1`
+  **152 passed / 5 ignored**（原 151/4，新增 1 测 + 1 基准）。
+- [ ] **下一刀（已定位，未做）**：辅库重建**再读一遍主库**这 60s 是纯浪费——正文在内容构建时本来就在手，
+  应把拼音生成**融进内容构建**（块内并行换算、串行写两个辅库），并让辅库也跟着 tmp→promote 走，
+  这样既省 60s 又不在重建期间把线上辅库删掉（现状 `rebuild=true` 会先 `remove_dir_all` 线上辅库，
+  重建期间拼音搜索是降级的）。这是 ≤3 分钟端到端里剩下的最大一块。
+- [ ] **阻塞不变**：部署需用户在场点 UAC（累计 7 个提交待上线）；首轮重建仍须全抽清洗污染正文。

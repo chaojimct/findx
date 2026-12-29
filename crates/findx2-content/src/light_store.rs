@@ -2385,10 +2385,55 @@ pub fn build_pinyin_aux_from_light_main(
     let aux_full = crate::index::open_or_create(full_dir)?;
     let mut st = crate::pinyin_aux::AuxStats::default();
     let mut scanned = 0u64;
+    let mut buf: Vec<(DocMetaRecord, String)> = Vec::with_capacity(PINYIN_AUX_CHUNK);
     main.for_each_active_doc(|record, text| {
         scanned += 1;
-        let (ini_text, full_text) = crate::pinyin_aux::pinyin_texts(text);
-        let meta = record.to_doc_meta();
+        if buf.len() < PINYIN_AUX_CHUNK {
+            buf.push((record.clone(), text.to_string()));
+        }
+        if buf.len() >= PINYIN_AUX_CHUNK {
+            flush_pinyin_chunk(&mut buf, &aux_ini, &aux_full, &mut st)?;
+        }
+        if !progress(scanned, st.docs) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    })?;
+    flush_pinyin_chunk(&mut buf, &aux_ini, &aux_full, &mut st)?;
+    aux_ini.commit()?;
+    aux_full.commit()?;
+    let _ = aux_ini.optimize();
+    let _ = aux_full.optimize();
+    aux_ini.commit()?;
+    aux_full.commit()?;
+    Ok(st)
+}
+
+/// 拼音辅库重建的单块文档数：块内**并行**换算拼音，块间**串行**写库。
+///
+/// 为什么这么切：换算（`pinyin_texts`）是纯 CPU、互不依赖，可以铺满所有核；
+/// 写库要拿段锁、顺序追加，并行写只会互相排队。1024 篇约 2–5MB 正文，
+/// 解压后铺给 rayon 足够均衡，又不至于把常驻内存抬高（目标 300–400MB）。
+const PINYIN_AUX_CHUNK: usize = 1024;
+
+fn flush_pinyin_chunk(
+    buf: &mut Vec<(DocMetaRecord, String)>,
+    aux_ini: &crate::index::ContentIndex,
+    aux_full: &crate::index::ContentIndex,
+    st: &mut crate::pinyin_aux::AuxStats,
+) -> Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let converted: Vec<(DocMetaRecord, String, String)> = buf
+        .par_iter()
+        .map(|(rec, text)| {
+            let (ini, full) = crate::pinyin_aux::pinyin_texts(text);
+            (rec.clone(), ini, full)
+        })
+        .collect();
+    for (rec, ini_text, full_text) in converted {
+        let meta = rec.to_doc_meta();
         if !ini_text.is_empty() {
             aux_ini.index_doc(&meta, &ini_text)?;
             st.docs_ini += 1;
@@ -2400,18 +2445,9 @@ pub fn build_pinyin_aux_from_light_main(
         if !ini_text.is_empty() || !full_text.is_empty() {
             st.docs += 1;
         }
-        if !progress(scanned, st.docs) {
-            return Err(Error::Cancelled);
-        }
-        Ok(())
-    })?;
-    aux_ini.commit()?;
-    aux_full.commit()?;
-    let _ = aux_ini.optimize();
-    let _ = aux_full.optimize();
-    aux_ini.commit()?;
-    aux_full.commit()?;
-    Ok(st)
+    }
+    buf.clear();
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2438,9 +2474,265 @@ mod tests {
         }
     }
 
+    /// 手动基准：真实生产库上的拼音辅库成本拆解（只读主库，辅库写临时目录）。
+    ///
+    /// `FINDX_P2_REAL_CONTENT=D:\FindX\content`（轻量主库目录），可选
+    /// `FINDX_P2_AUX_SAMPLE=50`（每 N 篇采样一篇）、`FINDX_P2_AUX_FULL=1`
+    /// （额外跑一遍完整辅库重建，量端到端墙钟，写到 `FINDX_P2_AUX_OUT` 或临时目录）。
     #[test]
-    fn multi_segment_commit_upsert_delete_and_reload() {
+    #[ignore]
+    fn bench_pinyin_aux_build_real_store() {
+        let Ok(dir) = std::env::var("FINDX_P2_REAL_CONTENT") else {
+            println!("跳过：未设 FINDX_P2_REAL_CONTENT");
+            return;
+        };
+        let every: u64 = std::env::var("FINDX_P2_AUX_SAMPLE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(50);
+        let main = LightContentIndex::open_reader(Path::new(&dir)).unwrap();
+        let tmp = tempdir().unwrap();
+        let aux_ini = open_or_create(&tmp.path().join("aux-ini")).unwrap();
+        let aux_full = open_or_create(&tmp.path().join("aux-full")).unwrap();
+
+        let (mut docs, mut sampled, mut chars, mut cjk, mut sampled_cjk) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut ref_us, mut fast_us, mut index_us) = (0u128, 0u128, 0u128);
+        let t_all = Instant::now();
+        main.for_each_active_doc(|record, text| {
+            docs += 1;
+            chars += text.chars().count() as u64;
+            cjk += text.chars().filter(|c| crate::pinyin_aux::is_cjk(*c)).count() as u64;
+            if docs % every != 0 {
+                return Ok(());
+            }
+            sampled += 1;
+            sampled_cjk += text.chars().filter(|c| crate::pinyin_aux::is_cjk(*c)).count() as u64;
+            let t0 = Instant::now();
+            let (ri, rf) = crate::pinyin_aux::pinyin_texts_reference(text);
+            ref_us += t0.elapsed().as_micros();
+            let t1 = Instant::now();
+            let (fi, ff) = crate::pinyin_aux::pinyin_texts(text);
+            fast_us += t1.elapsed().as_micros();
+            // 顺带用真实语料验证：快路径输出必须与改造前逐字节相同。
+            assert_eq!(ri, fi, "{} 的 initials 与旧实现不一致", record.path);
+            assert_eq!(rf, ff, "{} 的全拼与旧实现不一致", record.path);
+            let t2 = Instant::now();
+            let meta = record.to_doc_meta();
+            if !fi.is_empty() {
+                aux_ini.index_doc(&meta, &fi).unwrap();
+            }
+            if !ff.is_empty() {
+                aux_full.index_doc(&meta, &ff).unwrap();
+            }
+            index_us += t2.elapsed().as_micros();
+            Ok(())
+        })
+        .unwrap();
+        let scan_ms = t_all.elapsed().as_millis();
+        let per = |us: u128| us as f64 / sampled.max(1) as f64;
+        println!("\n===== 拼音辅库成本拆解（真实生产库，只读）=====");
+        println!(
+            "扫描 {docs} 篇 / {scan_ms} ms；正文 {} 字符（CJK {cjk}）；采样 1/{every} 共 {sampled} 篇",
+            chars
+        );
+        println!(
+            "采样 CJK {} 字符 → {:.1} 字/篇",
+            sampled_cjk,
+            sampled_cjk as f64 / sampled.max(1) as f64
+        );
+        println!("旧 pinyin_texts（两趟+每字 to_string）：{:.1} µs/篇", per(ref_us));
+        println!("新 pinyin_texts（单趟+查表，单线程）：{:.1} µs/篇", per(fast_us));
+        println!(
+            "提速 {:.2}×；折算单线程全量：旧 {:.1}s / 新 {:.1}s",
+            per(ref_us) / per(fast_us).max(0.001),
+            per(ref_us) * docs as f64 / 1e6,
+            per(fast_us) * docs as f64 / 1e6
+        );
+        println!(
+            "写辅库 index_doc 单线程：{:.1} µs/篇（折算全量 {:.1}s）",
+            per(index_us),
+            per(index_us) * docs as f64 / 1e6
+        );
+
+        if std::env::var("FINDX_P2_AUX_FULL").ok().as_deref() == Some("1") {
+            let out = std::env::var("FINDX_P2_AUX_OUT").unwrap_or_else(|_| "D:\\build\\p2-aux-bench".into());
+            let ini_dir = Path::new(&out).join("aux-ini");
+            let full_dir = Path::new(&out).join("aux-full");
+            // FINDX_P2_AUX_LEGACY=1：同一次运行里再跑一遍「改造前」的串行实现，
+            // 做同机同语料 A/B（复刻旧 `build_pinyin_aux_from_light_main`）。
+            let legacy = std::env::var("FINDX_P2_AUX_LEGACY").ok().as_deref() == Some("1");
+            let t = Instant::now();
+            let mut last = 0u64;
+            let st = build_pinyin_aux_from_light_main(
+                Path::new(&dir),
+                &ini_dir,
+                &full_dir,
+                true,
+                &mut |scanned, aux| {
+                    if scanned / 200_000 != last / 200_000 {
+                        last = scanned;
+                        println!("  … 已扫 {scanned} 篇 / 辅库 {aux} 篇");
+                    }
+                    true
+                },
+            )
+            .unwrap();
+            let ms = t.elapsed().as_millis();
+            println!(
+                "端到端辅库重建：{ms} ms（docs {} / ini {} / full {}），写入 {out}",
+                st.docs, st.docs_ini, st.docs_full
+            );
+            let size: u64 = walkdir_size(Path::new(&out));
+            println!("辅库体积 {:.1} MB", size as f64 / 1_048_576.0);
+
+            if legacy {
+                let ldir = Path::new(&out).join("legacy");
+                let _ = fs::remove_dir_all(&ldir);
+                let l_ini = open_or_create(&ldir.join("ini")).unwrap();
+                let l_full = open_or_create(&ldir.join("full")).unwrap();
+                let mut ldocs = 0u64;
+                let tl = Instant::now();
+                main.for_each_active_doc(|record, text| {
+                    let (ini_text, full_text) = crate::pinyin_aux::pinyin_texts_reference(text);
+                    let m = record.to_doc_meta();
+                    if !ini_text.is_empty() {
+                        l_ini.index_doc(&m, &ini_text)?;
+                    }
+                    if !full_text.is_empty() {
+                        l_full.index_doc(&m, &full_text)?;
+                    }
+                    if !ini_text.is_empty() || !full_text.is_empty() {
+                        ldocs += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                l_ini.commit().unwrap();
+                l_full.commit().unwrap();
+                let _ = l_ini.optimize();
+                let _ = l_full.optimize();
+                l_ini.commit().unwrap();
+                l_full.commit().unwrap();
+                let lms = tl.elapsed().as_millis();
+                println!("旧实现（串行 + 两趟 to_string）端到端：{lms} ms（docs {ldocs}）");
+                println!(
+                    "本次优化 A/B：{:.2}× （{lms} ms → {ms} ms）",
+                    lms as f64 / ms.max(1) as f64
+                );
+                let _ = fs::remove_dir_all(&ldir);
+            }
+        }
+    }
+
+    /// 并行分块重建的辅库必须与「逐篇串行 + 旧算法」的辅库**逐篇逐字节相同**：
+    /// 分块、并行、查表快路径都不许改变落库内容（拼音查询漏一个字就是漏查）。
+    #[test]
+    fn pinyin_aux_parallel_chunked_matches_serial_reference() {
         let dir = tempdir().unwrap();
+        let main_dir = dir.path().join("main");
+        let idx = open_or_create(&main_dir).unwrap();
+        // 跨过 PINYIN_AUX_CHUNK（1024）两次以上，确保分块边界被覆盖。
+        let n = PINYIN_AUX_CHUNK * 2 + 37;
+        for i in 0..n {
+            let text = format!("第{i}号 空调维修记录 绿证 马春天 女装 lvzheng");
+            idx.index_doc(&meta(i as u64, "v"), &text).unwrap();
+        }
+        // 再来一批没有 CJK 的文档：辅库里必须一篇都不出现（旧行为）。
+        for i in n..n + 50 {
+            idx.index_doc(&meta(i as u64, "v"), &format!("ascii only {i}")).unwrap();
+        }
+        idx.commit().unwrap();
+
+        let fast_dir = dir.path().join("fast");
+        let st_fast = build_pinyin_aux_from_light_main(
+            &main_dir,
+            &fast_dir.join("ini"),
+            &fast_dir.join("full"),
+            true,
+            &mut |_, _| true,
+        )
+        .unwrap();
+
+        // 参照实现：单线程 + 改造前的 pinyin_texts。
+        let ref_dir = dir.path().join("ref");
+        let ref_ini = open_or_create(&ref_dir.join("ini")).unwrap();
+        let ref_full = open_or_create(&ref_dir.join("full")).unwrap();
+        let mut st_ref = crate::pinyin_aux::AuxStats::default();
+        let main = LightContentIndex::open_reader(&main_dir).unwrap();
+        main.for_each_active_doc(|record, text| {
+            let (ini_text, full_text) = crate::pinyin_aux::pinyin_texts_reference(text);
+            let m = record.to_doc_meta();
+            if !ini_text.is_empty() {
+                ref_ini.index_doc(&m, &ini_text)?;
+                st_ref.docs_ini += 1;
+            }
+            if !full_text.is_empty() {
+                ref_full.index_doc(&m, &full_text)?;
+                st_ref.docs_full += 1;
+            }
+            if !ini_text.is_empty() || !full_text.is_empty() {
+                st_ref.docs += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        ref_ini.commit().unwrap();
+        ref_full.commit().unwrap();
+
+        assert_eq!(st_fast.docs, st_ref.docs, "辅库命中文档数必须一致");
+        assert_eq!(st_fast.docs_ini, st_ref.docs_ini, "initials 文档数必须一致");
+        assert_eq!(st_fast.docs_full, st_ref.docs_full, "全拼文档数必须一致");
+
+        let dump = |d: &Path| -> Vec<(u64, String)> {
+            let r = LightContentIndex::open_reader(d).unwrap();
+            let mut v = Vec::new();
+            r.for_each_active_doc(|record, text| {
+                v.push((record.frn, text.to_string()));
+                Ok(())
+            })
+            .unwrap();
+            v.sort();
+            v
+        };
+        let fast_ini = dump(&fast_dir.join("ini"));
+        let ref_ini_docs = dump(&ref_dir.join("ini"));
+        assert_eq!(fast_ini, ref_ini_docs, "initials 辅库内容必须逐篇相同");
+        assert_eq!(
+            dump(&fast_dir.join("full")),
+            dump(&ref_dir.join("full")),
+            "全拼辅库内容必须逐篇相同"
+        );
+        assert_eq!(fast_ini.len() as u64, st_fast.docs_ini);
+        // 抽样确认拼音查询在两侧命中的文档集合一致。
+        let fast = LightContentIndex::open_reader(&fast_dir.join("full")).unwrap();
+        let reff = LightContentIndex::open_reader(&ref_dir.join("full")).unwrap();
+        for q in ["lv zheng", "ma chun tian", "nv zhuang", "kong tiao"] {
+            let mut a: Vec<u64> = fast.search_ids(q, 100).unwrap().iter().map(|(_, f, _)| *f).collect();
+            let mut b: Vec<u64> = reff.search_ids(q, 100).unwrap().iter().map(|(_, f, _)| *f).collect();
+            a.sort();
+            b.sort();
+            assert_eq!(a, b, "拼音查询 {q:?} 两侧命中必须相同");
+            assert!(!a.is_empty(), "拼音查询 {q:?} 不该为空");
+        }
+    }
+
+    fn walkdir_size(dir: &Path) -> u64 {
+        let mut total = 0u64;
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    total += walkdir_size(&p);
+                } else if let Ok(m) = e.metadata() {
+                    total += m.len();
+                }
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn multi_segment_commit_upsert_delete_and_reload() {        let dir = tempdir().unwrap();
         let idx = open_or_create(dir.path()).unwrap();
         assert!(idx.is_light());
         idx.index_doc(&meta(1, "v"), "青松数赋教育平台").unwrap();
