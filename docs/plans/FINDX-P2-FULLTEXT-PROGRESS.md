@@ -1209,3 +1209,44 @@ bit 级相等**。真实库比合成基准慢（合成 16M 条目表 358ms）是
 第二轮重建（旧 exe）11:32 起在 96→69 段的收敛里，11:35 `RSS=28,788MB`、11:39 `RSS=30,380MB`、整机 `free_phys=1.0GB`，manifest 从 11:32:58 起没动——与首轮 30.4 GB 峰值同一形态。
 
 判断（待下一轮实证）：峰值来自**单轮合并的 postings map**。`TIERED_MERGE_BATCH_DOCS=100_000` 按「篇数」限批，但 10 万篇 × 约 1500 gram/篇 ≈ 1.5 亿条 (gram, doc) 条目，`FastMap<u64, Vec<u32>>` 每条至少 40–50 B，单这一项就要 6–8 GB，回收前还要叠 `build_parallel` 的 16 路局部 map。→ 下一步把限批口径从「篇数」改成「postings 条目预算」（或按字节），并给 `FINDX_LIGHT_MERGE_DOCS` 之类的环境开关，先在不改语义的前提下把峰值压到 8 GB 以内，再用真实库复测。
+---
+
+## 2026-12-29 13:20｜第二轮重建完成但拼音辅库被自己的 cancel 打废（已修）
+
+### 1. 事实：第二轮重建 11:57:35 完成，主库 ready，辅库只剩 6 篇
+
+日志（实读 `C:\ProgramData\FindX\service.log`）：
+- `11:57:31 WARN 拼音辅库重建失败（主库可用，拼音降级）：内容索引构建已取消`
+- `11:57:35 INFO 内容索引构建完成：1184740 docs → 增量跟随已恢复`
+- `status`: `content_state=ready / content_docs=1184747 / aux_ini=6 / aux_full=6 / detail=（拼音辅库失败：内容索引构建已取消）`
+
+根因链条（全部有代码位置）：
+1. 11:07 我发的 `content_cancel` 落在 `b.finish()` 合并段，取消检查不在那里 → 主库照样建完；
+2. 取消标志 `BuildProgress.cancel` 一直为 true；
+3. `content_index.rs` L3304 的辅库进度回调直接读这个标志（`!cancel_flag.load()`），辅库**一启动就被判取消**；
+4. 更糟的是 `build_pinyin_aux_from_light_main` **开头就 `remove_dir_all` 正式辅库目录**再往里写 → 主库完好的同时拼音辅库从 27.7 万篇掉到 6 篇。
+
+### 2. 两处修复
+
+**(a) 主库落地后清掉取消标志**（`content_index.rs`，辅库重建之前）：
+主库一旦 promote，取消已经没有主库可取消，只会把辅库建一半丢下。语义更正为「取消 = 别再建主库」，落库后 `cancel_flag.store(false)` 并记日志。
+
+**(b) 辅库重建改「临时目录 + 原子替换」**（`light_store.rs`）：
+- 新增 `build_pinyin_aux_into`（只建，不碰正式目录）与 `build_pinyin_aux_from_light_main`（rebuild 时建到 `<dir>.building-<pid>`，成功才 `replace_dir_atomic` 换上去：旧目录先改名让路、换成功再删，换失败把旧目录还回去）；
+- 取消/失败只丢临时目录，**旧辅库原样可用**；`!rebuild`（增量 upsert）保持直接写正式目录。
+
+### 3. 新增单测 `pinyin_aux_rebuild_cancel_keeps_previous_aux`
+
+建 40 篇 → 首次建辅库（记 `before`）→ 再重建但第一次进度回调就返回 false：
+断言返回 `Error::Cancelled`、旧辅库文档数仍 == `before`、不残留 `.building-` 临时目录；随后正常重建仍能原子换上且文档数与首次一致。
+
+- `cargo test -p findx2-content --lib -- --test-threads=1` → **155 passed / 0 failed / 7 ignored**。
+
+### 4. 生产辅库仍是 6 篇（未修，需要停服=需要 UAC）
+
+修好的代码没部署就等于没修。辅库目录被运行中的服务持有 mmap+writer，离线替换会撞 LockBusy/共享冲突，**必须先停服**。所以线上拼音检索仍是降级状态，等用户在场点 UAC 后：部署 → 触发一次重建（走复用）→ 辅库回到 27.7 万篇。
+
+### 5. 下一个未完成项
+
+- [ ]（需用户在场）部署 `D6E43C0D…`（已含本轮三个提交）→ 复测复用重建墙钟 + 把辅库修回来
+- [ ] 合并期峰值内存 30.4 GB（上节已记为限批口径问题）

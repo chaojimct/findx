@@ -3301,6 +3301,13 @@ fn run_build(
     // 追加构建时 cidx 自己持有 main 目录的 writer；拼音辅库重建要再开一次
     // 主库（同一进程会 LockBusy）。先释放，重建完再拿回来。
     cidx.release_writer();
+    // 主库已经「落地」了：从这里开始取消请求已经没有主库可取消——它只会把拼音辅库
+    // 建到一半丢下。生产上就因此出现过「主库 118 万篇 ready，辅库只剩 6 篇、拼音检索
+    // 全废」。所以先清掉取消标志：取消的语义是「别继续建主库」，不是「留个残辅库」。
+    if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+        tracing::info!("主库已发布，取消请求不再作用于拼音辅库；继续把辅库建完");
+        cancel_flag.store(false, std::sync::atomic::Ordering::Release);
+    }
     let aux_note = match findx2_content::build_aux_from_index(&index_bin, use_tmp, |_, _| {
         !cancel_flag.load(std::sync::atomic::Ordering::Acquire)
     }) {

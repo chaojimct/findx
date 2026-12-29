@@ -2495,13 +2495,83 @@ pub fn build_pinyin_aux_from_light_main(
     rebuild: bool,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<crate::pinyin_aux::AuxStats> {
-    if rebuild {
-        for d in [ini_dir, full_dir] {
+    // 重建时必须「先建到临时目录、最后原子换上去」：以前是开头就把正式目录删掉再
+    // 直接往里写，一旦中途被取消/失败（生产上真发生过：主库 118 万篇建完后辅库
+    // 被 cancel 打断），拼音辅库就被留成个位数篇——主库好好的，拼音检索却废了。
+    // 现在取消/失败只丢临时目录，旧辅库原样可用。
+    let (ini_work, full_work, swap_back) = if rebuild {
+        let ini_tmp = dir_sibling(ini_dir, "building");
+        let full_tmp = dir_sibling(full_dir, "building");
+        for d in [&ini_tmp, &full_tmp] {
             if d.exists() {
                 fs::remove_dir_all(d).map_err(|e| io_err(d, e))?;
             }
         }
+        (ini_tmp, full_tmp, true)
+    } else {
+        (ini_dir.to_path_buf(), full_dir.to_path_buf(), false)
+    };
+    let built = build_pinyin_aux_into(main_dir, &ini_work, &full_work, progress);
+    match built {
+        Ok(st) => {
+            if swap_back {
+                replace_dir_atomic(&ini_work, ini_dir)?;
+                replace_dir_atomic(&full_work, full_dir)?;
+            }
+            Ok(st)
+        }
+        Err(e) => {
+            if swap_back {
+                let _ = fs::remove_dir_all(&ini_work);
+                let _ = fs::remove_dir_all(&full_work);
+            }
+            Err(e)
+        }
     }
+}
+
+/// `<dir>.building-<pid>`：与目标同父目录，保证同卷 rename。
+fn dir_sibling(dir: &Path, tag: &str) -> PathBuf {
+    let name = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "aux".into());
+    dir.with_file_name(format!("{name}.{tag}-{}", std::process::id()))
+}
+
+/// 用临时目录原子替换正式目录：先把旧的改名让路，换成功再删旧的；换失败把旧的还回去。
+fn replace_dir_atomic(tmp: &Path, dst: &Path) -> Result<()> {
+    let old = dir_sibling(dst, "old");
+    if old.exists() {
+        let _ = fs::remove_dir_all(&old);
+    }
+    let had_old = dst.exists();
+    if had_old {
+        fs::rename(dst, &old).map_err(|e| io_err(dst, e))?;
+    }
+    match fs::rename(tmp, dst) {
+        Ok(()) => {
+            if had_old {
+                let _ = fs::remove_dir_all(&old);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if had_old {
+                let _ = fs::rename(&old, dst);
+            }
+            Err(io_err(dst, e))
+        }
+    }
+}
+
+/// 辅库正文构建（不含目录交换）：拼音换算并行、写库串行，取消即返回 `Cancelled`。
+fn build_pinyin_aux_into(
+    main_dir: &Path,
+    ini_dir: &Path,
+    full_dir: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<crate::pinyin_aux::AuxStats> {
     let main = LightContentIndex::open_reader(main_dir)?;
     let aux_ini = crate::index::open_or_create(ini_dir)?;
     let aux_full = crate::index::open_or_create(full_dir)?;
@@ -2927,6 +2997,53 @@ mod tests {
         assert!(
             reader.state.read().key_index.get().is_some(),
             "doc_for_key 必须真的走了全局索引，而不是又退回逐段查"
+        );
+    }
+
+    /// 辅库重建被取消/失败时，**旧辅库必须原样可用**，且不留临时目录。
+    ///
+    /// 这条是真线上踩出来的：主库 118 万篇建完后辅库被 cancel 打断，旧实现开头就删
+    /// 了正式目录，结果拼音辅库只剩 6 篇（拼音检索直接废掉，主库看不出来）。
+    #[test]
+    fn pinyin_aux_rebuild_cancel_keeps_previous_aux() {
+        let dir = tempdir().unwrap();
+        let main_dir = dir.path().join("main");
+        let idx = open_or_create(&main_dir).unwrap();
+        for i in 0..40u64 {
+            idx.index_doc(&meta(i, "v"), &format!("第{i}篇 空调维修记录 绿证 马春天"))
+                .unwrap();
+        }
+        idx.commit().unwrap();
+        let ini = dir.path().join("aux-ini");
+        let full = dir.path().join("aux-full");
+        let st = build_pinyin_aux_from_light_main(&main_dir, &ini, &full, true, &mut |_, _| true)
+            .unwrap();
+        assert!(st.docs > 0, "首次建辅库必须有内容");
+        let before = LightContentIndex::open_reader(&ini).unwrap().num_docs();
+        assert!(before > 0);
+
+        // 重建但立刻取消：旧辅库必须还在。
+        let err = build_pinyin_aux_from_light_main(&main_dir, &ini, &full, true, &mut |_, _| false)
+            .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "取消要如实返回 Cancelled");
+        let after = LightContentIndex::open_reader(&ini).unwrap().num_docs();
+        assert_eq!(after, before, "取消不能把旧辅库清掉");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".building-"))
+            .collect();
+        assert!(leftovers.is_empty(), "取消后不能留临时目录：{leftovers:?}");
+
+        // 正常重建仍然能原子换上去。
+        let st2 = build_pinyin_aux_from_light_main(&main_dir, &ini, &full, true, &mut |_, _| true)
+            .unwrap();
+        assert_eq!(st2.docs, st.docs);
+        assert_eq!(
+            LightContentIndex::open_reader(&ini).unwrap().num_docs(),
+            before,
+            "重建后的辅库文档数必须与首次一致"
         );
     }
 
