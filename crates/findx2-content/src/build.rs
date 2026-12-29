@@ -99,6 +99,7 @@ fn prefetch_batch(
     batch: &[PlanItem],
     bulk: &crate::bulk::BulkSession,
     crowded: &HashSet<String>,
+    reuse: Option<&ReuseSource>,
 ) -> HashMap<usize, Vec<u8>> {
     if !bulk.enabled {
         return HashMap::new();
@@ -110,6 +111,12 @@ fn prefetch_batch(
             || should_extract_known(Path::new(&item.path), item.size, item.attrs).is_none()
         {
             continue;
+        }
+        // 会用旧库正文的条目根本不会读盘：预取它等于把整篇文件白读一遍。
+        if let Some(rs) = reuse {
+            if rs.would_hit(&item.volume_key, item.frn, item.size, item.mtime) {
+                continue;
+            }
         }
         let ext = ext_lower_of(&item.path);
         if !crate::bulk::bytes_extractable(&ext) {
@@ -158,13 +165,19 @@ struct WarmStats {
 /// 句柄复制，纯文本走 bulk 整读，句柄在那里没有价值。
 ///
 /// 预热只读不解析，失败静默跳过（文件被删/占用交给抽取侧统计）。
-fn warm_rich_batch(batch: &[PlanItem]) -> (WarmStats, HashMap<usize, std::fs::File>) {
+fn warm_rich_batch(batch: &[PlanItem], reuse: Option<&ReuseSource>) -> (WarmStats, HashMap<usize, std::fs::File>) {
     let mut buf = vec![0u8; 1 << 20];
     let mut st = WarmStats::default();
     let mut handle_files: HashMap<usize, std::fs::File> = HashMap::new();
     for (idx, item) in batch.iter().enumerate() {
         if item.size == 0 || item.size > WARM_RICH_MAX_BYTES {
             continue;
+        }
+        // 走复用的条目 worker 根本不会打开文件：预热它只会白读一遍、挤掉页缓存。
+        if let Some(rs) = reuse {
+            if rs.would_hit(&item.volume_key, item.frn, item.size, item.mtime) {
+                continue;
+            }
         }
         // 纯文本走 bulk 整读预取（字节会被真正用上），这里只负责喂 worker 的那些。
         let ext = ext_lower_of(&item.path);
@@ -1384,6 +1397,10 @@ pub struct ReuseSource {
     prev: Arc<ContentIndex>,
     reused: std::sync::atomic::AtomicU64,
     rejected: std::sync::atomic::AtomicU64,
+    /// 命中/未命中各自的**累计耗时（纳秒）**，用于把「复用根本没省钱」这类问题
+    /// 直接量出来：命中耗时该是几十微秒/篇，未命中才是真读盘。
+    hit_ns: std::sync::atomic::AtomicU64,
+    miss_ns: std::sync::atomic::AtomicU64,
 }
 
 impl ReuseSource {
@@ -1392,6 +1409,8 @@ impl ReuseSource {
             prev,
             reused: std::sync::atomic::AtomicU64::new(0),
             rejected: std::sync::atomic::AtomicU64::new(0),
+            hit_ns: std::sync::atomic::AtomicU64::new(0),
+            miss_ns: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1403,15 +1422,25 @@ impl ReuseSource {
         size: u64,
         mtime: u64,
     ) -> Option<(crate::extract::ExtractMeta, Arc<String>)> {
-        let (rec, text) = self.prev.reused_doc(volume_key, frn)?;
+        let t0 = std::time::Instant::now();
+        let hit = self.prev.reused_doc(volume_key, frn);
+        let Some((rec, text)) = hit else {
+            self.miss_ns
+                .fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        };
         if rec.size != size || rec.mtime != mtime {
             // 文件变了：绝不能用旧正文，必须重抽。
             self.rejected
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.miss_ns
+                .fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             return None;
         }
         self.reused
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.hit_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         Some((extract_meta_from_record(&rec), text))
     }
 
@@ -1419,8 +1448,45 @@ impl ReuseSource {
         self.reused.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// 构建期诊断：`(命中数, 拒绝数, 命中耗时秒, 未命中耗时秒)`。
+    /// 用来把「复用到底省了多少」量出来，而不是只看命中率。
+    pub fn timing(&self) -> (u64, u64, f64, f64) {
+        (
+            self.reused(),
+            self.rejected(),
+            self.hit_secs(),
+            self.miss_secs(),
+        )
+    }
+
+    /// 预判这条会不会命中复用（只查 key/size/mtime，不搬正文）。
+    ///
+    /// 用途：**预取与预热必须能跳过「反正会用旧正文」的条目**。重建时 86% 以上
+    /// 的文档走复用，正文根本不会从盘上读；但预取线程仍然把这一批里每个纯文本
+    /// 文件整篇读一遍、预热线程仍然把每个 PDF/Office 整篇读一遍再丢掉——这些读
+    /// 完全白费，还会把抽取阶段挤在一条盘上。真实 118 万库实测：预取+预热在单线程
+    /// 上把 1.07M 个文件读了一遍，重建墙钟 2,419s，而所有被计时的环节
+    /// （抽取+stat+入库+commit）加起来正好也是 2,361s——线程累计 ≈ 墙钟，说明
+    /// 「十几个抽取线程等于只有一条在干活」，时间全花在这层没人计时的读盘上。
+    pub fn would_hit(&self, volume_key: &str, frn: u64, size: u64, mtime: u64) -> bool {
+        match self.prev.reused_doc(volume_key, frn) {
+            Some((rec, _text)) => rec.size == size && rec.mtime == mtime,
+            None => false,
+        }
+    }
+
     pub fn rejected(&self) -> u64 {
         self.rejected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 命中侧累计耗时（秒，线程累计口径）。
+    pub fn hit_secs(&self) -> f64 {
+        self.hit_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
+    }
+
+    /// 未命中侧累计耗时（秒，线程累计口径，含 size/mtime 不符的拒绝）。
+    pub fn miss_secs(&self) -> f64 {
+        self.miss_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
     }
 }
 
@@ -1554,6 +1620,18 @@ impl ContentBuilder {
     /// 当前 `ContentBuilder` 会话内 MFT `$DATA` 缓存直读/回退累计（用于构建日志验收）。
     pub fn mft_raw_stats(&self) -> crate::bulk::MftRawStats {
         self.bulk.mft_raw_stats()
+    }
+
+    /// 构建期诊断：抽取线程池线程数（并行度上限）。
+    pub fn pool_threads(&self) -> usize {
+        self.pool_threads
+    }
+
+    /// 构建期诊断：复用源的 `(命中数, 拒绝数, 命中耗时秒, 未命中耗时秒)`；
+    /// 没启用复用时返回 `None`。命中耗时该是几十微秒/篇——若它跟墙钟同量级，
+    /// 说明「复用」这条路才是瓶颈，而不是抽取。
+    pub fn reuse_timing(&self) -> Option<(u64, u64, f64, f64)> {
+        self.reuse.as_ref().map(|r| r.timing())
     }
 
     /// 中途 commit 的时机：够多篇，或者够久且确实有新东西。
@@ -1756,14 +1834,25 @@ impl ContentBuilder {
                 let chunks_for_pf = &chunks;
                 let bulk_for_pf = bulk_ref;
                 let crowded_for_pf = crowded_ref;
+                // 预取/预热线程也要看得到复用源：会用旧正文的条目一律不读盘。
+                let reuse_for_pf = if std::env::var_os("FINDX_PREFETCH_SKIP_REUSE").is_some() {
+                    None
+                } else {
+                    reuse_ref
+                };
                 let pf_handle = pf.spawn(move || {
                     for ci in pf_req_rx {
-                        let map = prefetch_batch(chunks_for_pf[ci], bulk_for_pf, crowded_for_pf);
+                        let map = prefetch_batch(
+                            chunks_for_pf[ci],
+                            bulk_for_pf,
+                            crowded_for_pf,
+                            reuse_for_pf,
+                        );
                         // 同一批里先把富文档按物理序读进页缓存，再交批次给生产者。
                         // 顺序必须与 prefetch_batch 一致地按 batch 顺序推进，才等于
                         // 盘上的 LCN 升序；两者都在同一线程上，不会互相抢磁头。
                         if warm_rich {
-                            let (w, files) = warm_rich_batch(chunks_for_pf[ci]);
+                            let (w, files) = warm_rich_batch(chunks_for_pf[ci], reuse_for_pf);
                             if w.docs > 0 {
                                 warm_docs_pf.fetch_add(w.docs, Ordering::Relaxed);
                                 warm_bytes_pf.fetch_add(w.bytes, Ordering::Relaxed);
@@ -2717,6 +2806,49 @@ mod tests {
         assert!(LIGHT_COMMIT_SECS >= 60, "时间阈值太小会把段数打成时间驱动");
     }
 
+    /// 实测抽取流水线的**真实并发度**（`(抽取+入库线程累计) / 墙钟`）。
+    ///
+    /// 为什么需要它：生产重建 1,073,968 篇（86% 复用命中）花了 2,419s 墙钟，而
+    /// 抽取+stat+入库+commit 的线程累计合计 2,361s——两者几乎相等，意味着
+    /// **十六个抽取线程只跑出了一条核的吞吐**。这个基准就是把这个比值打出来：
+    /// 正常应接近线程数（例如 8），接近 1 就是串行化。
+    ///
+    /// 跑法：`cargo test -p findx2-content --lib -- --ignored --nocapture --exact build::tests::bench_pipeline_concurrency`
+    #[test]
+    #[ignore]
+    fn bench_pipeline_concurrency() {
+        for threads in [1usize, 4, 8] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("docs");
+            std::fs::create_dir_all(&src).unwrap();
+            let body = "x".repeat(2048);
+            let mut items = Vec::new();
+            for i in 0..3000usize {
+                let p = src.join(format!("d{i}.txt"));
+                std::fs::write(&p, format!("{body}{i}")).unwrap();
+                let m = std::fs::metadata(&p).unwrap();
+                let mut it = plan_item("c", &p.display().to_string());
+                it.frn = i as u64 + 1;
+                it.size = m.len();
+                it.mtime = 7;
+                items.push(it);
+            }
+            let cdir = dir.path().join("c.content");
+            let mut st = BuildStats::default();
+            let t0 = std::time::Instant::now();
+            build_from_plan(&items, &cdir, true, &mut st, false, Some(threads), |_| true).unwrap();
+            let wall = t0.elapsed().as_secs_f64();
+            let busy = (st.extract_us + st.index_us) as f64 / 1e6;
+            eprintln!(
+                "threads={threads} 墙钟={wall:.2}s 线程累计={busy:.2}s 并发度={:.2} 抽取={:.2}s 入库={:.2}s 成功={}",
+                busy / wall,
+                st.extract_us as f64 / 1e6,
+                st.index_us as f64 / 1e6,
+                st.extracted
+            );
+        }
+    }
+
     #[test]
     fn low_concurrency_channel_chunks_by_thread_count() {        assert_eq!(run_chunk_size(1024, None), 1024);
         assert_eq!(run_chunk_size(1024, Some(2)), 2);
@@ -2779,7 +2911,7 @@ mod tests {
             mk(&dir.join("huge.pdf"), WARM_RICH_MAX_BYTES + 1),
         ];
         let pdf_eligible = crate::extract::should_extract_known(&pdf, pdf_size, 0).is_some();
-        let (warm, files) = warm_rich_batch(&batch);
+        let (warm, files) = warm_rich_batch(&batch, None);
         // 纯文本与超限条目**任何情况下**都不该被预热（这两条不受全局口径影响）。
         assert!(warm.docs <= 1, "纯文本/超限条目不该进预热: docs={}", warm.docs);
         if pdf_eligible {

@@ -2741,12 +2741,32 @@ fn run_build(
             // 服务的 stderr 没有接收方（关键节点走 `svc_log`），`progress!` 的输出
             // 在这里会凭空蒸发——耗时数据必须自己落文件，否则一轮几十分钟的构建
             // 跑完什么证据都不剩（实机验证过：日志里 grep 不到任何 content 行）。
-            fn log_stage_summary(st: &findx2_content::BuildStats, mft: findx2_content::bulk::MftRawStats) {
+            fn log_stage_summary(
+                st: &findx2_content::BuildStats,
+                mft: findx2_content::bulk::MftRawStats,
+                reuse: Option<(u64, u64, f64, f64)>,
+                wall_s: f64,
+                pool_threads: usize,
+            ) {
                 let s = |us: u64| us as f64 / 1e6;
+                // 并发度 = 线程累计 / 墙钟。这是判断「到底有没有真并行」的唯一硬指标：
+                // 旧日志只打线程累计，看起来 1,490s 像很忙，实际墙钟也是 2,419s
+                // （并发 ≈1），等于十几条抽取线程常年只有一个在干活。
+                let busy = s(st.extract_us);
+                let conc = if wall_s > 0.0 { busy / wall_s } else { 0.0 };
+                let reuse_txt = match reuse {
+                    Some((hit, rej, hit_s, miss_s)) => format!(
+                        " · 复用命中 {hit}（{hit_s:.1}s）拒绝 {rej}（{miss_s:.1}s）"
+                    ),
+                    None => String::new(),
+                };
                 let line = format!(
-                    "[{}] 累计 | 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}（含缺失路径 {}）· 未变复用 {} | bulk 直读 {} / 回退 {} | MFT raw 命中 {} / 回退 {} · 缓存条目 {} · 启用卷 {}/{}\n",
+                    "[{}] 累计 | 墙钟 {:.1}s · 并发度 {:.2}/{:.0} 线程 · 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}（含缺失路径 {}）· 未变复用 {}{} | bulk 直读 {} / 回退 {} | MFT raw 命中 {} / 回退 {} · 缓存条目 {} · 启用卷 {}/{}\n",
                     chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
-                    s(st.extract_us),
+                    wall_s,
+                    conc,
+                    pool_threads as f64,
+                    busy,
                     s(st.stat_us),
                     s(st.send_us),
                     s(st.index_us),
@@ -2758,6 +2778,7 @@ fn run_build(
                     st.failed,
                     st.skipped, st.missing,
                     st.unchanged_reused,
+                    reuse_txt,
                     st.bulk_reads,
                     st.bulk_fallbacks,
                     mft.raw_reads,
@@ -2769,6 +2790,7 @@ fn run_build(
                 append_content_timing(&line);
             }
             let flag = cancel_flag.clone();
+            let t_chunk_wall = std::time::Instant::now();
             let out = b.run(batch, st, threads, |s| {
                 if let Ok(mut g) = hub().lock() {
                     if let Some(b) = g.build.as_mut() {
@@ -2787,7 +2809,14 @@ fn run_build(
                 !flag.load(Ordering::Acquire)
             });
             if out.is_ok() {
-                log_stage_summary(st, b.mft_raw_stats());
+                let wall_s = t_chunk_wall.elapsed().as_secs_f64();
+                log_stage_summary(
+                    st,
+                    b.mft_raw_stats(),
+                    b.reuse_timing(),
+                    wall_s,
+                    b.pool_threads(),
+                );
             }
             out
         };
