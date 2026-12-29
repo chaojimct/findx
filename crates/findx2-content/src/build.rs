@@ -1531,13 +1531,21 @@ const COMMIT_SECS: u64 = 60;
 /// P2 轻量引擎的段数预算（默认值；可用 `FINDX_LIGHT_COMMIT_DOCS` /
 /// `FINDX_LIGHT_COMMIT_MB` 现场覆盖）。
 ///
-/// 为什么是「120k 篇 / 384MiB / 120s」而不是更小的值：这三个阈值决定整轮构建落多少段，
+/// 为什么是「120k 篇 / 1GiB / 120s」而不是更小的值：这三个阈值决定整轮构建落多少段，
 /// 段数决定收尾 optimize 要重写几遍全库。实测（1,073,968 篇 / 4.79GB）：
-/// 5 万篇 + 96MiB + 30s → **197 段** → 收尾合并 3,155s（整轮 5,573s 的 57%）；
-/// 120k 篇 + 384MiB → **≈13 段（≤目标 16）** → 收尾无事可做。
+/// 5 万篇 + 96MiB + 30s → **197 段** → 收尾合并 3,155s（整轮 5,573s 的 57%）。
+///
+/// **字节阈值算的是「未压缩正文」而不是落盘体积**（`since_commit_bytes` 累加
+/// `body.len()`）。2026-12-29 第四轮实测把这个口径差暴露了：阈值 384MiB 按压缩后
+/// 体积算「≈13 段」，实际却落了 **35 段、平均每段仅 2–4 万篇**——因为 1.07M 篇的
+/// 未压缩正文约 12–13 KB/篇（合计约 13GB），384MiB 只够装 3 万篇。段数没降下来，
+/// 收尾又去合并 35 段（100k 篇 / 256MB 的批预算比单个段还小，只能两两并），
+/// 变回了「重写全库好几遍」的老问题。
+/// 因此按未压缩口径把预算提到 1GiB（≈8 万篇/段，1.07M 篇 ≈ 14 段 ≤ 合并目标 16），
+/// 峰值多缓冲约 700MB，换掉整轮收尾合并。
 const LIGHT_COMMIT_DOCS: u64 = 120_000;
 const LIGHT_COMMIT_SECS: u64 = 120;
-const LIGHT_COMMIT_BYTES: u64 = 384 << 20;
+const LIGHT_COMMIT_BYTES: u64 = 1024 << 20;
 
 impl ContentBuilder {
     /// 打开（或按 `rebuild` 重建）构建目录，建好 writer 与抽取线程池。
@@ -2792,16 +2800,25 @@ mod tests {
     /// 段数一超标就会在这里失败，而不是等到一次 90 分钟的重建跑完才发现。
     #[test]
     fn light_commit_budget_keeps_segments_below_merge_target() {
-        // 实测语料：1,073,968 篇 / 4.79GB（2026-12-29 第三轮重建 promote 后的库）。
+        // 实测语料：1,073,968 篇 / 4.79GB（第三轮 promote 后的库）。
+        //
+        // 关键：`FINDX_LIGHT_COMMIT_MB` 的字节计数是**未压缩正文**长度
+        // （`since_commit_bytes += body.len()`），不是落盘体积。第四轮实测反推：
+        // 1,073,968 篇在 384MiB 阈值下落了 35 段 → 每段 ≈ 33.6 万篇? 不，是
+        // 每段 2–4 万篇 → 每篇未压缩正文约 12–13 KB。这里按 13 KB/篇 建模，
+        // 并断言「按未压缩口径算出来的段数也必须 ≤ 合并目标」。
         let docs = 1_073_968u64;
-        let bytes = 4_790_000_000u64;
+        let raw_per_doc_kb = 13u64; // 第四轮 35 段 × 384MiB ÷ 1.074M 篇反推
+        let raw_bytes = docs * raw_per_doc_kb * 1024;
+        let compressed_bytes = 4_790_000_000u64; // 落盘 4.79GB，仅作对照
         let by_docs = docs.div_ceil(LIGHT_COMMIT_DOCS);
-        let by_bytes = bytes.div_ceil(LIGHT_COMMIT_BYTES);
-        let segs = by_docs.max(by_bytes);
+        let by_raw = raw_bytes.div_ceil(LIGHT_COMMIT_BYTES);
+        let by_compressed = compressed_bytes.div_ceil(LIGHT_COMMIT_BYTES);
+        let segs = by_docs.max(by_raw);
         assert!(
             segs <= 16,
-            "默认 commit 阈值会落 {segs} 段（篇数 {by_docs} / 字节 {by_bytes}），\
-             超过合并目标 16，收尾要重写全库多遍"
+            "默认 commit 阈值按未压缩口径会落 {segs} 段（篇数 {by_docs} / 未压缩 {by_raw} \
+             / 压缩后 {by_compressed}），超过合并目标 16，收尾要重写全库多遍"
         );
         assert!(LIGHT_COMMIT_SECS >= 60, "时间阈值太小会把段数打成时间驱动");
     }
