@@ -2537,6 +2537,91 @@ mod tests {
         }
     }
 
+    /// 手动基准：真实库上「复用搬正文」两条读路径的单篇成本对比。
+    ///
+    /// 索引路径 = `doc_for_key`（全局 key 索引一次二分 + 直接解压）；
+    /// 扫描路径 = `lookup_doc`（倒着逐段二分 + TextCache 全局互斥）。
+    /// `FINDX_P2_REAL_CONTENT=D:\FindX\content`，可选 `FINDX_P2_KEY_SAMPLE=20000`。
+    #[test]
+    #[ignore]
+    fn bench_doc_for_key_real_store() {
+        let Ok(dir) = std::env::var("FINDX_P2_REAL_CONTENT") else {
+            println!("跳过：未设 FINDX_P2_REAL_CONTENT");
+            return;
+        };
+        let want: usize = std::env::var("FINDX_P2_KEY_SAMPLE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20_000);
+        let main = LightContentIndex::open_reader(Path::new(&dir)).unwrap();
+
+        // 按段等距采样 key，保证多段都覆盖到（生产库 16 段）。
+        let mut keys: Vec<u64> = Vec::new();
+        let mut nsegs = 0usize;
+        {
+            let st = main.state.read();
+            nsegs = st.segments.len();
+            let per = (want / nsegs.max(1)).max(1);
+            for seg in &st.segments {
+                let total = seg.meta.doc_count as u64;
+                if total == 0 {
+                    continue;
+                }
+                let stride = ((total as usize) / per).max(1) as u64;
+                let mut pos = 0u64;
+                while pos < total && keys.len() < want {
+                    if let Ok(k) = seg.meta.key_at_sorted(pos) {
+                        keys.push(k);
+                    }
+                    pos += stride;
+                }
+            }
+        }
+        // 预热：让两条路径都跑在同样热的页缓存上（否则先跑的那条吃全冷亏）。
+        for k in keys.iter().take(500) {
+            let _ = main.lookup_doc(*k);
+        }
+
+        let mut hit_s = 0u64;
+        let mut chars = 0usize;
+        let t = Instant::now();
+        for k in &keys {
+            if let Some((_, tx)) = main.lookup_doc(*k) {
+                hit_s += 1;
+                chars += tx.chars().count();
+            }
+        }
+        let scan_ms = t.elapsed().as_millis();
+
+        let t = Instant::now();
+        {
+            let st = main.state.read();
+            let _ = st.key_index.get_or_init(|| KeyIndex::build(&st));
+        }
+        let build_ms = t.elapsed().as_millis();
+        let idx_entries = main.state.read().key_index.get().map(|i| i.ents.len()).unwrap_or(0);
+
+        let mut hit_i = 0u64;
+        let t = Instant::now();
+        for k in &keys {
+            if let Some((_, tx)) = main.doc_for_key(*k) {
+                hit_i += 1;
+            }
+        }
+        let idx_ms = t.elapsed().as_millis();
+
+        let per_scan = scan_ms as f64 * 1000.0 / keys.len().max(1) as f64;
+        let per_idx = idx_ms as f64 * 1000.0 / keys.len().max(1) as f64;
+        println!(
+            "REAL_DOCKEY segs={nsegs} sampled={} hits_scan={hit_s} hits_idx={hit_i} chars={chars} \
+             index_entries={idx_entries} build_ms={build_ms} scan_ms={scan_ms} indexed_ms={idx_ms} \
+             per_doc_us={per_scan:.2}->{per_idx:.2} speedup={:.2}x",
+            keys.len(),
+            scan_ms as f64 / idx_ms.max(1) as f64
+        );
+        assert_eq!(hit_s, hit_i, "两条路径命中数必须一致");
+    }
+
     /// 手动基准：真实生产库上的拼音辅库成本拆解（只读主库，辅库写临时目录）。
     ///
     /// `FINDX_P2_REAL_CONTENT=D:\FindX\content`（轻量主库目录），可选
