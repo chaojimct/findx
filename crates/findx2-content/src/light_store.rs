@@ -503,14 +503,32 @@ struct KeyIndex {
 
 impl KeyIndex {
     fn build(state: &LoadedState) -> Self {
+        Self::from_tables(
+            state
+                .segments
+                .iter()
+                .map(|s| (s.def.id, s.meta.as_ref())),
+        )
+    }
+
+    fn from_snapshot(snapshot: &SnapshotClone) -> Self {
+        Self::from_tables(
+            snapshot
+                .segment_handles
+                .iter()
+                .map(|(sid, _, meta)| (*sid, meta.as_ref())),
+        )
+    }
+
+    fn from_tables<'a>(tables: impl Iterator<Item = (u64, &'a SegmentMeta)>) -> Self {
         let mut ents: Vec<(u64, u32, u32)> = Vec::new();
-        for seg in &state.segments {
-            let n = seg.meta.doc_count as u64;
+        for (sid, meta) in tables {
+            let n = meta.doc_count as u64;
             for pos in 0..n {
-                let (Ok(k), Ok(d)) = (seg.meta.key_at_sorted(pos), seg.meta.doc_at_sorted(pos)) else {
+                let (Ok(k), Ok(d)) = (meta.key_at_sorted(pos), meta.doc_at_sorted(pos)) else {
                     continue;
                 };
-                ents.push((k, seg.def.id as u32, d));
+                ents.push((k, sid as u32, d));
             }
         }
         ents.sort_unstable_by_key(|e| (e.0, e.1));
@@ -1390,27 +1408,68 @@ impl LightContentIndex {
         snapshot: &SnapshotClone,
         only: Option<&[u64]>,
     ) -> Result<Vec<(u64, DocMetaRecord, String)>> {
-        let mut out = Vec::new();
-        // 旧段按 id 升序，通过 lookup_in_snapshot 只收当前有效文档。
-        for idx in 0..snapshot.segment_handles.len() {
-            let (sid, index, meta) = &snapshot.segment_handles[idx];
-            if let Some(only) = only {
-                if !only.contains(sid) {
-                    continue;
-                }
-            }
-            for doc_id in 0..index.doc_count() {
-                let key = index.doc_key_at(doc_id)?;
-                if snapshot.lookup(key) != Some((*sid, doc_id)) {
-                    continue;
-                }
+        // 旧实现：按段逐篇、每篇都调 `snapshot.lookup(key)` 从最新段倒着二分找赢家，
+        // 然后**串行**解压正文。生产库 202 段、118 万篇时，这一步是合并墙钟的大头
+        // （串行 zstd 解码 5.5GB + 每篇最多 202 次二分）。
+        //
+        // 现在：一次扫描全局 key 索引直接算出每个 key 的赢家（同 key 取最大段号且
+        // ≥ 墓碑线，与 `lookup` 同义），再按赢家列表并行解压。
+        let winners = Self::snapshot_winners(snapshot, only);
+        if winners.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut handles: HashMap<u64, (Arc<LightIndex>, Arc<SegmentMeta>)> = HashMap::new();
+        for (sid, index, meta) in &snapshot.segment_handles {
+            handles
+                .entry(*sid)
+                .or_insert_with(|| (index.clone(), meta.clone()));
+        }
+        let parts: Vec<Result<(u64, DocMetaRecord, String)>> = winners
+            .par_iter()
+            .map(|&(key, sid, doc_id)| {
+                let Some((index, meta)) = handles.get(&sid) else {
+                    return Err(index_err("合并快照缺少段"));
+                };
                 let record = meta.record(doc_id)?;
                 let text = index.text_for_doc(doc_id)?;
-                out.push((key, record, text));
+                Ok((key, record, text))
+            })
+            .collect();
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            out.push(part?);
+        }
+        // winners 已按 key 升序生成，这里保序输出（旧实现靠收尾 sort 保证）。
+        Ok(out)
+    }
+
+    /// 快照里每个 key 的赢家（最大段号且 ≥ 墓碑线），按 key 升序。
+    ///
+    /// `only` 给定时只保留赢家落在这些段里的 key（子集合并语义）。
+    fn snapshot_winners(snapshot: &SnapshotClone, only: Option<&[u64]>) -> Vec<(u64, u64, u32)> {
+        let idx = KeyIndex::from_snapshot(snapshot);
+        let mut out: Vec<(u64, u64, u32)> = Vec::with_capacity(idx.ents.len());
+        let mut i = 0usize;
+        let ents = &idx.ents;
+        while i < ents.len() {
+            let key = ents[i].0;
+            let hide_before = snapshot.tombstones.get(&key).copied().unwrap_or(0);
+            let mut best: Option<(u64, u32)> = None;
+            while i < ents.len() && ents[i].0 == key {
+                let sid = ents[i].1 as u64;
+                if sid >= hide_before {
+                    // 同 key 的条目按段号升序，最后一个赢（与 lookup 的"取最新段"一致）。
+                    best = Some((sid, ents[i].2));
+                }
+                i += 1;
+            }
+            if let Some((sid, doc_id)) = best {
+                if only.map_or(true, |set| set.contains(&sid)) {
+                    out.push((key, sid, doc_id));
+                }
             }
         }
-        out.sort_unstable_by_key(|(k, _, _)| *k);
-        Ok(out)
+        out
     }
 
     /// 供拼音辅库回填：按当前有效文档遍历（返回元数据与解码后的文本）。
@@ -3316,6 +3375,76 @@ mod tests {
         assert_eq!(idx.search_ids("共同词", 50).unwrap().len(), 12);
     }
 
+    /// 合并（重写段）必须与合并前的逐段查表结论**逐 key 全等**：
+    /// 谁赢（跨段 upsert）、谁被墓碑吃掉、谁不该被搬走，三者都得一致。
+    #[test]
+    fn merge_winner_selection_matches_scan_lookup() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        // 三段，每段 12 篇；第 2、3 段各有 upsert；最后删掉两篇。
+        for seg in 0..3u64 {
+            for i in 0..12u64 {
+                let frn = seg * 12 + i;
+                idx.index_doc(&meta(frn, "v"), &format!("seg{seg} 合并等价 文档{frn}"))
+                    .unwrap();
+            }
+            idx.commit().unwrap();
+        }
+        idx.index_doc(&meta(3, "v"), "第三段覆盖 甲").unwrap();
+        idx.index_doc(&meta(20, "v"), "第三段覆盖 乙").unwrap();
+        idx.commit().unwrap();
+        idx.delete_by_frn("v", 5).unwrap();
+        idx.delete_by_frn("v", 21).unwrap();
+        idx.commit().unwrap();
+        assert!(idx.segment_count() > 1);
+
+        let before: Vec<(u64, String, String)> = {
+            let crate::ContentIndex::Light(light) = &idx else {
+                panic!("期望轻量引擎")
+            };
+            // 先用旧语义（逐段倒查）抓一份全量快照。
+            let mut snap = Vec::new();
+            for frn in 0..40u64 {
+                if let Some((rec, text)) = light.lookup_doc(doc_key("v", frn)) {
+                    snap.push((doc_key("v", frn), rec.path, text.as_str().to_owned()));
+                }
+            }
+            // 整库合并（走新的 winner 扫描 + 并行解压路径）。
+            light.merge_segments(None).unwrap();
+            light.reload().unwrap();
+            snap
+        };
+        assert_eq!(before.len(), 34, "40 篇 - 2 篇删除 - 4 篇 upsert 覆盖 = 34");
+        assert_eq!(idx.segment_count(), 1, "整库合并后应只剩一个段");
+
+        {
+            let crate::ContentIndex::Light(light) = &idx else {
+                panic!("期望轻量引擎")
+            };
+            let after: Vec<(u64, String, String)> = before
+                .iter()
+                .map(|(key, _, _)| match light.lookup_doc(*key) {
+                    Some((rec, text)) => (*key, rec.path, text.as_str().to_owned()),
+                    None => panic!("合并后丢了 key={key}"),
+                })
+                .collect();
+            assert_eq!(after, before, "合并前后每个 key 的元数据与正文都必须全等");
+            assert!(light.lookup_doc(doc_key("v", 5)).is_none(), "删除的不能复活");
+            assert!(light.lookup_doc(doc_key("v", 21)).is_none(), "删除的不能复活");
+            let (_, t) = light.lookup_doc(doc_key("v", 3)).unwrap();
+            assert_eq!(t.as_str(), "第三段覆盖 甲", "upsert 必须留最新正文");
+        }
+
+        drop(idx);
+        let idx = open_or_create(dir.path()).unwrap();
+        assert_eq!(idx.num_docs(), 34);
+        assert_eq!(idx.search_ids("合并等价", 50).unwrap().len(), 32);
+        let crate::ContentIndex::Light(light) = &idx else {
+            panic!("期望轻量引擎")
+        };
+        let (_, t) = light.lookup_doc(doc_key("v", 20)).unwrap();
+        assert_eq!(t.as_str(), "第三段覆盖 乙");
+    }
     /// 段数超过收敛目标时才挑批次合并；已经收敛就返回 None（避免无意义重写）。
     #[test]
     fn pick_merge_subset_respects_target_and_batch_cap() {
