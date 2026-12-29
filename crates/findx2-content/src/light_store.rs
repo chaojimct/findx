@@ -485,6 +485,56 @@ struct LoadedState {
     manifest: LightManifest,
     segments: Vec<LoadedSegment>,
     tombstones: HashMap<u64, u64>,
+    /// 全局 key → (段号, 段内 doc) 索引，**懒建**。
+    ///
+    /// 为什么要它：`lookup_in_state` 原本倒着逐段二分，段一多（生产 16 段）
+    /// 每查一条就要摸 8 个段的 key 表，全在 mmap 上随机翻页。重建时按条目
+    /// 搬正文要查 118 万次，光翻页就比重新读盘还贵——实测"复用"反而比全抽慢
+    /// 1.6 倍就是它。这里把全库 key 顺序读一遍排成数组（1M 条 ≈ 19MB），
+    /// 一次二分命中，且只在重建/复用这类批量路径上才建，不动查询常驻内存。
+    key_index: std::sync::OnceLock<KeyIndex>,
+}
+
+/// key → (段号, 段内 doc)；按 key 排序，同 key 多版本时取最大段号（新版本）。
+#[derive(Default)]
+struct KeyIndex {
+    ents: Vec<(u64, u32, u32)>,
+}
+
+impl KeyIndex {
+    fn build(state: &LoadedState) -> Self {
+        let mut ents: Vec<(u64, u32, u32)> = Vec::new();
+        for seg in &state.segments {
+            let n = seg.meta.doc_count as u64;
+            for pos in 0..n {
+                let (Ok(k), Ok(d)) = (seg.meta.key_at_sorted(pos), seg.meta.doc_at_sorted(pos)) else {
+                    continue;
+                };
+                ents.push((k, seg.def.id as u32, d));
+            }
+        }
+        ents.sort_unstable_by_key(|e| (e.0, e.1));
+        Self { ents }
+    }
+
+    /// 与 `lookup_in_state` 同义：同 key 取最大段号，且段号必须 ≥ `hide_before`。
+    fn lookup(&self, key: u64, hide_before: u64) -> Option<(u64, u32)> {
+        let lo = self.ents.partition_point(|e| e.0 < key);
+        let mut best: Option<(u64, u32)> = None;
+        for e in &self.ents[lo..] {
+            if e.0 != key {
+                break;
+            }
+            let sid = e.1 as u64;
+            if sid < hide_before {
+                continue;
+            }
+            if best.map_or(true, |(bsid, _)| sid >= bsid) {
+                best = Some((sid, e.2));
+            }
+        }
+        best
+    }
 }
 
 fn encode_manifest(m: &LightManifest) -> Result<Vec<u8>> {
@@ -841,6 +891,7 @@ impl LightContentIndex {
             manifest,
             segments,
             tombstones,
+            key_index: std::sync::OnceLock::new(),
         })
     }
 
@@ -1053,6 +1104,7 @@ impl LightContentIndex {
             manifest: new_manifest,
             segments: loaded_segments,
             tombstones: new_tombstones,
+            key_index: std::sync::OnceLock::new(),
         };
         if let Some(old_tomb) = old_manifest.tombstones.as_deref() {
             if Some(old_tomb) != tomb_name.as_deref() {
@@ -1328,6 +1380,7 @@ impl LightContentIndex {
             } else {
                 HashMap::new()
             },
+            key_index: std::sync::OnceLock::new(),
         };
         Ok(())
     }
@@ -1432,8 +1485,18 @@ impl LightContentIndex {
     /// 复用读：一次查表同时拿元数据与正文（重建时「搬正文」用，不必查两遍）。
     ///
     /// 返回 `Arc<String>` 而不是 `String`，调用方只读时不复制正文。
+    ///
+    /// 走全局 key 索引（建一次），**不走 `text_cache`**：复用每篇只读一次，
+    /// 缓存只多两次全局互斥；而按 key 查段用索引，避免逐段二分造成的 mmap 随机翻页。
     pub fn doc_for_key(&self, key: u64) -> Option<(DocMetaRecord, Arc<String>)> {
-        self.lookup_doc(key)
+        let state = self.state.read();
+        let hide_before = state.tombstones.get(&key).copied().unwrap_or(0);
+        let idx = state.key_index.get_or_init(|| KeyIndex::build(&state));
+        let (sid, doc_id) = idx.lookup(key, hide_before)?;
+        let seg = Self::find_segment(&state, sid)?;
+        let record = seg.meta.record(doc_id).ok()?;
+        let text = Arc::new(seg.index.text_for_doc(doc_id).ok()?);
+        Some((record, text))
     }
 
     // -----------------------------------------------------------------------
@@ -2622,6 +2685,66 @@ mod tests {
                 let _ = fs::remove_dir_all(&ldir);
             }
         }
+    }
+
+    /// 全局 key 索引必须与「倒着逐段二分」完全同义。
+    ///
+    /// 覆盖三种最容易错的形态：同 key 跨段 upsert（必须取最新段）、
+    /// 墓碑（删掉的必须查不到）、以及不存在的 key（不能误命中邻居）。
+    #[test]
+    fn doc_for_key_indexed_matches_scan_lookup() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("main");
+        let idx = open_or_create(&root).unwrap();
+        for seg in 0..3u64 {
+            for i in 0..20u64 {
+                let frn = seg * 20 + i;
+                idx.index_doc(&meta(frn, "v"), &format!("seg{seg} doc{frn} 系统 报告"))
+                    .unwrap();
+            }
+            idx.commit().unwrap();
+        }
+        // 跨段 upsert：新段把第 1 段的 frn=5 覆盖掉。
+        idx.index_doc(&meta(5, "v"), "覆盖后的正文 cover v2").unwrap();
+        idx.commit().unwrap();
+        // 墓碑：删掉第 1 段的 frn=7。
+        idx.delete_by_frn("v", 7).unwrap();
+        idx.commit().unwrap();
+        drop(idx);
+
+        let reader = LightContentIndex::open_reader(&root).unwrap();
+        let mut hit = 0;
+        for frn in 0..60u64 {
+            let key = doc_key("v", frn);
+            let fast = reader.doc_for_key(key);
+            let slow = reader.lookup_doc(key);
+            match (&fast, &slow) {
+                (None, None) => {}
+                (Some((fr, ft)), Some((sr, st))) => {
+                    assert_eq!(fr.frn, sr.frn, "frn={frn} 元数据 frn 不一致");
+                    assert_eq!(fr.path, sr.path, "frn={frn} path 不一致");
+                    assert_eq!(fr.size, sr.size);
+                    assert_eq!(fr.mtime, sr.mtime);
+                    assert_eq!(fr.flags, sr.flags);
+                    assert_eq!(fr.tags, sr.tags);
+                    assert_eq!(ft.as_str(), st.as_str(), "frn={frn} 正文不一致");
+                    hit += 1;
+                }
+                _ => panic!("frn={frn}：索引路径与逐段路径结论不同"),
+            }
+        }
+        assert_eq!(hit, 59, "除墓碑 frn=7 外 59 篇都应命中");
+        assert!(
+            reader.doc_for_key(doc_key("v", 7)).is_none(),
+            "已删除的必须查不到（墓碑生效）"
+        );
+        assert!(reader.doc_for_key(doc_key("v", 9999)).is_none(), "不存在的 key 不能误命中");
+        let (_, t) = reader.doc_for_key(doc_key("v", 5)).unwrap();
+        assert_eq!(t.as_str(), "覆盖后的正文 cover v2", "跨段 upsert 必须拿最新版本");
+        assert!(
+            reader.state.read().key_index.get().is_some(),
+            "doc_for_key 必须真的走了全局索引，而不是又退回逐段查"
+        );
     }
 
     /// 并行分块重建的辅库必须与「逐篇串行 + 旧算法」的辅库**逐篇逐字节相同**：
