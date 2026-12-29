@@ -2432,6 +2432,56 @@ fn promote_side(index_bin: &Path, tmp: &Path) -> Result<std::path::PathBuf, Stri
     Ok(target)
 }
 
+/// 一轮「重建」该怎么跑（纯函数，便于单测）。
+///
+/// 返回 `(resync, use_tmp, need_rebuild)`：
+/// - `resync`：旧库在、抽取代际一致 → **打开旧库只打补丁**，未变文档整篇跳过。
+/// - `use_tmp`：是否写临时目录再 promote。resync 直接写现库，所以为 false。
+/// - `need_rebuild`：是否清库从零来。resync 时必须为 false，
+///   否则 `ContentBuilder::open` 会把旧库 `remove_dir_all`，后面「跳过未变文档」
+///   就变成静默丢文档。
+fn decide_rebuild_mode(
+    rebuild: bool,
+    has_store: bool,
+    clean_for_reuse: bool,
+) -> (bool, bool, bool) {
+    let resync = rebuild && has_store && clean_for_reuse;
+    let use_tmp = (rebuild && !resync) || !has_store;
+    let need_rebuild = use_tmp && !resync;
+    (resync, use_tmp, need_rebuild)
+}
+
+#[cfg(test)]
+mod rebuild_mode_tests {
+    use super::decide_rebuild_mode;
+
+    #[test]
+    fn fresh_store_needs_full_build_even_without_rebuild() {
+        // 没有库：不管是不是"重建"，都得从零写，且走 tmp + promote。
+        assert_eq!(decide_rebuild_mode(true, false, true), (false, true, true));
+        assert_eq!(decide_rebuild_mode(false, false, true), (false, true, true));
+    }
+
+    #[test]
+    fn rebuild_on_clean_store_becomes_resync() {
+        // 库在 + 抽取代际一致 → resync：不写 tmp、不清库。
+        assert_eq!(decide_rebuild_mode(true, true, true), (true, false, false));
+    }
+
+    #[test]
+    fn rebuild_on_dirty_store_stays_full_rebuild() {
+        // 旧库抽取代际不符（或来自 Tantivy）：宁可全量重抽，也不拿污染库打补丁。
+        assert_eq!(decide_rebuild_mode(true, true, false), (false, true, true));
+    }
+
+    #[test]
+    fn incremental_append_touches_store_in_place() {
+        // 普通增量：直接写现库，不清库、不 promote。
+        assert_eq!(decide_rebuild_mode(false, true, true), (false, false, false));
+        assert_eq!(decide_rebuild_mode(false, true, false), (false, false, false));
+    }
+}
+
 fn run_build(
     engine: Arc<SearchEngine>,
     index_bin: PathBuf,
@@ -2451,7 +2501,18 @@ fn run_build(
     let entry_len = engine.index_store().entries.len();
     // 复用追加可直接写 final（增量 worker 已停，无 writer 冲突）；
     // 重建/新建走 tmp + promote，旧索引构建期间照常服务。
-    let use_tmp = rebuild || !final_cdir.join("meta.json").is_file();
+    //
+    // 【resync】库已存在且抽取代际没变时，「重建」不再从零写一份新库，而是
+    // **打开旧库只打补丁**（WinShun 语义：只增量，从不整库重写）。
+    // 实测依据（2026-12-29 第四轮，1,073,968 篇）：从零重建里「未变文档也要
+    // 解压→重新编码→写回」占了主体 1,784.6s（线程累计），尾段 2,180 个大文件
+    // 更是吃掉 3,002s（整轮 80.6min 的 62%）；而这些文档一个字都没变。
+    // resync 把它们整篇跳过：不抽、不搬、不写。
+    // 删除仍交给增量跟随（USN delete → delete_by_frn）这条已经在生产跑通的路径，
+    // 本函数不新增"删档"逻辑——在重建路径上凭计划集合删文档，漏收集一处就是误删。
+    let has_store = final_cdir.join("meta.json").is_file();
+    let (resync, use_tmp, need_rebuild) =
+        decide_rebuild_mode(rebuild, has_store, store_is_clean_for_reuse(&final_cdir));
     // 增量复用开关：追加构建（写既有目录）跳过没变的文档；重建（tmp + promote）
     // 不跳过，但会把没变文档的正文从旧库搬过来（见 `set_reuse_source`）——重建
     // 语义仍是「从零写一份新库」，只是不再把 95% 的时间花在重解析同一批 PDF 上。
@@ -2699,7 +2760,9 @@ fn run_build(
         // 中途按「条数或时间」节流 commit，段合并交给后台线程。
         // 旧写法每片都 `build_from_plan`，等于每片重开 writer + commit + 等合并，
         // 实测每片固定成本 6–8s（commit 5.5–8s + 收尾 1–2s），1350 片就是 2 小时。
-        let need_rebuild = resume.is_none() && (rebuild || use_tmp);
+        // resync 时绝不能 need_rebuild：那会 `remove_dir_all` 把旧库删掉，
+        // 后面"跳过未变文档"就变成了静默丢文档。
+        let need_rebuild = resume.is_none() && use_tmp && !resync;
         let mut builder = match findx2_content::ContentBuilder::open(&cdir, need_rebuild, &mut st) {
             Ok(b) => Some(b),
             Err(e) => {
@@ -2716,14 +2779,26 @@ fn run_build(
         }
         // 重建（tmp + promote）复用旧库正文：只看 (卷, frn) + (size, mtime) 是否一字不差，
         // 变了一个字节就照旧重新抽取。旧库是 Tantivy 或没有旧库时不启用（退化成全抽）。
-        if use_tmp && reuse_enabled && scope == BuildScope::All {
+        if (use_tmp || resync) && reuse_enabled && scope == BuildScope::All {
             if let (Some(p), Some(b)) = (prev.as_ref(), builder.as_mut()) {
                 // 只复用「全抽合格」的库：抽取代际不符（或没有标记）说明那批正文
                 // 可能来自有串档 bug 的旧构建，宁可这一轮全抽一遍，也不把污染带下去。
                 if store_is_clean_for_reuse(&final_cdir) {
                     if p.is_light() {
                         b.set_reuse_source(findx2_content::ReuseSource::new(p.clone()));
-                        tracing::info!("内容重建启用正文复用：未变文档不再重新解析，只从旧库搬正文");
+                        if resync {
+                            // 只打补丁：命中原库且 (size, mtime) 未变 → 整篇跳过。
+                            b.set_resync(true);
+                            tracing::info!(
+                                "内容重建采用 resync（只打补丁）：未变文档整篇跳过，不重写正文"
+                            );
+                            append_content_timing(&format!(
+                                "[{}] 重建语义：resync（打开旧库只打补丁，不重写未变文档）\n",
+                                chrono::Local::now().format("%H:%M:%S%.3f"),
+                            ));
+                        } else {
+                            tracing::info!("内容重建启用正文复用：未变文档不再重新解析，只从旧库搬正文");
+                        }
                     }
                 } else {
                     tracing::info!(

@@ -1500,3 +1500,37 @@ PDF 诊断计数改为全轮共享 `AtomicU32`（否则并发下每条目各打 
 - 单测 `resync_skips_unchanged_docs_and_never_loses_documents`：全未变时 `resync_kept=3 / extracted=0`、库仍能按 key 取正文且能搜到、删除的文件能被识别并打墓碑（删后 `num_docs` 3→2、被删词搜不到、未删词照旧可搜）。
 - `cargo test -p findx2-content --lib` → **160 passed / 0 failed / 8 ignored**。
 - 待接：service 侧把 `rebuild` 路由到 resync（`use_tmp=false` + 打开现有库 + 计划 key 集合 + 收尾删档）。接通后重建实测目标 3–6 min。
+## 2026-12-29 19:05 resync 接线到 service（提交见下）：重建从「重写 1.07M 篇」改成「只打补丁」
+
+**结论先说**：上一轮（第四轮）80.6 min 里，真正"变了的文档"几乎没有——1,073,968 篇
+全部命中 (卷,frn,size,mtime) 一字不差。也就是说 80 分钟基本花在**把没变的东西再写一遍**
+（未变搬正文线程累计 1,784.6s + 尾段 2,180 个大文件 3,002s）。resync 把这部分整篇跳过。
+
+**代码改动（`crates/findx2-service/src/content_index.rs`）**
+1. 新增纯函数 `decide_rebuild_mode(rebuild, has_store, clean_for_reuse) -> (resync, use_tmp, need_rebuild)`：
+   - `resync = rebuild && has_store && store_is_clean_for_reuse(库)`；
+   - `use_tmp = (rebuild && !resync) || !has_store`（resync 直接写现库，不再 tmp+promote）；
+   - `need_rebuild = use_tmp && !resync` —— **resync 必须为 false**，否则
+     `ContentBuilder::open` 会 `remove_dir_all` 删掉旧库，"跳过未变文档"就变成静默丢文档。
+2. `run_build` 里 `need_rebuild = resume.is_none() && use_tmp && !resync`（原为
+   `rebuild || use_tmp`）。
+3. 复用源启用条件从 `use_tmp` 放宽到 `use_tmp || resync`；resync 分支额外
+   `b.set_resync(true)`，并落一行 `重建语义：resync（打开旧库只打补丁，不重写未变文档）`。
+4. **删除不做新逻辑**：删除仍走已在生产跑通的增量跟随（USN delete → `delete_by_frn`）。
+   在重建路径上凭"计划集合"删档要同时收集 4 个规划入口，漏一处就是误删，
+   这一轮不引入该风险（库层 `for_each_active_meta` 已在 c5260b7 备好，留给后续"删除对账"单做）。
+
+**测试（本机实跑）**
+- `cargo test -p findx2-service --bins -- --test-threads=1` → **143 passed / 0 failed**（143.14s）。
+  新增 4 条：`fresh_store_needs_full_build_even_without_rebuild` /
+  `rebuild_on_clean_store_becomes_resync` / `rebuild_on_dirty_store_stays_full_rebuild` /
+  `incremental_append_touches_store_in_place`。
+- 注意：并行跑（不加 `--test-threads=1`）会有 40 条 `run::`/`runtime_lifecycle::` 失败，
+  是这些测试共用临时路径/管道互相踩，与本次改动无关（串行全绿）。
+- 库层 160 passed 见上一节（c5260b7）。
+- 新包 `760B1A55A8F9A3DB`（59,983,360 B）已编译；**部署未完成**：UAC 弹窗被取消，
+  生产仍是 `F78861BD9E0C9AF0`（不含 resync），因此**本轮没有生产实测数字，也不编造**。
+
+**下一步**：待用户在场点 UAC 部署 → 触发一轮 rebuild → 期望尾段 3,002s 与
+"未变搬正文"基本归零，总时长从 80.6 min 落到分钟级；若仍有耗时，看 `content-timing.log`
+的「累计」行实际卡在哪一段（抽取/commit/开库/合并）。
