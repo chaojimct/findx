@@ -164,6 +164,66 @@ pub fn load_or_migrate(index: &Path, extra_dirs: &[String]) -> IndexPolicy {
 mod tests {
     use super::*;
 
+    /// 实测「规划阶段每条路径的策略判定」到底多贵：读真实策略文件（不依赖索引库），
+    /// 用真实形状的长路径跑 `is_excluded`，打印 µs/条。
+    ///
+    /// 用途：规划段是「全量重建 ≤3 min」的串行拦路项（阶段 1 每 10 万条 10–37 s），
+    /// 先钉死策略判定本身占多少，再决定是并行化还是给目录前缀加缓存。
+    ///
+    /// 用法（PowerShell）：
+    /// `$env:FINDX_POLICY_JSON='C:\ProgramData\FindX\index.bin.policy.json'`
+    /// `cargo test -p findx2-core --lib -- --ignored --nocapture --exact policy_io::tests::bench_is_excluded_real_policy`
+    #[test]
+    #[ignore]
+    fn bench_is_excluded_real_policy() {
+        use findx2_policy::{CompiledPolicy, Scope};
+        let Ok(path) = std::env::var("FINDX_POLICY_JSON") else {
+            eprintln!("[bench] 未设置 FINDX_POLICY_JSON，跳过");
+            return;
+        };
+        let policy = if path.to_ascii_lowercase().ends_with(".json") {
+            serde_json::from_str::<IndexPolicy>(&std::fs::read_to_string(&path).unwrap())
+                .expect("策略 JSON 解析失败")
+        } else {
+            load(std::path::Path::new(&path)).expect("策略文件读不出来")
+        };
+        let roots_v: Vec<String> = ["C:\\", "D:\\", "E:\\"].iter().map(|s| s.to_string()).collect();
+        let cp = CompiledPolicy::compile(&policy, &roots_v, None).unwrap();
+        let dirs = [
+            r"D:\Users\Mact\Documents\WeChat Files\wxid_abc\FileStorage\File\2025-03",
+            r"D:\dev\tools\findx2\target\debug\deps",
+            r"C:\Users\Mact\AppData\Local\Temp\build-cache",
+            r"E:\资料\合同\2025年度\已签署",
+            r"D:\FindX\content\seg-0000000048",
+        ];
+        let n: usize = 100_000;
+        let mut paths = Vec::with_capacity(n);
+        for i in 0..n {
+            let d = dirs[i % dirs.len()];
+            paths.push(format!("{d}\\郑州灞波儿奔文化传媒有限公司第{i}版 项目总结报告 final.docx"));
+        }
+        for p in paths.iter().take(1000) {
+            std::hint::black_box(cp.is_excluded(p, Scope::Content));
+        }
+        let t = std::time::Instant::now();
+        let mut hits = 0usize;
+        for p in &paths {
+            if cp.is_excluded(p, Scope::Content) {
+                hits += 1;
+            }
+        }
+        let el = t.elapsed().as_secs_f64();
+        println!(
+            "[bench] is_excluded {} 条 用时 {:.1}ms → {:.2}µs/条（命中 {}，{} 条规则 / revision {}）",
+            n,
+            el * 1000.0,
+            el * 1e6 / n as f64,
+            hits,
+            policy.rules.len(),
+            policy.revision
+        );
+    }
+
     #[test]
     fn policy_file_with_utf8_bom_is_readable() {
         let dir = std::env::temp_dir().join(format!(
