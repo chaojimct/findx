@@ -1358,6 +1358,9 @@ pub struct ContentBuilder {
     /// 轻量引擎按字节限批的阈值（`FINDX_LIGHT_COMMIT_MB`，最小 8MiB，默认 96MiB）。
     /// 每个 `ContentBuilder` 打开时读取一次，避免进程级 `OnceLock` 让测试/多会话互相污染。
     light_commit_bytes: u64,
+    /// 轻量引擎按篇数限批的阈值（`FINDX_LIGHT_COMMIT_DOCS`，最小 1000，默认 12 万）。
+    /// 与字节阈值一起构成「段数预算」，见 `LIGHT_COMMIT_DOCS` 的注释。
+    light_commit_docs: u64,
     last_commit: std::cell::Cell<std::time::Instant>,
     /// W5：内容指纹 → 一次性抽取结果（跨批次/并发共享）。
     dedupe: Mutex<DedupeMap>,
@@ -1459,6 +1462,17 @@ const COMMIT_DOCS: u64 = 100_000;
 /// 实测本机一次 commit 要 5.5–8s（4.3GB 索引 + 机械盘），所以绝不能频繁提交。
 const COMMIT_SECS: u64 = 60;
 
+/// P2 轻量引擎的段数预算（默认值；可用 `FINDX_LIGHT_COMMIT_DOCS` /
+/// `FINDX_LIGHT_COMMIT_MB` 现场覆盖）。
+///
+/// 为什么是「120k 篇 / 384MiB / 120s」而不是更小的值：这三个阈值决定整轮构建落多少段，
+/// 段数决定收尾 optimize 要重写几遍全库。实测（1,073,968 篇 / 4.79GB）：
+/// 5 万篇 + 96MiB + 30s → **197 段** → 收尾合并 3,155s（整轮 5,573s 的 57%）；
+/// 120k 篇 + 384MiB → **≈13 段（≤目标 16）** → 收尾无事可做。
+const LIGHT_COMMIT_DOCS: u64 = 120_000;
+const LIGHT_COMMIT_SECS: u64 = 120;
+const LIGHT_COMMIT_BYTES: u64 = 384 << 20;
+
 impl ContentBuilder {
     /// 打开（或按 `rebuild` 重建）构建目录，建好 writer 与抽取线程池。
     /// 开库耗时记进 `st.open_us`，方便和 commit / 抽取对比。
@@ -1484,9 +1498,13 @@ impl ContentBuilder {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|v| *v >= 8)
-            .unwrap_or(96)
-            * 1024
-            * 1024;
+            .map(|v| v * 1024 * 1024)
+            .unwrap_or(LIGHT_COMMIT_BYTES);
+        let light_commit_docs = std::env::var("FINDX_LIGHT_COMMIT_DOCS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v >= 1_000)
+            .unwrap_or(LIGHT_COMMIT_DOCS);
         Ok(Self {
             cidx,
             cfg,
@@ -1497,6 +1515,7 @@ impl ContentBuilder {
             since_commit: std::cell::Cell::new(0),
             since_commit_bytes: std::cell::Cell::new(0),
             light_commit_bytes,
+            light_commit_docs,
             last_commit: std::cell::Cell::new(std::time::Instant::now()),
             dedupe: Mutex::new(HashMap::new()),
             bulk: crate::bulk::BulkSession::new(),
@@ -1540,11 +1559,20 @@ impl ContentBuilder {
     /// 中途 commit 的时机：够多篇，或者够久且确实有新东西。
     fn should_commit(&self) -> bool {
         let n = self.since_commit.get();
-        // P2 轻量引擎：每 5 万篇 / 96MiB 正文 / 30 秒落一个不可变段。真实代码平均
-        // 每篇 ~15KB，仅按篇数会在 5 万篇时把 ~750MB 原始文本堆在 pending 里；
-        // 按字节限批把构建期峰值内存压回 300–400MB 量级（FINDX_LIGHT_COMMIT_MB 可调）。
+        // P2 轻量引擎：每 12 万篇 / 384MiB 正文 / 120 秒落一个不可变段。
+        //
+        // 这三个阈值是**段数预算**，不是「搜索能看到多少新东西」的问题：整轮构建落多少
+        // 段，直接决定收尾 optimize 要重写几遍全库。真实 118 万库实测（2026-12-29 第三轮）：
+        // 旧阈值 5 万篇/96MiB/30s 在 1,073,968 篇、4.79GB 上落了 **197 段**，收尾
+        // optimize 把 197 → 14 段重写了两遍全库，机械盘上耗 **3,155s**，占整轮 92.9 分钟
+        // 的 57%（抽取+入库本身只有 1,490s）。
+        //
+        // 改成 12 万篇/384MiB/120s 后，同一语料约 1,074k/120k = 9 段、4.79GB/384MB ≈ 13 段，
+        // 段数直接落在合并目标 16 以内，收尾那次「终局合并」基本无事可做。
+        // 峰值内存代价约 +300MB（pending 正文缓冲变大），相对 31.8GB 机器可接受；
+        // 现场仍可用 FINDX_LIGHT_COMMIT_MB / FINDX_LIGHT_COMMIT_DOCS 调。
         let (docs_limit, secs_limit) = if self.cidx.is_light() {
-            (50_000u64, 30u64)
+            (self.light_commit_docs, LIGHT_COMMIT_SECS)
         } else {
             (COMMIT_DOCS, COMMIT_SECS)
         };
@@ -2665,6 +2693,28 @@ mod tests {
             attrs: 0x20,
             tags: Vec::new(),
         })
+    }
+
+    /// 段数预算不变式：在真实 118 万库的实测规模上，默认 commit 阈值必须让整轮
+    /// 构建落下的段数 ≤ 合并目标（16），否则收尾 optimize 又要重写全库两遍
+    /// ——2026-12-29 第三轮全量重建就因此多花了 3,155s（占整轮 57%）。
+    ///
+    /// 这条测试是「按实测语料校准常量」的护栏：以后谁再把阈值调小，
+    /// 段数一超标就会在这里失败，而不是等到一次 90 分钟的重建跑完才发现。
+    #[test]
+    fn light_commit_budget_keeps_segments_below_merge_target() {
+        // 实测语料：1,073,968 篇 / 4.79GB（2026-12-29 第三轮重建 promote 后的库）。
+        let docs = 1_073_968u64;
+        let bytes = 4_790_000_000u64;
+        let by_docs = docs.div_ceil(LIGHT_COMMIT_DOCS);
+        let by_bytes = bytes.div_ceil(LIGHT_COMMIT_BYTES);
+        let segs = by_docs.max(by_bytes);
+        assert!(
+            segs <= 16,
+            "默认 commit 阈值会落 {segs} 段（篇数 {by_docs} / 字节 {by_bytes}），\
+             超过合并目标 16，收尾要重写全库多遍"
+        );
+        assert!(LIGHT_COMMIT_SECS >= 60, "时间阈值太小会把段数打成时间驱动");
     }
 
     #[test]
