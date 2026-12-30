@@ -1920,3 +1920,20 @@ powershell -ExecutionPolicy Bypass -File D:\build\p2-migrate-deploy.ps1
   的固定成本（`format_ms`），属于响应序列化/格式化侧，不是内容检索本身；可用 limit/分页或格式化优化再压。
   冷启动后首次查询仍受页缓存影响（`有限公司` 首次 2.8s），第二次起即 25–34ms。
 - 回退点：`D:\FindX\content-v2old-backup`（迁移前段）+ `C:\Program Files\FindX\findx2-service.exe.prev`（迁移前 exe）。
+- **口径澄清（用户质疑「命中那么多是不是分页没用」）**：上表 `系统/报告` 的 141–224ms 是诊断脚本
+  `p2-total.ps1 -Limit 60000` 一次性拉取全部命中（2.5 万 / 8,603 条）的格式化成本，**不代表真实 UI 体验**。
+  原生 GUI 单页 `PAGE_SIZE = 200`（`crates/findx2-gui-native/src/ui/main_window.rs:225`），首屏
+  `fetch = 200.min(search_limit).min(mix_limit)`（`main_window_search.rs:250-292`），加载下一页
+  `offset = hits_all.len()`、`limit = PAGE_SIZE`（`main_window_search.rs:569-601`），始终按页取。
+  用真实分页口径实测生产（`p2-total.ps1 -Query content:... -Limit 200`，各 4 次）：
+
+  | 查询 | 分页 limit=200（热态） | 首轮冷 |
+  |---|---|---|
+  | content:系统（total 25119） | 3–7ms | 168ms |
+  | content:报告（total 8603） | 3ms（偶发 47–86ms） | 53–86ms |
+  | content:有限公司（total 4600） | 1ms | 104–117ms |
+  | content:企业所得税 | 1–3ms | 48ms |
+  | content:合同 | 1–4ms | 78ms |
+
+  结论：分页有效且正常；之前的百毫秒级数字只出现在「一次拉全量」的探针口径里。首屏冷查询约
+  50–170ms 来自页缓存未命中，热态全部 1–7ms。
