@@ -8,6 +8,17 @@
 
 # Changelog
 
+## [Unreleased] - 2026-12-27
+
+### AI 接入（MCP）：GUI 入口、信息展示与一键接入
+
+- **设置新增「AI 接入」页**（canonical id `mcp`，排在「服务」之后，图标 `icons/plug.svg`）：四张卡分别是 MCP 服务状态（就绪点、工具分级计数、启动命令/复制、stdio 传输说明、服务管道、可执行文件路径与来源、最近一次调用、写操作审批队列 + 打开审批窗口、刷新、复制通用配置）、一键接入 AI 工具（8 个客户端：状态徽标、配置路径、一键接入/更新配置/移除/复制配置）、开放的工具（全部默认工具 + 只读脚本插件工具，级别与说明，悬停看参数摘要）、最近调用（审计日志最近 8 条：时间/工具/级别/客户端/结果/耗时）。
+- **入口补齐**：设置左栏分类、命令面板 `设置：AI 接入（MCP）`、托盘右键菜单 `AI 接入（MCP）…`（`native_tray::Event::Mcp`）、设置搜索条目（`mcp`/`ai 接入`/`claude`/`cursor`/`codex`/`审计` 等）与深链接 `settings:mcp` / `findx://settings/mcp`。
+- **配置读写逻辑**（`crates/findx2-mcp/src/integrations.rs`，新增 `toml_edit = "0.22"`）：工具目录摘要、客户端目标表（Claude Desktop / Claude Code / Cursor / Codex / Windsurf / Cline / Gemini CLI / VS Code Copilot，服务名固定 `findx`）、`inspect_client` / `install_client` / `uninstall_client` / `config_snippet` / `recent_audit`；只增删 `findx` 一项、写前备份 `*.findx-bak`、临时文件原子替换、损坏配置报错不覆盖、Windows 命令路径比较忽略大小写、已一致不改文件。
+- **GUI 侧装配**（`crates/findx2-gui-native/src/mcp_panel.rs`）：解析 CLI 可执行文件（同目录 `findx2.exe`/`fx.exe` → `%ProgramFiles%\FindX\findx2.exe` → 回退裸命令 `findx2`），把当前会话 `--pipe` 写进参数，后台线程收集快照。
+- **截图钩子**：`FINDX_SCREENSHOT_SETTINGS_TAB=<tab>`（仅 `FINDX_SCREENSHOT_DIR` 激活时生效）使离屏截图启动后直接落到设置的指定页。
+- **验证**：`findx2-mcp` 56 tests、`findx2-gui-native --lib mcp_panel` 4 tests、`settings_search` 11 tests 全绿；文档见 `docs/API-AI-DESIGN.md` §12。
+
 ## [2.8.7] - 2026-12-19
 
 ### B6 第二批：X12 分发矩阵与签名 + B7：W12 工程护栏

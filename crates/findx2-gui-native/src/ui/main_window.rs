@@ -748,8 +748,7 @@ impl MainWindow {
                 if let Some(page) = self.settings_page.clone() {
                     let t = tab.to_string();
                     page.update(cx, |p, cx| {
-                        p.tab = super::settings_window::SettingsTab::from_canonical(&t);
-                        cx.notify();
+                        p.show_tab(&t, cx);
                     });
                 }
             }
@@ -1358,6 +1357,11 @@ impl MainWindow {
                                         window.activate_window();
                                         crate::ui::open_approval_window(cx);
                                     },
+                                    crate::native_tray::Event::Mcp=>{
+                                        if let Some(t)=&this.tray{t.show();}
+                                        window.activate_window();
+                                        this.open_settings_page_at(Some("mcp"), window, cx);
+                                    },
                                     crate::native_tray::Event::Exit=>{
                                         // A hidden window must reveal cancellation/unsaved prompts.
                                         if let Some(t)=&this.tray{t.show();}window.activate_window();
@@ -1411,6 +1415,16 @@ impl MainWindow {
                     true,
                     cx,
                 );
+            }
+        }
+        // 截图验证钩子：离屏截图模式下用 FINDX_SCREENSHOT_SETTINGS_TAB=<tab> 直接落
+        // 到设置的指定页（如 mcp），复用既有 PrintWindow 主窗口抓图流程，不需要人点鼠标。
+        if crate::screenshot_mode::active() {
+            if let Some(tab) = std::env::var("FINDX_SCREENSHOT_SETTINGS_TAB")
+                .ok()
+                .filter(|tab| !tab.trim().is_empty())
+            {
+                this.open_settings_page_at(Some(tab.trim()), window, cx);
             }
         }
         // Establish a keyboard route on a freshly opened window, before any
@@ -1892,6 +1906,7 @@ impl MainWindow {
             crate::command_palette::PaletteCommand { id: "focus_search", label: "聚焦搜索框", keywords: &["search", "find"], group: "导航" },
             crate::command_palette::PaletteCommand { id: "open_settings", label: "打开设置", keywords: &["settings", "preferences"], group: "导航" },
             crate::command_palette::PaletteCommand { id: "open_settings_index", label: "设置：索引与服务", keywords: &["index", "service"], group: "设置" },
+            crate::command_palette::PaletteCommand { id: "open_settings_mcp", label: "设置：AI 接入（MCP）", keywords: &["mcp", "ai", "claude", "cursor", "codex", "接入", "agent"], group: "设置" },
             crate::command_palette::PaletteCommand { id: "open_settings_diagnostics", label: "设置：诊断", keywords: &["diagnostics", "debug"], group: "设置" },
             crate::command_palette::PaletteCommand { id: "toggle_diag", label: "切换诊断浮层", keywords: &["diag", "debug"], group: "视图" },
             crate::command_palette::PaletteCommand { id: "workspace_back", label: "后退", keywords: &["back"], group: "导航" },
@@ -1925,6 +1940,7 @@ impl MainWindow {
             }
             "open_settings" => self.open_settings_page(window, cx),
             "open_settings_index" => self.open_settings_page_at(Some("index"), window, cx),
+            "open_settings_mcp" => self.open_settings_page_at(Some("mcp"), window, cx),
             "open_settings_diagnostics" => self.open_settings_page_at(Some("diagnostics"), window, cx),
             "toggle_diag" => self.toggle_diag(cx),
             "workspace_back" => {

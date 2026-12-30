@@ -4,7 +4,7 @@
 use std::{cell::Cell, mem::size_of, sync::mpsc::{self, Receiver, SyncSender}};
 use windows::{core::{w, PCWSTR}, Win32::{Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM}, Graphics::Gdi::*, UI::{Shell::*, WindowsAndMessaging::*}}};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event { Show, Exit, Approve }
+pub enum Event { Show, Exit, Approve, Mcp }
 struct State {
     callback:u32,
     taskbar:u32,
@@ -283,6 +283,7 @@ unsafe extern "system" fn callback_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:
                         let _=AppendMenuW(menu,MF_STRING,3,PCWSTR(caption.as_ptr()));
                         let _=AppendMenuW(menu,MF_SEPARATOR,0,None);
                     }
+                    let _=AppendMenuW(menu,MF_STRING,4,w!("AI 接入（MCP）…"));
                     let _=AppendMenuW(menu,MF_STRING,1,w!("显示 FindX"));
                     let quit_caption=wide(crate::gui_quit::TRAY_QUIT_CAPTION);
                     let _=AppendMenuW(menu,MF_STRING,2,PCWSTR(quit_caption.as_ptr()));
@@ -293,6 +294,7 @@ unsafe extern "system" fn callback_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:
                         1=>{let _=s.tx.try_send(Event::Show);},
                         2=>{let _=s.tx.try_send(Event::Exit);},
                         3=>{let _=s.tx.try_send(Event::Approve);},
+                        4=>{let _=s.tx.try_send(Event::Mcp);},
                         _=>{}
                     }
                 }

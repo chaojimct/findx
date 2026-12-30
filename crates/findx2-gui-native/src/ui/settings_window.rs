@@ -16,6 +16,7 @@ use gpui_kit::*;
 
 use crate::prefs;
 use crate::session::AppSession;
+use findx2_mcp::integrations::ClientStatus;
 use crate::settings_logic::{
     ContentDefaultMode, DraftCommit, FindxGuiSettings, UiThemePref, commit_content_commit_docs,
     commit_content_commit_secs, commit_content_max_file_mb, commit_content_mix_limit,
@@ -76,6 +77,7 @@ pub enum SettingsTab {
     Index,
     Search,
     Service,
+    Mcp,
     Diagnostics,
 }
 
@@ -92,6 +94,7 @@ impl SettingsTab {
             // 旧深链接：全文页已并入索引页。
             "content" => Self::Index,
             "service" | "maintenance" => Self::Service,
+            "mcp" => Self::Mcp,
             "diagnostics" => Self::Diagnostics,
             _ => Self::Appearance,
         }
@@ -106,6 +109,7 @@ impl SettingsTab {
             Self::Index => "index",
             Self::Search => "search",
             Self::Service => "service",
+            Self::Mcp => "mcp",
             Self::Diagnostics => "diagnostics",
         }
     }
@@ -251,6 +255,13 @@ pub struct SettingsWindow {
     service_hint: String,
     autostart_enabled: bool,
     autostart_supported: bool,
+    /// 「AI 接入（MCP）」页快照：工具清单、客户端接入状态、最近审计。
+    mcp_snapshot: Option<crate::mcp_panel::McpPanelSnapshot>,
+    mcp_loading: bool,
+    /// 正在写入 / 移除某个客户端配置。
+    mcp_busy: bool,
+    /// 「AI 接入」页自己的即时反馈（成功 / 失败）。
+    mcp_hint: String,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -386,6 +397,10 @@ impl SettingsWindow {
             service_hint: "正在读取服务状态".into(),
             autostart_enabled: false,
             autostart_supported: true,
+            mcp_snapshot: None,
+            mcp_loading: false,
+            mcp_busy: false,
+            mcp_hint: String::new(),
             _subscriptions: Vec::new(),
         };
         this.update.auto_check = this.settings.auto_check_update;
@@ -458,6 +473,7 @@ impl SettingsWindow {
         }
 
         this.refresh_service(cx);
+        this.refresh_mcp(cx);
         this.request_policy_get(cx);
         this
     }
@@ -876,6 +892,7 @@ impl Render for SettingsWindow {
                 (SettingsTab::Preview, "预览"),
                 (SettingsTab::Index, "索引"),
                 (SettingsTab::Service, "服务"),
+                (SettingsTab::Mcp, "AI 接入"),
                 (SettingsTab::Shortcuts, "快捷键"),
                 (SettingsTab::Diagnostics, "诊断"),
                 (SettingsTab::About, "关于"),
@@ -898,6 +915,7 @@ impl Render for SettingsWindow {
                 .child(self.render_service_tab(tokens, cx))
                 .child(self.render_maintenance(tokens, cx))
                 .into_any_element(),
+            SettingsTab::Mcp => self.render_mcp_tab(tokens, cx),
             SettingsTab::About => self.render_about(tokens, cx).into_any_element(),
             SettingsTab::Diagnostics => self.render_diagnostics(tokens, cx).into_any_element(),
             SettingsTab::Files => self
@@ -991,6 +1009,7 @@ impl Render for SettingsWindow {
                                 "content" => "icons/file-text.svg",
                                 "shortcuts" => "icons/keyboard.svg",
                                 "diagnostics" => "icons/activity.svg",
+                                "mcp" => "icons/plug.svg",
                                 "about" => "icons/info.svg",
                                 _ => "icons/info.svg",
                             }),
@@ -1020,6 +1039,7 @@ impl Render for SettingsWindow {
                                 SettingsTab::Preview => "icons/panel-right.svg",
                                 SettingsTab::Index => "icons/database.svg",
                                 SettingsTab::Service => "icons/activity.svg",
+                                SettingsTab::Mcp => "icons/plug.svg",
                                 SettingsTab::Shortcuts => "icons/keyboard.svg",
                                 SettingsTab::Diagnostics => "icons/activity.svg",
                                 SettingsTab::About => "icons/info.svg",
@@ -1031,6 +1051,9 @@ impl Render for SettingsWindow {
                             this.tab = tab;
                             if tab == SettingsTab::Index {
                                 this.request_policy_get(cx);
+                            }
+                            if tab == SettingsTab::Mcp {
+                                this.refresh_mcp(cx);
                             }
                             cx.notify();
                         }))
@@ -4033,6 +4056,731 @@ impl SettingsWindow {
                 )
         }
     }
+// ---- AI 接入（MCP） ---------------------------------------------------
+
+    /// 从命令面板 / 托盘 / 深链接切换设置页签（设置页已打开时走这里）。
+    ///
+    /// 与点击左栏分类等价：进入「索引」「AI 接入」时顺带刷新对应数据。
+    pub(crate) fn show_tab(&mut self, canonical: &str, cx: &mut Context<Self>) {
+        self.tab = SettingsTab::from_canonical(canonical);
+        if self.tab == SettingsTab::Index {
+            self.request_policy_get(cx);
+        }
+        if self.tab == SettingsTab::Mcp {
+            self.refresh_mcp(cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh_mcp(&mut self, cx: &mut Context<Self>) {
+        let pipe = self.session.read(cx).settings.pipe_name.clone();
+        self.mcp_loading = true;
+        cx.spawn(async move |this, cx| {
+            let snapshot = cx
+                .background_spawn(async move {
+                    let exe = std::env::current_exe().ok();
+                    crate::mcp_panel::collect_snapshot(exe.as_deref(), &pipe)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp_snapshot = Some(snapshot);
+                this.mcp_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn install_mcp_client(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        if self.mcp_busy {
+            return;
+        }
+        let Some(snapshot) = self.mcp_snapshot.as_ref() else {
+            return;
+        };
+        let Some(state) = snapshot.client(id).cloned() else {
+            return;
+        };
+        let target = state.target;
+        let server = snapshot.command.clone();
+        let name = target.name;
+        self.mcp_busy = true;
+        self.mcp_hint = format!("正在写入 {name} 配置…");
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    findx2_mcp::integrations::install_client(&target, &server)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp_busy = false;
+                let message = match result {
+                    Ok(outcome) if outcome.changed => match outcome.backup {
+                        Some(backup) => {
+                            format!("已接入 {name}，原配置备份在 {}", backup.display())
+                        }
+                        None => format!("已接入 {name}，重启或新开会话后生效"),
+                    },
+                    Ok(_) => format!("{name} 已是最新配置"),
+                    Err(err) => format!("接入 {name} 失败：{err}"),
+                };
+                this.mcp_hint = message.clone();
+                this.hint = message.into();
+                this.refresh_mcp(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn remove_mcp_client(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        if self.mcp_busy {
+            return;
+        }
+        let Some(state) = self.mcp_snapshot.as_ref().and_then(|s| s.client(id).cloned()) else {
+            return;
+        };
+        let target = state.target;
+        let name = target.name;
+        self.mcp_busy = true;
+        self.mcp_hint = format!("正在从 {name} 移除 findx…");
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { findx2_mcp::integrations::uninstall_client(&target) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp_busy = false;
+                let message = match result {
+                    Ok(outcome) if outcome.changed => match outcome.backup {
+                        Some(backup) => {
+                            format!("已从 {name} 移除 findx，原配置备份在 {}", backup.display())
+                        }
+                        None => format!("已从 {name} 移除 findx"),
+                    },
+                    Ok(_) => format!("{name} 未接入 findx，无需移除"),
+                    Err(err) => format!("移除 {name} 的配置失败：{err}"),
+                };
+                this.mcp_hint = message.clone();
+                this.hint = message.into();
+                this.refresh_mcp(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn copy_mcp_clipboard(&mut self, text: String, hint: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.mcp_hint = hint.to_string();
+        self.hint = hint.to_string().into();
+        cx.notify();
+    }
+
+    fn render_mcp_tab(&self, tokens: FindxTokens, cx: &mut Context<Self>) -> AnyElement {
+        let Some(snapshot) = self.mcp_snapshot.as_ref() else {
+            return settings_page()
+                .child(
+                    settings_card(tokens)
+                        .child(section_title("MCP 服务", tokens))
+                        .child(settings_note("正在读取 MCP 接入状态…", tokens)),
+                )
+                .into_any_element();
+        };
+        let (read, plan, apply) = snapshot.tools.count_by_tier();
+        let tool_count = snapshot.tools.total();
+        let ready = snapshot.exe.is_some();
+        let dot_color = if ready { tokens.success } else { tokens.warning };
+        let status_title = if ready {
+            "已就绪 · 等待 AI 客户端连接"
+        } else {
+            "未找到 FindX CLI（findx2.exe）"
+        };
+        let status_line = if ready {
+            format!("{tool_count} 个工具 · 只读 {read} / 计划 {plan} / 写操作 {apply}（需审批）")
+        } else {
+            "将写入命令名 findx2，需要它在 PATH 中；安装版 FindX 会随附 findx2.exe".to_string()
+        };
+        let exe_line = match (&snapshot.exe, snapshot.exe_source) {
+            (Some(exe), source) => format!("{}（{}）", exe.display(), source.label()),
+            (None, _) => "未找到 findx2.exe · 回退为命令名 findx2".to_string(),
+        };
+        let recent_line = match snapshot.recent.first() {
+            Some(entry) => {
+                let outcome = if crate::mcp_panel::audit_ok(entry) {
+                    "成功"
+                } else {
+                    "失败"
+                };
+                format!(
+                    "最近一次 {} · {} · {} · {} · {}",
+                    crate::mcp_panel::format_audit_time(entry.at_ms),
+                    entry.tool,
+                    outcome,
+                    crate::mcp_panel::audit_client(entry),
+                    crate::mcp_panel::format_elapsed(entry.elapsed_ms),
+                )
+            }
+            None => "暂无调用 · 接入 AI 客户端并调用后显示在这里".to_string(),
+        };
+        let approval_line = if snapshot.pending_approvals > 0 {
+            format!("{} 项写操作等待审批", snapshot.pending_approvals)
+        } else {
+            "队列为空 · 写操作执行前会停下来等你确认".to_string()
+        };
+        let copy_json = findx2_mcp::integrations::generic_mcp_json(&snapshot.command);
+        let copy_command = snapshot.command.command_line();
+        let copy_command_for_btn = copy_command.clone();
+        let configured = snapshot.configured_count();
+        let clients_total = snapshot.clients.len();
+
+        // 卡片 1：服务状态与连接信息
+        let status_card = settings_card(tokens)
+            .child(
+                h_flex()
+                    .h(px(28.))
+                    .items_center()
+                    .justify_between()
+                    .child(section_title("MCP 服务", tokens))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("mcp-copy-command")
+                                    .ghost()
+                                    .h(px(28.))
+                                    .px_2()
+                                    .child("复制启动命令")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_mcp_clipboard(
+                                            copy_command_for_btn.clone(),
+                                            "已复制 MCP 启动命令",
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            .child(
+                                Button::new("mcp-refresh")
+                                    .ghost()
+                                    .h(px(28.))
+                                    .px_2()
+                                    .child(if self.mcp_loading { "刷新中…" } else { "刷新" })
+                                    .disabled(self.mcp_loading)
+                                    .on_click(cx.listener(|this, _, _, cx| this.refresh_mcp(cx))),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("mcp-status")
+                    .min_h(px(52.))
+                    .px_3()
+                    .py_2()
+                    .gap_3()
+                    .items_center()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(tokens.border)
+                    .bg(tokens.surface)
+                    .child(
+                        div()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(dot_color),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_sm().child(status_title))
+                            .child(
+                                div()
+                                    .id("mcp-status-line")
+                                    .text_xs()
+                                    .text_color(tokens.text_secondary)
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .tooltip({
+                                        let tip = status_line.clone();
+                                        move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                                .build(window, cx)
+                                        }
+                                    })
+                                    .child(status_line.clone()),
+                            ),
+                    ),
+            )
+            .child(settings_kv("启动命令", &copy_command, tokens))
+            .child(settings_kv("传输方式", "本机 stdio（JSON-RPC 2.0）· 不监听端口", tokens))
+            .child(settings_kv(
+                "服务管道",
+                &format!("{} · 写入客户端配置时使用这个管道", snapshot.pipe),
+                tokens,
+            ))
+            .child(settings_kv("可执行文件", &exe_line, tokens))
+            .child(settings_kv("最近调用", &recent_line, tokens))
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_4()
+                    .child(div().w(px(132.)).flex_shrink_0().text_sm().child("写操作审批"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(if snapshot.pending_approvals > 0 {
+                                tokens.warning
+                            } else {
+                                tokens.text_secondary
+                            })
+                            .text_ellipsis()
+                            .child(approval_line),
+                    )
+                    .child(
+                        Button::new("mcp-open-approvals")
+                            .ghost()
+                            .h(px(28.))
+                            .px_2()
+                            .flex_shrink_0()
+                            .child("打开审批窗口")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                crate::ui::open_approval_window(cx);
+                            })),
+                    ),
+            )
+            .when(!self.mcp_hint.is_empty(), |card| {
+                card.child(settings_async_line("mcp-hint".into(), self.mcp_hint.clone()))
+            })
+            .child(mcp_wrapped_note(
+                "MCP 由 AI 客户端按需拉起，无需在这里启动/停止；所有调用写入审计日志，写操作一律先进入 FindX 审批。",
+                tokens,
+            ));
+
+        // 卡片 2：一键接入 AI 工具
+        let mut clients_card = settings_card(tokens)
+            .child(
+                h_flex()
+                    .h(px(24.))
+                    .items_center()
+                    .justify_between()
+                    .child(section_title("一键接入 AI 工具", tokens))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.text_secondary)
+                            .child(if clients_total == 0 {
+                                "未读取到用户目录".to_string()
+                            } else {
+                                format!("已接入 {configured} / {clients_total}")
+                            }),
+                    ),
+            )
+            .child(mcp_wrapped_note(
+                "只写入 findx 这一项，不动其它 MCP 服务；修改前自动把原配置备份为 *.findx-bak。写入前请先关闭对应工具，避免它退出时覆盖配置。",
+                tokens,
+            ));
+        for state in &snapshot.clients {
+            clients_card = clients_card.child(self.render_mcp_client_row(snapshot, state, tokens, cx));
+        }
+
+        // 卡片 3：开放的工具
+        let mut tools_card = settings_card(tokens)
+            .child(
+                h_flex()
+                    .h(px(24.))
+                    .items_center()
+                    .justify_between()
+                    .child(section_title(&format!("开放的工具（{tool_count}）"), tokens))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.text_secondary)
+                            .child(format!("只读 {read} · 计划 {plan} · 写操作 {apply}（需审批）")),
+                    ),
+            )
+            .child(mcp_wrapped_note(
+                "只读与计划类由 AI 直接调用；写操作一律进入 FindX 审批队列，确认后才会执行。",
+                tokens,
+            ))
+            .child(
+                v_flex()
+                    .id("mcp-tools-viewport")
+                    .w_full()
+                    .gap_1()
+                    .children(
+                        snapshot
+                            .tools
+                            .tools
+                            .iter()
+                            .map(|tool| self.render_mcp_tool_row(tool, tokens)),
+                    ),
+            );
+        for error in &snapshot.tools.plugin_errors {
+            tools_card = tools_card.child(settings_note(
+                &format!("插件加载失败：{error}"),
+                tokens,
+            ));
+        }
+        if let Some(dir) = &snapshot.plugins_dir {
+            tools_card = tools_card.child(settings_note(
+                &format!(
+                    "只读脚本插件目录：{}（已加载 {} 个插件工具）",
+                    dir.display(),
+                    snapshot.tools.plugin_count()
+                ),
+                tokens,
+            ));
+        }
+
+        // 卡片 4：最近调用
+        let audit_path_text = snapshot
+            .audit_path
+            .as_ref()
+            .map(|path| format!("审计日志：{}", path.display()))
+            .unwrap_or_else(|| "审计路径不可用".to_string());
+        let mut audit_card = settings_card(tokens).child(
+            h_flex()
+                .h(px(24.))
+                .items_center()
+                .justify_between()
+                .child(section_title("最近调用", tokens))
+                .child({
+                    let tip = audit_path_text.clone();
+                    div()
+                        .id("mcp-audit-path")
+                        .max_w(px(520.))
+                        .text_xs()
+                        .text_color(tokens.text_secondary)
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        })
+                        .child(audit_path_text)
+                }),
+        );
+        if snapshot.recent.is_empty() {
+            audit_card = audit_card.child(mcp_wrapped_note(
+                "暂无调用记录。接入 AI 客户端并让它调用 FindX 工具后，这里会列出最近 8 次调用。",
+                tokens,
+            ));
+        } else {
+            audit_card = audit_card.child(
+                v_flex()
+                    .id("mcp-audit-viewport")
+                    .w_full()
+                    .gap_1()
+                    .children(
+                        snapshot
+                            .recent
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, entry)| self.render_mcp_audit_row(ix, entry, tokens)),
+                    ),
+            );
+        }
+
+        settings_page()
+            .child(status_card)
+            .child(clients_card)
+            .child(tools_card)
+            .child(audit_card)
+            .into_any_element()
+    }
+
+    fn render_mcp_client_row(
+        &self,
+        snapshot: &crate::mcp_panel::McpPanelSnapshot,
+        state: &findx2_mcp::integrations::ClientState,
+        tokens: FindxTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = state.target.id;
+        let name = state.target.name;
+        let (status_label, status_color) = match &state.status {
+            ClientStatus::Configured if state.command_matches => ("已接入", tokens.success),
+            ClientStatus::Configured => ("已接入 · 命令待更新", tokens.warning),
+            ClientStatus::Missing if state.installed => ("未接入", tokens.text_secondary),
+            ClientStatus::Missing => ("未检测到该工具", tokens.text_tertiary),
+            ClientStatus::Invalid(_) => ("配置异常", tokens.warning),
+        };
+        let status_tip = match &state.status {
+            ClientStatus::Invalid(err) => format!("配置文件无法解析：{err}"),
+            _ => format!("{}（{}）", state.target.note, state.target.config_path.display()),
+        };
+        let path_text = state.target.config_path.display().to_string();
+        let path_tip = path_text.clone();
+
+        let mut actions = h_flex().flex_shrink_0().gap_2().items_center();
+        if state.is_configured() {
+            if !state.command_matches {
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("mcp-update-{id}")))
+                        .primary()
+                        .h(px(28.))
+                        .px_2()
+                        .child("更新配置")
+                        .disabled(self.mcp_busy)
+                        .on_click(cx.listener(move |this, _, _, cx| this.install_mcp_client(id, cx))),
+                );
+            }
+            actions = actions.child(
+                Button::new(SharedString::from(format!("mcp-remove-{id}")))
+                    .ghost()
+                    .h(px(28.))
+                    .px_2()
+                    .child("移除")
+                    .disabled(self.mcp_busy)
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_mcp_client(id, cx))),
+            );
+        } else if matches!(state.status, ClientStatus::Missing) {
+            actions = actions.child(
+                Button::new(SharedString::from(format!("mcp-install-{id}")))
+                    .primary()
+                    .h(px(28.))
+                    .px_2()
+                    .child(if state.installed { "一键接入" } else { "写入配置" })
+                    .disabled(self.mcp_busy)
+                    .on_click(cx.listener(move |this, _, _, cx| this.install_mcp_client(id, cx))),
+            );
+        }
+        let snippet = findx2_mcp::integrations::config_snippet(&state.target, &snapshot.command);
+        let copy_hint = format!("已复制 {name} 的 MCP 配置片段");
+        actions = actions.child(
+            Button::new(SharedString::from(format!("mcp-copy-{id}")))
+                .ghost()
+                .h(px(28.))
+                .px_2()
+                .child("复制配置")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.copy_mcp_clipboard(snippet.clone(), &copy_hint, cx)
+                })),
+        );
+
+        h_flex()
+            .id(SharedString::from(format!("mcp-client-{id}")))
+            .w_full()
+            .h(px(52.))
+            .px_3()
+            .gap_3()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(tokens.border)
+            .bg(tokens.surface)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_sm().child(name))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("mcp-state-{id}")))
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(tokens.border_soft)
+                                    .bg(tokens.bg)
+                                    .text_xs()
+                                    .text_color(status_color)
+                                    .tooltip({
+                                        let tip = status_tip.clone();
+                                        move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                                .build(window, cx)
+                                        }
+                                    })
+                                    .child(status_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("mcp-path-{id}")))
+                            .text_xs()
+                            .text_color(tokens.text_tertiary)
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(path_tip.clone())
+                                    .build(window, cx)
+                            })
+                            .child(path_text),
+                    ),
+            )
+            .child(actions)
+            .into_any_element()
+    }
+
+    fn render_mcp_tool_row(
+        &self,
+        tool: &findx2_mcp::integrations::ToolSummary,
+        tokens: FindxTokens,
+    ) -> AnyElement {
+        let params = tool.params_summary();
+        let detail = if params.is_empty() {
+            tool.description.clone()
+        } else {
+            format!("{}\n\n参数 — {}", tool.description, params)
+        };
+        let tier_color = match tool.tier {
+            "apply" => tokens.warning,
+            "plan" => tokens.accent,
+            _ => tokens.text_secondary,
+        };
+        h_flex()
+            .id(SharedString::from(format!("mcp-tool-{}", tool.name)))
+            .w_full()
+            .h(px(26.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .rounded_sm()
+            .hover(|style| style.bg(tokens.hover))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(detail.clone()).build(window, cx)
+            })
+            .child(
+                div()
+                    .w(px(176.))
+                    .flex_shrink_0()
+                    .text_sm()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(tool.name.clone()),
+            )
+            .child(
+                div()
+                    .w(px(104.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(tier_color)
+                    .child(tool.tier_label()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(tool.description.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn render_mcp_audit_row(
+        &self,
+        ix: usize,
+        entry: &findx2_mcp::AuditEntry,
+        tokens: FindxTokens,
+    ) -> AnyElement {
+        let ok = crate::mcp_panel::audit_ok(entry);
+        let status_text = if ok {
+            "成功".to_string()
+        } else {
+            let err = crate::mcp_panel::audit_error(entry);
+            if err.is_empty() {
+                "失败".to_string()
+            } else {
+                format!("失败：{err}")
+            }
+        };
+        let status_tip = status_text.clone();
+        let tier_label = match entry.tier.as_str() {
+            "read" => "只读",
+            "plan" => "计划",
+            "apply" => "写",
+            _ => "—",
+        };
+        let tier_color = match entry.tier.as_str() {
+            "apply" => tokens.warning,
+            "plan" => tokens.accent,
+            _ => tokens.text_secondary,
+        };
+        h_flex()
+            .id(SharedString::from(format!("mcp-audit-{ix}")))
+            .w_full()
+            .h(px(28.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .rounded_sm()
+            .child(
+                div()
+                    .w(px(86.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .child(crate::mcp_panel::format_audit_time(entry.at_ms)),
+            )
+            .child(
+                div()
+                    .w(px(144.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(entry.tool.clone()),
+            )
+            .child(
+                div()
+                    .w(px(36.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(tier_color)
+                    .child(tier_label),
+            )
+            .child(
+                div()
+                    .w(px(112.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(crate::mcp_panel::audit_client(entry)),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("mcp-audit-status-{ix}")))
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(if ok { tokens.text_secondary } else { tokens.error })
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(status_tip.clone())
+                            .build(window, cx)
+                    })
+                    .child(status_text),
+            )
+            .child(
+                div()
+                    .w(px(56.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(tokens.text_tertiary)
+                    .child(crate::mcp_panel::format_elapsed(entry.elapsed_ms)),
+            )
+            .into_any_element()
+    }
 }
 
 fn service_state_label(state: &str) -> &'static str {
@@ -4087,6 +4835,17 @@ fn settings_note(text: &str, tokens: FindxTokens) -> impl IntoElement {
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(detail.clone()).build(window, cx)
         })
+        .child(text.to_string())
+}
+
+/// AI 接入页的说明文字：允许换行（`settings_note` 是单行省略，长句会被截断）。
+fn mcp_wrapped_note(text: &str, tokens: FindxTokens) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .text_xs()
+        .text_color(tokens.text_secondary)
+        .whitespace_normal()
         .child(text.to_string())
 }
 

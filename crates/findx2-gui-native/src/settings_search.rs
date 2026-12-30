@@ -36,6 +36,7 @@ pub fn tab_label(tab: &str) -> &'static str {
         "preview" => "预览",
         "index" => "索引",
         "service" => "服务",
+        "mcp" => "AI 接入",
         "shortcuts" => "快捷键",
         "diagnostics" => "诊断",
         "about" => "关于",
@@ -161,6 +162,11 @@ pub fn all_settings_items() -> Vec<SettingsItem> {
         item("content_scope", "content", "索引范围与类型", "索引范围", &["content", "全文", "范围", "office", "pdf", "代码", "上限", "mb"]),
         item("content_follow", "content", "增量跟随", "高级", &["content", "全文", "增量", "跟随", "incremental"]),
         item("content_commit", "content", "提交节流", "高级", &["content", "全文", "提交", "commit", "节流"]),
+        // AI 接入（MCP）
+        item("mcp_service", "mcp", "MCP 服务", "AI 接入", &["mcp", "ai", "model context protocol", "stdio", "服务", "接入", "外部"]),
+        item("mcp_clients", "mcp", "一键接入 AI 工具", "AI 接入", &["mcp", "claude", "claude desktop", "claude code", "cursor", "codex", "windsurf", "cline", "gemini", "copilot", "vscode", "客户端", "一键接入", "agent"]),
+        item("mcp_tools", "mcp", "开放的工具", "AI 接入", &["mcp", "tools", "工具", "只读", "计划", "写操作", "审批", "权限", "search_files"]),
+        item("mcp_audit", "mcp", "最近调用", "AI 接入", &["mcp", "audit", "审计", "调用", "日志", "历史", "mcp.jsonl"]),
         // 诊断
         item("diag_runtime", "diagnostics", "运行状态", "运行状态", &["status", "版本", "连接", "错误"]),
         item("diag_overlay", "diagnostics", "在主窗口显示诊断浮层", "运行状态", &["overlay", "浮层", "诊断"]),
@@ -208,6 +214,7 @@ pub fn canonical_tab(tab: &str) -> &'static str {
         "diagnostics" | "diag" | "诊断" => "diagnostics",
         "about" | "关于" => "about",
         "service" | "服务" => "service",
+        "mcp" | "ai" | "ai接入" | "ai 接入" | "mcp服务" | "mcp 服务" | "接入" => "mcp",
         "maintenance" | "维护" => "maintenance",
         _ => "appearance",
     }
@@ -256,7 +263,7 @@ mod tests {
             assert!(ids.insert(it.id), "duplicate settings id: {}", it.id);
             assert!(!it.label.is_empty(), "empty label for {}", it.id);
         }
-        for tab in ["appearance", "search", "files", "preview", "index", "content", "shortcuts", "diagnostics", "about"] {
+        for tab in ["appearance", "search", "files", "preview", "index", "content", "shortcuts", "diagnostics", "about", "mcp"] {
             assert!(all.iter().any(|it| it.tab == tab), "no settings catalog for tab {tab}");
         }
     }
@@ -311,6 +318,19 @@ mod tests {
         assert_eq!(canonical_tab("Index"), "index");
         assert_eq!(canonical_tab("诊断"), "diagnostics");
         assert_eq!(canonical_tab("keys"), "shortcuts");
+        assert_eq!(canonical_tab("MCP"), "mcp");
+        assert_eq!(canonical_tab("ai 接入"), "mcp");
+        assert_eq!(canonical_tab("mcp服务"), "mcp");
         assert_eq!(canonical_tab("garbage"), "appearance");
+    }
+
+    #[test]
+    fn mcp_settings_are_searchable() {
+        let all = all_settings_items();
+        let mcp = filter(&all, "mcp");
+        assert!(mcp.len() >= 4, "mcp 应命中 AI 接入页的 4 个条目");
+        assert!(mcp.iter().all(|it| it.tab == "mcp"));
+        assert!(filter(&all, "cursor").iter().any(|it| it.id == "mcp_clients"));
+        assert!(filter(&all, "接入").iter().any(|it| it.tab == "mcp"));
     }
 }
