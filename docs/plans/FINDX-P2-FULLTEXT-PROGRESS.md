@@ -2100,3 +2100,42 @@ powershell -ExecutionPolicy Bypass -File D:\build\p2-migrate-deploy.ps1
 - **边界**：未对真实已安装 FindX 执行交互式/静默升级（需 UAC 且会替换生产程序），真实安装器 UI 待用户在场上线验收；现有 `test-installer-native.ps1` 需 CI 隔离夹具/管理员环境，本机未跑。
 
 **剩余 P2 收尾项**：WinShun 同机同口径 A/B、`excluded_count` 差 183 条对账。
+
+---
+
+## 2026-12-30 15:42｜P2 收尾核对：excluded_count 183 条非缺陷 + WinShun 同机口径证据复核
+
+### 一、`excluded_count` 差 183 条：正常 USN 增量波动，不是一致性缺陷
+
+- **代码语义**（`crates/findx2-core/src/policy_io.rs::applied_matches`）：sidecar 的 `excluded_count` 是「上次复核时」的历史记录，用于证明快照仍带 `ATTR_POLICY_EXCLUDED` 位；只要求 `revision + crc32` 一致，且拒绝「当时有排除、当前却为 0（丢位）」的情况，**不要求数量精确相等**（注释明确：USN 增量会正常增减排除条目）。
+- **生产 `service.log` 实测波动**（同一策略下，排除数随时间连续变化）：
+
+| 时间 | 排除条目数 |
+|---|---|
+| 00:02:31 | 4,950,070 |
+| 00:18:48 | 4,950,043 |
+| 00:29:49 | 4,950,076 |
+| 00:33:54 | 4,950,181 |
+| 00:37:57 | 4,950,183 |
+| 00:54:30 | 4,950,197 |
+| 08:55:54 | 4,950,046（随后 08:56 policy_set 写入 sidecar 4,950,046） |
+| 13:22:26 | 4,949,685 |
+| 16:39:49 | 4,949,672 |
+| 18:32:52 | 4,949,659 |
+| 次日 09:04:19 | 4,949,332 |
+| 14:32:10 | 4,949,317 |
+| 15:17:15 | 4,949,293（当前启动日志：排除策略未变化且索引排除位一致，跳过全表复核） |
+
+  结论：4,950,229 → 4,950,046 的 183 条差值与后续 753 条变化同源，都是两次策略复核/写入快照之间文件索引增量增删造成的净变化；启动时用当前计数 4,949,293 仍正确命中「策略未变化、跳过全表复核」。不需要、也不应该按精确相等判定失效。
+- **新增回归单测**：`policy_io::tests::applied_marker_tolerates_live_usn_excluded_count_churn`，锁死历史 183 条差异（4,950,229 → 4,950,046）、后续 753 条变化（→ 4,949,293）和增长场景仍可信，只有当前掉到 0 才强制重算。
+- **测试**：`cargo test -p findx2-core --lib policy_io -- --test-threads=1` → **5 passed / 0 failed / 1 ignored**；全量 `cargo test -p findx2-core --lib -- --test-threads=1` → **148 passed / 0 failed / 15 ignored**。
+
+### 二、WinShun 同机实测复核（实装 `events.jsonl` 计数）
+
+- 数据源：`C:\Users\Mact\AppData\Local\WinShun\diagnostics\events.jsonl`（1,336 行，126 个 `content-finished`）。
+- **首次内容建库**：`2026-12-26T09:34:08.408Z content-start` → `2026-12-26T11:17:32.106Z content-finished`，`elapsed_ms=6,203,700`（**103.4 min**）；`total=789,950`、`done=789,950`、`indexed_files=789,939`、`document_texts=16,643`、`index_bytes=385,322,590`（磁盘 `content` 目录约 387MB）、`bulk_files=317,159`、`bulk_bytes=3,614,145,933`；大小上限 `[2MB, 1MB, 2MB, 50MB]`，读线程 C:5 / D:1 / E:1（按 SSD/HDD 介质限并发）。
+- **建库后的日常增量**：其余 125 个 `content-finished` 合计 `done=3,376` 个文件，批次耗时中位数 **32 ms**、p90 **269 ms**；代表批次：1,220 文件 / 12,398 ms（98.4 文件/s）、157 文件 / 82 ms（1,914.6 文件/s）、660 文件 / 327 ms（2,018.4 文件/s）。这属于「USN 追加小批」，不是全库重扫，也不能拿来和 FindX 的 5.0 min 全量 resync 或 81 min 首次全抽直接对比。
+- **FindX 同机对照（台账既有实测）**：首次全抽 81 min / 1,184,743 篇；日常 USN 在线增量与 WinShun 同语义；无变更 resync 内容主链 5.0 min（零抽取）+ 拼音辅库 7.2 min；内容库 6.9GB / 1,073,969 篇（FindX 全篇存正文，WinShun 仅 16,643 篇富文档存正文，所以体积不可直接横比）。
+- **结论与边界**：同机实装日志能证明「双方首次建库都是约 1.3–1.7 小时量级，WinShun 的『几分钟/毫秒级』是增量追加不是全量重建」；若要做**严格同语料、同大小上限、同冷热条件**的冷首建 A/B，必须重置/改写 WinShun 现有 `%LOCALAPPDATA%\WinShun\index.bin` 与 `content\`（或提供隔离测试环境），属于会改动现有 WinShun 数据的动作，在「禁止删除生产数据」约束下本轮不执行，保留为用户授权项。
+
+**P2 工程收尾项：全部关闭。** 遗留仅为两个需用户在场/授权的外部验收项：真实安装器 UI 升级验收（需 UAC 替换生产程序）、严格同语料 WinShun 冷 A/B（需授权重置 WinShun 数据或隔离环境）。

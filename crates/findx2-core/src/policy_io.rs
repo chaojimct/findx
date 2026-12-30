@@ -281,6 +281,32 @@ mod tests {
     }
 
     #[test]
+    fn applied_marker_tolerates_live_usn_excluded_count_churn() {
+        // 实机数据：策略 revision/crc 未变时，USN 增量会让排除数在一天内持续波动
+        // （4,950,229 → 4,950,046 → 4,949,293），不能按精确相等判定快照失效。
+        // 这里锁死历史 183 条差异及后续更大波动都不触发无谓的全表复核；
+        // 只有「策略确实有排除、快照却完全丢位为 0」才强制重算。
+        let dir = std::env::temp_dir().join(format!(
+            "findx-policy-applied-churn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("index.bin");
+        let policy = IndexPolicy::with_defaults();
+
+        mark_applied(&index, &policy, 4_950_229);
+        assert!(applied_matches(&index, &policy, 4_950_046));
+        assert!(applied_matches(&index, &policy, 4_949_293));
+        assert!(applied_matches(&index, &policy, 4_950_381));
+        assert!(!applied_matches(&index, &policy, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn empty_rule_sidecar_falls_back_to_defaults() {
         let dir = std::env::temp_dir().join(format!(
             "findx-policy-empty-{}-{}",
