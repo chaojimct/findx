@@ -426,6 +426,45 @@ pub fn split_pinyin_query(q: &str) -> Option<(Vec<String>, String)> {
     }
     Some((heads, String::new()))
 }
+
+/// 宽松切分：在严格切分基础上，允许「无法单独成音节的单个字母」按首字母音节收下。
+///
+/// 用户会把首字母和全拼混着写（`mchuntian` = 马(m) + 春(chun) + 田(tian)），
+/// 严格切分器遇到 `m` 这种单字母直接放弃（返回 None，整体交给首字母正则），
+/// 结果一个音节都匹配不到、搜索零命中。这里把单字母当作「该字拼音以这个字母
+/// 开头」，检索时按前缀展开（`m` → ma/me/mi/mo/mu…），既保住召回又不改索引。
+///
+/// 只用于内容辅库查询；文件名搜索仍走严格的 `split_pinyin_query`，因为英文缩写
+/// （`pdf`/`xlsx`）在文件名里的比例远高于内容，宽松切分容易把缩写当拼音。
+pub fn split_pinyin_query_loose(q: &str) -> Option<(Vec<String>, String)> {
+    if q.is_empty() || !q.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    if let Some(v) = split_pinyin_query(q) {
+        return Some(v);
+    }
+    // 开头 lead 个字符当作首字母、其余当作全拼音节（`mchuntian` = m + chuntian）。
+    for lead in 1..q.len() {
+        let rest = &q[lead..];
+        let rest_heads: Vec<String> = if let Some((h, tail)) = split_pinyin_query(rest) {
+            // 尾部半音节太模糊（`quan` + `w`），混写场景不接。
+            if !tail.is_empty() {
+                continue;
+            }
+            h
+        } else if is_pinyin_syllable(rest) {
+            vec![rest.to_string()]
+        } else {
+            continue;
+        };
+        let mut heads: Vec<String> = q[..lead].chars().map(|c| c.to_string()).collect();
+        heads.extend(rest_heads);
+        if heads.len() >= 2 {
+            return Some((heads, String::new()));
+        }
+    }
+    None
+}
 #[cfg(test)]
 mod ascii_contract_tests {
     use super::*;

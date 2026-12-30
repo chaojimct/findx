@@ -55,8 +55,8 @@ pub mod sandbox;
 pub mod snippet;
 pub use pinyin_aux::{
     aux_dir_for, build_aux_from_index, plain_ascii, full_text, initials_text, open_aux, pinyin_texts,
-    split_pinyin_query, AuxStats, AUX_FULL_SUFFIX, AUX_INITIALS_SUFFIX, CHUNK_SYLLABLES, DOC_SHARD,
-    MAX_FULL_CHARS,
+    split_pinyin_query, split_pinyin_query_loose, AuxStats, AUX_FULL_SUFFIX, AUX_INITIALS_SUFFIX,
+    CHUNK_SYLLABLES, DOC_SHARD, MAX_FULL_CHARS,
 };
 
 pub use build::{

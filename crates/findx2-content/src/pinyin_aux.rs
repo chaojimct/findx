@@ -94,8 +94,8 @@ pub fn open_aux(index_bin: &std::path::Path) -> (Option<ContentIndex>, Option<Co
 // 「搜索能搜到、预览不高亮」。现在只有 `findx2-pinyin` 一份实现，两处共用。
 pub use findx2_pinyin::{
     full_text, fuzzy_variants, initials_text, is_cjk, is_pinyin_syllable, pinyin_of, pinyin_of_fast,
-    pinyin_texts, pinyin_texts_reference, plain_ascii, split_pinyin_query, CHUNK_SYLLABLES,
-    MAX_FULL_CHARS,
+    pinyin_texts, pinyin_texts_reference, plain_ascii, split_pinyin_query, split_pinyin_query_loose,
+    CHUNK_SYLLABLES, MAX_FULL_CHARS,
 };
 
 /// 从主索引倒排回填拼音辅库（initials + full 一次走完）。
