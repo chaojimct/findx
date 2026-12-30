@@ -1971,3 +1971,29 @@ powershell -ExecutionPolicy Bypass -File D:\build\p2-migrate-deploy.ps1
 1. 部署 `3D4CDA5F0A7CEB9F`（需用户在场 UAC），验证一次辅库重建期间拼音查询不降级、取消后旧辅库可用。
 2. 拼音辅库 60s 重读主库仍未消除（已定位：应在内容构建时顺手产出拼音写双辅库，避免重建后再扫一遍主库）。
 3. WinShun 同机同口径 A/B、安装器进度页、`excluded_count` 差 183 条对账仍待收尾。
+## 2026-12-30 14:58 拼音辅库原子重建修复上线（生产 `3D4CDA5F0A7CEB9F`）
+
+- **执行**：用户在场点 UAC，运行 `D:\build\p2-deploy-pinyin.ps1`（纯 ASCII，调用 `deploy-service.ps1`，无索引迁移/无数据改动）。
+  日志 `D:\build\p2-deploy-pinyin.log`：`deploy exit=0 elapsed=24s`，停服/换 exe/就绪一次完成。
+- **上线前后**：exe 哈希 `E4BCD5AC080B8A05` → **`3D4CDA5F0A7CEB9F`**（60,079,104 B），
+  `.prev` 回退点 = `E4BCD5AC080B8A05`；服务 `Running`，PID 80476，刚启动 WS 716MB / Private 87MB。
+- **上线后状态（只读管道 `status`）**：`content_state=ready`、`content_docs=1,073,967`、
+  `content_aux_ini_docs=273,442` / `content_aux_full_docs=273,442`（拼音辅库在重启后完整可读，
+  未被影响）、`content_failed=0`。
+- **生产查询回归（`p2-total.ps1 -Limit 200`，重启后首轮偏冷，随后热态）**：
+
+| 查询 | total | 首轮 | 复测热态 |
+|---|---|---|---|
+| content:企业所得税 | 44 | 216ms | 56ms → 0ms |
+| content:有限公司 | 4,602–4,603（增量 churn） | 136ms | 121ms → 100ms |
+| content:系统 | 25,121 | 98ms | 85ms → 5ms |
+| content:合同 | 5,058 | 65ms | 4ms |
+
+- **验证边界**：本次只上线「轻量主库拼音辅库重建走临时目录 → 原子替换」入口修复；未触发生产全量重建，
+  因此「重建期间拼音查询不降级、取消后旧辅库仍在」由单测
+  `pinyin_aux_entrypoint_rebuild_cancel_keeps_previous_aux` 与
+  `pinyin_aux_rebuild_cancel_keeps_previous_aux` 锁死，生产侧待下一次正常辅库重建时再实证。
+- **回退点**：`C:\Program Files\FindX\findx2-service.exe.prev` = `E4BCD5AC080B8A05`。
+
+**剩余 P2 收尾项**：拼音生成融入内容构建（省掉辅库重建整库重读约 60s）、WinShun 同机同口径 A/B、
+安装器进度页、`excluded_count` 差 183 条对账。
