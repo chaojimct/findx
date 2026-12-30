@@ -1897,3 +1897,26 @@ powershell -ExecutionPolicy Bypass -File D:\build\p2-migrate-deploy.ps1
 → `--migrate-content-text D:\FindX\content`（约 350s）→ `deploy-service.ps1` → 若停止则
 `Start-Service` → 记录哈希/内存。**待在场上线验收**（无人值守点不了 UAC）。旧 exe 不认识
 新版本号（会把块数高位当超大 n_blocks 判为非 v2），所以迁移与换 exe 必须在同一次提权里原子完成。
+### 十一、生产上线实测（2026-12-30 14:31，UAC 提权执行 p2-allbloom.ps1）
+
+- **执行过程**（`D:\build\p2-allbloom.log`）：停 `FindX2Search`（Running→Stopped）→ 备份当前 18 个非空段到
+  `D:\FindX\content-v2old-backup`（91s）→ `--migrate-content-text D:\FindX\content` 升级 18 段、跳过 0、**416.1s**
+  → `deploy-service.ps1` 换 exe（`deploy exit=0`）→ `Start-Service` 成功。
+- **上线后状态**：服务 `Running`，exe 哈希 `E4BCD5AC080B8A05`；`probe_legacy_text_segments`
+  对生产库输出「共 21 段，旧文本格式 0 段」；进程 WS 557MB / Private 137MB（刚启动 263MB / 93MB）。
+- **生产服务热态查询实测**（`D:\build\p2-total.ps1 -Query content:... -Limit 60000`，服务刚启动首轮偏冷，
+  下列为重复后的稳定热态）：
+
+| 查询 | 上线前热态 | 上线后热态（多次） |
+|---|---|---|
+| content:有限公司（4600 命中） | 188ms | 25–34ms（首次冷页 206–2854ms） |
+| content:企业所得税（42 命中） | 297ms | 1ms（首次冷 44–71ms） |
+| content:合同（5056 命中） | 97ms | 30–43ms |
+| content:中华人民共和国（512 命中） | 106ms | 5–6ms（首轮冷 65ms） |
+| content:系统（25119 命中） | — | 141–224ms（日志拆解：core 14–93ms，`format_ms` 119–167ms） |
+| content:报告（8603 命中） | — | 60–139ms（core 74–92ms + format 44–49ms） |
+
+- 结论：核心检索已从「百毫秒级」降到 **1–43ms**（常用查询）；剩余超过 100ms 的查询是**结果格式化 8k–25k 条命中**
+  的固定成本（`format_ms`），属于响应序列化/格式化侧，不是内容检索本身；可用 limit/分页或格式化优化再压。
+  冷启动后首次查询仍受页缓存影响（`有限公司` 首次 2.8s），第二次起即 25–34ms。
+- 回退点：`D:\FindX\content-v2old-backup`（迁移前段）+ `C:\Program Files\FindX\findx2-service.exe.prev`（迁移前 exe）。
