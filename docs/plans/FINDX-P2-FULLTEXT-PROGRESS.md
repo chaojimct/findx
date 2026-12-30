@@ -2139,3 +2139,34 @@ powershell -ExecutionPolicy Bypass -File D:\build\p2-migrate-deploy.ps1
 - **结论与边界**：同机实装日志能证明「双方首次建库都是约 1.3–1.7 小时量级，WinShun 的『几分钟/毫秒级』是增量追加不是全量重建」；若要做**严格同语料、同大小上限、同冷热条件**的冷首建 A/B，必须重置/改写 WinShun 现有 `%LOCALAPPDATA%\WinShun\index.bin` 与 `content\`（或提供隔离测试环境），属于会改动现有 WinShun 数据的动作，在「禁止删除生产数据」约束下本轮不执行，保留为用户授权项。
 
 **P2 工程收尾项：全部关闭。** 遗留仅为两个需用户在场/授权的外部验收项：真实安装器 UI 升级验收（需 UAC 替换生产程序）、严格同语料 WinShun 冷 A/B（需授权重置 WinShun 数据或隔离环境）。
+
+## 2026-12-30 16:22 构建期「边建边搜」补齐 + 生产实测（P2 增量）
+
+### 结论
+
+- 此前仅有「扫描磁盘最新 `.build-*` 目录 + 只读句柄」的半成品实现，存在 5 个真实缺口：fresh build 首段要等 12 万篇/120s 才可见；rebuild 时旧全量库被绕过（`state != Ready` 直接只查 partial）；原地 resync/追加根本没有 `.build-*` 目录会掉回全表抽取慢路径；promote 后拼音辅库重建的 3 分钟窗口同样无主库可查；查询侧持有的 partial mmap 句柄会挡住 Windows 上临时目录 rename。
+- 本轮已重构为：**旧全量快照优先 + tmp 已提交段合并去重 + 原地 resync reload 实时可见 + 新主库就绪即挂载（不等辅库）+ 发布前释放句柄/改名重试**；fresh build 首段 5 秒/1024 篇/8MiB 即可提交。
+
+### 代码改动（`crates/findx2-service/src/content_index.rs`、`crates/findx2-content/src/build.rs`）
+
+1. `Manager.build_tmp: Option<PathBuf>`：只由 tmp+promote 构建写入精确构建目录；`Building` 分支只读该目录，不再 `read_dir` 扫 `.build-*`，不会误读上次失败残留或 resync 写入中的 final。
+2. 构建期查询装配：旧 `g.index`（含旧拼音辅库）+ 已提交 tmp 只读句柄，经 `CombinedContentSearch` 合并（旧库在前、按键去重、旧库填满 limit 不再查新段）；`resync/追加` 复用 old main 句柄，每次查询 `reload()` manifest 即看到新提交段。
+3. 首段小阈值：`LIGHT_FIRST_COMMIT_DOCS=1024` / `LIGHT_FIRST_COMMIT_BYTES=8MiB` / `LIGHT_FIRST_COMMIT_SECS=5s`，仅首段生效；之后回到 12 万篇/1GiB/120s 段数预算（`light_first_commit_triggers_early_then_returns_to_budget` 锁定）。
+4. 空窗消除：`Building` 且既无旧库也无已提交段时返回 `EmptyContentSearch`（毫秒级空集），不回退全盘抽取慢路径；promote 后新 `cidx` 打开即挂到 `g.index`（先摘旧辅库），拼音辅库重建期间查询直接命中完整新主库，Ready 后再挂新辅库。
+5. 句柄生命周期：`start_build_scope`/`init`/取消/失败/发布前 `clear_partial` + `g.build_tmp=None`（阻止新查询再拿旧临时句柄）；`partial_content` 在 `light_manifest.json` / `meta.json` 出现前不调用 `open_reader`（不提前创建构建目录，避免与 `remove_dir_all` 抢跑）；空库每次查询尝试 reload，首段提交即时可见。
+6. `rename_retry`：Windows 目录改名遇 5/32/33 退避重试（50–1000ms 递增，20 次，NotFound 立即返回），覆盖 `promote_dir` 临时→正式、旧→备份失败分支及 `promote_side`。
+
+### 单测（通过）
+
+- 新增 service 回归：`building_search_unions_old_index_and_live_partial_commits`、`in_place_build_reader_sees_live_commits_via_reload`、`partial_content_serves_exact_active_build_dir_only`、`clear_partial_releases_build_dir_for_promote_rename`。
+- 新增 content 回归：`build::tests::light_first_commit_triggers_early_then_returns_to_budget`。
+- 实测：`cargo test -p findx2-content --lib -- --test-threads=1` → **172 passed / 0 failed / 15 ignored**；`cargo test -p findx2-service --bins -- --test-threads=1`（最终代码）→ **148 passed / 0 failed**（约 168s）；`content_index::merged_search_tests` 12 项全过。
+
+### UAC 部署与生产实测（MACT-HOME，`client:582478:648033239889376`）
+
+- 首版 `248355F4880A1522`（60,099,584 B）16:00:00 UAC 部署成功（45s）；16:01:23 经 IPC `content_build rebuild=true` 触发生产改规则后的 resync 实测：
+  - 构建期旧库持续可搜：`content:企业所得税` 采样 39–279ms，`content:有限公司` 多数 92–267ms；`content:企业所得税` 命中数 44→47→49 随构建中提交增长（old main `reload()` 生效）。
+  - 16:12:02 主库完成时 `content_docs` 从 1,073,969 → 1,185,598（本轮 resync 实际抽取 111,629 篇、辅库需重建，全过程 16:01:23→16:15:36，其中主库约 10.6 分钟、辅库约 3.5 分钟）；在 16:12–16:15 `content_state=building` 且 `aux=0` 的辅库重建窗口内，查询仍为 39–125ms（证明新主库已提前挂载，未掉回慢路径/空窗）。
+  - 透明记录：16:09–16:10 大量抽取/commit 并发时 `content:有限公司` 曾出现 5.8–11.8s 长尾、`content:企业所得税` 约 1.1–1.3s；该长尾发生在高密度抽取+段提交争用期间，构建结束后回落，后续若需连构建期长尾也压到几十 ms，需另做查询/构建 IO 隔离。
+- 最终代码（含 manifest 守卫）`B0B7ED962D5AEBF1`（60,100,096 B）16:20:37–16:21:26 UAC 部署 exit=0（49s），回退点 `.prev=248355F4880A1522`，服务 `FindX2Search` Running/自动；16:21 生产状态：`healthy=true, loading=false, content_state=ready, content_docs=1,185,600, content_failed=0, aux_ini=299,994, aux_full=299,994`；重启后首查 `content:企业所得税` 355ms，热查 95–106ms（企业所得税/有限公司/系统）。
+- 边界：生产重建走 resync（已有干净库），tmp+fresh 路径未在生产触发，由新增单测覆盖；本轮未改排除策略/未动探针脚本。

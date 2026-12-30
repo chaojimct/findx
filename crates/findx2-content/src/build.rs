@@ -1381,6 +1381,9 @@ pub struct ContentBuilder {
     /// 轻量引擎按篇数限批的阈值（`FINDX_LIGHT_COMMIT_DOCS`，最小 1000，默认 12 万）。
     /// 与字节阈值一起构成「段数预算」，见 `LIGHT_COMMIT_DOCS` 的注释。
     light_commit_docs: u64,
+    /// 首个段是否已经提交过。首个段单独走很小的阈值，让 fresh build 在几秒内
+    /// 就有已提交段可供「边建边搜」，不必等 12 万篇/120s。
+    first_commit_done: std::cell::Cell<bool>,
     last_commit: std::cell::Cell<std::time::Instant>,
     /// W5：内容指纹 → 一次性抽取结果（跨批次/并发共享）。
     dedupe: Mutex<DedupeMap>,
@@ -1565,6 +1568,12 @@ const COMMIT_SECS: u64 = 60;
 const LIGHT_COMMIT_DOCS: u64 = 120_000;
 const LIGHT_COMMIT_SECS: u64 = 120;
 const LIGHT_COMMIT_BYTES: u64 = 1024 << 20;
+/// 首个轻量段的小阈值：让构建开始几秒内就能在构建期搜索里看到第一批文档。
+/// 只多落一个很小的段（整轮末尾 optimize 会合并），不改变后续 12 万篇/1GiB/120s
+/// 的段数预算。
+const LIGHT_FIRST_COMMIT_DOCS: u64 = 1_024;
+const LIGHT_FIRST_COMMIT_BYTES: u64 = 8 << 20;
+const LIGHT_FIRST_COMMIT_SECS: u64 = 5;
 /// 删除对账的待删键上限：14.8 万条实测约 3.5MB，给到 60 万条留足余量又不至于失控。
 const STALE_KEYS_CAP: usize = 600_000;
 
@@ -1611,6 +1620,7 @@ impl ContentBuilder {
             since_commit_bytes: std::cell::Cell::new(0),
             light_commit_bytes,
             light_commit_docs,
+            first_commit_done: std::cell::Cell::new(false),
             last_commit: std::cell::Cell::new(std::time::Instant::now()),
             dedupe: Mutex::new(HashMap::new()),
             bulk: crate::bulk::BulkSession::new(),
@@ -1677,6 +1687,16 @@ impl ContentBuilder {
     /// 中途 commit 的时机：够多篇，或者够久且确实有新东西。
     fn should_commit(&self) -> bool {
         let n = self.since_commit.get();
+        if self.cidx.is_light() && !self.first_commit_done.get() && n > 0 {
+            // 首段小阈值：1,024 篇 / 8MiB 正文 / 5 秒任一满足就提交，让 fresh build
+            // 立即可搜；之后恢复常规段数预算。
+            if n >= LIGHT_FIRST_COMMIT_DOCS
+                || self.since_commit_bytes.get() >= LIGHT_FIRST_COMMIT_BYTES
+                || self.last_commit.get().elapsed().as_secs() >= LIGHT_FIRST_COMMIT_SECS
+            {
+                return true;
+            }
+        }
         // P2 轻量引擎：每 12 万篇 / 384MiB 正文 / 120 秒落一个不可变段。
         //
         // 这三个阈值是**段数预算**，不是「搜索能看到多少新东西」的问题：整轮构建落多少
@@ -2480,6 +2500,7 @@ impl ContentBuilder {
                                 self.last_commit.set(std::time::Instant::now());
                                 self.since_commit.set(0);
                                 self.since_commit_bytes.set(0);
+                                self.first_commit_done.set(true);
                                 // 段已落盘（文本去重由段内 96-bit print 完成），清空
                                 // 跨批去重表，避免百万文档构建期间常驻上百万条 DedupeSlot。
                                 self.dedupe
@@ -2948,6 +2969,36 @@ mod tests {
              / 压缩后 {by_compressed}），超过合并目标 16，收尾要重写全库多遍"
         );
         assert!(LIGHT_COMMIT_SECS >= 60, "时间阈值太小会把段数打成时间驱动");
+    }
+
+    /// 「边建边搜」fresh build 专用：首个轻量段必须在几秒/千余篇内提交，
+    /// 否则没有旧库时搜索要等到 12 万篇/120s 才有第一批可见结果。
+    #[test]
+    fn light_first_commit_triggers_early_then_returns_to_budget() {
+        let case = tempfile::tempdir().unwrap();
+        let mut st = BuildStats::default();
+        let b = ContentBuilder::open(&case.path().join("c1"), true, &mut st).unwrap();
+        assert!(!b.should_commit(), "no docs -> no commit");
+        b.since_commit.set(1);
+        assert!(!b.should_commit(), "1 tiny doc just written -> wait briefly");
+        b.last_commit.set(
+            std::time::Instant::now() - std::time::Duration::from_secs(LIGHT_FIRST_COMMIT_SECS + 1),
+        );
+        assert!(b.should_commit(), "first commit must trigger by elapsed time");
+        // 模拟首段已提交：之后 1 篇不再触发，只有回到常规预算才提交。
+        b.since_commit.set(0);
+        b.since_commit_bytes.set(0);
+        b.last_commit.set(std::time::Instant::now());
+        b.first_commit_done.set(true);
+        b.since_commit.set(1);
+        assert!(!b.should_commit(), "after first commit, tiny batches must not commit");
+        b.since_commit.set(LIGHT_COMMIT_DOCS);
+        assert!(b.should_commit(), "normal docs budget still applies");
+
+        let mut st2 = BuildStats::default();
+        let b2 = ContentBuilder::open(&case.path().join("c2"), true, &mut st2).unwrap();
+        b2.since_commit.set(LIGHT_FIRST_COMMIT_DOCS);
+        assert!(b2.should_commit(), "first commit must trigger by docs count");
     }
 
     /// 实测抽取流水线的**真实并发度**（`(抽取+入库线程累计) / 墙钟`）。

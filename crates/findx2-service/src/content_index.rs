@@ -355,6 +355,10 @@ struct Manager {
     entry_total: u64,
     build: Option<BuildProgress>,
     build_epoch: u64,
+    /// 正在写入的临时构建目录（仅 tmp + promote 路径；原地 resync/追加为 None）。
+    /// 「边建边搜」只读这个目录里已提交的段，不靠扫描磁盘猜最新 `.build-*`，
+    /// 避免把上次失败留下的半成品或 resync 写入中的 final 目录误当临时库。
+    build_tmp: Option<PathBuf>,
     stash: Vec<Job>,
     /// 无界增量队列：watch 热路径 `send` 永不阻塞、永不因满丢弃。
     /// 每个 job 仅 24 字节，且只有真实文件变更才产生（爆发期几十万事件也只是几 MB）。
@@ -386,6 +390,7 @@ impl Manager {
             entry_total: 0,
             build: None,
             build_epoch: 0,
+            build_tmp: None,
             stash: Vec::new(),
             tx: None,
             worker: None,
@@ -494,6 +499,21 @@ fn build_current(g: &Manager, epoch: u64) -> bool {
     g.build.as_ref().map(|b| b.epoch) == Some(epoch)
 }
 
+/// 构建退出/发布前释放临时构建目录的只读查询句柄：先让查询侧停止再打开它，
+/// 再丢掉缓存里的 mmap，避免 Windows 上 rename/清理临时目录被句柄挡住。
+fn release_build_partial(epoch: u64) {
+    let mut matched = false;
+    if let Ok(mut g) = hub().lock() {
+        if build_current(&g, epoch) {
+            g.build_tmp = None;
+            matched = true;
+        }
+    }
+    if matched {
+        clear_partial();
+    }
+}
+
 fn hub() -> &'static Mutex<Manager> {
     static H: OnceLock<Mutex<Manager>> = OnceLock::new();
     H.get_or_init(|| Mutex::new(Manager::new()))
@@ -595,6 +615,8 @@ pub(crate) fn init(index_bin: &std::path::Path, engine: Arc<SearchEngine>) -> bo
         d.clear();
     }
     m.build = None;
+    m.build_tmp = None;
+    clear_partial();
     m.aux_ini = None;
     m.aux_full = None;
     let Some(cidx) = findx2_content::open_if_exists(index_bin) else {
@@ -668,32 +690,55 @@ pub(crate) fn content_opt_with(
     use_ini: bool,
     use_full: bool,
 ) -> Option<Arc<dyn findx2_core::ContentSearch>> {
-    let (state, index_bin, main, ini, full, engine) = {
+    let (state, build_tmp, main, ini, full, engine) = {
         let g = hub().lock().ok()?;
         (
             g.state,
-            g.index_bin.clone(),
+            g.build_tmp.clone(),
             g.index.clone(),
             if use_ini { g.aux_ini.clone() } else { None },
             if use_full { g.aux_full.clone() } else { None },
             g.engine.clone(),
         )
     };
+    if state == StateKind::Building {
+        // 「边建边搜」：
+        // - 旧库仍在（重建/原地 resync/追加）时永远优先由旧快照提供全量结果；
+        //   原地构建的旧句柄每次查询会 reload manifest，能看到最新已提交段。
+        // - tmp 构建另开只读句柄读已提交段，与旧库合并去重；fresh build 第一段
+        //   提交后即可搜索，不用等整轮 promote。
+        // - 只读句柄不抢构建 writer；构建目录由 Manager.build_tmp 精确指明，
+        //   不扫描磁盘（避免误读上次失败残留）。
+        let old = main.map(|m| merged_base_search(m, ini, full));
+        let partial = build_tmp.as_deref().and_then(partial_content);
+        // fresh build 首段尚未提交时返回空结果查询（毫秒级），绝不回退到全盘抽取
+        // 慢路径去和构建线程抢磁盘。
+        return Some(compose_building_search(old, partial).unwrap_or_else(|| {
+            Arc::new(EmptyContentSearch) as Arc<dyn findx2_core::ContentSearch>
+        }));
+    }
     if state != StateKind::Ready {
-        // 「边建边搜」：构建中也能搜到**已提交**的部分结果。
-        // 只读句柄不抢 writer 锁，所以不会像以前那样让搜索卡到超时。
-        return partial_content(&index_bin);
+        return None;
     }
     let main = main?;
-    let base: Arc<dyn findx2_core::ContentSearch> = if ini.is_none() && full.is_none() {
-        main as Arc<dyn findx2_core::ContentSearch>
-    } else {
-        Arc::new(MergedContentSearch { main, ini, full })
-    };
+    let base = merged_base_search(main, ini, full);
     Some(Arc::new(DirtyContentSearch {
         inner: base,
         engine,
     }) as Arc<dyn findx2_core::ContentSearch>)
+}
+
+/// 主库 + 可选拼音辅库装配（Ready 查询与构建中旧快照共用同一套合并口径）。
+fn merged_base_search(
+    main: Arc<findx2_content::ContentIndex>,
+    ini: Option<Arc<findx2_content::ContentIndex>>,
+    full: Option<Arc<findx2_content::ContentIndex>>,
+) -> Arc<dyn findx2_core::ContentSearch> {
+    if ini.is_none() && full.is_none() {
+        main as Arc<dyn findx2_core::ContentSearch>
+    } else {
+        Arc::new(MergedContentSearch { main, ini, full })
+    }
 }
 
 /// W6 搜索脏文档直读兜底：先走正常倒排；若还有 USN 已见但未 commit 的脏文档，
@@ -978,6 +1023,73 @@ impl findx2_core::ContentSearch for MergedContentSearch {
             }
         }
         Ok(out)
+    }
+}
+
+/// 构建刚开始、既无旧库也无已提交新段时的占位查询：立即返回空集合，
+/// 避免落到按盘抽取的慢路径（还要和构建线程抢 IO）。
+struct EmptyContentSearch;
+
+impl findx2_core::ContentSearch for EmptyContentSearch {
+    fn search_content(
+        &self,
+        _query: &str,
+        _limit: usize,
+        _mode: findx2_core::ContentMatchMode,
+    ) -> Result<Vec<(String, u64)>, findx2_core::Error> {
+        Ok(Vec::new())
+    }
+}
+
+/// 构建期双快照合并查询：旧库（全量）在前，新构建目录已提交段补后，按键去重。
+/// 旧库填满 limit 时不必再查新段；旧库未填满（窄查询/新文档）时把新段结果补进来。
+struct CombinedContentSearch {
+    primary: Arc<dyn findx2_core::ContentSearch>,
+    secondary: Arc<dyn findx2_core::ContentSearch>,
+}
+
+impl findx2_core::ContentSearch for CombinedContentSearch {
+    fn search_content(
+        &self,
+        query: &str,
+        limit: usize,
+        mode: findx2_core::ContentMatchMode,
+    ) -> Result<Vec<(String, u64)>, findx2_core::Error> {
+        use std::collections::HashSet;
+        let mut out = self.primary.search_content(query, limit, mode)?;
+        if limit == 0 || out.len() >= limit {
+            return Ok(out);
+        }
+        let Ok(extra) = self.secondary.search_content(query, limit, mode) else {
+            // 临时构建目录正在切换/尚未就绪时，旧库结果仍应可用。
+            return Ok(out);
+        };
+        let mut seen: HashSet<(String, u64)> = out.iter().cloned().collect();
+        for pair in extra {
+            if out.len() >= limit {
+                break;
+            }
+            if seen.insert(pair.clone()) {
+                out.push(pair);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// 构建期查询装配（纯函数，可单测）：旧库 + 临时新库任一侧可用即返回查询句柄。
+fn compose_building_search(
+    old: Option<Arc<dyn findx2_core::ContentSearch>>,
+    partial: Option<Arc<dyn findx2_core::ContentSearch>>,
+) -> Option<Arc<dyn findx2_core::ContentSearch>> {
+    match (old, partial) {
+        (Some(a), Some(b)) => Some(Arc::new(CombinedContentSearch {
+            primary: a,
+            secondary: b,
+        })),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 
@@ -1319,6 +1431,10 @@ fn start_build_scope(
         }
         // 构建期间停增量 worker（同一目录不允许两个 writer），job 进 stash。
         stop_incremental_locked(&mut g);
+        // 上一轮构建目录的只读句柄先释放：Windows 上带着 mmap 句柄无法清理/改名
+        // 半成品目录，也会让新构建的临时目录缓存串到旧目录。
+        clear_partial();
+        g.build_tmp = None;
         let prev = g.index.clone();
         // 追加构建直接写 final 目录：常驻 ContentIndex 自己持有 IndexWriter，
         // 不先释放就会 LockBusy。读快照仍可用；失败/取消时再 reopen。
@@ -1385,8 +1501,10 @@ fn start_build_scope(
                     })
                     .unwrap_or_else(|| "构建线程 panic".to_string());
                 tracing::error!("内容索引构建线程 panic：{msg}");
+                clear_partial();
                 if let Ok(mut g) = hub().lock() {
                     g.build = None;
+                    g.build_tmp = None;
                     g.state = StateKind::Failed;
                     g.detail = format!("构建线程崩溃（{msg}），可重试");
                 }
@@ -2381,6 +2499,40 @@ fn reattach_content(index_bin: &Path) -> bool {
     true
 }
 
+/// Windows 目录改名会被「仍打开着的 mmap/搜索句柄」短暂拒绝（os error 5/32）。
+/// 「边建边搜」后，查询侧可能正拿着临时构建目录的只读句柄；发布前已阻止新查询
+/// 再打开它，但已在途的查询要几十~几百毫秒才释放，所以目录改名必须退避重试。
+/// `NotFound` 等确定性错误立即返回，避免拖慢失败路径。
+fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let retryable = |e: &std::io::Error| -> bool {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33))
+                || e.kind() == std::io::ErrorKind::PermissionDenied
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = e;
+            false
+        }
+    };
+    for attempt in 0..20u64 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if retryable(&e) && attempt < 19 => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    50 + attempt * 50,
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
 /// 原子 promote：`final → backup` → `tmp → final`。
 ///
 /// 旧目录是旧 Tantivy 索引时，`backup` 使用稳定名字 `<content>.tantivy-backup`
@@ -2394,8 +2546,7 @@ fn reattach_content(index_bin: &Path) -> bool {
 /// 全量构建都发布失败，只能人工停服务改目录名。
 fn promote_dir(tmp: &Path, fin: &Path) -> Result<(), String> {
     if !fin.exists() {
-        std::fs::rename(tmp, fin).map_err(|e| format!("发布内容索引失败：{e}"))?;
-        return Ok(());
+        return rename_retry(tmp, fin).map_err(|e| format!("发布内容索引失败：{e}"));
     }
     let legacy = findx2_content::is_legacy_tantivy_dir(fin);
     let bak = if legacy {
@@ -2448,7 +2599,7 @@ fn promote_dir(tmp: &Path, fin: &Path) -> Result<(), String> {
     if !moved {
         return Err(last_err);
     }
-    match std::fs::rename(tmp, fin) {
+    match rename_retry(tmp, fin) {
         Ok(()) => {
             if legacy {
                 // 旧 Tantivy 辅库位于内容目录同级（<content>.pinyin-*），一并挪到备份旁边，
@@ -2491,7 +2642,7 @@ fn promote_side(index_bin: &Path, tmp: &Path) -> Result<std::path::PathBuf, Stri
         .unwrap_or_default()
         .as_nanos();
     let target = parent.join(format!("content-{nanos}"));
-    std::fs::rename(tmp, &target).map_err(|e| format!("新索引换名失败：{e}"))?;
+    rename_retry(tmp, &target).map_err(|e| format!("新索引换名失败：{e}"))?;
 
     let mut side = index_bin.as_os_str().to_owned();
     side.push(".content-dir");
@@ -2664,6 +2815,9 @@ fn run_build(
             b.entry_total =
                 entry_len as u64 * (if scope == BuildScope::All { 2 } else { 1 });
         }
+        // 告知查询侧：只有 tmp 构建才去读 `.build-*` 里已提交的段；
+        // 原地 resync/追加的旧句柄自己 reload 就能看到新段。
+        g.build_tmp = if use_tmp { Some(cdir.clone()) } else { None };
     }
     let (vols, policy) = {
         let g = engine.index_store();
@@ -3307,6 +3461,7 @@ fn run_build(
     }
     let docs = match result {
         Err(findx2_content::Error::Cancelled) => {
+            release_build_partial(build_epoch);
             if use_tmp {
                 let _ = std::fs::remove_dir_all(&cdir);
             }
@@ -3353,6 +3508,7 @@ fn run_build(
         Err(e) => {
             // 失败（磁盘满 / 解析崩溃等）保留半成品 + 断点：空间腾出来后
             // 再点“重建”会从最后一个分片继续，而不是重扫全盘。
+            release_build_partial(build_epoch);
             let mut g = match hub().lock() {
                 Ok(g) => g,
                 Err(_) => return,
@@ -3398,12 +3554,16 @@ fn run_build(
         .map(|g| build_current(&g, build_epoch))
         .unwrap_or(false)
     {
+        release_build_partial(build_epoch);
         if use_tmp {
             let _ = std::fs::remove_dir_all(&cdir);
         }
         return;
     }
     if use_tmp {
+        // 发布前先释放「边建边搜」持有的临时目录只读句柄，再卸旧库句柄，
+        // 否则 Windows 上 rename(tmp) / rename(旧目录) 都可能被句柄挡住。
+        release_build_partial(build_epoch);
         // 发布前先卸掉旧库句柄，否则 Windows 上的目录 rename 必然失败（见
         // detach_content 注释）。
         //
@@ -3442,6 +3602,7 @@ fn run_build(
                 return;
             }
             g.build = None;
+            g.build_tmp = None;
             let republished = reattach_content(&index_bin);
             if !republished {
                 g.state = StateKind::Failed;
@@ -3486,6 +3647,7 @@ fn run_build(
                 return;
             }
             g.build = None;
+            g.build_tmp = None;
             g.state = StateKind::Failed;
             g.detail = "构建完成但索引打不开（磁盘异常？）".into();
             return;
@@ -3493,6 +3655,16 @@ fn run_build(
     };
     // 最近一次 commit 的 reader 计数可能晚于 merge 完成；新开的 cidx 是权威值。
     let docs = cidx.num_docs();
+    // 主库已经就位、拼音辅库还要再建几十秒：先立刻挂上新主库（并摘掉旧辅库），
+    // 让「边建边搜」在这个窗口直接查完整新主库，而不是掉回慢路径/空结果。
+    if let Ok(mut g) = hub().lock() {
+        if build_current(&g, build_epoch) {
+            g.index = Some(cidx.clone());
+            g.aux_ini = None;
+            g.aux_full = None;
+            g.docs = docs;
+        }
+    }
     // 主库建成后重建拼音辅库（幂等 upsert；全量 tmp 发布后 rebuild=true 清旧）。
     // 辅库失败不影响主库可用：记 detail 提示，查询自动降级。
     // 追加构建时 cidx 自己持有 main 目录的 writer；拼音辅库重建要再开一次
@@ -3563,6 +3735,7 @@ fn run_build(
             return;
         }
         g.build = None;
+        g.build_tmp = None;
         g.index = Some(cidx.clone());
         g.aux_ini = aux_ini_new.map(Arc::new);
         g.aux_full = aux_full_new.map(Arc::new);
@@ -4250,6 +4423,155 @@ mod merged_search_tests {
         assert!(merged2.search_content("qw", 50, ContentMatchMode::All).unwrap().is_empty());
     }
 
+    fn doc_meta(vol: &str, frn: u64, body: &str) -> findx2_content::DocMeta {
+        findx2_content::DocMeta {
+            frn,
+            volume_id: vol.to_string(),
+            path: format!("C:\\t\\{frn}.txt"),
+            mtime: 0,
+            size: body.len() as u64,
+            meta: Default::default(),
+            tags: Vec::new(),
+            fingerprint: None,
+        }
+    }
+
+    /// 构建期搜索必须同时满足：
+    /// 1) 旧库在第一次新段提交前就能继续出全量结果（重建不降级/不空窗）；
+    /// 2) tmp 构建目录第一段提交后立刻能搜到新文档，且同一只读句柄能看到后续提交；
+    /// 3) 合并结果按键去重，旧库在前、新段补后。
+    #[test]
+    fn building_search_unions_old_index_and_live_partial_commits() {
+        clear_partial();
+        let case = tempfile::tempdir().unwrap();
+        let old = tiny_index(
+            &case.path().join("old"),
+            &[("v", 1, "oldtoken sharedterm")],
+        );
+        let old_dyn: Arc<dyn ContentSearch> = old.clone();
+        let build_dir = case.path().join("index.bin.content.build-1");
+
+        // fresh/首段未提交：partial 尚无可见文档；旧库仍可独立服务。
+        let writer = findx2_content::open_or_create(&build_dir).unwrap();
+        assert!(partial_content(&build_dir).is_none(), "empty build dir has no committed docs");
+        let old_only = compose_building_search(Some(old_dyn.clone()), None).unwrap();
+        let hits = old_only.search_content("oldtoken", 50, ContentMatchMode::All).unwrap();
+        assert!(hits.iter().any(|(vol, frn)| vol == "v" && *frn == 1), "{hits:?}");
+        assert!(
+            compose_building_search(None, None).is_none(),
+            "no old index and no committed segment -> None (fallback slow path)"
+        );
+
+        // 第一段提交后：新旧合并，旧结果在前、新结果补后。
+        writer
+            .index_doc(&doc_meta("v", 2, "newtoken sharedterm"), "newtoken sharedterm")
+            .unwrap();
+        writer.commit().unwrap();
+        let partial = partial_content(&build_dir).expect("first commit visible to build-time search");
+        let combined =
+            compose_building_search(Some(old_dyn), Some(partial.clone())).unwrap();
+        let both = combined.search_content("sharedterm", 50, ContentMatchMode::All).unwrap();
+        assert_eq!(
+            both.iter().filter(|(_, f)| *f == 1 || *f == 2).count(),
+            2,
+            "one hit per doc across old + partial, got {both:?}"
+        );
+        assert_eq!(both[0], ("v".to_string(), 1), "old index results come first: {both:?}");
+        let newest = combined.search_content("newtoken", 50, ContentMatchMode::All).unwrap();
+        assert!(newest.iter().any(|(_, f)| *f == 2), "{newest:?}");
+        let old_only_hit = combined.search_content("oldtoken", 50, ContentMatchMode::All).unwrap();
+        assert!(old_only_hit.iter().any(|(_, f)| *f == 1), "{old_only_hit:?}");
+
+        // 同一个缓存的只读句柄/合并对象，在第二段提交后必须能 reload 看到新文档。
+        writer
+            .index_doc(&doc_meta("v", 3, "secondsegment"), "secondsegment")
+            .unwrap();
+        writer.commit().unwrap();
+        let combined2 = compose_building_search(None, Some(partial)).unwrap();
+        let second = combined2
+            .search_content("secondsegment", 50, ContentMatchMode::All)
+            .unwrap();
+        assert!(second.iter().any(|(_, f)| *f == 3), "second commit visible via reload: {second:?}");
+        drop(writer);
+        clear_partial();
+    }
+
+    /// 原地 resync/追加构建：常驻旧句柄与构建 writer 同时存在，查询侧每次 reload
+    /// manifest 必须能看到构建过程中新提交的段（不需要重开 ContentIndex）。
+    #[test]
+    fn in_place_build_reader_sees_live_commits_via_reload() {
+        let case = tempfile::tempdir().unwrap();
+        let dir = case.path().join("inplace");
+        let resident = tiny_index(&dir, &[("v", 10, "beforebuild")]);
+        let writer = findx2_content::open_or_create(&dir).unwrap();
+        writer
+            .index_doc(&doc_meta("v", 11, "duringbuild"), "duringbuild")
+            .unwrap();
+        writer.commit().unwrap();
+        let hits = resident
+            .search_content("duringbuild", 50, ContentMatchMode::All)
+            .unwrap();
+        assert!(
+            hits.iter().any(|(_, f)| *f == 11),
+            "resident handle must reload manifest and see in-place commit: {hits:?}"
+        );
+        let before = resident
+            .search_content("beforebuild", 50, ContentMatchMode::All)
+            .unwrap();
+        assert!(before.iter().any(|(_, f)| *f == 10), "{before:?}");
+    }
+
+    /// 只读句柄只绑定 Manager 指定的活动构建目录，磁盘上的其他 `.build-*` 干扰目录
+    /// 即使更新/更旧也不能被混入（避免误读上次失败残留）。
+    #[test]
+    fn partial_content_serves_exact_active_build_dir_only() {
+        clear_partial();
+        let case = tempfile::tempdir().unwrap();
+        // 构建线程还没建目录/还没落 manifest 时，查询侧不能主动 create_dir_all，
+        // 否则会和 rebuild 的 remove_dir_all 抢跑并缓存空句柄。
+        let ghost = case.path().join("not-created-yet");
+        assert!(partial_content(&ghost).is_none());
+        assert!(!ghost.exists(), "partial_content must not create build directory");
+        let stale = case.path().join("index.bin.content.build-old");
+        let active = case.path().join("index.bin.content.build-active");
+        {
+            let w = tiny_index(&stale, &[("v", 20, "staleterm")]);
+            drop(w);
+        }
+        {
+            let w = tiny_index(&active, &[("v", 21, "activeterm")]);
+            drop(w);
+        }
+        let partial = partial_content(&active).expect("active dir readable");
+        let hit = partial.search_content("activeterm", 50, ContentMatchMode::All).unwrap();
+        assert!(hit.iter().any(|(_, f)| *f == 21), "{hit:?}");
+        let miss = partial.search_content("staleterm", 50, ContentMatchMode::All).unwrap();
+        assert!(miss.is_empty(), "other build dir must not leak in: {miss:?}");
+        clear_partial();
+    }
+
+    /// 发布前释放 PARTIAL 句柄后，临时构建目录在 Windows 上必须能被改名，
+    /// 否则 promote(tmp→final) / promote_side 会被 mmap 句柄挡住。
+    #[test]
+    fn clear_partial_releases_build_dir_for_promote_rename() {
+        clear_partial();
+        let case = tempfile::tempdir().unwrap();
+        let build_dir = case.path().join("index.bin.content.build-1");
+        {
+            let w = findx2_content::open_or_create(&build_dir).unwrap();
+            w.index_doc(&doc_meta("v", 30, "renamable"), "renamable").unwrap();
+            w.commit().unwrap();
+        }
+        let partial = partial_content(&build_dir).expect("cached reader opened");
+        let hit = partial.search_content("renamable", 50, ContentMatchMode::All).unwrap();
+        assert!(hit.iter().any(|(_, f)| *f == 30), "{hit:?}");
+        drop(partial);
+        clear_partial();
+        let final_dir = case.path().join("index.bin.content");
+        rename_retry(&build_dir, &final_dir).expect("after clear_partial rename must succeed");
+        assert!(!build_dir.exists() && final_dir.join("meta.json").is_file());
+    }
+
     /// 断点文件必须能原样读回：崩溃续建靠它恢复「扫到哪」和累计计数。
     #[test]
     fn build_resume_roundtrips_offset_and_stats() {
@@ -4401,31 +4723,28 @@ mod merged_search_tests {
 static PARTIAL: Mutex<Option<(std::path::PathBuf, Arc<findx2_content::ContentIndex>, std::time::Instant)>> =
     Mutex::new(None);
 
-/// 构建进行中时，用**只读句柄**打开构建目录里已提交的段，让搜索能立刻出结果。
-///
-/// 为什么不直接复用构建线程的 writer：它持有目录锁，查询侧打不开；而且
-/// `build_from_plan` 每片新建 writer，查询侧抢锁只会把搜索卡到超时。
-/// 只读句柄 + `reload()` 是 tantivy 的标准做法：能看到所有已 commit 的段，
-/// 与 writer 完全解耦。reload 限流 800ms，避免每次查询都扫 meta。
-fn partial_content(index_bin: &std::path::Path) -> Option<Arc<dyn findx2_core::ContentSearch>> {
-    let final_dir = findx2_content::content_dir_for(index_bin);
-    let parent = final_dir.parent()?;
-    let prefix = format!("{}.build-", final_dir.file_name()?.to_string_lossy());
-    let mut newest: Option<(std::path::PathBuf, std::time::SystemTime)> = None;
-    for e in std::fs::read_dir(parent).ok()?.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !name.starts_with(&prefix) {
-            continue;
-        }
-        let mt = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        if newest.as_ref().is_none_or(|(_, t)| mt > *t) {
-            newest = Some((e.path(), mt));
-        }
+/// 释放临时构建目录的只读句柄；发布/取消/重新构建前必须调用（Windows 目录改名
+/// 和清理会被仍打开的 mmap 句柄挡住）。
+fn clear_partial() {
+    if let Ok(mut slot) = PARTIAL.lock() {
+        *slot = None;
     }
-    let dir = newest?.0;
+}
+
+/// 构建进行中时，用**只读句柄**打开当前构建目录里已提交的段，让搜索能立刻出结果。
+///
+/// 为什么不直接复用构建线程的 writer：轻量引擎每次 commit 都换 manifest 代际，
+/// 独立只读句柄按 manifest `reload()` 即可看到最新已提交段，与 writer 解耦，
+/// 不抢构建锁。目录由 `Manager.build_tmp` 精确传入，不扫描磁盘猜最新目录。
+fn partial_content(dir: &std::path::Path) -> Option<Arc<dyn findx2_core::ContentSearch>> {
+    // 不能对「尚未落 manifest 的构建目录」调用 open_reader：它在空目录上也会
+    // create_dir_all + 建 DocText 句柄，既会提前创建构建目录（打断构建线程的
+    // rebuild remove_dir_all），又会把空句柄缓存住。首段 commit 落 manifest 后
+    // 再打开即可。
+    if !dir.join("light_manifest.json").is_file() && !dir.join("meta.json").is_file() {
+        return None;
+    }
+    let dir = dir.to_path_buf();
     let mut slot = PARTIAL.lock().ok()?;
     let reuse = matches!(slot.as_ref(), Some((p, _, _)) if p == &dir);
     if !reuse {
@@ -4433,7 +4752,9 @@ fn partial_content(index_bin: &std::path::Path) -> Option<Arc<dyn findx2_core::C
         *slot = Some((dir, Arc::new(ci), std::time::Instant::now()));
     }
     let (_, ci, last) = slot.as_mut()?;
-    if last.elapsed().as_millis() >= 800 {
+    // 空库（fresh build 尚未提交第一段）时每次查询都尝试 reload 一次，保证第一段
+    // 一提交马上可见；已有数据后再按 800ms 限流（轻量引擎查询自身也会 reload）。
+    if ci.num_docs() == 0 || last.elapsed().as_millis() >= 800 {
         let _ = ci.reload();
         *last = std::time::Instant::now();
     }
