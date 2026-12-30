@@ -114,6 +114,66 @@ const DIRTY_DIRECT_BUDGET_MS: u64 = 60;
 const CONTENT_MERGE_TRIGGER_SEGMENTS: usize = 48;
 static CONTENT_MERGE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+/// 旧文本格式（整篇一条 zstd）迁移到 v2（64KB 分块 + 块级布隆）。
+///
+/// **不要在生产启动路径调用**：它走 `merge_segments`，需要把整段 postings 重建进内存，
+/// 2026-12-30 实测在 1.68GB 的巨段上把服务私有内存推到 28GB（整机 31.8GB），差点把
+/// 机器拖死。正式迁移一律用停服离线命令
+/// `findx2-service.exe --migrate-content-text <content目录>`（只重写文本区，见
+/// `findx2_content::light_store::migrate_text_format`）。
+static CONTENT_TEXT_REENCODE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn maybe_spawn_text_reencode(index: &Arc<findx2_content::ContentIndex>) {
+    let pending = index.legacy_text_segment_ids().len();
+    if pending == 0 {
+        return;
+    }
+    if CONTENT_TEXT_REENCODE_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let idx = Arc::clone(index);
+    let spawned = std::thread::Builder::new()
+        .name("content-text-reencode".into())
+        .spawn(move || {
+            let t0 = Instant::now();
+            let mut rounds = 0usize;
+            loop {
+                match idx.reencode_legacy_text_batch(256 << 20) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        rounds += 1;
+                        tracing::info!(
+                            kind = "content_text_reencode",
+                            segments = n,
+                            round = rounds,
+                            "旧文本格式段重编码（分批）完成"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            kind = "content_text_reencode",
+                            error = %e,
+                            rounds,
+                            "旧文本格式段重编码失败（下次启动继续）"
+                        );
+                        break;
+                    }
+                }
+            }
+            CONTENT_TEXT_REENCODE_IN_FLIGHT.store(false, Ordering::SeqCst);
+            tracing::info!(
+                kind = "content_text_reencode",
+                rounds,
+                elapsed_ms = t0.elapsed().as_millis() as u64,
+                remaining = idx.legacy_text_segment_ids().len(),
+                "旧文本格式段重编码任务结束"
+            );
+        });
+    if spawned.is_err() {
+        CONTENT_TEXT_REENCODE_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
 fn maybe_spawn_segment_merge(index: &Arc<findx2_content::ContentIndex>) {
     if index.segment_count() < CONTENT_MERGE_TRIGGER_SEGMENTS {
         return;
@@ -3509,6 +3569,19 @@ fn worker_loop(
     on_commit: impl Fn(u64) + Send + 'static,
 ) {
     let mut since_commit = 0u64;
+    // 旧文本格式（v1 整篇 zstd）的段吃不到块级剪枝，需要在**停服**状态用
+    // `findx2-service.exe --migrate-content-text <content目录>` 做一次性离线迁移
+    // （只重写文本区，不动倒排/manifest）。
+    // 这里刻意不在后台自动迁移：走 merge_segments 迁移要在内存里重建整段 postings，
+    // 实测 1.68GB 巨段把服务私有内存推到 28GB（2026-12-30），机器会被换页拖死。
+    let pending_legacy = index.legacy_text_segment_ids().len();
+    if pending_legacy > 0 {
+        tracing::warn!(
+            kind = "content_text_reencode",
+            segments = pending_legacy,
+            "仍有旧文本格式段，需停服执行 --migrate-content-text 迁移（块级剪枝尚未生效）"
+        );
+    }
     // 增量 upsert 会持续产生旧段/删除文档。tantivy 后台合并负责段合并，但合并后的
     // 孤儿文件仍需 GC；服务常驻时不能只等全量构建收尾。10 分钟最多回收一次。
     let mut last_gc = Instant::now();

@@ -1293,11 +1293,69 @@ impl LightContentIndex {
         self.garbage_collect()
     }
 
+    /// 文本仍是旧格式（整篇一条 zstd）的段 id 列表。这些段吃不到块级剪枝，
+    /// 需要对它们做一次「重编码迁移」。
+    pub fn legacy_text_segment_ids(&self) -> Vec<u64> {        let st = self.state.read();
+        let mut out = Vec::new();
+        for seg in st.segments.iter() {
+            if seg.index.print_count() == 0 {
+                continue;
+            }
+            // 段内所有 print 都是同一版编码器写的，看第一条就够。
+            if matches!(seg.index.print_text_has_v2_magic(0), Ok(false)) {
+                out.push(seg.def.id);
+            }
+        }
+        out
+    }
+
+    /// 把一批「旧文本格式」的段重编码成 v2（64KB 分块 + 块级布隆）。
+    ///
+    /// 只重写正文的落盘格式，文档内容、倒排、归属关系全部不变（走的是同一个
+    /// `merge_segments`，那里会重新 `encode_text_record`）。按字节预算切批，
+    /// 每次调用只推进一批；反复调用直到 [`Self::legacy_text_segment_ids`] 为空。
+    /// 返回本次重编码的段数（0 = 已经没有旧格式段）。
+    pub fn reencode_legacy_text_batch(&self, batch_bytes: u64) -> Result<usize> {
+        if self.read_only {
+            return Err(index_err("light reader 不可写"));
+        }
+        let _guard = self.commit_lock.lock();
+        self.reload()?;
+        let legacy: Vec<(u64, u64)> = {
+            let st = self.state.read();
+            st.segments
+                .iter()
+                .filter(|s| s.index.print_count() > 0)
+                .filter(|s| matches!(s.index.print_text_has_v2_magic(0), Ok(false)))
+                .map(|s| (s.def.id, s.def.bytes.max(1)))
+                .collect()
+        };
+        if legacy.is_empty() {
+            return Ok(0);
+        }
+        let limit = if batch_bytes == 0 {
+            u64::MAX
+        } else {
+            batch_bytes
+        };
+        let mut ids: Vec<u64> = Vec::new();
+        let mut sum = 0u64;
+        for (id, bytes) in legacy {
+            ids.push(id);
+            sum += bytes;
+            if sum >= limit {
+                break;
+            }
+        }
+        let n = ids.len();
+        self.merge_segments(Some(&ids))?;
+        Ok(n)
+    }
+
     /// 挑选本轮要合并的段：按文档数升序取最小的一批，累计不超过 `batch_docs` 篇、
     /// 且正文合计不超过 `batch_bytes`（`0` = 不限字节）；段数已收敛到 `target_segments`
     /// 就不再合并。
-    fn pick_merge_subset(
-        &self,
+    fn pick_merge_subset(        &self,
         target_segments: usize,
         batch_docs: u64,
         batch_bytes: u64,
@@ -2867,6 +2925,64 @@ fn flush_pinyin_chunk(
 }
 
 // ---------------------------------------------------------------------------
+// 文本格式迁移（v1 整篇 zstd → v2 64KB 分块 + 块级布隆）
+// ---------------------------------------------------------------------------
+
+/// 离线把内容库里所有段的文本区升级成 v2。
+///
+/// **前提：服务必须停止**（段文件被 mmap 持有，Windows 下不能在映射期间替换文件）。
+/// 只重写文本区，倒排/元数据字节原样保留，所以不动 manifest、不改段 id、不重建索引；
+/// 单段内存占用≈单篇正文大小。逐段原子替换，失败即回滚该段并中止。
+///
+/// 返回 `(已升级段数, 本来就是 v2 跳过段数)`。
+pub fn migrate_text_format(segment_dir: &Path) -> Result<(usize, usize)> {
+    let mut upgraded = 0usize;
+    let mut skipped = 0usize;
+    let mut files: Vec<PathBuf> = fs::read_dir(segment_dir)
+        .map_err(|e| Error::Io(segment_dir.display().to_string(), e))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().map(|x| x == "fxlight").unwrap_or(false)
+                && p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("seg-"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    for path in files {
+        let idx = LightIndex::open(&path)?;
+        if idx.print_count() == 0 {
+            skipped += 1;
+            continue;
+        }
+        let new_path = path.with_extension("v2new");
+        match idx.reencode_text_section_to(&new_path) {
+            Ok(false) => {
+                let _ = fs::remove_file(&new_path);
+                skipped += 1;
+                continue;
+            }
+            Ok(true) => {}
+            Err(e) => {
+                let _ = fs::remove_file(&new_path);
+                return Err(e);
+            }
+        }
+        drop(idx);
+        let bak = path.with_extension("old-v2");
+        fs::rename(&path, &bak).map_err(|e| Error::Io(path.display().to_string(), e))?;
+        if let Err(e) = fs::rename(&new_path, &path) {
+            let _ = fs::rename(&bak, &path);
+            return Err(Error::Io(path.display().to_string(), e));
+        }
+        let _ = fs::remove_file(&bak);
+        upgraded += 1;
+    }
+    Ok((upgraded, skipped))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -4311,6 +4427,66 @@ mod tests {
         assert!(
             passed * 4 <= blocks,
             "末块词通过布隆的块数 {passed}/{blocks}，剪枝没有起作用"
+        );
+    }
+
+    /// 新写的段一律是 v2 分块格式，所以迁移入口必须是「空操作 + 幂等」；
+    /// 只有历史旧段才会被列入重编码名单。
+    #[test]
+    fn reencode_legacy_text_is_noop_for_v2_segments() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        idx.index_doc(&meta(1, "v"), "青松数赋 迁移测试").unwrap();
+        idx.index_doc(&meta(2, "v"), &"填充内容。".repeat(300_000)).unwrap();
+        idx.commit().unwrap();
+        assert!(
+            idx.legacy_text_segment_ids().is_empty(),
+            "新建段已是 v2 格式，不该再被认定需要迁移"
+        );
+        assert_eq!(idx.reencode_legacy_text_batch(256 << 20).unwrap(), 0);
+        assert_eq!(idx.num_docs(), 2);
+        assert_eq!(idx.search_ids("迁移测试", 10).unwrap().len(), 1);
+    }
+
+    /// 离线迁移入口：新库全是 v2，迁移应全部跳过，且迁移后检索结果不变。
+    #[test]
+    fn migrate_text_format_is_idempotent_on_v2_library() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        idx.index_doc(&meta(1, "v"), "青松数赋 迁移入口测试").unwrap();
+        idx.index_doc(&meta(2, "v"), &"填充内容。".repeat(200_000)).unwrap();
+        idx.commit().unwrap();
+        let before = idx.search_ids("迁移入口测试", 10).unwrap().len();
+        drop(idx);
+
+        let (upgraded, skipped) = migrate_text_format(dir.path()).unwrap();
+        assert_eq!(upgraded, 0, "新建段已是 v2，不该被重写");
+        assert!(skipped >= 1);
+
+        let idx = open_or_create(dir.path()).unwrap();
+        assert_eq!(idx.num_docs(), 2);
+        assert_eq!(idx.search_ids("迁移入口测试", 10).unwrap().len(), before);
+        assert!(idx.legacy_text_segment_ids().is_empty());
+    }
+
+    /// 只读探测真实库：还有多少段的文本是旧格式（需要重编码迁移）。
+    ///
+    /// `FINDX_P2_REAL_CONTENT=D:\FindX\content cargo test -p findx2-content --release
+    ///  --lib probe_legacy_text_segments -- --ignored --exact --nocapture`
+    #[test]
+    #[ignore]
+    fn probe_legacy_text_segments() {
+        let Ok(dir) = std::env::var("FINDX_P2_REAL_CONTENT") else {
+            println!("跳过：未设 FINDX_P2_REAL_CONTENT");
+            return;
+        };
+        let idx = LightContentIndex::open_reader(Path::new(&dir)).unwrap();
+        let legacy = idx.legacy_text_segment_ids();
+        let total = idx.segment_count();
+        println!(
+            "[迁移] 共 {total} 段，旧文本格式 {} 段（{:?}）",
+            legacy.len(),
+            &legacy[..legacy.len().min(8)]
         );
     }
 

@@ -70,6 +70,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub usage_memory_mib: Option<usize>,
 
+    /// 离线迁移内容索引的文本存储格式（v1 整篇 zstd → v2 64KB 分块 + 块级布隆）后退出。
+    /// 必须先停服、并以管理员身份运行：只重写各段的文本区，倒排与 manifest 都不动。
+    #[arg(long, global = true)]
+    pub migrate_content_text: Option<PathBuf>,
+
     /// 占用树空闲多少分钟后释放（0 = 不释放；默认 10）。
     #[arg(long, default_value_t = 10, global = true)]
     pub usage_idle_minutes: u64,

@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"FXLIGHT1";
@@ -1310,9 +1310,16 @@ impl LightIndex {
         self.bytes_at(start, (end - start) as usize)
     }
 
+    /// 该 print 的文本记录是不是 v2（分块 + 块级布隆）格式。只看魔数，用于判断
+    /// 某个段是否还需要一次「旧文本格式重编码」迁移。
+    pub fn print_text_has_v2_magic(&self, print_id: u32) -> Result<bool> {
+        let record = self.print_text_record(print_id)?;
+        Ok(record.len() >= 8
+            && u32::from_le_bytes(record[..4].try_into().unwrap()) == TEXT_RECORD_V2_MAGIC)
+    }
+
     /// v2 文本的块数；返回 0 表示旧格式（整篇一块），调用方应回退整篇解压。
-    pub fn print_block_count(&self, print_id: u32) -> Result<u32> {
-        Ok(TextRecordV2::parse(self.print_text_record(print_id)?)
+    pub fn print_block_count(&self, print_id: u32) -> Result<u32> {        Ok(TextRecordV2::parse(self.print_text_record(print_id)?)
             .map(|v| v.n_blocks() as u32)
             .unwrap_or(0))
     }
@@ -1345,6 +1352,69 @@ impl LightIndex {
         }
         // 窗口尾部可能切断多字节字符：用 lossy 解码即可，替换字符不可能凑成命中。
         Ok(String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    /// 把文本区整体重写成 v2（64KB 分块 + 块级布隆），其余区段与倒排字节原样保留。
+    /// 返回 false 表示这个段已经是 v2，无需重写。
+    ///
+    /// 只解压/重压**单篇**正文，不重建倒排，所以内存占用≈单篇正文大小（几十 MB 级），
+    /// 可以安全地跑在几 GB 的巨段上。这一点很关键：走 `merge_segments` 迁移时要在
+    /// 内存里重建整段 postings，实测 1.68GB 的巨段把服务私有内存推到 28GB。
+    pub fn reencode_text_section_to(&self, out: &Path) -> Result<bool> {
+        if self.print_count == 0 || self.print_text_has_v2_magic(0)? {
+            return Ok(false);
+        }
+        let prefix_len = self.off_text_offsets;
+        let table_len = 8 * (self.print_count as u64 + 1);
+        if self.off_text_data != prefix_len + table_len {
+            return Err(Error::Index("light: 文本偏移表与文本区起点不一致".into()));
+        }
+        let tmp = out.with_extension(format!("tmp-{}", std::process::id()));
+        {
+            let file =
+                File::create(&tmp).map_err(|e| Error::Io(tmp.display().to_string(), e))?;
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+            let io_err = |e: std::io::Error| Error::Io(tmp.display().to_string(), e);
+            // 1) header + 元数据 + 倒排，逐块拷贝（不整段进内存）
+            let mut copied = 0u64;
+            while copied < prefix_len {
+                let n = ((prefix_len - copied) as usize).min(8 << 20);
+                w.write_all(&self.mmap[copied as usize..copied as usize + n])
+                    .map_err(io_err)?;
+                copied += n as u64;
+            }
+            // 2) 文本偏移表占位，稍后回填
+            w.write_all(&vec![0u8; table_len as usize]).map_err(io_err)?;
+            // 3) 逐篇重编码 + 记录新偏移
+            let mut offsets: Vec<u64> = Vec::with_capacity(self.print_count as usize + 1);
+            let mut cursor = self.off_text_data;
+            offsets.push(cursor);
+            for pid in 0..self.print_count {
+                let text = self.text_for_print(pid)?;
+                let rec = encode_text_record(&text)?;
+                w.write_all(&rec).map_err(io_err)?;
+                cursor += rec.len() as u64;
+                offsets.push(cursor);
+            }
+            w.flush().map_err(io_err)?;
+            let mut file = w
+                .into_inner()
+                .map_err(|e| Error::Io(tmp.display().to_string(), e.into_error()))?;
+            // 4) 回填偏移表与 header.total_len（header 内第 10 个 u64，偏移 104）
+            let mut table = Vec::with_capacity(table_len as usize);
+            for v in &offsets {
+                table.extend_from_slice(&v.to_le_bytes());
+            }
+            file.seek(SeekFrom::Start(self.off_text_offsets))
+                .map_err(io_err)?;
+            file.write_all(&table).map_err(io_err)?;
+            file.seek(SeekFrom::Start(104)).map_err(io_err)?;
+            file.write_all(&cursor.to_le_bytes()).map_err(io_err)?;
+            file.flush().map_err(io_err)?;
+            file.sync_all().map_err(io_err)?;
+        }
+        fs::rename(&tmp, out).map_err(|e| Error::Io(out.display().to_string(), e))?;
+        Ok(true)
     }
 
     pub fn text_for_doc(&self, doc_id: u32) -> Result<String> {

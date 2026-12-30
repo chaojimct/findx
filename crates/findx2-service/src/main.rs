@@ -237,6 +237,19 @@ fn try_main() -> anyhow::Result<()> {
 
     init_tracing(cli.service);
 
+    // 离线迁移内容文本格式（v1 整篇 zstd → v2 分块 + 块级布隆）后退出。
+    // 服务必须在停止状态：段文件被 mmap 持有，运行中无法替换。
+    if let Some(dir) = &cli.migrate_content_text {
+        let t0 = std::time::Instant::now();
+        let (upgraded, skipped) = findx2_content::light_store::migrate_text_format(dir)?;
+        println!(
+            "内容文本区格式迁移完成：升级 {upgraded} 段，已是 v2 跳过 {skipped} 段，耗时 {:.1}s（{}）",
+            t0.elapsed().as_secs_f64(),
+            dir.display()
+        );
+        return Ok(());
+    }
+
     #[cfg(windows)]
     {
         if matches!(cli.cmd, Some(cli::ServiceCmd::Install)) {

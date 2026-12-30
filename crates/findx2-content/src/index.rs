@@ -1829,6 +1829,22 @@ impl ContentIndex {
         }
     }
 
+    /// 文本仍是旧格式（整篇一条 zstd）的段 id。Tantivy 引擎没有这个概念，恒为空。
+    pub fn legacy_text_segment_ids(&self) -> Vec<u64> {
+        match self {
+            ContentIndex::Light(l) => l.legacy_text_segment_ids(),
+            ContentIndex::Tantivy(_) => Vec::new(),
+        }
+    }
+
+    /// 把一批旧文本格式的段重编码成 v2 分块格式。Tantivy 引擎不支持，直接返回 0。
+    pub fn reencode_legacy_text_batch(&self, batch_bytes: u64) -> Result<usize> {
+        match self {
+            ContentIndex::Light(l) => l.reencode_legacy_text_batch(batch_bytes),
+            ContentIndex::Tantivy(_) => Ok(0),
+        }
+    }
+
     pub fn num_docs(&self) -> u64 {
         match self {
             ContentIndex::Light(l) => l.num_docs(),
