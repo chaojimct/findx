@@ -60,3 +60,6 @@ _tagmsg.txt
 
 # 本地部署/打包产物（不进版本库）
 release-artifacts/
+
+# Claude Code 本地权限白名单（per开发者/机器，不入库）
+.claude/
