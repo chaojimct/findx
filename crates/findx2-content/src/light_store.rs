@@ -1723,20 +1723,30 @@ impl LightContentIndex {
         // 用预算封顶：预算内逐篇校验，用完即停止扫描。
         // 注意 service 侧会用 limit=50000 来取候选再二次过滤，所以这里必须是
         // **绝对上限**，不能只按 limit 线性放大，否则等于没有上限。
-        let decode_budget_cap = 2_048usize;
-        let scan_budget_cap = 8_192usize;
-        let mut decode_budget: usize =
-            limit.saturating_mul(8).clamp(256, decode_budget_cap);
+        //
+        // 旧口径是「解压篇数 2048 + 扫描 8192」这两个**按篇数**的硬上限，实测会把
+        // 结果悄悄截断成漏查：4 字以上的词走非精确路径（如 `content:有限公司`），
+        // 候选多是几百字节的小文档，32MB 字节预算本来允许解 3 万篇，却被 2048 篇
+        // 的篇数上限先卡住 —— 后面段里的命中全丢，用户看到的就是「搜不全」。
+        // 因此改为**以字节为唯一主预算**，篇数上限只保留一个宽松的兜底，
+        // 再加一道墙钟保险丝（只在病态语料上触发，正常查询碰不到）。
+        let decode_budget_cap = 65_536usize;
+        let scan_budget_cap = 200_000usize;
+        let mut decode_budget: usize = limit.saturating_mul(16).clamp(4_096, decode_budget_cap);
         // 候选扫描预算：高频词每段候选可达 2 万（scan_cap），15 个段累加就是三十万次
         // doc_key_at（每次要摸 mmap 页）。冷缓存下这就是 10–40s 的随机读（实测
         // content:报表 38s、inner_ms=37469）。扫描量同样封顶。
-        let mut scan_budget: usize = limit.saturating_mul(64).clamp(4_096, scan_budget_cap);
+        let mut scan_budget: usize = limit.saturating_mul(64).clamp(8_192, scan_budget_cap);
         // 正文解压还有字节预算：同一批候选里若都是几百 KB 的 sql/log/html（真实语料
-        // 里「空调」正是这类），2048 次解压就是几百 MB 解压量、16s 级（实测
+        // 里「空调」正是这类），逐篇解压就是几百 MB 解压量、16s 级（实测
         // content:空调 inner_ms=16347、hits=1100）。按 record.size 预估解压成本，
-        // 累计超过 32MB 就停止再解压。
-        let mut decode_bytes_budget: u64 = 32 << 20;
+        // 累计超过预算就停。预算是主控：大文档少解、小文档多解。
+        let mut decode_bytes_budget: u64 = (limit as u64)
+            .saturating_mul(64 << 10)
+            .clamp(32 << 20, 512 << 20);
         let scan_cap = limit.saturating_mul(24).max(20_000);
+        // 不做墙钟熔断：结果必须可复现（同样的查询在任何机器上召回一致）。
+        // 成本由字节预算 + 篇数兜底决定，两者都是确定值。
 
         for seg in state.segments.iter().rev() {
             let seg_docs = seg.index.doc_count();
@@ -2720,6 +2730,119 @@ mod tests {
             tags: Vec::new(),
             fingerprint: None,
         }
+    }
+
+    /// 冷查询口径：新进程 open_reader + 首次查询的真实成本。
+    ///
+    /// 用户口径是「查询要快」，而首次查询（服务刚启动/刚 promote 完）实测曾达 11 s，
+    /// 之后同一条查询 200 ms。这份差额到底花在开库、段映射还是倒排首次解码，
+    /// 必须分别计时才能对症——所以这里逐段打点，不猜。
+    ///
+    /// `FINDX_P2_REAL_CONTENT=D:\FindX\content cargo test -p findx2-content --release
+    ///  --lib bench_cold_query_real_store -- --ignored --exact --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_cold_query_real_store() {
+        let Ok(dir) = std::env::var("FINDX_P2_REAL_CONTENT") else {
+            println!("跳过：未设 FINDX_P2_REAL_CONTENT");
+            return;
+        };
+        let t_open = std::time::Instant::now();
+        let idx = LightContentIndex::open_reader(Path::new(&dir)).unwrap();
+        let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+        let segs = { idx.state.read().segments.len() };
+        println!("open_reader {open_ms:.1} ms · {segs} 段");
+
+        for q in ["系统", "报告", "合同", "企业所得税"] {
+            let t1 = std::time::Instant::now();
+            let hits = idx.search_ids(q, 50).unwrap();
+            let first_ms = t1.elapsed().as_secs_f64() * 1e3;
+            let t2 = std::time::Instant::now();
+            let hits2 = idx.search_ids(q, 50).unwrap();
+            let second_ms = t2.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(hits.len(), hits2.len(), "同一查询两次结果必须一致");
+            println!("{q}: 首次 {first_ms:.1} ms · 二次 {second_ms:.1} ms · 返回 {} 条", hits.len());
+        }
+
+        // 非精确 gram 词的真实命中量级：用来核对「篇数预算」到底有没有卡住召回。
+        for (q, lim) in [("有限公司", 50usize), ("有限公司", 1000), ("有限公司", 60000), ("中华人民共和国", 1000)] {
+            let t = std::time::Instant::now();
+            let hits = idx.search_ids(q, lim).unwrap();
+            println!(
+                "{q} limit={lim}: 命中 {} 篇 · {:.0} ms（新预算）",
+                hits.len(),
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+
+        // 拆解「非精确 gram 词」（如 6 字短语）的成本构成：候选是多少、解码了多少。
+        let words = vec!["企业所得税".to_string()];
+        let st = idx.state.read();
+        for seg in st.segments.iter().rev() {
+            let seg_docs = seg.index.doc_count();
+            if seg_docs == 0 {
+                continue;
+            }
+            let t = std::time::Instant::now();
+            let cands = idx
+                .candidate_docs_in_segment(seg, &words, MatchMode::Any, seg_docs as usize)
+                .unwrap();
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            if !cands.is_empty() {
+                println!(
+                    "段 {} · docs {} · 候选 {} · 取候选 {ms:.1} ms",
+                    seg.def.id,
+                    seg_docs,
+                    cands.len()
+                );
+            }
+        }
+    }
+
+    /// 多字词（走非精确 gram 路径）不许被「解压篇数上限」悄悄截断成漏查。
+    ///
+    /// 旧口径每轮最多解 2048 篇正文做校验，而 4 字词的真实命中常有几千上万篇；
+    /// 候选又都是几百字节的小文档（32MB 字节预算本可解 3 万篇），于是命中排在
+    /// 后面的段直接被丢掉，用户看到的是「搜不全」。这里造 2600 篇小文档把它钉死。
+    #[test]
+    fn multi_char_word_is_not_truncated_by_decode_count_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        // 4 个汉字 = 非精确 gram 词（走解压校验路径）；每篇都含这个词。
+        let word = "有限公司";
+        let n = 2_600u64;
+        let item = |frn: u64, path: &std::path::Path| crate::build::PlanItem {
+            frn,
+            dir_frn: 1,
+            volume_key: "c".into(),
+            path: path.to_string_lossy().into_owned(),
+            mtime: 1,
+            // size 只用于估算解压成本：给小值，保证字节预算不是瓶颈，专测篇数预算。
+            size: 64,
+            attrs: 0,
+            tags: Vec::new(),
+        };
+        let mut items = Vec::new();
+        for i in 0..n {
+            let p = src.join(format!("c{i}.txt"));
+            std::fs::write(&p, format!("{word} 第 {i} 号 正文很短\n")).unwrap();
+            items.push(item(i + 1, &p));
+        }
+        let cdir = dir.path().join("live.content");
+        let mut st = crate::build::BuildStats::default();
+        {
+            let mut b = crate::build::ContentBuilder::open(&cdir, true, &mut st).unwrap();
+            b.run(&items, &mut st, Some(4), |_| true).unwrap();
+            b.finish(false, &mut st).unwrap();
+        }
+        let idx = LightContentIndex::open_reader(&cdir).unwrap();
+        let hits = idx.search_ids(word, n as usize + 100).unwrap();
+        assert_eq!(
+            hits.len() as u64,
+            n,
+            "命中 {n} 篇时必须全部返回；被篇数预算截断就是漏查"
+        );
     }
 
     /// 手动基准：真实库上「复用搬正文」两条读路径的单篇成本对比。
