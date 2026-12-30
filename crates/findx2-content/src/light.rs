@@ -1753,6 +1753,48 @@ mod tests {
         assert!(overlong.next_value().is_err());
     }
 
+    /// 校验「文本区重编码」在真实段上的等价性：把旧段重编码后，逐篇比对正文、
+    /// 文档数、print 数必须完全一致，且新段每篇都带块信息。
+    ///
+    /// `FINDX_MIG_SRC=<旧段> FINDX_MIG_DST=<新段>` +
+    /// `cargo test -p findx2-content --release --lib check_text_migration_equivalence -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn check_text_migration_equivalence() {
+        let (Ok(src), Ok(dst)) = (
+            std::env::var("FINDX_MIG_SRC"),
+            std::env::var("FINDX_MIG_DST"),
+        ) else {
+            println!("跳过：未设 FINDX_MIG_SRC / FINDX_MIG_DST");
+            return;
+        };
+        let a = LightIndex::open(Path::new(&src)).unwrap();
+        let b = LightIndex::open(Path::new(&dst)).unwrap();
+        assert_eq!(a.doc_count(), b.doc_count(), "文档数必须一致");
+        assert_eq!(a.print_count(), b.print_count(), "print 数必须一致");
+        let n = a.print_count();
+        let mut same = 0usize;
+        let mut blocked = 0usize;
+        for pid in 0..n {
+            let ta = a.text_for_print(pid).unwrap();
+            let tb = b.text_for_print(pid).unwrap();
+            assert_eq!(ta, tb, "print {pid} 正文不一致");
+            same += 1;
+            if b.print_block_count(pid).unwrap() > 0 {
+                blocked += 1;
+            }
+        }
+        println!(
+            "[迁移等价] {} 篇正文逐字一致；新段带块信息 {}/{} 篇；旧段 {} 字节 → 新段 {} 字节",
+            same,
+            blocked,
+            n,
+            std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0),
+            std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)
+        );
+        assert_eq!(blocked, n as usize, "重编码后每篇都应是 v2 分块格式");
+    }
+
     #[test]
     fn streaming_analyzer_matches_reference() {
         let samples = [
