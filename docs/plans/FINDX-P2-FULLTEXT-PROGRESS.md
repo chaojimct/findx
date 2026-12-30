@@ -1997,3 +1997,54 @@ powershell -ExecutionPolicy Bypass -File D:\build\p2-migrate-deploy.ps1
 
 **剩余 P2 收尾项**：拼音生成融入内容构建（省掉辅库重建整库重读约 60s）、WinShun 同机同口径 A/B、
 安装器进度页、`excluded_count` 差 183 条对账。
+## 2026-12-30 拼音辅库重建提速：批并行解压（115.4s→80.9s）+ resync 无变更跳过全量重建
+
+**背景**：上一刀修好了拼音辅库重建的原子替换入口，但每次重建（包括 resync 全未变）仍要把主库
+1,073,967 篇正文按单线程逐篇 zstd 解压一遍再全量重写 1.6GB 拼音辅库；生产日志里主库完成
+18:37:59 → 辅库完成 18:40:12，约 **133s**，是主链之外最大的一块固定成本。
+
+### 一、按批并行解压正文（`light_store.rs`）
+- 新增 `LightContentIndex::for_each_active_doc_batched(batch_docs, f)`：与串行
+  `for_each_active_doc` 同语义（赢家仍由全局 key 索引决定：同 key 取最大段号、墓碑隐藏），
+  但每批内用 rayon 并行解压正文，批间由调用方串行消费；批大小复用 `PINYIN_AUX_CHUNK=1024`，
+  同时在内存里的正文只限一批（区别于 `collect_active_docs_in_snapshot` 一次收全库正文）。
+- `build_pinyin_aux_into` 改走批读取：批内并行解压 → `flush_pinyin_chunk` 批内并行换算拼音 →
+  批间串行 `index_doc` 写两个辅库。
+- 等价性测试：新增 `batched_active_docs_match_serial_with_upserts_and_tombstones`
+  （3 段 × 20 篇 + 跨段 upsert + 墓碑，7 篇/批）断言批读取与串行遍历**逐篇逐字一致**；
+  既有 `pinyin_aux_parallel_chunked_matches_serial_reference` /
+  `pinyin_aux_entrypoint_rebuild_cancel_keeps_previous_aux` 继续全绿。
+
+### 二、真实库同机同语料 A/B（只读生产库 `D:\FindX\content`，输出到 `D:\build\p2-aux-bench` 后删除）
+新增 ignored 基准 `bench_pinyin_aux_rebuild_only_real_store`，同一次运行先跑旧的串行读实现、
+再跑并行批读取实现，都完整走 pinyin 换算 + `index_doc` 写双辅库 + commit + optimize：
+
+| 实现 | 端到端 | docs（ini/full） |
+|---|---|---|
+| 串行逐篇读（旧路径） | **115,397 ms** | 273,443 / 273,443 |
+| 批并行解压（新路径） | **80,902 ms** | 273,443 / 273,443 |
+
+**1.43×（省 34.5s）**，两侧辅库文档数完全一致。剩余 80.9s 主要是串行写 1.6GB 辅库 + commit/optimize
+与并行解压之间的磁盘/写入成本，本轮不再冒险改辅库写入格式。
+
+### 三、resync 无变更时跳过整轮拼音辅库重建（`content_index.rs`）
+- 新增纯函数 `should_skip_aux_rebuild(use_tmp, extracted, purged, aux_ini_docs, aux_full_docs)`：
+  仅当**非 tmp 发布**（原地补丁）、主库本轮 `extracted=0` 且 `purged=0`、现有 ini/full 辅库
+  两侧文档数均 >0 时返回 true。否则（全量重建、有任何新增/变更/删除、辅库缺失或为空）保守地全量重建。
+- 命中时直接沿用现有辅库句柄，日志打「内容主库本轮无变更（extracted=0 purged=0），跳过拼音辅库全量重建」。
+  预期收益：日常「全未变」的 resync 重建可省掉 80–115s（此前 resync 全流程 5–7 分钟里最大固定项）。
+- 单测：`rebuild_mode_tests::aux_rebuild_skipped_only_when_store_untouched_and_aux_present`
+  覆盖 6 种组合（resync 未变可跳、tmp 必重建、extracted>0/purged>0 必重建、任一辅库为空必重建）。
+
+### 四、测试与构建
+- `cargo test -p findx2-content --lib -- --test-threads=1` → **171 passed / 0 failed / 15 ignored**。
+- `cargo test -p findx2-service --bins -- --test-threads=1` → **144 passed / 0 failed**。
+- release 构建：`D:\build\findx2-target\release\findx2-service.exe` =
+  **`01082008AFCF22E8`**（60,100,608 B）。
+
+### 五、上线状态
+未部署（本轮未点 UAC）：生产仍是 `3D4CDA5F0A7CEB9F`。**待用户在场 UAC 部署**后：
+1) 部署新 exe；2) 下一次自然重建时核对日志是否出现「跳过拼音辅库全量重建」或新耗时；
+3) 若触发全量重建，对比生产辅库重建从 ~133s 降到 ~81s 量级。
+
+**下一项**：WinShun 同机同口径 A/B、安装器进度页、`excluded_count` 差 183 条对账。

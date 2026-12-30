@@ -45,6 +45,22 @@ fn plan_chunk() -> usize {
             .unwrap_or(100_000)
     })
 }
+/// 追加/resync 构建后能否直接沿用现有拼音辅库、跳过全量重建。
+///
+/// 只有同时满足以下条件才跳过（任一不满足都保守地全量重建一次）：
+/// - 不是全量 tmp 发布（`use_tmp=false`，主库是原地补丁）；
+/// - 主库本轮一篇没改：`extracted=0`（新入库/变化文档）且 `purged=0`（删除对账）；
+/// - 现有拼音辅库两侧都存在且非空（避免把之前重建失败的空辅库当作可用保留）。
+fn should_skip_aux_rebuild(
+    use_tmp: bool,
+    extracted: u64,
+    purged: u64,
+    aux_ini_docs: u64,
+    aux_full_docs: u64,
+) -> bool {
+    !use_tmp && extracted == 0 && purged == 0 && aux_ini_docs > 0 && aux_full_docs > 0
+}
+
 /// 构建期间暂存增量上限，超了计数丢弃（构建完是全量快照，丢的只是重复 upsert）。
 const STASH_CAP: usize = 100_000;
 /// snippet 每页填充上限（tantivy 按 doc 生成，有界成本）。
@@ -2540,6 +2556,21 @@ mod rebuild_mode_tests {
         assert_eq!(decide_rebuild_mode(false, true, true), (false, false, false));
         assert_eq!(decide_rebuild_mode(false, true, false), (false, false, false));
     }
+
+    #[test]
+    fn aux_rebuild_skipped_only_when_store_untouched_and_aux_present() {
+        use super::should_skip_aux_rebuild as skip;
+        // 原地补丁、无新入库、无删除对账、双侧辅库非空 → 可以跳过（resync 常态）。
+        assert!(skip(false, 0, 0, 273_442, 273_442));
+        // 全量 tmp 发布必须重建。
+        assert!(!skip(true, 0, 0, 273_442, 273_442));
+        // 有任何文档入库/删除都必须重建。
+        assert!(!skip(false, 1, 0, 273_442, 273_442));
+        assert!(!skip(false, 0, 1, 273_442, 273_442));
+        // 辅库缺失/为空（上次失败或未建）不能当作可用保留。
+        assert!(!skip(false, 0, 0, 0, 273_442));
+        assert!(!skip(false, 0, 0, 273_442, 0));
+    }
 }
 
 fn run_build(
@@ -3474,27 +3505,53 @@ fn run_build(
         tracing::info!("主库已发布，取消请求不再作用于拼音辅库；继续把辅库建完");
         cancel_flag.store(false, std::sync::atomic::Ordering::Release);
     }
-    let aux_note = match findx2_content::build_aux_from_index(&index_bin, use_tmp, |_, _| {
-        !cancel_flag.load(std::sync::atomic::Ordering::Acquire)
-    }) {
-        Ok(st) => {
+    // resync/追加构建若主库一篇都没改（extracted=0 且 purged=0），现有拼音辅库
+    // 依然与主库一致，没必要再全量扫 107 万篇重写 1.6GB 辅库（实测这步要 ~2 分钟，
+    // 是 resync 5–7 分钟里除主链外最大的一块）。只有全量 tmp 发布（use_tmp）或
+    // 有新旧文档变更时才重建；辅库缺失/为空时不跳过，避免把降级状态保留下来。
+    let mut kept_aux = None;
+    let mut skip_aux = false;
+    if !use_tmp && st.extracted == 0 && st.purged == 0 {
+        let (ai, af) = findx2_content::open_aux(&index_bin);
+        let ini_docs = ai.as_ref().map(|a| a.num_docs()).unwrap_or(0);
+        let full_docs = af.as_ref().map(|a| a.num_docs()).unwrap_or(0);
+        if should_skip_aux_rebuild(use_tmp, st.extracted, st.purged, ini_docs, full_docs) {
             tracing::info!(
-                "拼音辅库重建完成：{} docs（ini {}/full {}）",
-                st.docs,
-                st.docs_ini,
-                st.docs_full
+                "内容主库本轮无变更（extracted=0 purged=0），跳过拼音辅库全量重建（保持 {} 篇）",
+                ini_docs
             );
-            String::new()
+            kept_aux = Some((ai, af));
+            skip_aux = true;
         }
-        Err(e) => {
-            tracing::warn!("拼音辅库重建失败（主库可用，拼音降级）：{e}");
-            format!("（拼音辅库失败：{e}）")
+    }
+    let aux_note = if skip_aux {
+        String::new()
+    } else {
+        match findx2_content::build_aux_from_index(&index_bin, use_tmp, |_, _| {
+            !cancel_flag.load(std::sync::atomic::Ordering::Acquire)
+        }) {
+            Ok(st) => {
+                tracing::info!(
+                    "拼音辅库重建完成：{} docs（ini {}/full {}）",
+                    st.docs,
+                    st.docs_ini,
+                    st.docs_full
+                );
+                String::new()
+            }
+            Err(e) => {
+                tracing::warn!("拼音辅库重建失败（主库可用，拼音降级）：{e}");
+                format!("（拼音辅库失败：{e}）")
+            }
         }
     };
     if let Err(e) = cidx.reopen_writer() {
         tracing::warn!("内容索引 writer 恢复失败（增量将不可用）：{e}");
     }
-    let (aux_ini_new, aux_full_new) = findx2_content::open_aux(&index_bin);
+    let (aux_ini_new, aux_full_new) = match kept_aux {
+        Some(pair) => pair,
+        None => findx2_content::open_aux(&index_bin),
+    };
     write_sidecar(&final_cdir, &fingerprint_of(&engine, &index_bin));
     let bytes = dir_size(&final_cdir);
     let stash: Vec<Job> = {

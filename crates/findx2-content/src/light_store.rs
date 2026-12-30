@@ -1585,6 +1585,60 @@ impl LightContentIndex {
         Ok(count)
     }
 
+    /// 与 `for_each_active_doc` 同语义，但按小批并行解压正文（每批内 rayon 并行，
+    /// 批间由调用方串行消费/写库）。
+    ///
+    /// 拼音辅库重建的 60–130s 大块成本是**单线程逐篇 zstd 解压** 1.07M 篇正文；
+    /// 按批并行后既吃满多核，又把同时在内存里的正文限制在一批之内（区别于
+    /// `collect_active_docs_in_snapshot` 一次性收全部正文，会吃掉数 GB）。
+    /// 结果集合与串行遍历完全一致：赢家仍由全局 key 索引决定（同 key 取最大段号、
+    /// 墓碑隐藏），只是解压改成并行的。
+    pub fn for_each_active_doc_batched(
+        &self,
+        batch_docs: usize,
+        mut f: impl FnMut(&[(DocMetaRecord, String)]) -> Result<()>,
+    ) -> Result<u64> {
+        use rayon::prelude::*;
+        self.reload()?;
+        let snapshot = {
+            let state = self.state.read();
+            SnapshotClone::from_state(&state)
+        };
+        let winners = Self::snapshot_winners(&snapshot, None);
+        if winners.is_empty() {
+            return Ok(0);
+        }
+        let mut handles: HashMap<u64, (Arc<LightIndex>, Arc<SegmentMeta>)> = HashMap::new();
+        for (sid, index, meta) in &snapshot.segment_handles {
+            handles
+                .entry(*sid)
+                .or_insert_with(|| (index.clone(), meta.clone()));
+        }
+        let step = batch_docs.max(1);
+        let mut total = 0u64;
+        for chunk in winners.chunks(step) {
+            let parts: Vec<Result<(DocMetaRecord, String)>> = chunk
+                .par_iter()
+                .map(|&(key, sid, doc_id)| {
+                    let Some((index, meta)) = handles.get(&sid) else {
+                        return Err(index_err("拼音辅库批读取缺少段"));
+                    };
+                    let _ = key;
+                    let record = meta.record(doc_id)?;
+                    let text = index.text_for_doc(doc_id)?;
+                    Ok((record, text))
+                })
+                .collect();
+            let mut batch = Vec::with_capacity(parts.len());
+            for part in parts {
+                batch.push(part?);
+            }
+            f(&batch)?;
+            total += batch.len() as u64;
+        }
+        Ok(total)
+    }
+
     pub fn doctext_store(&self) -> &Arc<crate::doctext::DocTextStore> {
         &self.doctext
     }
@@ -2866,21 +2920,16 @@ fn build_pinyin_aux_into(
     let aux_full = crate::index::open_or_create(full_dir)?;
     let mut st = crate::pinyin_aux::AuxStats::default();
     let mut scanned = 0u64;
-    let mut buf: Vec<(DocMetaRecord, String)> = Vec::with_capacity(PINYIN_AUX_CHUNK);
-    main.for_each_active_doc(|record, text| {
-        scanned += 1;
-        if buf.len() < PINYIN_AUX_CHUNK {
-            buf.push((record.clone(), text.to_string()));
-        }
-        if buf.len() >= PINYIN_AUX_CHUNK {
-            flush_pinyin_chunk(&mut buf, &aux_ini, &aux_full, &mut st)?;
-        }
+    // 批内并行解压正文（之前是单线程逐篇 decode 1.07M 篇，约占辅库重建的大头），
+    // 再批内并行换算拼音、批间串行写辅库。批大小固定，峰值内存只与一批有关。
+    main.for_each_active_doc_batched(PINYIN_AUX_CHUNK, |batch| {
+        flush_pinyin_chunk(batch, &aux_ini, &aux_full, &mut st)?;
+        scanned += batch.len() as u64;
         if !progress(scanned, st.docs) {
             return Err(Error::Cancelled);
         }
         Ok(())
     })?;
-    flush_pinyin_chunk(&mut buf, &aux_ini, &aux_full, &mut st)?;
     aux_ini.commit()?;
     aux_full.commit()?;
     let _ = aux_ini.optimize();
@@ -2898,7 +2947,7 @@ fn build_pinyin_aux_into(
 const PINYIN_AUX_CHUNK: usize = 1024;
 
 fn flush_pinyin_chunk(
-    buf: &mut Vec<(DocMetaRecord, String)>,
+    buf: &[(DocMetaRecord, String)],
     aux_ini: &crate::index::ContentIndex,
     aux_full: &crate::index::ContentIndex,
     st: &mut crate::pinyin_aux::AuxStats,
@@ -2927,7 +2976,6 @@ fn flush_pinyin_chunk(
             st.docs += 1;
         }
     }
-    buf.clear();
     Ok(())
 }
 
@@ -3315,6 +3363,74 @@ mod tests {
         );
     }
 
+    /// 手动基准：只跑「重建拼音辅库」本身（不先做采样扫描），用于真实库 A/B。
+    ///
+    /// `FINDX_P2_REAL_CONTENT=D:\FindX\content`（只读主库），`FINDX_P2_AUX_OUT` 输出目录；
+    /// 设 `FINDX_P2_AUX_AB=1` 会在同一次运行里先跑旧的串行读实现，再做等价性核对后
+    /// 跑并行批读取实现，给出同机同语料端到端对比。
+    #[test]
+    #[ignore]
+    fn bench_pinyin_aux_rebuild_only_real_store() {
+        let Ok(dir) = std::env::var("FINDX_P2_REAL_CONTENT") else {
+            println!("跳过：未设 FINDX_P2_REAL_CONTENT");
+            return;
+        };
+        let out = std::env::var("FINDX_P2_AUX_OUT").unwrap_or_else(|_| "D:\\build\\p2-aux-bench".into());
+        let out = Path::new(&out);
+        let ini_dir = out.join("aux-ini");
+        let full_dir = out.join("aux-full");
+        let ab = std::env::var("FINDX_P2_AUX_AB").ok().as_deref() == Some("1");
+        let remove_aux = |ini: &Path, full: &Path| {
+            let _ = fs::remove_dir_all(ini);
+            let _ = fs::remove_dir_all(full);
+        };
+        if ab {
+            remove_aux(&ini_dir, &full_dir);
+            let main = LightContentIndex::open_reader(Path::new(&dir)).unwrap();
+            let aux_ini = open_or_create(&ini_dir).unwrap();
+            let aux_full = open_or_create(&full_dir).unwrap();
+            let mut st = crate::pinyin_aux::AuxStats::default();
+            let mut buf: Vec<(DocMetaRecord, String)> = Vec::with_capacity(PINYIN_AUX_CHUNK);
+            let t = Instant::now();
+            main.for_each_active_doc(|record, text| {
+                buf.push((record.clone(), text.to_string()));
+                if buf.len() >= PINYIN_AUX_CHUNK {
+                    flush_pinyin_chunk(&buf, &aux_ini, &aux_full, &mut st)?;
+                    buf.clear();
+                }
+                Ok(())
+            })
+            .unwrap();
+            flush_pinyin_chunk(&buf, &aux_ini, &aux_full, &mut st).unwrap();
+            aux_ini.commit().unwrap();
+            aux_full.commit().unwrap();
+            let _ = aux_ini.optimize();
+            let _ = aux_full.optimize();
+            aux_ini.commit().unwrap();
+            aux_full.commit().unwrap();
+            println!(
+                "PINYIN_AUX_AB serial: {} ms docs={} ini={} full={}",
+                t.elapsed().as_millis(), st.docs, st.docs_ini, st.docs_full
+            );
+            remove_aux(&ini_dir, &full_dir);
+        }
+        let t = Instant::now();
+        let mut last = 0u64;
+        let st = build_pinyin_aux_from_light_main(Path::new(&dir), &ini_dir, &full_dir, true, &mut |scanned, _| {
+            if scanned / 200_000 != last / 200_000 {
+                last = scanned;
+                println!("  … 已扫 {scanned} 篇");
+            }
+            true
+        })
+        .unwrap();
+        println!(
+            "PINYIN_AUX_AB batched: {} ms docs={} ini={} full={}",
+            t.elapsed().as_millis(), st.docs, st.docs_ini, st.docs_full
+        );
+        remove_aux(&ini_dir, &full_dir);
+    }
+
     /// 手动基准：真实生产库上的拼音辅库成本拆解（只读主库，辅库写临时目录）。
     ///
     /// `FINDX_P2_REAL_CONTENT=D:\FindX\content`（轻量主库目录），可选
@@ -3523,6 +3639,58 @@ mod tests {
             reader.state.read().key_index.get().is_some(),
             "doc_for_key 必须真的走了全局索引，而不是又退回逐段查"
         );
+    }
+
+    /// 拼音辅库用的批读取必须与串行 `for_each_active_doc` 完全同集合同正文：
+    /// 跨段 upsert 取最新段、墓碑隐藏、跨批边界（7 篇/批）不重不漏。
+    #[test]
+    fn batched_active_docs_match_serial_with_upserts_and_tombstones() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("main");
+        let idx = open_or_create(&root).unwrap();
+        for seg in 0..3u64 {
+            for i in 0..20u64 {
+                let frn = seg * 20 + i;
+                idx.index_doc(&meta(frn, "v"), &format!("seg{seg} doc{frn} 空调 系统 报告"))
+                    .unwrap();
+            }
+            idx.commit().unwrap();
+        }
+        idx.index_doc(&meta(5, "v"), "覆盖后的正文 cover v2 绿证").unwrap();
+        idx.commit().unwrap();
+        idx.delete_by_frn("v", 7).unwrap();
+        idx.commit().unwrap();
+        drop(idx);
+        let reader = LightContentIndex::open_reader(&root).unwrap();
+
+        let mut serial: Vec<(u64, String, String)> = Vec::new();
+        reader
+            .for_each_active_doc(|rec, text| {
+                serial.push((doc_key(&rec.volume_id, rec.frn), rec.path.clone(), text.to_string()));
+                Ok(())
+            })
+            .unwrap();
+        let mut batched: Vec<(u64, String, String)> = Vec::new();
+        let n = reader
+            .for_each_active_doc_batched(7, |batch| {
+                for (rec, text) in batch {
+                    batched.push((
+                        doc_key(&rec.volume_id, rec.frn),
+                        rec.path.clone(),
+                        text.clone(),
+                    ));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 59, "60 篇 upsert + 1 墓碑应剩 59 篇");
+        assert_eq!(serial.len(), 59);
+        serial.sort();
+        batched.sort();
+        assert_eq!(batched, serial, "批读取与串行遍历必须逐篇逐字一致");
+        let hit5 = batched.iter().find(|(k, _, _)| *k == doc_key("v", 5)).unwrap();
+        assert!(hit5.2.contains("覆盖后的正文"), "upsert 必须取最新段正文");
+        assert!(batched.iter().all(|(k, _, _)| *k != doc_key("v", 7)), "墓碑文档不能出现");
     }
 
     /// 辅库重建被取消/失败时，**旧辅库必须原样可用**，且不留临时目录。
