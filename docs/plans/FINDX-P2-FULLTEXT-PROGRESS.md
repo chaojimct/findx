@@ -2195,3 +2195,23 @@ powershell -ExecutionPolicy Bypass -File D:\build\p2-migrate-deploy.ps1
 - 17:01 部署 `739026933015BDEA`（细化预热/预取让路版）成功；17:02:07–17:08:25 生产 resync（scan 1,295,619 条、extracted=0）：**在阶段0尾段积压第一小批 32 篇大文件期间复现长尾**：Status `blocking_ms=41372`，`content:有限公司` 7.15s、`content:企业所得税` 75.75s（core 75.7s）、`content:系统` 18.0s；随后恢复正常，构建完成后 `content_state=ready, docs=1,185,604, aux=299,998/299,998, failed=0`。该次数据直接定位根因 1/2 并已完成代码修复（上述）。
 - 最新 `066DF5D9538C78E6` 两次拉起 UAC (`Start-Process -Verb RunAs`) 均返回 `The operation was canceled by the user`，**尚未成功部署到生产**；当前生产运行仍是 `739026933015BDEA`，在无 UAC 权限下无法替换 Program Files 与重启 `FindX2Search`。部署脚本 `D:\build\p2-deploy-buildsearch.ps1` 已就绪，审批 UAC 后约 50s 完成并应重跑 `D:\build\p2-peak-io-test.ps1` 验证尾段不再阻塞。
 - 说明：本轮未改动生产数据目录、未删除任何索引/文档；build 后内容索引 ready、查询基线：q1 `content:有限公司` 约 140–160ms（宽查询 total=3943 并回 200 命中）、q2 `content:企业所得税` 约 35–40ms、q3 `content:系统` 约 60ms；构建期实测脚本与日志在 `D:\build\p2-peak-io*.ps1|log|csv`、`p2-deploy-buildsearch.log`。
+
+## 2026-12-30 18:12 二次长尾根因修复与生产复测（构建高峰 IO 隔离收尾）
+
+### 复测暴露的残留根因
+
+- 17:38 部署 `066DF5D9538C78E6` 后首次 resync 高峰实测仍在 `17:39:14`/`17:39:35` 出现两次约 10.9s 长尾：`content:有限公司` `blocking_ms=10430`、`Status` `blocking_ms=10952`，同一时刻查询核心/格式均未执行（卡在 `hub()` 锁等待），说明上一轮只去掉了 `dir_size` 持锁，但锁内仍有磁盘 IO。
+- 代码核对定位到 `status_snapshot()` 持 `hub()` 锁期间调用 `findx2_content::content_dir_for(&g.index_bin)`（每次读 `<index>.content-dir` 边车文件）及 `aux_dir_for()`（又读两次边车）；全盘扫描/尾段占盘时小文件读取被存储栈拖到 10s 级，直接把同锁上的查询装配/摘要/Status 一起堵住。另发现 `start_incremental_locked` 的 `worker_loop` 回调在 `hub()` 锁内调用 `dir_size(&cdir)`，以及 `init` 持锁调用 `dir_size`，同样存在持锁做目录 IO 风险。
+
+### 修复（提交待推）
+
+- `Manager` 新增 `content_dir: PathBuf` 缓存（init 时在锁外计算后写入；构建成功/指针切换后同步 `final_cdir`），`status_snapshot()` 锁内只 clone 内存字段，不再调用 `content_dir_for`/`aux_dir_for`；辅库路径用无 IO 的 `content_subdir()` 基于缓存拼接。
+- `start_incremental_locked` 改用 `m.content_dir` 缓存，不再持锁读边车；`worker_loop` 回调把 `dir_size(&cdir)` 移到 `hub().lock()` 之外；`init` 的 `dir_size(&cdir)` 移到锁外。
+- 新增单测 `content_subdir_matches_aux_dir_layout` 校验辅库目录拼接口径。
+
+### 校验与生产实测（通过）
+
+- `cargo test -p findx2-service --bins -- --test-threads=1` → **150 passed / 0 failed / 0 ignored**（213.51s）。
+- release 构建成功，哈希前缀 `0C1B7E104E3F6AA7`；18:00 UAC 部署成功，生产 `C:\Program Files\FindX\findx2-service.exe` hash=`0C1B7E104E3F6AA7`（prev `066DF5D9538C78E6`），服务 Running，content_state=ready、failed=0。
+- 18:01:27–18:09:17 生产 resync 高峰复测（`p2-peak-io-test.ps1`，137 个采样，全程 building→ready）：`content:有限公司` min=93 p50=138 p95=272 max=519ms；`content:企业所得税` min=36 p50=42 p95=70 max=322ms；`content:系统` min=61 p50=71 p95=90 max=705ms；**无 10s/秒级长尾**（上一轮最大 10951ms）。构建完成 `docs=1,184,665`、`aux=299,237/299,237`、`failed=0`、`extracted=0`、删除对账 0；日志备份 `D:\build\p2-peak-io-v2.log|csv`（含 10.9s 长尾的 066 版本）、`p2-peak-io.log|csv`（修复版）。
+- 备注：宽查询 `content:有限公司` 基线 p50 仍约 138ms（非几十毫秒），属于后续宽查询 core 路径优化项；本轮修复的是构建高峰秒级长尾与持锁 IO。部署后重启过程中旧/新日志同日时间片段混排，核对时按行号与 PID/上下文区分；未修改生产文档、未删除索引。

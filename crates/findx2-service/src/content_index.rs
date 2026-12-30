@@ -337,6 +337,10 @@ struct BuildProgress {
 
 struct Manager {
     index_bin: PathBuf,
+    /// 内容目录缓存（`content_dir_for(index_bin)`，可能来自边车文件）。
+    /// 不能在 `hub()` 锁内调用 `content_dir_for`：它每次都会读边车文件，
+    /// 构建期磁盘被占满时会把持锁线程堵十秒以上，连带卡死查询与 Status。
+    content_dir: PathBuf,
     engine: Option<Arc<SearchEngine>>,
     index: Option<Arc<findx2_content::ContentIndex>>,
     /// 最近一次构建请求的开关：OCR 回填沿用，避免用户关掉 PDF 后被回填打开。
@@ -375,6 +379,7 @@ impl Manager {
     fn new() -> Self {
         Self {
             index_bin: PathBuf::new(),
+            content_dir: PathBuf::new(),
             engine: None,
             index: None,
             last_max_mb: 0,
@@ -460,6 +465,14 @@ fn dir_size(dir: &Path) -> u64 {
         }
     }
     total
+}
+
+/// 拼接辅库目录后缀（`D:\FindX\content` + `.pinyin-full`），与
+/// `findx2_content::aux_dir_for` 同口径，但不读边车文件，可在状态快照里零 IO 使用。
+fn content_subdir(dir: &Path, suffix: &str) -> PathBuf {
+    let mut s = dir.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
 }
 
 /// 辅库磁盘占用缓存（不放进 hub 锁里做磁盘 I/O）。
@@ -621,7 +634,12 @@ fn start_incremental_locked(
     }
     let (tx, rx) = std::sync::mpsc::channel::<Vec<Job>>();
     m.tx = Some(tx);
-    let cdir = findx2_content::content_dir_for(&m.index_bin);
+    // 用 Manager 已缓存的目录，避免在 hub 锁内读 `<index>.content-dir` 边车。
+    let cdir = if m.content_dir.as_os_str().is_empty() {
+        findx2_content::content_dir_for(&m.index_bin)
+    } else {
+        m.content_dir.clone()
+    };
     std::thread::Builder::new()
         .name("findx2-content-index".into())
         .spawn(move || {
@@ -629,9 +647,12 @@ fn start_incremental_locked(
             // 不拖累同进程的查询线程；原来进程级优先级降级已移除。
             findx2_content::guard::lower_current_thread_priority();
             worker_loop(engine, index, aux_ini, aux_full, rx, move |docs| {
+                // `dir_size` 是递归目录 IO，必须先做完再锁 hub；以前在锁内扫描，
+                // 磁盘被构建占满时会卡住同锁上的查询与 Status。
+                let bytes = dir_size(&cdir);
                 if let Ok(mut g) = hub().lock() {
                     g.docs = docs;
-                    g.bytes = dir_size(&cdir);
+                    g.bytes = bytes;
                 }
             });
         })
@@ -645,6 +666,7 @@ pub(crate) fn init(index_bin: &std::path::Path, engine: Arc<SearchEngine>) -> bo
     findx2_content::guard::set_priority_probe(search_priority_active);
     // 顺手清理历史残留的 promote 备份（best-effort，失败不管）。
     let cdir = findx2_content::content_dir_for(index_bin);
+    let cdir_bytes = dir_size(&cdir);
     if let Ok(rd) = std::fs::read_dir(&cdir) {
         for ent in rd.flatten() {
             let p = ent.path();
@@ -659,6 +681,7 @@ pub(crate) fn init(index_bin: &std::path::Path, engine: Arc<SearchEngine>) -> bo
     let mut m = hub().lock().expect("content hub 锁中毒");
     stop_incremental_locked(&mut m);
     m.index_bin = index_bin.to_path_buf();
+    m.content_dir = cdir.clone();
     m.engine = Some(engine.clone());
     m.stash.clear();
     if let Ok(mut d) = dirty_map().lock() {
@@ -705,7 +728,7 @@ pub(crate) fn init(index_bin: &std::path::Path, engine: Arc<SearchEngine>) -> bo
         write_sidecar(&cdir, &fp_now);
     }
     m.docs = cidx.num_docs();
-    m.bytes = dir_size(&cdir);
+    m.bytes = cdir_bytes;
     m.entry_total = fp_now.entry_count as u64;
     m.index = Some(cidx.clone());
     // 拼音辅库：版本一致才挂载，否则视为未建（查询降级，不报错）。
@@ -1639,9 +1662,7 @@ pub(crate) fn status_snapshot() -> ContentStatusSnapshot {
             skipped,
             failed,
             error,
-            content_dir: findx2_content::content_dir_for(&g.index_bin)
-                .display()
-                .to_string(),
+            content_dir: g.content_dir.display().to_string(),
             aux_ini_docs: g.aux_ini.as_ref().map(|a| a.num_docs()).unwrap_or(0),
             aux_ini_bytes: 0,
             aux_full_docs: g.aux_full.as_ref().map(|a| a.num_docs()).unwrap_or(0),
@@ -1651,11 +1672,11 @@ pub(crate) fn status_snapshot() -> ContentStatusSnapshot {
         let ini_dir = g
             .aux_ini
             .as_ref()
-            .map(|_| findx2_content::aux_dir_for(&g.index_bin, findx2_content::AUX_INITIALS_SUFFIX));
+            .map(|_| content_subdir(&g.content_dir, findx2_content::AUX_INITIALS_SUFFIX));
         let full_dir = g
             .aux_full
             .as_ref()
-            .map(|_| findx2_content::aux_dir_for(&g.index_bin, findx2_content::AUX_FULL_SUFFIX));
+            .map(|_| content_subdir(&g.content_dir, findx2_content::AUX_FULL_SUFFIX));
         (snap, allow_aux_io, ini_dir, full_dir)
     };
     snap.aux_ini_bytes = ini_dir
@@ -3801,6 +3822,7 @@ fn run_build(
         }
         g.build = None;
         g.build_tmp = None;
+        g.content_dir = final_cdir.clone();
         g.index = Some(cidx.clone());
         g.aux_ini = aux_ini_new.map(Arc::new);
         g.aux_full = aux_full_new.map(Arc::new);
@@ -4915,6 +4937,21 @@ mod w6_dirty_tests {
         assert_eq!(aux_dir_bytes_cached(td.path(), false), 1234);
         let missing = td.path().join("cache-not-populated-yet");
         assert_eq!(aux_dir_bytes_cached(&missing, false), 0);
+    }
+
+    #[test]
+    fn content_subdir_matches_aux_dir_layout() {
+        let td = tempfile::tempdir().unwrap();
+        let base = td.path().join("content");
+        let ini = content_subdir(&base, findx2_content::AUX_INITIALS_SUFFIX);
+        let full = content_subdir(&base, findx2_content::AUX_FULL_SUFFIX);
+        let expect = |suffix: &str| {
+            let mut s = base.as_os_str().to_owned();
+            s.push(suffix);
+            PathBuf::from(s)
+        };
+        assert_eq!(ini, expect(findx2_content::AUX_INITIALS_SUFFIX));
+        assert_eq!(full, expect(findx2_content::AUX_FULL_SUFFIX));
     }
 }
 
