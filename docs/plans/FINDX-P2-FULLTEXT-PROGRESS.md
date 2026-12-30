@@ -2048,3 +2048,28 @@ powershell -ExecutionPolicy Bypass -File D:\build\p2-migrate-deploy.ps1
 3) 若触发全量重建，对比生产辅库重建从 ~133s 降到 ~81s 量级。
 
 **下一项**：WinShun 同机同口径 A/B、安装器进度页、`excluded_count` 差 183 条对账。
+## 2026-12-30 15:16 拼音辅库并行重建 + resync 跳过优化上线（生产 `01082008AFCF22E8`）
+
+- **执行**：用户在场点 UAC，运行 `D:\build\p2-deploy-pinyin.ps1`（只换 exe，无索引迁移/无数据改动）。
+  日志 `D:\build\p2-deploy-pinyin.log`：`deploy exit=0 elapsed=45s`。
+- **上线前后**：exe 哈希 `3D4CDA5F0A7CEB9F` → **`01082008AFCF22E8`**（60,100,608 B），
+  `.prev` 回退点 = `3D4CDA5F0A7CEB9F`；服务 `Running`，PID 17092，刚启动 WS 717MB / Private 87MB。
+- **上线后状态（只读管道 `status`）**：`content_state=ready`、`content_docs=1,073,969`、
+  `content_failed=0`、`content_aux_ini_docs=273,444` / `content_aux_full_docs=273,444`（辅库完整可读）。
+- **上线后查询回归（`p2-total.ps1 -Limit 200`）**：重启后首轮冷页 `企业所得税` 1774ms、`有限公司` 2916ms
+  （首轮冷缓存口径，非本改动引入）；随后两次测量：
+
+| 查询 | total | 第二轮 | 第三轮 |
+|---|---|---|---|
+| content:企业所得税 | 44–45（增量 churn） | 69ms | 49ms |
+| content:有限公司 | 4,603 | 2ms | 104ms |
+| content:系统 | 25,121–25,122 | 90ms | 70ms |
+| content:合同 | 5,058–5,059 | 69ms | 45ms |
+
+  查询路径本改动未触碰（只改辅库重建与无变更跳过），时延波动为重启后页缓存/增量追平噪声。
+- **验证边界**：「resync 无变更跳过辅库重建」与「辅库并行读 115s→81s」已由单测与离线基准锁死
+  （`findx2-content` 171 passed / `findx2-service` 144 passed）；本轮未触发生产重建，待下一次正常
+  resync/重建时从 `service.log` 核对「跳过拼音辅库全量重建」日志或新墙钟。
+- **回退点**：`C:\Program Files\FindX\findx2-service.exe.prev` = `3D4CDA5F0A7CEB9F`。
+
+**剩余 P2 收尾项**：WinShun 同机同口径 A/B、安装器进度页、`excluded_count` 差 183 条对账。
