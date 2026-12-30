@@ -833,6 +833,9 @@ pub struct LightContentIndex {
     writer_released: AtomicBool,
     read_only: bool,
     snippets: Mutex<SnippetCache>,
+    /// 摘要慢文件黑名单：解压/解析一次超过 `SNIPPET_SLOW_MS` 的文档记入，
+    /// 后续查询直接跳过（列表摘要宁缺勿慢，单条补取走单窗路径）。
+    snippet_slow: Mutex<HashSet<u64>>,
     text_cache: Mutex<TextCache>,
     doctext: Arc<crate::doctext::DocTextStore>,
 }
@@ -893,6 +896,7 @@ impl LightContentIndex {
             writer_released: AtomicBool::new(read_only),
             read_only,
             snippets: Mutex::new(SnippetCache::new()),
+            snippet_slow: Mutex::new(HashSet::new()),
             text_cache: Mutex::new(TextCache::default()),
             doctext,
         })
@@ -2294,43 +2298,50 @@ impl LightContentIndex {
         if keys.is_empty() || cap == 0 {
             return Ok(out);
         }
-        let started = Instant::now();
         let terms = crate::index::content_needles(query_text);
         if terms.is_empty() {
             return Ok(out);
         }
         let _ = self.reload();
-        for key in keys.iter().take(cap) {
-            if started.elapsed().as_millis() as u64 >= SNIPPET_LIST_BUDGET_MS {
-                break;
-            }
-            let ckey = (*key, query_text.to_string(), window_idx);
-            if let Some(hit) = self.snippets.lock().get(&ckey) {
-                out.insert(*key, hit);
-                continue;
-            }
-            let state = self.state.read();
-            let Some((sid, doc_id)) = Self::lookup_in_state(&state, *key) else {
-                continue;
-            };
-            let Some(seg) = Self::find_segment(&state, sid) else {
-                continue;
-            };
-            let Ok(record) = seg.meta.record(doc_id) else {
-                continue;
-            };
-            if record.size > SNIPPET_LIST_MAX_BYTES {
-                continue;
-            }
-            let Ok(text) = seg.index.text_for_doc(doc_id) else {
-                continue;
-            };
-            drop(state);
-            let Some(v) = build_snippet(&text, query_text, &terms, window_idx) else {
-                continue;
-            };
-            self.snippets.lock().put(ckey, v.clone());
-            out.insert(*key, v);
+        // 并行取摘要：单篇要整篇解压再定位命中（实测大 docx 单篇数以百毫秒），
+        // 串行 10 篇就是 500ms 长尾（`content:zhangsan` 历史 format_ms=559）。
+        // 每篇独立只读，par_iter 安全；`cap` 已按页大小截断；超时单篇会被拉黑。
+        let cand: Vec<u64> = keys.iter().take(cap.min(SNIPPET_PAR_MAX)).copied().collect();
+        let hit: Vec<(u64, (String, usize, usize))> = cand
+            .par_iter()
+            .filter_map(|key| {
+                if self.snippet_slow.lock().contains(key) {
+                    return None;
+                }
+                let ckey = (*key, query_text.to_string(), window_idx);
+                if let Some(hit) = self.snippets.lock().get(&ckey) {
+                    return Some((*key, hit));
+                }
+                let t0 = Instant::now();
+                let state = self.state.read();
+                let (sid, doc_id) = Self::lookup_in_state(&state, *key)?;
+                let seg = Self::find_segment(&state, sid)?;
+                let record = seg.meta.record(doc_id).ok()?;
+                if record.size > SNIPPET_LIST_MAX_BYTES {
+                    return None;
+                }
+                let text = seg.index.text_for_doc(doc_id).ok()?;
+                drop(state);
+                let v = build_snippet(&text, query_text, &terms, window_idx)?;
+                if t0.elapsed().as_millis() as u64 > SNIPPET_SLOW_MS {
+                    // 一篇慢文档会把整页摘要拖成几百毫秒：记入黑名单，永久跳过。
+                    self.snippet_slow.lock().insert(*key);
+                    return None;
+                }
+                Some((*key, v))
+            })
+            .collect();
+        for (key, v) in hit {
+            // 摘要一律进缓存：超预算也不能不缓存，否则同一查询每次都要重算。
+            self.snippets
+                .lock()
+                .put((key, query_text.to_string(), window_idx), v.clone());
+            out.insert(key, v);
         }
         Ok(out)
     }
@@ -2825,22 +2836,31 @@ fn pinyin_candidates_in_segment(
         return Ok(union);
     }
     if terms.len() > 1 {
-        let mut union = Vec::new();
-        let mut seen = HashSet::new();
+        // 多词条按 AND 求交：`ma chun tian` 要求三个音节都在同一篇。
+        // （旧实现是并集，等于「任一音节命中」，宽泛到失去判别力。）
+        let mut acc: Option<HashSet<u32>> = None;
         for t in terms {
-            for d in prefix_candidate_docs(seg, t, cap)? {
-                if seen.insert(d) {
-                    union.push(d);
-                    if union.len() >= cap {
-                        return Ok(union);
-                    }
-                }
+            let set: HashSet<u32> = prefix_candidate_docs(seg, t, cap)?.into_iter().collect();
+            let next: HashSet<u32> = match acc {
+                None => set,
+                Some(prev) => prev.intersection(&set).copied().collect(),
+            };
+            let empty = next.is_empty();
+            acc = Some(next);
+            if empty {
+                break;
             }
         }
-        return Ok(union);
+        let mut v: Vec<u32> = acc.unwrap_or_default().into_iter().collect();
+        v.sort_unstable();
+        return Ok(v);
     }
     let t = &terms[0];
-    let Some((heads, tail)) = crate::pinyin_aux::split_pinyin_query(t) else {
+    let Some((heads, tail)) = crate::pinyin_aux::split_pinyin_query(t).or_else(|| {
+        // 首字母 + 全拼混写（`mchuntian`）：严格切分失败时按宽松切分再试一次，
+        // 单字母音节在下面按前缀展开（`m` → ma/me/mi…），保住召回。
+        crate::pinyin_aux::split_pinyin_query_loose(t)
+    }) else {
         return prefix_candidate_docs(seg, t, cap);
     };
     if heads.is_empty() || (heads.len() < 2 && tail.is_empty()) {
@@ -2913,25 +2933,54 @@ fn fuzzy_eq(a: &str, b: &str) -> bool {
             .any(|v| *v == a)
 }
 
+/// 首字母音节（长度 1）按前缀比，完整音节按模糊音比。
+fn head_matches_token(tok: &str, head: &str) -> bool {
+    if head.chars().count() == 1 {
+        return tok.starts_with(head)
+            || crate::pinyin_aux::fuzzy_variants(head)
+                .iter()
+                .any(|v| tok.starts_with(v));
+    }
+    fuzzy_eq(tok, head)
+}
+
 fn pinyin_text_score(text: &str, terms: &[String], for_full: bool) -> Option<f32> {
     let toks: Vec<&str> = text.split_whitespace().collect();
     if toks.is_empty() {
         return None;
     }
-    if !for_full || terms.len() > 1 {
+    if !for_full {
+        // 首字母侧：每个词条都要在该篇首字母串里出现（AND）。
         let mut score = 0.0f32;
         for q in terms {
             if toks.iter().any(|t| t.starts_with(q.as_str())) {
                 score += 1.0;
+            } else {
+                return None;
+            }
+        }
+        return (score > 0.0).then_some(score);
+    }
+    if terms.len() > 1 {
+        // 全拼多词条（`ma chun tian`）：全部命中才算，得分 = 命中音节数。
+        let mut score = 0.0f32;
+        for q in terms {
+            if toks.iter().any(|t| t.starts_with(q.as_str())) {
+                score += 1.0;
+            } else {
+                return None;
             }
         }
         return (score > 0.0).then_some(score);
     }
     let q = &terms[0];
-    if let Some((heads, tail)) = crate::pinyin_aux::split_pinyin_query(q) {
+    // 严格切分失败时用宽松切分（首字母+全拼混写，`mchuntian`）。
+    let split = crate::pinyin_aux::split_pinyin_query(q)
+        .or_else(|| crate::pinyin_aux::split_pinyin_query_loose(q));
+    if let Some((heads, tail)) = split {
         if !heads.is_empty() && (heads.len() >= 2 || !tail.is_empty()) {
             if tail.is_empty() {
-                // 严格连续音节序列（模糊音逐音节展开）。
+                // 连续音节序列（单字母按前缀、完整音节按模糊音）。
                 if toks.len() < heads.len() {
                     return None;
                 }
@@ -2940,7 +2989,7 @@ fn pinyin_text_score(text: &str, terms: &[String], for_full: bool) -> Option<f32
                     if heads
                         .iter()
                         .enumerate()
-                        .all(|(j, h)| fuzzy_eq(toks[i + j], h))
+                        .all(|(j, h)| head_matches_token(toks[i + j], h))
                     {
                         matched = true;
                         break;
@@ -2948,10 +2997,10 @@ fn pinyin_text_score(text: &str, terms: &[String], for_full: bool) -> Option<f32
                 }
                 return matched.then_some(1.0);
             }
-            // 尾部半音节：所有 heads 存在（模糊音）+ 某个 token 以 tail 为前缀。
+            // 尾部半音节：所有 heads 存在 + 某个 token 以 tail 为前缀。
             let all_heads = heads
                 .iter()
-                .all(|h| toks.iter().any(|t| fuzzy_eq(t, h)));
+                .all(|h| toks.iter().any(|t| head_matches_token(t, h)));
             let tail_ok = toks.iter().any(|t| t.starts_with(tail.as_str()));
             return (all_heads && tail_ok).then_some(1.0);
         }
@@ -3108,6 +3157,14 @@ fn build_pinyin_aux_into(
 /// 写库要拿段锁、顺序追加，并行写只会互相排队。1024 篇约 2–5MB 正文，
 /// 解压后铺给 rayon 足够均衡，又不至于把常驻内存抬高（目标 300–400MB）。
 const PINYIN_AUX_CHUNK: usize = 1024;
+
+/// 列表摘要并行上限：单篇整篇解压约几十毫秒，一次最多并行这么多种子，
+/// 再多的条目走缓存/后续滚动，避免首屏被摘要生成拖成半秒。
+const SNIPPET_PAR_MAX: usize = 32;
+
+/// 单篇摘要耗时上限（毫秒）：超过即记入慢文件黑名单并跳过。
+/// 合版 docx / 大 xlsx 单篇解压可达数百毫秒，一篇就能把整页拖到 400ms+。
+const SNIPPET_SLOW_MS: u64 = 120;
 
 fn flush_pinyin_chunk(
     buf: &[(DocMetaRecord, String)],

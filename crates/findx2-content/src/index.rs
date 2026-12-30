@@ -128,12 +128,13 @@ pub enum MatchMode {
     Any,
 }
 /// 列表摘要单文件上限（字节）：超过直接缺席、选中后单窗补取。
-/// 实测 18MB xlsx 解析一次约 25 秒、7.6MB js 约 5 秒——列表装配等不起；
-/// 4MB 以下 office/文本通常在数百毫秒内完成。
-pub const SNIPPET_LIST_MAX_BYTES: u64 = 4 << 20;
-/// 列表摘要全局预算（毫秒）：`snippets_for_keys_windowed` 逐 key 检查，
-/// 超时即停（剩下的行懒取），保证搜索 format 阶段不拖过 GUI 超时。
-pub const SNIPPET_LIST_BUDGET_MS: u64 = 1000;
+/// 实测 18MB xlsx 解析 25s、7.6MB js 5s、合版 docx（多 XML + 图）单篇 300ms+，
+/// 即使并行，一篇慢文档就能把整页摘要拖到 400ms（`content:zhangsan` format 322ms）。
+/// 收到 256KB：文本/小档仍给摘要，大 office 一律跳过——列表要「快」而不是「满」。
+pub const SNIPPET_LIST_MAX_BYTES: u64 = 256 << 10;
+/// 列表摘要全局预算（毫秒）：单篇耗时超它即拉黑（见 `SNIPPET_SLOW_MS`），
+/// 保证搜索 format 阶段不被个别大文档反复拖慢。
+pub const SNIPPET_LIST_BUDGET_MS: u64 = 250;
 
 /// 索引目录里的版本标记文件（tantivy 自家 meta.json 之外，我方 schema 版本）。
 const SCHEMA_VERSION_FILE: &str = "schema_version.json";
