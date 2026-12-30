@@ -114,15 +114,33 @@ struct Job {
 struct DirtyDoc {
     last_event_ms: u64,
     close_ms: Option<u64>,
+    /// 还有未完成的活（在增量队列里，或抽取失败待重试）。`false` 表示索引已跟上，
+    /// 下一次 commit 就可以把它清掉——纯 CLOSE 唤醒、以及已处理完的条目靠这个收敛。
+    pending: bool,
+    /// 连续抽取/写入失败次数，超过 `DIRTY_MAX_FAILS` 就放弃脏标记。
+    fails: u8,
 }
 
 /// 脏集合容量上限（防极端风暴常驻无限增长；超限丢最旧事件，索引最终仍由正常 worker 收敛）。
 const DIRTY_CAP: usize = 8192;
 /// CLOSE 后等待写句柄完全落稳再 commit（1–2 s settle 口径内）。
 const CLOSE_SETTLE_MS: u64 = 1200;
+/// 同一 FRN 连续抽取失败多少次后放弃脏标记。
+///
+/// 抽取失败的典型原因是文件正被独占写入（另存中）、加密/损坏。不设上限的话，
+/// 这些 FRN 会永久留在脏集里：每次查询都要为它们付解析 + 随机 IO，脏集只增不减
+///（生产实测长期积压 700–1000 条）。放弃标记后，文件下次变更会重新入队。
+const DIRTY_MAX_FAILS: u8 = 4;
 /// 单次搜索最多直读的脏文档数 / 总时间预算 / 单文件大小上限（避免慢盘长尾拖死搜索）。
-const DIRTY_DIRECT_MAX_FILES: usize = 8;
-const DIRTY_DIRECT_BUDGET_MS: u64 = 12;
+///
+/// 预算是"硬"的：每个脏文件都要现场抽取正文（一份几 MB 的 docx 就要十几毫秒），
+/// 单个文件的抽取不受预算打断，所以文件数要压得很低——查得慢在这里是必然的，
+/// 宁可少验证几个，也不能让一次搜索被两三个大文档拖到几十毫秒。
+const DIRTY_DIRECT_MAX_FILES: usize = 3;
+const DIRTY_DIRECT_BUDGET_MS: u64 = 6;
+/// 脏直读的单文件上限：只验证"小文本"（笔记/源码/小 docx）。一份 4.8MB 的日志
+/// 单次抽取就要 30ms，一次搜索被它拖死——这类文件交给后台增量（保存后 1–2 s 入库）。
+const DIRTY_DIRECT_MAX_BYTES: u64 = 1 * 1024 * 1024;
 
 /// 增量每批 commit 都会落一个新段。段数超过这个阈值就后台做一次分层合并，
 /// 否则一天编辑下来段数会从十几涨到几百（实测 15 → 437），冷启动触页与
@@ -226,16 +244,14 @@ fn maybe_spawn_segment_merge(index: &Arc<findx2_content::ContentIndex>) {
         CONTENT_MERGE_IN_FLIGHT.store(false, Ordering::SeqCst);
     }
 }
-/// 单文件直读上限。超过这个体积的脏文件不再现场解压：它必然早已被增量 worker 写进索引，
-/// 而现场解压一个 32MB 的 pdf/docx 就要几百毫秒，会把每条查询都拖慢。
-const DIRTY_DIRECT_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// 单文件直读上限见上方 `DIRTY_DIRECT_MAX_BYTES`（1MB）。
 
 fn dirty_map() -> &'static Mutex<HashMap<(u8, u64), DirtyDoc>> {
     static D: OnceLock<Mutex<HashMap<(u8, u64), DirtyDoc>>> = OnceLock::new();
     D.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn mark_dirty(volume: u8, frn: u64, close: bool) {
+fn mark_dirty(volume: u8, frn: u64, close: bool, pending: bool) {
     let now = now_unix_ms();
     let Ok(mut d) = dirty_map().lock() else { return };
     if !d.contains_key(&(volume, frn)) && d.len() >= DIRTY_CAP {
@@ -247,10 +263,15 @@ fn mark_dirty(volume: u8, frn: u64, close: bool) {
     let e = d.entry((volume, frn)).or_insert(DirtyDoc {
         last_event_ms: now,
         close_ms: None,
+        pending,
+        fails: 0,
     });
     e.last_event_ms = now;
     if close {
         e.close_ms = Some(now);
+    }
+    if pending {
+        e.pending = true;
     }
 }
 
@@ -260,16 +281,37 @@ fn dirty_clear(volume: u8, frn: u64) {
     }
 }
 
-/// 清除已提交的脏条目：只删 `last_event_ms <= cutoff` 且已收到 CLOSE（或 cutoff 前无新事件）的。
-fn dirty_clear_before(cutoff_ms: u64, touched: &[(u8, u64)]) {
-    let Ok(mut d) = dirty_map().lock() else { return };
-    for key in touched {
-        if let Some(e) = d.get(key) {
-            if e.last_event_ms <= cutoff_ms {
-                d.remove(key);
-            }
+/// worker 已把该 FRN 处理完（写入或确认无需写入）：条目不再"待处理"。
+fn dirty_mark_done(volume: u8, frn: u64) {
+    if let Ok(mut d) = dirty_map().lock() {
+        if let Some(e) = d.get_mut(&(volume, frn)) {
+            e.pending = false;
+            e.fails = 0;
         }
     }
+}
+
+/// worker 处理失败：计次。达到 `DIRTY_MAX_FAILS` 就放弃这个脏标记（返回 true），
+/// 否则它会在脏集里永驻，把每次查询都拖上一个失败文件。
+fn dirty_note_fail(volume: u8, frn: u64) -> bool {
+    let Ok(mut d) = dirty_map().lock() else { return false };
+    let Some(e) = d.get_mut(&(volume, frn)) else { return false };
+    e.fails = e.fails.saturating_add(1);
+    if e.fails >= DIRTY_MAX_FAILS {
+        d.remove(&(volume, frn));
+        return true;
+    }
+    false
+}
+
+/// commit 成功后收敛脏集：凡是 `last_event_ms <= cutoff` 且没有待处理活的条目都清掉。
+///
+/// 早期版本只清"本批真正 apply 过的 key"（touched），于是两类条目永远清不掉：
+/// ① 只收到 CLOSE、没有 Create/Data 的（保存即写，commit 唤醒时不重抽）；
+/// ② 抽取失败/目标已消失的。它们日积月累就是生产上那 700–1000 条常驻脏集。
+fn dirty_clear_settled(cutoff_ms: u64) {
+    let Ok(mut d) = dirty_map().lock() else { return };
+    d.retain(|_, e| !(e.last_event_ms <= cutoff_ms && !e.pending));
 }
 
 fn dirty_snapshot() -> Vec<((u8, u64), DirtyDoc)> {
@@ -292,7 +334,9 @@ fn dirty_close_deadline(volume: u8, frn: u64) -> Option<u64> {
 
 /// W6：USN CLOSE 到达（run.rs 在 flush 同批命名空间事件后调用）。
 pub(crate) fn notify_close(volume: u8, frn: u64) {
-    mark_dirty(volume, frn, true);
+    // 纯 CLOSE（同批没有 Create/Data）：正文变化已经由前面的 Upsert 处理过，
+    // 这里只标记"写完了、可以提交"，`pending=false` 让它随下一次 commit 收敛。
+    mark_dirty(volume, frn, true, false);
     // 把 worker 从 recv_timeout 立即叫醒；worker 会在 settle 期限后 commit。
     if let Ok(g) = hub().lock() {
         if g.state == StateKind::Building {
@@ -884,6 +928,16 @@ fn resolve_dirty_target(engine: &SearchEngine, volume: u8, frn: u64) -> Option<(
             return None;
         }
         let path = g.entry_display_path(idx).ok()?;
+        // 内容作用域已排除的路径（FindX 自身数据/日志目录、AppData 缓存等）本来就不该有
+        // 内容条目：不进候选，否则查询线程会去现场抽取一个"根本不会被索引"的文件。
+        // 生产上 service.log（4.8MB，每写一行就产生一次 USN 事件）就是这样被反复抽取
+        // 30ms 的——查询写日志 → 日志变脏 → 下次查询又抽它，形成自我喂养的抖动。
+        if g.matcher
+            .as_ref()
+            .is_some_and(|m| m.is_excluded(&path, findx2_policy::Scope::Content))
+        {
+            return None;
+        }
         return Some((volume_key_for(&v.volume_id, i), path));
     }
     None
@@ -924,18 +978,31 @@ fn apply_dirty_overlay(
         let lower = match dirty_cached_text(path, mtime_ticks, md.len()) {
             Some(Some(t)) => t,
             Some(None) => continue,
-            None => match findx2_content::extract_text(path) {
-                Ok(t) => {
-                    let lower = Arc::new(t.text.to_lowercase());
-                    dirty_store_text(path, mtime_ticks, md.len(), Some(lower.clone()));
-                    lower
+            None => {
+                let t_extract = Instant::now();
+                match findx2_content::extract_text(path) {
+                    Ok(t) => {
+                        let lower = Arc::new(t.text.to_lowercase());
+                        dirty_store_text(path, mtime_ticks, md.len(), Some(lower.clone()));
+                        let us = t_extract.elapsed().as_micros() as u64;
+                        if us >= 5_000 {
+                            tracing::info!(
+                                kind = "dirty_extract",
+                                path = %path.display(),
+                                bytes = md.len(),
+                                us,
+                                "脏文档直读抽取偏慢"
+                            );
+                        }
+                        lower
+                    }
+                    Err(_) => {
+                        // 负缓存：解析失败的文件（加密/扫描件/worker 失败）不要每次查询都重抽一遍。
+                        dirty_store_text(path, mtime_ticks, md.len(), None);
+                        continue;
+                    }
                 }
-                Err(_) => {
-                    // 负缓存：解析失败的文件（加密/扫描件/worker 失败）不要每次查询都重抽一遍。
-                    dirty_store_text(path, mtime_ticks, md.len(), None);
-                    continue;
-                }
-            },
+            }
         };
         checked += 1;
         if direct_text_matches_lower(&lower, query, mode) {
@@ -993,10 +1060,16 @@ impl findx2_core::ContentSearch for DirtyContentSearch {
         // 解析上限：脏集合可能有几百上千条（今天编辑/重建的残留），逐条 `resolve_dirty_target`
         // 是「查 FRN → 拼全路径」的随机访问，实测每条 0.2–1ms；只看前若干个就够，
         // 否则每条查询都要为几十万条无关脏文件付固定成本。
-        const DIRTY_RESOLVE_ATTEMPTS: usize = 8;
+        const DIRTY_RESOLVE_ATTEMPTS: usize = 6;
+        // 解析也要有预算：`resolve_dirty_target` 是「查 FRN → 拼全路径」，脏条目多时
+        // 光解析就能吃掉十几毫秒，而这一步在 overlay 预算之外。
+        const DIRTY_RESOLVE_BUDGET_MS: u64 = 3;
         let mut attempts = 0usize;
         for ((vol, frn), _) in dirty {
-            if candidates.len() >= DIRTY_DIRECT_MAX_FILES || attempts >= DIRTY_RESOLVE_ATTEMPTS {
+            if candidates.len() >= DIRTY_DIRECT_MAX_FILES
+                || attempts >= DIRTY_RESOLVE_ATTEMPTS
+                || t_resolve.elapsed().as_millis() as u64 > DIRTY_RESOLVE_BUDGET_MS
+            {
                 break;
             }
             attempts += 1;
@@ -1014,9 +1087,10 @@ impl findx2_core::ContentSearch for DirtyContentSearch {
         if !candidates.is_empty() {
             apply_dirty_overlay(&mut hits, &candidates, query, mode, limit);
         }
-        // 搜索结束后触发一次提前 commit（不重抽，只唤醒 worker）。
-        request_commit_wake();
         let overlay_ms = t1.elapsed().as_millis();
+        // 搜索结束后触发一次提前 commit（不重抽，只唤醒 worker）。不放进 overlay 计时：
+        // 它是跨线程投递，不是本次查询的正文成本。
+        request_commit_wake();
         if inner_ms + overlay_ms + resolve_ms >= 20 {
             tracing::info!(
                 kind = "content_search_slow",
@@ -1366,10 +1440,7 @@ pub(crate) fn notify_applied(volume: u8, events: &[ChangeEvent]) {
             ChangeEvent::DataOrMeta { file_id, .. } => Some((*file_id, JobKind::Upsert)),
             _ => None,
         })
-        .map(|(frn, kind)| {
-            mark_dirty(volume, frn, false);
-            Job { volume, frn, kind }
-        })
+        .map(|(frn, kind)| Job { volume, frn, kind })
         .collect();
     if jobs.is_empty() {
         return;
@@ -1380,6 +1451,11 @@ pub(crate) fn notify_applied(volume: u8, events: &[ChangeEvent]) {
     };
     if g.state == StateKind::Building {
         if g.stash.len() + jobs.len() <= STASH_CAP {
+            // 只有真正进了暂存区的 job 才标脏：被丢弃的 job 不会有人处理，
+            // 标脏只会让这些 FRN 永久驻留脏集（查询侧每次都为它们付费）。
+            for j in &jobs {
+                mark_dirty(volume, j.frn, false, true);
+            }
             g.stash.extend(jobs);
         } else {
             g.stash_dropped += jobs.len() as u64;
@@ -1395,9 +1471,14 @@ pub(crate) fn notify_applied(volume: u8, events: &[ChangeEvent]) {
     };
     // 无界队列：只有接收端（worker）已退出才会失败——真正异常，留计数可观测。
     let n = jobs.len();
+    let frns: Vec<u64> = jobs.iter().map(|j| j.frn).collect();
     if tx.send(jobs).is_err() {
         g.dropped_batches += 1;
         tracing::warn!("内容索引增量线程已退出：丢弃 {n} 条增量（重建可自愈）");
+    } else {
+        for frn in frns {
+            mark_dirty(volume, frn, false, true);
+        }
     }
 }
 
@@ -3921,9 +4002,25 @@ fn worker_loop(
     let mut upserts = 0u64;
     let mut deletes = 0u64;
     let mut failed = 0u64;
+    let mut abandoned = 0u64;
+    // 脏集/增量健康度：5 分钟一行，作为长期可观测口径（脏集只增不减时一眼能看出来）。
+    let mut last_stat = Instant::now();
     loop {
         // S4：交互搜索活跃/刚结束时，增量 worker 在批边界让路（最多 1.5s），避免抢盘抢 CPU。
         findx2_content::guard::yield_to_search(1500);
+        if last_stat.elapsed() >= Duration::from_secs(300) {
+            let dirty = dirty_map().lock().map(|d| d.len()).unwrap_or(0);
+            tracing::info!(
+                kind = "content_dirty",
+                dirty,
+                upserts,
+                deletes,
+                failed,
+                abandoned,
+                "内容增量与脏集状态"
+            );
+            last_stat = Instant::now();
+        }
         // S5 保存即搜：1 秒一批（原 5 s），批次内是 USN 写入/关闭/改名事件；忙时仍按 5000 条封顶攒批。
         let mut batch: Vec<Job> = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(j) => j,
@@ -3936,7 +4033,6 @@ fn worker_loop(
                 break;
             }
         }
-        let mut touched: Vec<(u8, u64)> = Vec::new();
         let mut settle_until = 0u64;
         for (job_i, job) in batch.iter().enumerate() {
             if job_i > 0 && job_i % 8 == 0 {
@@ -3953,7 +4049,7 @@ fn worker_loop(
             }
             match apply_job(&engine, &index, aux_ini.as_ref(), aux_full.as_ref(), job) {
                 Ok(true) => {
-                    touched.push((job.volume, job.frn));
+                    dirty_mark_done(job.volume, job.frn);
                     since_commit += 1;
                     match job.kind {
                         JobKind::Upsert => upserts += 1,
@@ -3962,9 +4058,16 @@ fn worker_loop(
                     }
                 }
                 Ok(false) => {
-                    touched.push((job.volume, job.frn));
+                    dirty_mark_done(job.volume, job.frn);
                 }
-                Err(_) => failed += 1,
+                Err(_) => {
+                    failed += 1;
+                    // 有界重试：同一文件连续失败到上限就放弃脏标记，否则它会在脏集里
+                    // 永驻，把之后每一次查询都拖上一个必然失败的抽取。
+                    if dirty_note_fail(job.volume, job.frn) {
+                        abandoned += 1;
+                    }
+                }
             }
         }
         // CLOSE 后 settle（最多再等 2 s，正常 ≤1.2 s）：让另存/落盘数据稳定后再 commit。
@@ -3990,7 +4093,9 @@ fn worker_loop(
                 // 一天下来段数能涨到几百（实测 15 → 437），冷启动与内存都会恶化。
                 maybe_spawn_segment_merge(&index);
                 // W6：成功 commit 后才清 dirty（期间搜索仍可直读兜底）。
-                dirty_clear_before(cutoff, &touched);
+                // 收敛口径是"没有待处理活且事件早于 cutoff"，不再只看本批 touched——
+                // 否则纯 CLOSE 条目和抽取失败的条目永远不会被清，脏集只增不减。
+                dirty_clear_settled(cutoff);
                 if last_gc.elapsed() >= Duration::from_secs(600) {
                     let _ = index.garbage_collect();
                     if let Some(a) = aux_ini.as_ref() {
@@ -4015,7 +4120,7 @@ fn worker_loop(
     }
     on_commit(index.num_docs());
     tracing::info!(
-        "内容索引线程退出：upsert {upserts} / delete {deletes} / 失败 {failed}"
+        "内容索引线程退出：upsert {upserts} / delete {deletes} / 失败 {failed} / 放弃脏标记 {abandoned}"
     );
 }
 
@@ -4057,7 +4162,10 @@ fn apply_job(
                 }
                 continue;
             }
-            let p = g.entry_display_path(idx).map_err(|_| ())?;
+            // 路径取不到：跳过这个卷，最后按"已收敛"处理（不再当成失败）。
+            let Some(p) = g.entry_display_path(idx).ok() else {
+                continue;
+            };
             hit = Some((
                 i as u32,
                 volume_key_for(&v.volume_id, i),
@@ -4081,7 +4189,10 @@ fn apply_job(
                 if e.is_dir_entry() || e.is_deleted() {
                     continue;
                 }
-                let p = g.entry_display_path(idx).map_err(|_| ())?;
+                // 路径取不到（条目刚被回收/元数据异常）：跳过这个卷，最后按"已收敛"处理。
+                let Some(p) = g.entry_display_path(idx).ok() else {
+                    continue;
+                };
                 hit = Some((
                     i as u32,
                     volume_key_for(&v.volume_id, i),
@@ -4092,7 +4203,14 @@ fn apply_job(
                 break;
             }
         }
-        hit.ok_or(())?
+        // FRN 在索引里已经不存在（文件已删、条目已回收、事件乱序）：
+        // 没有正文需要写入，这是"已收敛"而不是失败。以前这里返回 Err，被计进
+        // 失败数并且永远不会清脏标记——生产日志里每次退出都是「失败 144–682」，
+        // 脏集 700–1000 条积压的主因就在这里。
+        let Some(hit) = hit else {
+            return Ok(false);
+        };
+        hit
     };
     let _ = slot;
     match job.kind {
@@ -4926,20 +5044,44 @@ mod w6_dirty_tests {
     }
 
     #[test]
-    fn dirty_tracker_marks_close_and_clears_only_committed_cutoff() {
+    fn dirty_tracker_settles_only_committed_and_unpending() {
         let key = (b'Z', 424242u64);
         dirty_clear(key.0, key.1);
-        mark_dirty(key.0, key.1, false);
+        // 入队的 job：pending=true，commit 前不会被清。
+        mark_dirty(key.0, key.1, false, true);
         assert!(dirty_close_deadline(key.0, key.1).is_none());
         let t_before = now_unix_ms();
         std::thread::sleep(Duration::from_millis(3));
-        mark_dirty(key.0, key.1, true);
+        mark_dirty(key.0, key.1, true, true);
         assert!(dirty_close_deadline(key.0, key.1).is_some());
         let snap = dirty_snapshot();
         assert!(snap.iter().any(|((v, f), e)| *v == key.0 && *f == key.1 && e.close_ms.is_some()));
-        dirty_clear_before(t_before, &[key]);
-        assert!(dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1), "events newer than cutoff stay dirty");
-        dirty_clear_before(now_unix_ms() + 1, &[key]);
+        dirty_clear_settled(t_before);
+        assert!(
+            dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1),
+            "events newer than cutoff stay dirty"
+        );
+        // 仍在待处理（pending）也留着，避免"清掉但没入库"漏搜。
+        dirty_clear_settled(now_unix_ms() + 1);
+        assert!(dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1));
+        // worker 处理完（pending=false）后随下一次 commit 收敛。
+        dirty_mark_done(key.0, key.1);
+        dirty_clear_settled(now_unix_ms() + 1);
+        assert!(!dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1));
+    }
+
+    #[test]
+    fn dirty_tracker_gives_up_after_repeated_failures() {
+        let key = (b'Z', 515151u64);
+        dirty_clear(key.0, key.1);
+        mark_dirty(key.0, key.1, false, true);
+        // 失败未到上限：保留（查询侧仍可直读兜底）。
+        for _ in 0..(DIRTY_MAX_FAILS - 1) {
+            assert!(!dirty_note_fail(key.0, key.1));
+        }
+        assert!(dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1));
+        // 到上限：放弃脏标记，否则这个 FRN 会把之后每次查询都拖上一个必然失败的抽取。
+        assert!(dirty_note_fail(key.0, key.1));
         assert!(!dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1));
     }
 
