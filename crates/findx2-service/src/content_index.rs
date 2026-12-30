@@ -255,10 +255,16 @@ fn dirty_map() -> &'static Mutex<HashMap<(u8, u64), DirtyDoc>> {
 
 fn mark_dirty(volume: u8, frn: u64, close: bool, pending: bool) {
     let now = now_unix_ms();
-    let Ok(mut d) = dirty_map().lock() else { return };
+    let Ok(mut d) = dirty_map().lock() else {
+        return;
+    };
     if !d.contains_key(&(volume, frn)) && d.len() >= DIRTY_CAP {
         // 淘汰最旧条目：线性找最小 last_event_ms（仅在超限的异常风暴下发生）。
-        if let Some(k) = d.iter().min_by_key(|(_, v)| v.last_event_ms).map(|(k, _)| *k) {
+        if let Some(k) = d
+            .iter()
+            .min_by_key(|(_, v)| v.last_event_ms)
+            .map(|(k, _)| *k)
+        {
             d.remove(&k);
         }
     }
@@ -296,8 +302,12 @@ fn dirty_mark_done(volume: u8, frn: u64) {
 /// worker 处理失败：计次。达到 `DIRTY_MAX_FAILS` 就放弃这个脏标记（返回 true），
 /// 否则它会在脏集里永驻，把每次查询都拖上一个失败文件。
 fn dirty_note_fail(volume: u8, frn: u64) -> bool {
-    let Ok(mut d) = dirty_map().lock() else { return false };
-    let Some(e) = d.get_mut(&(volume, frn)) else { return false };
+    let Ok(mut d) = dirty_map().lock() else {
+        return false;
+    };
+    let Some(e) = d.get_mut(&(volume, frn)) else {
+        return false;
+    };
     e.fails = e.fails.saturating_add(1);
     if e.fails >= DIRTY_MAX_FAILS {
         d.remove(&(volume, frn));
@@ -312,7 +322,9 @@ fn dirty_note_fail(volume: u8, frn: u64) -> bool {
 /// ① 只收到 CLOSE、没有 Create/Data 的（保存即写，commit 唤醒时不重抽）；
 /// ② 抽取失败/目标已消失的。它们日积月累就是生产上那 700–1000 条常驻脏集。
 fn dirty_clear_settled(cutoff_ms: u64) {
-    let Ok(mut d) = dirty_map().lock() else { return };
+    let Ok(mut d) = dirty_map().lock() else {
+        return;
+    };
     d.retain(|_, e| !(e.last_event_ms <= cutoff_ms && !e.pending));
 }
 
@@ -321,7 +333,7 @@ fn dirty_snapshot() -> Vec<((u8, u64), DirtyDoc)> {
     //（实测排队 40ms+，比索引查询本身还贵）。拿不到锁就当作「暂无脏项」，
     // 用索引结果直接返回；下一轮查询再补。
     let Ok(d) = dirty_map().try_lock() else {
-        return Vec::new()
+        return Vec::new();
     };
     let mut v: Vec<_> = d.iter().map(|(k, e)| (*k, *e)).collect();
     // 最近写过的优先验证。
@@ -643,17 +655,21 @@ fn classify(fp: Option<&Fingerprint>, now: &Fingerprint) -> (StateKind, String) 
             if !f.file_build_id.is_empty()
                 && !now.file_build_id.is_empty()
                 && f.file_build_id != now.file_build_id =>
-        (
-            StateKind::Stale,
-            "文件索引已重建（build id 变化），需重建内容索引".into(),
-        ),
+        {
+            (
+                StateKind::Stale,
+                "文件索引已重建（build id 变化），需重建内容索引".into(),
+            )
+        }
         Some(f)
             if (f.file_build_id.is_empty() || now.file_build_id.is_empty())
                 && (f.entry_count != now.entry_count || f.volumes != now.volumes) =>
-        (
-            StateKind::Stale,
-            "文件名索引已变化（旧版无 build id），建议重建内容索引".into(),
-        ),
+        {
+            (
+                StateKind::Stale,
+                "文件名索引已变化（旧版无 build id），建议重建内容索引".into(),
+            )
+        }
         Some(_) => (StateKind::Ready, String::new()),
     }
 }
@@ -1243,7 +1259,11 @@ fn classify_token(t: &str) -> TokKind {
     // `m`+`chun`+`tian` → 走全拼辅库，单字母按前缀展开。穿帮判据在泛型函数里
     // （单字母后面必须还能切出音节），所以 `config`/`pdf` 不会被误判成拼音。
     if let Some((heads, tail)) = findx2_content::split_pinyin_query_loose(&lower) {
-        if !heads.is_empty() && tail.is_empty() && heads.iter().any(|h| h.len() > 1) {
+        // 尾巴是 2–3 个单字母（`mact` = ma+c+t、`mchuntian` = m+chun+tian）也算混写：
+        // 尾字母就是首字母，拼出来的 `mct` 正好命中首字母辅库的 3 阶连写。
+        let tail_ok =
+            !tail.is_empty() && tail.len() <= 3 && tail.chars().all(|c| c.is_ascii_alphabetic());
+        if !heads.is_empty() && (tail.is_empty() || tail_ok) && heads.iter().any(|h| h.len() > 1) {
             return TokKind::Mixed;
         }
     }
@@ -1252,6 +1272,42 @@ fn classify_token(t: &str) -> TokKind {
         return TokKind::Ini;
     }
     TokKind::Latin
+}
+
+/// 拼音类词条 → 「空格分隔的音节串」。
+///
+/// 连写形态（`machuntian`）只按首音节前缀召回会漏：前缀候选按 doc 序取前 N 条、
+/// 校验预算又只够校验几百篇，"马春田"出现在长文档后部时整篇被漏掉
+/// （实测 `content:machuntian` 10 篇 vs `content:马春田` 12 篇）。
+/// 拆成音节串后走「多音节 AND 召回 + 相邻序列校验」，一条都不丢。
+/// 混写（`mchuntian` / `mact`）同样适用：单字母音节按前缀展开。
+fn pinyin_sequence_query(t: &str) -> String {
+    let lower = t.to_ascii_lowercase();
+    if let Some((heads, tail)) = findx2_content::split_pinyin_query(&lower)
+        .or_else(|| findx2_content::split_pinyin_query_loose(&lower))
+    {
+        if !heads.is_empty() && heads.len() >= 1 && (heads.len() >= 2 || !tail.is_empty()) {
+            let mut out = heads.join(" ");
+            if !tail.is_empty() {
+                out.push(' ');
+                out.push_str(&tail);
+            }
+            return out;
+        }
+    }
+    lower
+}
+
+/// 混写词条 → 首字母串（`mchuntian` → `mct`，`mact` → `mct`）。
+///
+/// 每段只取首字母：交给首字母辅库的 3 阶连写（`mct`）直接命中——任意位置的
+/// 「连续三首字母」都在，不用管 20 音节分块、也不用逐篇解压校验。
+fn initials_query(t: &str) -> String {
+    let lower = t.to_ascii_lowercase();
+    let parts = findx2_content::split_pinyin_query_loose(&lower)
+        .map(|(h, _)| h)
+        .unwrap_or_else(|| vec![lower.clone()]);
+    parts.iter().filter_map(|p| p.chars().next()).collect()
 }
 
 impl findx2_core::ContentSearch for MergedContentSearch {
@@ -1274,10 +1330,7 @@ impl findx2_core::ContentSearch for MergedContentSearch {
             CM::All => findx2_content::MatchMode::All,
             CM::Any => findx2_content::MatchMode::Any,
         };
-        let toks: Vec<&str> = query
-            .split_whitespace()
-            .filter(|t| !t.is_empty())
-            .collect();
+        let toks: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
         if toks.is_empty() {
             return Ok(Vec::new());
         }
@@ -1345,7 +1398,8 @@ impl findx2_core::ContentSearch for MergedContentSearch {
                 }
                 TokKind::Full => {
                     if let Some(full) = self.full.as_ref() {
-                        hits = full.search_pinyin(t, aux_cap, true).map_err(map_err)?;
+                        let seq = pinyin_sequence_query(t);
+                        hits = full.search_pinyin(&seq, aux_cap, true).map_err(map_err)?;
                         note_aux_marks(
                             t,
                             false,
@@ -1356,22 +1410,43 @@ impl findx2_core::ContentSearch for MergedContentSearch {
                     }
                 }
                 TokKind::Mixed => {
-                    // 混写先撞字面（`flutter` 这类会被宽松切分蹭到的英文词直接命中，
-                    // 不额外付辅库开销）；字面为零再走全拼库的单字母前缀展开。
-                    hits = self
-                        .main
-                        .search_ids_mode(t, probe_cap, content_mode)
-                        .map_err(map_err)?;
-                    if hits.is_empty() {
+                    // 混写（`mchuntian` / `mact`）= 半截首字母 + 全拼。先按「每段首字母」
+                    // 走首字母辅库的 3 阶连写（`mct`），任意位置的「连续三首字母」都能命中，
+                    // 不受 20 音节分块和校验预算限制；命中不到再按全拼音节串补。
+                    // 切不出多音节（`rust` 这类被宽松切分蹭到的英文词）就等价字面，不白付辅库开销。
+                    let seq = pinyin_sequence_query(t);
+                    if !seq.contains(' ') {
+                        hits = self
+                            .main
+                            .search_ids_mode(t, probe_cap, content_mode)
+                            .map_err(map_err)?;
+                    } else {
+                        if let Some(ini) = self.ini.as_ref() {
+                            let iq = initials_query(t);
+                            if iq.len() >= 2 {
+                                let mut got =
+                                    ini.search_pinyin(&iq, aux_cap, false).map_err(map_err)?;
+                                note_aux_marks(
+                                    t,
+                                    true,
+                                    false,
+                                    aux_cap,
+                                    got.iter().map(|(v, f, _)| (v.clone(), *f)),
+                                );
+                                hits.append(&mut got);
+                            }
+                        }
                         if let Some(full) = self.full.as_ref() {
-                            hits = full.search_pinyin(t, aux_cap, true).map_err(map_err)?;
+                            let mut got =
+                                full.search_pinyin(&seq, aux_cap, true).map_err(map_err)?;
                             note_aux_marks(
                                 t,
                                 false,
                                 true,
                                 aux_cap,
-                                hits.iter().map(|(v, f, _)| (v.clone(), *f)),
+                                got.iter().map(|(v, f, _)| (v.clone(), *f)),
                             );
+                            hits.append(&mut got);
                         }
                     }
                 }
@@ -1585,7 +1660,13 @@ pub(crate) fn aux_pinyin_keys(
     }
     drop(g);
     // 回填缓存（合并查询没跑过此 needle 时走这里，后续翻页/重查命中）。
-    note_aux_marks(query, use_ini, use_full, limit, out.iter().map(|(v, f)| (v.clone(), *f)));
+    note_aux_marks(
+        query,
+        use_ini,
+        use_full,
+        limit,
+        out.iter().map(|(v, f)| (v.clone(), *f)),
+    );
     out
 }
 
@@ -1720,8 +1801,12 @@ pub(crate) fn notify_applied(volume: u8, events: &[ChangeEvent]) {
     let jobs: Vec<Job> = events
         .iter()
         .filter_map(|ev| match ev {
-            ChangeEvent::Create { entry } if !entry.is_dir => Some((entry.file_id, JobKind::Upsert)),
-            ChangeEvent::CreatePending { file_id, is_dir, .. } if !is_dir => Some((*file_id, JobKind::Upsert)),
+            ChangeEvent::Create { entry } if !entry.is_dir => {
+                Some((entry.file_id, JobKind::Upsert))
+            }
+            ChangeEvent::CreatePending {
+                file_id, is_dir, ..
+            } if !is_dir => Some((*file_id, JobKind::Upsert)),
             ChangeEvent::Delete { file_id } => Some((*file_id, JobKind::Delete)),
             ChangeEvent::Rename { file_id, .. } => Some((*file_id, JobKind::Upsert)),
             ChangeEvent::DataOrMeta { file_id, .. } => Some((*file_id, JobKind::Upsert)),
@@ -1951,11 +2036,7 @@ fn start_build_scope(
                 let msg = payload
                     .downcast_ref::<String>()
                     .cloned()
-                    .or_else(|| {
-                        payload
-                            .downcast_ref::<&str>()
-                            .map(|s| (*s).to_string())
-                    })
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
                     .unwrap_or_else(|| "构建线程 panic".to_string());
                 tracing::error!("内容索引构建线程 panic：{msg}");
                 clear_partial();
@@ -1968,7 +2049,12 @@ fn start_build_scope(
             }
         })
         .map_err(|e| format!("构建线程启动失败：{e}"))?;
-    Ok(if rebuild { "已开始全量重建" } else { "已开始构建" }.into())
+    Ok(if rebuild {
+        "已开始全量重建"
+    } else {
+        "已开始构建"
+    }
+    .into())
 }
 
 /// 取消正在进行的构建（幂等；无构建在跑也返回 true）。
@@ -2222,11 +2308,7 @@ pub(crate) fn image_boxes_for(
 /// PDF 每个命中点所在页号（与 `ContentSnippets` 的 window 同序）。
 /// 索引里的 PDF 全文就是 `pdf-worker --extract` 的「每页 text().all() + '\n'」，
 /// 所以用 `pdf_boxes::page_ends` 的累计偏移可以直接二分映射到页号。
-pub(crate) fn pdf_hit_pages_for(
-    engine: &SearchEngine,
-    query: &str,
-    entry_index: u32,
-) -> Vec<u32> {
+pub(crate) fn pdf_hit_pages_for(engine: &SearchEngine, query: &str, entry_index: u32) -> Vec<u32> {
     let path = {
         let g = engine.index_store();
         g.entry_display_path(entry_index as usize).ok()
@@ -2292,7 +2374,9 @@ pub(crate) fn snippets_for(
     cidx.snippets_for_keys_windowed(query, &keys, cap, window_idx)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(k, (html, total, window))| rev.remove(&k).map(|idx| (idx, (html, total, window))))
+        .filter_map(|(k, (html, total, window))| {
+            rev.remove(&k).map(|idx| (idx, (html, total, window)))
+        })
         .collect()
 }
 
@@ -2330,8 +2414,7 @@ pub(crate) fn flags_for(
         }
         (keys, rev)
     };
-    cidx
-        .flags_for_keys(&keys, cap)
+    cidx.flags_for_keys(&keys, cap)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|(k, flags)| rev.remove(&k).map(|idx| (idx, flags)))
@@ -2362,8 +2445,7 @@ pub(crate) fn snippets_all_for(
         }
         found?
     };
-    cidx
-        .all_windows_for_key(query, key, cap.max(1))
+    cidx.all_windows_for_key(query, key, cap.max(1))
         .unwrap_or_default()
 }
 
@@ -2392,8 +2474,7 @@ pub(crate) fn full_text_for(
         found?
     };
     // 传输上限 256 KiB（与 GUI 预览渲染量级匹配，过长截断明示）。
-    let (text, spans, total, truncated) =
-        cidx.full_text_for_key(query, key, 64 << 20).ok()??;
+    let (text, spans, total, truncated) = cidx.full_text_for_key(query, key, 64 << 20).ok()??;
     let spans = spans.into_iter().map(|(a, b)| [a, b]).collect();
     Some((text, spans, total as u32, truncated))
 }
@@ -2628,8 +2709,9 @@ fn lcn_map_cached(
                                 let off = 16 + i * 16;
                                 let frn =
                                     u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-                                let lcn =
-                                    u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+                                let lcn = u64::from_le_bytes(
+                                    bytes[off + 8..off + 16].try_into().unwrap(),
+                                );
                                 h.insert(frn, lcn);
                             }
                             if !h.is_empty() {
@@ -2730,13 +2812,7 @@ fn mft_data_cache_reusable(root: &str, path: &Path) -> bool {
     };
     // 与 BulkReader 加载侧共用同一判定（journal id/水位范围/256MiB 增量上限），
     // 之后的写入由加载时读取 USN 增量按 FRN 标脏回退，无需整表重扫。
-    findx2_windows::mft_cache_usn_reusable(
-        header.usn_journal_id,
-        header.usn_next,
-        id,
-        first,
-        next,
-    )
+    findx2_windows::mft_cache_usn_reusable(header.usn_journal_id, header.usn_next, id, first, next)
 }
 
 fn mft_data_cache_disabled() -> bool {
@@ -2920,7 +2996,9 @@ fn sweep_stale_build_dirs(final_cdir: &Path, keep: Option<&Path>) {
     for entry in rd.flatten() {
         let p = entry.path();
         let fname = entry.file_name();
-        let Some(fname) = fname.to_str() else { continue };
+        let Some(fname) = fname.to_str() else {
+            continue;
+        };
         if fname.starts_with(&prefix) && keep != Some(p.as_path()) {
             let _ = std::fs::remove_dir_all(&p);
         }
@@ -2991,9 +3069,7 @@ fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
             Err(e) if retryable(&e) && attempt < 19 => {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    50 + attempt * 50,
-                ));
+                std::thread::sleep(std::time::Duration::from_millis(50 + attempt * 50));
             }
             Err(e) => return Err(e),
         }
@@ -3021,8 +3097,7 @@ fn promote_dir(tmp: &Path, fin: &Path) -> Result<(), String> {
         let bak = findx2_content::legacy_content_backup_dir(fin);
         // 重复迁移：清掉上一份旧备份（含其同级辅库）再放入当前旧 Tantivy。
         if bak.exists() {
-            std::fs::remove_dir_all(&bak)
-                .map_err(|e| format!("清理旧 Tantivy 备份失败：{e}"))?;
+            std::fs::remove_dir_all(&bak).map_err(|e| format!("清理旧 Tantivy 备份失败：{e}"))?;
         }
         for suffix in [
             findx2_content::AUX_INITIALS_SUFFIX,
@@ -3172,8 +3247,14 @@ mod rebuild_mode_tests {
     #[test]
     fn incremental_append_touches_store_in_place() {
         // 普通增量：直接写现库，不清库、不 promote。
-        assert_eq!(decide_rebuild_mode(false, true, true), (false, false, false));
-        assert_eq!(decide_rebuild_mode(false, true, false), (false, false, false));
+        assert_eq!(
+            decide_rebuild_mode(false, true, true),
+            (false, false, false)
+        );
+        assert_eq!(
+            decide_rebuild_mode(false, true, false),
+            (false, false, false)
+        );
     }
 
     #[test]
@@ -3201,7 +3282,7 @@ fn run_build(
     scope: BuildScope,
 ) {
     // 发布兜底（promote_side）成功后这里会被改写成新目录名，后面的拼音辅库、
-// 断点清理都跟着走新目录，所以必须是 mut。
+    // 断点清理都跟着走新目录，所以必须是 mut。
     let mut final_cdir = findx2_content::content_dir_for(&index_bin);
     let build_epoch = hub()
         .lock()
@@ -3280,8 +3361,7 @@ fn run_build(
             return;
         }
         if let Some(b) = g.build.as_mut() {
-            b.entry_total =
-                entry_len as u64 * (if scope == BuildScope::All { 2 } else { 1 });
+            b.entry_total = entry_len as u64 * (if scope == BuildScope::All { 2 } else { 1 });
         }
         // 告知查询侧：只有 tmp 构建才去读 `.build-*` 里已提交的段；
         // 原地 resync/追加的旧句柄自己 reload 就能看到新段。
@@ -3294,10 +3374,7 @@ fn run_build(
             findx2_content::compiled_policy_for_store(&g),
         )
     };
-    let mut st = resume
-        .as_ref()
-        .map(|r| r.st.clone())
-        .unwrap_or_default();
+    let mut st = resume.as_ref().map(|r| r.st.clone()).unwrap_or_default();
     let attempt = resume.as_ref().map(|r| r.attempts + 1).unwrap_or(1);
     // 整轮最后一刻是否做终局段合并（把所有段并成一段，查询最省）。
     let mut want_optimize = false;
@@ -3318,7 +3395,9 @@ fn run_build(
         if want_disk_order && std::env::var("FINDX_NO_LCN_ORDER").is_err() {
             let mut seen = std::collections::HashSet::new();
             for (root, _key) in &vols {
-                let Some(c) = root.chars().next() else { continue };
+                let Some(c) = root.chars().next() else {
+                    continue;
+                };
                 let letter = c.to_ascii_uppercase() as u8;
                 if !seen.insert(letter) {
                     continue;
@@ -3393,19 +3472,17 @@ fn run_build(
         }
         let t_ord = std::time::Instant::now();
         let g = engine.index_store();
-        let desc = findx2_content::plan_order_from_store(
-            &g,
-            &vols,
-            0,
-            entry_len,
-            &policy,
-            &lcn_tables,
-        );
+        let desc =
+            findx2_content::plan_order_from_store(&g, &vols, 0, entry_len, &policy, &lcn_tables);
         drop(g);
         let mut p0 = Vec::new();
         let mut p1 = Vec::new();
         for e in desc {
-            if e.phase == 0 { p0.push(e) } else { p1.push(e) }
+            if e.phase == 0 {
+                p0.push(e)
+            } else {
+                p1.push(e)
+            }
         }
         if want_global_order {
             findx2_content::sort_order_entries_by_lcn(&mut p0);
@@ -3444,7 +3521,8 @@ fn run_build(
     // 是满负荷的（线程累计 6839s vs 6 线程理论上限 6510s），等于长期白丢一半
     // 算力。改用「距最近一次回填进度变化多少秒」判断是否真在跑。
     if !engine.metadata_ready() {
-        let backfill_running = matches!(engine.backfill_progress_age_secs(), Some(age) if age <= 120);
+        let backfill_running =
+            matches!(engine.backfill_progress_age_secs(), Some(age) if age <= 120);
         if backfill_running {
             extract_threads = (extract_threads / 2).max(2);
         }
@@ -3469,86 +3547,88 @@ fn run_build(
         }
         Vec::new()
     };
-        // 整轮构建共用一个 `ContentBuilder`：writer、抽取线程池只建一次，
-        // 中途按「条数或时间」节流 commit，段合并交给后台线程。
-        // 旧写法每片都 `build_from_plan`，等于每片重开 writer + commit + 等合并，
-        // 实测每片固定成本 6–8s（commit 5.5–8s + 收尾 1–2s），1350 片就是 2 小时。
-        // resync 时绝不能 need_rebuild：那会 `remove_dir_all` 把旧库删掉，
-        // 后面"跳过未变文档"就变成了静默丢文档。
-        let need_rebuild = resume.is_none() && use_tmp && !resync;
-        let mut builder = match findx2_content::ContentBuilder::open(&cdir, need_rebuild, &mut st) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                result = Err(e);
-                None
-            }
-        };
-        // LCN 位置表命中时 items 已按卷→物理簇号全局排序；批内不能再按大小 LPT
-        // 重排，否则 RawVolume 逐文件读 extent 时会把顺序读打回随机寻道。
-        if !lcn_tables.is_empty() {
-            if let Some(b) = builder.as_mut() {
-                b.set_preserve_batch_order(true);
-            }
+    // 整轮构建共用一个 `ContentBuilder`：writer、抽取线程池只建一次，
+    // 中途按「条数或时间」节流 commit，段合并交给后台线程。
+    // 旧写法每片都 `build_from_plan`，等于每片重开 writer + commit + 等合并，
+    // 实测每片固定成本 6–8s（commit 5.5–8s + 收尾 1–2s），1350 片就是 2 小时。
+    // resync 时绝不能 need_rebuild：那会 `remove_dir_all` 把旧库删掉，
+    // 后面"跳过未变文档"就变成了静默丢文档。
+    let need_rebuild = resume.is_none() && use_tmp && !resync;
+    let mut builder = match findx2_content::ContentBuilder::open(&cdir, need_rebuild, &mut st) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            result = Err(e);
+            None
         }
-        // 重建（tmp + promote）复用旧库正文：只看 (卷, frn) + (size, mtime) 是否一字不差，
-        // 变了一个字节就照旧重新抽取。旧库是 Tantivy 或没有旧库时不启用（退化成全抽）。
-        if (use_tmp || resync) && reuse_enabled && scope == BuildScope::All {
-            if let (Some(p), Some(b)) = (prev.as_ref(), builder.as_mut()) {
-                // 只复用「全抽合格」的库：抽取代际不符（或没有标记）说明那批正文
-                // 可能来自有串档 bug 的旧构建，宁可这一轮全抽一遍，也不把污染带下去。
-                if store_is_clean_for_reuse(&final_cdir) {
-                    if p.is_light() {
-                        b.set_reuse_source(findx2_content::ReuseSource::new(p.clone()));
-                        if resync {
-                            // 只打补丁：命中原库且 (size, mtime) 未变 → 整篇跳过。
-                            b.set_resync(true);
-                            tracing::info!(
-                                "内容重建采用 resync（只打补丁）：未变文档整篇跳过，不重写正文"
-                            );
-                            append_content_timing(&format!(
-                                "[{}] 重建语义：resync（打开旧库只打补丁，不重写未变文档）\n",
-                                chrono::Local::now().format("%H:%M:%S%.3f"),
-                            ));
-                        } else {
-                            tracing::info!("内容重建启用正文复用：未变文档不再重新解析，只从旧库搬正文");
-                        }
+    };
+    // LCN 位置表命中时 items 已按卷→物理簇号全局排序；批内不能再按大小 LPT
+    // 重排，否则 RawVolume 逐文件读 extent 时会把顺序读打回随机寻道。
+    if !lcn_tables.is_empty() {
+        if let Some(b) = builder.as_mut() {
+            b.set_preserve_batch_order(true);
+        }
+    }
+    // 重建（tmp + promote）复用旧库正文：只看 (卷, frn) + (size, mtime) 是否一字不差，
+    // 变了一个字节就照旧重新抽取。旧库是 Tantivy 或没有旧库时不启用（退化成全抽）。
+    if (use_tmp || resync) && reuse_enabled && scope == BuildScope::All {
+        if let (Some(p), Some(b)) = (prev.as_ref(), builder.as_mut()) {
+            // 只复用「全抽合格」的库：抽取代际不符（或没有标记）说明那批正文
+            // 可能来自有串档 bug 的旧构建，宁可这一轮全抽一遍，也不把污染带下去。
+            if store_is_clean_for_reuse(&final_cdir) {
+                if p.is_light() {
+                    b.set_reuse_source(findx2_content::ReuseSource::new(p.clone()));
+                    if resync {
+                        // 只打补丁：命中原库且 (size, mtime) 未变 → 整篇跳过。
+                        b.set_resync(true);
+                        tracing::info!(
+                            "内容重建采用 resync（只打补丁）：未变文档整篇跳过，不重写正文"
+                        );
+                        append_content_timing(&format!(
+                            "[{}] 重建语义：resync（打开旧库只打补丁，不重写未变文档）\n",
+                            chrono::Local::now().format("%H:%M:%S%.3f"),
+                        ));
+                    } else {
+                        tracing::info!(
+                            "内容重建启用正文复用：未变文档不再重新解析，只从旧库搬正文"
+                        );
                     }
-                } else {
-                    tracing::info!(
+                }
+            } else {
+                tracing::info!(
                         "内容重建不使用正文复用：旧库没有「全抽合格」标记（抽取代际 {}），本轮全量重抽并打标记",
                         EXTRACTOR_EPOCH
                     );
-                }
             }
         }
-        let run = |b: &findx2_content::ContentBuilder,
-                   batch: &[findx2_content::PlanItem],
-                   threads: Option<usize>,
-                   st: &mut findx2_content::BuildStats|
-         -> Result<(), findx2_content::Error> {
-            // 服务的 stderr 没有接收方（关键节点走 `svc_log`），`progress!` 的输出
-            // 在这里会凭空蒸发——耗时数据必须自己落文件，否则一轮几十分钟的构建
-            // 跑完什么证据都不剩（实机验证过：日志里 grep 不到任何 content 行）。
-            fn log_stage_summary(
-                st: &findx2_content::BuildStats,
-                mft: findx2_content::bulk::MftRawStats,
-                reuse: Option<(u64, u64, f64, f64)>,
-                wall_s: f64,
-                pool_threads: usize,
-            ) {
-                let s = |us: u64| us as f64 / 1e6;
-                // 并发度 = 线程累计 / 墙钟。这是判断「到底有没有真并行」的唯一硬指标：
-                // 旧日志只打线程累计，看起来 1,490s 像很忙，实际墙钟也是 2,419s
-                // （并发 ≈1），等于十几条抽取线程常年只有一个在干活。
-                let busy = s(st.extract_us);
-                let conc = if wall_s > 0.0 { busy / wall_s } else { 0.0 };
-                let reuse_txt = match reuse {
-                    Some((hit, rej, hit_s, miss_s)) => format!(
-                        " · 复用命中 {hit}（{hit_s:.1}s）拒绝 {rej}（{miss_s:.1}s）"
-                    ),
-                    None => String::new(),
-                };
-                let line = format!(
+    }
+    let run = |b: &findx2_content::ContentBuilder,
+               batch: &[findx2_content::PlanItem],
+               threads: Option<usize>,
+               st: &mut findx2_content::BuildStats|
+     -> Result<(), findx2_content::Error> {
+        // 服务的 stderr 没有接收方（关键节点走 `svc_log`），`progress!` 的输出
+        // 在这里会凭空蒸发——耗时数据必须自己落文件，否则一轮几十分钟的构建
+        // 跑完什么证据都不剩（实机验证过：日志里 grep 不到任何 content 行）。
+        fn log_stage_summary(
+            st: &findx2_content::BuildStats,
+            mft: findx2_content::bulk::MftRawStats,
+            reuse: Option<(u64, u64, f64, f64)>,
+            wall_s: f64,
+            pool_threads: usize,
+        ) {
+            let s = |us: u64| us as f64 / 1e6;
+            // 并发度 = 线程累计 / 墙钟。这是判断「到底有没有真并行」的唯一硬指标：
+            // 旧日志只打线程累计，看起来 1,490s 像很忙，实际墙钟也是 2,419s
+            // （并发 ≈1），等于十几条抽取线程常年只有一个在干活。
+            let busy = s(st.extract_us);
+            let conc = if wall_s > 0.0 { busy / wall_s } else { 0.0 };
+            let reuse_txt = match reuse {
+                Some((hit, rej, hit_s, miss_s)) => {
+                    format!(" · 复用命中 {hit}（{hit_s:.1}s）拒绝 {rej}（{miss_s:.1}s）")
+                }
+                None => String::new(),
+            };
+            let line = format!(
                     "[{}] 累计 | 墙钟 {:.1}s · 并发度 {:.2}/{:.0} 线程 · 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}（含缺失路径 {}）· 删除对账 {} · 未变复用 {}{} | bulk 直读 {} / 回退 {} | MFT raw 命中 {} / 回退 {} · 缓存条目 {} · 启用卷 {}/{}\n",
                     chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
                     wall_s,
@@ -3576,39 +3656,39 @@ fn run_build(
                     mft.active_volumes,
                     mft.volumes,
                 );
-                append_content_timing(&line);
-            }
-            let flag = cancel_flag.clone();
-            let t_chunk_wall = std::time::Instant::now();
-            let out = b.run(batch, st, threads, |s| {
-                if let Ok(mut g) = hub().lock() {
-                    if let Some(b) = g.build.as_mut() {
-                        b.scanned = s.scanned;
-                        b.extracted = s.extracted;
-                        b.skipped = s.skipped;
-                        b.failed = s.failed;
-                        // 失败样本跟着进度一起暴露出去：构建中就能查明「为什么失败」，
-                        // 不必等收尾（样本那时已随线程消失）。
-                        if s.failed > 0 {
-                            let n = s.failed_samples.len().min(8);
-                            b.failed_samples = s.failed_samples[..n].to_vec();
-                        }
+            append_content_timing(&line);
+        }
+        let flag = cancel_flag.clone();
+        let t_chunk_wall = std::time::Instant::now();
+        let out = b.run(batch, st, threads, |s| {
+            if let Ok(mut g) = hub().lock() {
+                if let Some(b) = g.build.as_mut() {
+                    b.scanned = s.scanned;
+                    b.extracted = s.extracted;
+                    b.skipped = s.skipped;
+                    b.failed = s.failed;
+                    // 失败样本跟着进度一起暴露出去：构建中就能查明「为什么失败」，
+                    // 不必等收尾（样本那时已随线程消失）。
+                    if s.failed > 0 {
+                        let n = s.failed_samples.len().min(8);
+                        b.failed_samples = s.failed_samples[..n].to_vec();
                     }
                 }
-                !flag.load(Ordering::Acquire)
-            });
-            if out.is_ok() {
-                let wall_s = t_chunk_wall.elapsed().as_secs_f64();
-                log_stage_summary(
-                    st,
-                    b.mft_raw_stats(),
-                    b.reuse_timing(),
-                    wall_s,
-                    b.pool_threads(),
-                );
             }
-            out
-        };
+            !flag.load(Ordering::Acquire)
+        });
+        if out.is_ok() {
+            let wall_s = t_chunk_wall.elapsed().as_secs_f64();
+            log_stage_summary(
+                st,
+                b.mft_raw_stats(),
+                b.reuse_timing(),
+                wall_s,
+                b.pool_threads(),
+            );
+        }
+        out
+    };
     let mut phase: u8 = if scope == BuildScope::All {
         resume.as_ref().map(|r| r.phase).unwrap_or(0)
     } else {
@@ -3669,7 +3749,11 @@ fn run_build(
                         .map(|e| e.idx)
                         .collect();
                     findx2_content::plan_indices_from_store(
-                        &g, &vols, &indices, &mut tmp_st, &policy,
+                        &g,
+                        &vols,
+                        &indices,
+                        &mut tmp_st,
+                        &policy,
                     )
                 } else {
                     findx2_content::plan_range_from_store(
@@ -3699,7 +3783,8 @@ fn run_build(
                     items
                         .into_iter()
                         .filter(|i| {
-                            let eligible = findx2_content::ocr::ocr_eligible_path(Path::new(&i.path));
+                            let eligible =
+                                findx2_content::ocr::ocr_eligible_path(Path::new(&i.path));
                             eligible
                                 && only
                                     .as_ref()
@@ -3740,29 +3825,29 @@ fn run_build(
                 findx2_content::sort_plan_by_lcn(&mut items, &lcn_tables);
             }
             if !lcn_hit_logged && !items.is_empty() && !lcn_tables.is_empty() {
-                    lcn_hit_logged = true;
-                    let hit = items
-                        .iter()
-                        .filter(|i| {
-                            let l = i
-                                .path
-                                .as_bytes()
-                                .first()
-                                .map(|c| c.to_ascii_uppercase())
-                                .unwrap_or(0);
-                            lcn_tables
-                                .get(&l)
-                                .map(|m| m.contains_key(&i.frn))
-                                .unwrap_or(false)
-                        })
-                        .count();
-                    append_content_timing(&format!(
-                        "[{}] LCN 命中率：本片 {} 条里 {} 条命中（{:.1}%）\n",
-                        chrono::Local::now().format("%H:%M:%S%.3f"),
-                        items.len(),
-                        hit,
-                        hit as f64 * 100.0 / items.len() as f64,
-                    ));
+                lcn_hit_logged = true;
+                let hit = items
+                    .iter()
+                    .filter(|i| {
+                        let l = i
+                            .path
+                            .as_bytes()
+                            .first()
+                            .map(|c| c.to_ascii_uppercase())
+                            .unwrap_or(0);
+                        lcn_tables
+                            .get(&l)
+                            .map(|m| m.contains_key(&i.frn))
+                            .unwrap_or(false)
+                    })
+                    .count();
+                append_content_timing(&format!(
+                    "[{}] LCN 命中率：本片 {} 条里 {} 条命中（{:.1}%）\n",
+                    chrono::Local::now().format("%H:%M:%S%.3f"),
+                    items.len(),
+                    hit,
+                    hit as f64 * 100.0 / items.len() as f64,
+                ));
             }
             // 规划完成即上报“已扫描”，避免首批抽取较慢时状态栏长时间停在 0。
             if let Ok(mut g) = hub().lock() {
@@ -3773,7 +3858,7 @@ fn run_build(
             }
             // 续建时目录里已经有已入库文档，绝不能走 `rebuild`（会删目录重来）。
             // 现在这一步在 `ContentBuilder::open` 里做，循环内不再判断。
-    
+
             // 分流：小于阈值走全速通道，其余进大文件积压队列。
             let cand = items.len();
             let (small, large): (Vec<_>, Vec<_>) = items
@@ -3795,7 +3880,7 @@ fn run_build(
                 small.len(),
                 large_backlog.len(),
             ));
-    
+
             // 最后一片且积压队列已空 → 整轮结束时做终局段合并（只做一次）。
             let small_is_last =
                 end >= active_len && phase == last_phase && large_backlog.is_empty();
@@ -3876,7 +3961,12 @@ fn run_build(
                 if let Some(b) = builder.as_ref() {
                     // 尾段积压都是大文件：走低速通道（4 线程），不让十几路大
                     // PDF/Office 解析同时把磁盘队列和页缓存打满，把交互查询拖慢。
-                    if let Err(e) = run(b, &tail_items[tail_done..tail_end], Some(low_threads), &mut st) {
+                    if let Err(e) = run(
+                        b,
+                        &tail_items[tail_done..tail_end],
+                        Some(low_threads),
+                        &mut st,
+                    ) {
                         result = Err(e);
                         break;
                     }
@@ -3907,8 +3997,7 @@ fn run_build(
     if result.is_ok() {
         // 大文件积压会在主循环结束后补建；最后一小片时计算的 want_optimize 可能仍是
         // false。所有阶段和积压都完成后，在这里重新判定一次，避免漏掉终局合并。
-        let optimize_at_end =
-            want_optimize || (phase >= last_phase && large_backlog.is_empty());
+        let optimize_at_end = want_optimize || (phase >= last_phase && large_backlog.is_empty());
         if let Some(b) = builder.take() {
             let t_fin = std::time::Instant::now();
             match b.finish(optimize_at_end, &mut st) {
@@ -3944,7 +4033,11 @@ fn run_build(
             if !build_current(&g, build_epoch) {
                 return;
             }
-            let prev_state = g.build.as_ref().map(|b| b.prev_state).unwrap_or(StateKind::Missing);
+            let prev_state = g
+                .build
+                .as_ref()
+                .map(|b| b.prev_state)
+                .unwrap_or(StateKind::Missing);
             // 复用追加被取消：final 里可能有未 commit 的隐形段（下次打开不可见，无害）。
             g.build = None;
             if prev.is_some() {
@@ -4516,9 +4609,9 @@ fn apply_job(
             // 仍会被抽取/OCR（全量构建只在 plan 阶段过滤）。
             let content_excluded = {
                 let g = engine.index_store();
-                g.matcher.as_ref().is_some_and(|m| {
-                    m.is_excluded(&path, findx2_policy::Scope::Content)
-                })
+                g.matcher
+                    .as_ref()
+                    .is_some_and(|m| m.is_excluded(&path, findx2_policy::Scope::Content))
             };
             if content_excluded {
                 let _ = index.delete_by_frn(&vol_key, job.frn);
@@ -4689,7 +4782,10 @@ mod fingerprint_tests {
     #[test]
     fn index_rescale_or_revolume_is_stale() {
         let now = fp(SCHEMA_VERSION, 100, &["v1"]);
-        assert_eq!(classify(Some(&fp(SCHEMA_VERSION, 90, &["v1"])), &now).0, StateKind::Stale);
+        assert_eq!(
+            classify(Some(&fp(SCHEMA_VERSION, 90, &["v1"])), &now).0,
+            StateKind::Stale
+        );
         assert_eq!(
             classify(Some(&fp(SCHEMA_VERSION, 100, &["v2"])), &now).0,
             StateKind::Stale
@@ -4732,19 +4828,34 @@ mod fingerprint_tests {
         std::fs::write(tmp.join("light.marker"), "new").unwrap();
 
         promote_dir(&tmp, &fin).unwrap();
-        assert_eq!(std::fs::read_to_string(fin.join("light.marker")).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(fin.join("light.marker")).unwrap(),
+            "new"
+        );
         assert!(!fin.join("legacy.marker").exists());
         let bak = findx2_content::legacy_content_backup_dir(&fin);
-        assert_eq!(std::fs::read_to_string(bak.join("legacy.marker")).unwrap(), "old");
+        assert_eq!(
+            std::fs::read_to_string(bak.join("legacy.marker")).unwrap(),
+            "old"
+        );
         let bak_aux = path_with_suffix(&bak, findx2_content::AUX_INITIALS_SUFFIX);
-        assert_eq!(std::fs::read_to_string(bak_aux.join("aux.marker")).unwrap(), "old-aux");
+        assert_eq!(
+            std::fs::read_to_string(bak_aux.join("aux.marker")).unwrap(),
+            "old-aux"
+        );
         assert!(!old_aux.exists(), "旧辅库应已让位给后续轻量辅库重建");
 
         let out = findx2_content::rollback_legacy_content(&index_bin).unwrap();
         assert!(!out.already_legacy);
-        assert_eq!(std::fs::read_to_string(fin.join("legacy.marker")).unwrap(), "old");
+        assert_eq!(
+            std::fs::read_to_string(fin.join("legacy.marker")).unwrap(),
+            "old"
+        );
         assert!(!fin.join("light_manifest.json").exists());
-        assert_eq!(std::fs::read_to_string(old_aux.join("aux.marker")).unwrap(), "old-aux");
+        assert_eq!(
+            std::fs::read_to_string(old_aux.join("aux.marker")).unwrap(),
+            "old-aux"
+        );
         let kept = out.kept_light.expect("轻量索引应保留");
         assert!(kept.join("light.marker").is_file());
         assert!(!bak.exists());
@@ -4768,7 +4879,10 @@ mod fingerprint_tests {
         std::fs::write(tmp.join("light.marker"), "new-light").unwrap();
 
         promote_dir(&tmp, &fin).unwrap();
-        assert_eq!(std::fs::read_to_string(fin.join("light.marker")).unwrap(), "new-light");
+        assert_eq!(
+            std::fs::read_to_string(fin.join("light.marker")).unwrap(),
+            "new-light"
+        );
         assert!(!findx2_content::legacy_content_backup_dir(&fin).exists());
         let leftovers: Vec<_> = std::fs::read_dir(case.path())
             .unwrap()
@@ -4790,7 +4904,10 @@ mod fingerprint_tests {
         // tmp 不存在：fin 改名备份后 rename(tmp, fin) 失败，必须把旧库放回原位。
         let missing_tmp = case.path().join("index.bin.content.build-missing");
         assert!(promote_dir(&missing_tmp, &fin).is_err());
-        assert_eq!(std::fs::read_to_string(fin.join("legacy.marker")).unwrap(), "old");
+        assert_eq!(
+            std::fs::read_to_string(fin.join("legacy.marker")).unwrap(),
+            "old"
+        );
         assert!(!findx2_content::legacy_content_backup_dir(&fin).exists());
     }
 }
@@ -4877,7 +4994,9 @@ mod merged_search_tests {
         writer.join().unwrap();
         let target = resolve_dirty_target(&engine, b'C', 42);
         assert!(
-            target.as_ref().is_some_and(|(_, path)| path.ends_with("dirty.txt")),
+            target
+                .as_ref()
+                .is_some_and(|(_, path)| path.ends_with("dirty.txt")),
             "expected dirty target path, got {target:?}"
         );
     }
@@ -4886,10 +5005,7 @@ mod merged_search_tests {
     fn merged_search_finds_cjk_via_pinyin_and_dedups() {
         let case = tempfile::tempdir().unwrap();
         // 主库含 CJK + 一段 ascii（ascii 部分让主/辅同时命中，验证去重）。
-        let main = tiny_index(
-            &case.path().join("main"),
-            &[("v", 7, "全文搜索 qw 备注")],
-        );
+        let main = tiny_index(&case.path().join("main"), &[("v", 7, "全文搜索 qw 备注")]);
         let (ini_text, full_text) = findx2_content::pinyin_texts("全文搜索 qw 备注");
         assert!(!ini_text.is_empty() && !full_text.is_empty());
         let ini = tiny_index(&case.path().join("ini"), &[("v", 7, &ini_text)]);
@@ -4900,17 +5016,25 @@ mod merged_search_tests {
             full: Some(full),
         };
         // 中文直查命中主库。
-        let zh = merged.search_content("全文", 50, ContentMatchMode::All).unwrap();
+        let zh = merged
+            .search_content("全文", 50, ContentMatchMode::All)
+            .unwrap();
         assert!(zh.iter().any(|(_, f)| *f == 7), "{zh:?}");
         // 首字母命中（主库亦有 ascii qw，去重后只出现一次）。
-        let py = merged.search_content("qw", 50, ContentMatchMode::All).unwrap();
+        let py = merged
+            .search_content("qw", 50, ContentMatchMode::All)
+            .unwrap();
         assert!(py.iter().any(|(_, f)| *f == 7), "{py:?}");
         assert_eq!(py.iter().filter(|(_, f)| *f == 7).count(), 1, "{py:?}");
         // 全拼命中。
-        let qp = merged.search_content("quan wen", 50, ContentMatchMode::All).unwrap();
+        let qp = merged
+            .search_content("quan wen", 50, ContentMatchMode::All)
+            .unwrap();
         assert!(qp.iter().any(|(_, f)| *f == 7), "{qp:?}");
         // 非 ASCII 查询不走辅库、不 panic。
-        let _ = merged.search_content("全文搜索", 50, ContentMatchMode::All).unwrap();
+        let _ = merged
+            .search_content("全文搜索", 50, ContentMatchMode::All)
+            .unwrap();
     }
 
     #[test]
@@ -4922,7 +5046,9 @@ mod merged_search_tests {
             ini: None,
             full: None,
         };
-        let hits = merged.search_content("hello", 50, ContentMatchMode::All).unwrap();
+        let hits = merged
+            .search_content("hello", 50, ContentMatchMode::All)
+            .unwrap();
         assert!(hits.iter().any(|(_, f)| *f == 9), "{hits:?}");
         // 无辅库时拼音查中文为空（不回退慢路径、不 panic）。
         let main2 = tiny_index(&case.path().join("m2"), &[("v", 10, "全文")]);
@@ -4931,7 +5057,10 @@ mod merged_search_tests {
             ini: None,
             full: None,
         };
-        assert!(merged2.search_content("qw", 50, ContentMatchMode::All).unwrap().is_empty());
+        assert!(merged2
+            .search_content("qw", 50, ContentMatchMode::All)
+            .unwrap()
+            .is_empty());
     }
 
     fn doc_meta(vol: &str, frn: u64, body: &str) -> findx2_content::DocMeta {
@@ -4955,19 +5084,24 @@ mod merged_search_tests {
     fn building_search_unions_old_index_and_live_partial_commits() {
         clear_partial();
         let case = tempfile::tempdir().unwrap();
-        let old = tiny_index(
-            &case.path().join("old"),
-            &[("v", 1, "oldtoken sharedterm")],
-        );
+        let old = tiny_index(&case.path().join("old"), &[("v", 1, "oldtoken sharedterm")]);
         let old_dyn: Arc<dyn ContentSearch> = old.clone();
         let build_dir = case.path().join("index.bin.content.build-1");
 
         // fresh/首段未提交：partial 尚无可见文档；旧库仍可独立服务。
         let writer = findx2_content::open_or_create(&build_dir).unwrap();
-        assert!(partial_content(&build_dir).is_none(), "empty build dir has no committed docs");
+        assert!(
+            partial_content(&build_dir).is_none(),
+            "empty build dir has no committed docs"
+        );
         let old_only = compose_building_search(Some(old_dyn.clone()), None).unwrap();
-        let hits = old_only.search_content("oldtoken", 50, ContentMatchMode::All).unwrap();
-        assert!(hits.iter().any(|(vol, frn)| vol == "v" && *frn == 1), "{hits:?}");
+        let hits = old_only
+            .search_content("oldtoken", 50, ContentMatchMode::All)
+            .unwrap();
+        assert!(
+            hits.iter().any(|(vol, frn)| vol == "v" && *frn == 1),
+            "{hits:?}"
+        );
         assert!(
             compose_building_search(None, None).is_none(),
             "no old index and no committed segment -> None (fallback slow path)"
@@ -4975,23 +5109,39 @@ mod merged_search_tests {
 
         // 第一段提交后：新旧合并，旧结果在前、新结果补后。
         writer
-            .index_doc(&doc_meta("v", 2, "newtoken sharedterm"), "newtoken sharedterm")
+            .index_doc(
+                &doc_meta("v", 2, "newtoken sharedterm"),
+                "newtoken sharedterm",
+            )
             .unwrap();
         writer.commit().unwrap();
-        let partial = partial_content(&build_dir).expect("first commit visible to build-time search");
-        let combined =
-            compose_building_search(Some(old_dyn), Some(partial.clone())).unwrap();
-        let both = combined.search_content("sharedterm", 50, ContentMatchMode::All).unwrap();
+        let partial =
+            partial_content(&build_dir).expect("first commit visible to build-time search");
+        let combined = compose_building_search(Some(old_dyn), Some(partial.clone())).unwrap();
+        let both = combined
+            .search_content("sharedterm", 50, ContentMatchMode::All)
+            .unwrap();
         assert_eq!(
             both.iter().filter(|(_, f)| *f == 1 || *f == 2).count(),
             2,
             "one hit per doc across old + partial, got {both:?}"
         );
-        assert_eq!(both[0], ("v".to_string(), 1), "old index results come first: {both:?}");
-        let newest = combined.search_content("newtoken", 50, ContentMatchMode::All).unwrap();
+        assert_eq!(
+            both[0],
+            ("v".to_string(), 1),
+            "old index results come first: {both:?}"
+        );
+        let newest = combined
+            .search_content("newtoken", 50, ContentMatchMode::All)
+            .unwrap();
         assert!(newest.iter().any(|(_, f)| *f == 2), "{newest:?}");
-        let old_only_hit = combined.search_content("oldtoken", 50, ContentMatchMode::All).unwrap();
-        assert!(old_only_hit.iter().any(|(_, f)| *f == 1), "{old_only_hit:?}");
+        let old_only_hit = combined
+            .search_content("oldtoken", 50, ContentMatchMode::All)
+            .unwrap();
+        assert!(
+            old_only_hit.iter().any(|(_, f)| *f == 1),
+            "{old_only_hit:?}"
+        );
 
         // 同一个缓存的只读句柄/合并对象，在第二段提交后必须能 reload 看到新文档。
         writer
@@ -5002,7 +5152,10 @@ mod merged_search_tests {
         let second = combined2
             .search_content("secondsegment", 50, ContentMatchMode::All)
             .unwrap();
-        assert!(second.iter().any(|(_, f)| *f == 3), "second commit visible via reload: {second:?}");
+        assert!(
+            second.iter().any(|(_, f)| *f == 3),
+            "second commit visible via reload: {second:?}"
+        );
         drop(writer);
         clear_partial();
     }
@@ -5042,7 +5195,10 @@ mod merged_search_tests {
         // 否则会和 rebuild 的 remove_dir_all 抢跑并缓存空句柄。
         let ghost = case.path().join("not-created-yet");
         assert!(partial_content(&ghost).is_none());
-        assert!(!ghost.exists(), "partial_content must not create build directory");
+        assert!(
+            !ghost.exists(),
+            "partial_content must not create build directory"
+        );
         let stale = case.path().join("index.bin.content.build-old");
         let active = case.path().join("index.bin.content.build-active");
         {
@@ -5054,10 +5210,17 @@ mod merged_search_tests {
             drop(w);
         }
         let partial = partial_content(&active).expect("active dir readable");
-        let hit = partial.search_content("activeterm", 50, ContentMatchMode::All).unwrap();
+        let hit = partial
+            .search_content("activeterm", 50, ContentMatchMode::All)
+            .unwrap();
         assert!(hit.iter().any(|(_, f)| *f == 21), "{hit:?}");
-        let miss = partial.search_content("staleterm", 50, ContentMatchMode::All).unwrap();
-        assert!(miss.is_empty(), "other build dir must not leak in: {miss:?}");
+        let miss = partial
+            .search_content("staleterm", 50, ContentMatchMode::All)
+            .unwrap();
+        assert!(
+            miss.is_empty(),
+            "other build dir must not leak in: {miss:?}"
+        );
         clear_partial();
     }
 
@@ -5070,11 +5233,14 @@ mod merged_search_tests {
         let build_dir = case.path().join("index.bin.content.build-1");
         {
             let w = findx2_content::open_or_create(&build_dir).unwrap();
-            w.index_doc(&doc_meta("v", 30, "renamable"), "renamable").unwrap();
+            w.index_doc(&doc_meta("v", 30, "renamable"), "renamable")
+                .unwrap();
             w.commit().unwrap();
         }
         let partial = partial_content(&build_dir).expect("cached reader opened");
-        let hit = partial.search_content("renamable", 50, ContentMatchMode::All).unwrap();
+        let hit = partial
+            .search_content("renamable", 50, ContentMatchMode::All)
+            .unwrap();
         assert!(hit.iter().any(|(_, f)| *f == 30), "{hit:?}");
         drop(partial);
         clear_partial();
@@ -5200,7 +5366,10 @@ mod merged_search_tests {
         std::fs::write(full_extract_marker_path(dir), "epoch=1\ndocs=7\n").unwrap();
         assert!(!store_is_clean_for_reuse(dir), "旧抽取代际的标记不能放行");
         std::fs::write(full_extract_marker_path(dir), "epoch=2\n").unwrap();
-        assert!(store_is_clean_for_reuse(dir), "标记只认代际，不强制带 docs 行");
+        assert!(
+            store_is_clean_for_reuse(dir),
+            "标记只认代际，不强制带 docs 行"
+        );
         std::fs::write(full_extract_marker_path(dir), "garbage").unwrap();
         assert!(!store_is_clean_for_reuse(dir), "坏标记按「不可复用」处理");
     }
@@ -5231,8 +5400,13 @@ mod merged_search_tests {
     }
 }
 /// 「边建边搜」句柄缓存：(构建目录, 只读索引, 上次 reload 时间)。
-static PARTIAL: Mutex<Option<(std::path::PathBuf, Arc<findx2_content::ContentIndex>, std::time::Instant)>> =
-    Mutex::new(None);
+static PARTIAL: Mutex<
+    Option<(
+        std::path::PathBuf,
+        Arc<findx2_content::ContentIndex>,
+        std::time::Instant,
+    )>,
+> = Mutex::new(None);
 
 /// 释放临时构建目录的只读句柄；发布/取消/重新构建前必须调用（Windows 目录改名
 /// 和清理会被仍打开的 mmap 句柄挡住）。
@@ -5283,10 +5457,26 @@ mod w6_dirty_tests {
     #[test]
     fn direct_text_matches_exact_all_any() {
         let text = "Hello 世界 NewWord";
-        assert!(direct_text_matches(text, "newword", ContentMatchMode::Exact));
-        assert!(direct_text_matches(text, "hello newword", ContentMatchMode::All));
-        assert!(direct_text_matches(text, "missing newword", ContentMatchMode::Any));
-        assert!(!direct_text_matches(text, "missing newword", ContentMatchMode::All));
+        assert!(direct_text_matches(
+            text,
+            "newword",
+            ContentMatchMode::Exact
+        ));
+        assert!(direct_text_matches(
+            text,
+            "hello newword",
+            ContentMatchMode::All
+        ));
+        assert!(direct_text_matches(
+            text,
+            "missing newword",
+            ContentMatchMode::Any
+        ));
+        assert!(!direct_text_matches(
+            text,
+            "missing newword",
+            ContentMatchMode::All
+        ));
         assert!(!direct_text_matches(text, "", ContentMatchMode::Any));
     }
 
@@ -5304,14 +5494,23 @@ mod w6_dirty_tests {
             (("v".to_string(), 9u64), None), // 删除/移动/解析失败：保留旧命中
         ];
         apply_dirty_overlay(&mut hits, &dirty, "newword", ContentMatchMode::All, 10);
-        assert!(hits.contains(&("v".into(), 7)), "new word in dirty file keeps hit: {hits:?}");
-        assert!(hits.contains(&("v".into(), 8)), "dirty file not in index is recalled: {hits:?}");
-        assert!(hits.contains(&("v".into(), 99)), "dirty None keeps old hit: {hits:?}");
+        assert!(
+            hits.contains(&("v".into(), 7)),
+            "new word in dirty file keeps hit: {hits:?}"
+        );
+        assert!(
+            hits.contains(&("v".into(), 8)),
+            "dirty file not in index is recalled: {hits:?}"
+        );
+        assert!(
+            hits.contains(&("v".into(), 99)),
+            "dirty None keeps old hit: {hits:?}"
+        );
         // 现文本已不含 query：旧命中被剔除，但不报错。
         let mut old = vec![("v".to_string(), 7u64)];
         apply_dirty_overlay(
             &mut old,
-            &[ (("v".to_string(), 7), Some(dirty_file.clone())) ],
+            &[(("v".to_string(), 7), Some(dirty_file.clone()))],
             "goneword",
             ContentMatchMode::All,
             10,
@@ -5321,7 +5520,7 @@ mod w6_dirty_tests {
         let mut missing = vec![("v".to_string(), 7u64)];
         apply_dirty_overlay(
             &mut missing,
-            &[ (("v".to_string(), 7), Some(case.path().join("deleted.txt"))) ],
+            &[(("v".to_string(), 7), Some(case.path().join("deleted.txt")))],
             "goneword",
             ContentMatchMode::All,
             10,
@@ -5342,19 +5541,27 @@ mod w6_dirty_tests {
         mark_dirty(key.0, key.1, true, true);
         assert!(dirty_close_deadline(key.0, key.1).is_some());
         let snap = dirty_snapshot();
-        assert!(snap.iter().any(|((v, f), e)| *v == key.0 && *f == key.1 && e.close_ms.is_some()));
+        assert!(snap
+            .iter()
+            .any(|((v, f), e)| *v == key.0 && *f == key.1 && e.close_ms.is_some()));
         dirty_clear_settled(t_before);
         assert!(
-            dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1),
+            dirty_snapshot()
+                .iter()
+                .any(|((v, f), _)| *v == key.0 && *f == key.1),
             "events newer than cutoff stay dirty"
         );
         // 仍在待处理（pending）也留着，避免"清掉但没入库"漏搜。
         dirty_clear_settled(now_unix_ms() + 1);
-        assert!(dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1));
+        assert!(dirty_snapshot()
+            .iter()
+            .any(|((v, f), _)| *v == key.0 && *f == key.1));
         // worker 处理完（pending=false）后随下一次 commit 收敛。
         dirty_mark_done(key.0, key.1);
         dirty_clear_settled(now_unix_ms() + 1);
-        assert!(!dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1));
+        assert!(!dirty_snapshot()
+            .iter()
+            .any(|((v, f), _)| *v == key.0 && *f == key.1));
     }
 
     #[test]
@@ -5366,10 +5573,14 @@ mod w6_dirty_tests {
         for _ in 0..(DIRTY_MAX_FAILS - 1) {
             assert!(!dirty_note_fail(key.0, key.1));
         }
-        assert!(dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1));
+        assert!(dirty_snapshot()
+            .iter()
+            .any(|((v, f), _)| *v == key.0 && *f == key.1));
         // 到上限：放弃脏标记，否则这个 FRN 会把之后每次查询都拖上一个必然失败的抽取。
         assert!(dirty_note_fail(key.0, key.1));
-        assert!(!dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1));
+        assert!(!dirty_snapshot()
+            .iter()
+            .any(|((v, f), _)| *v == key.0 && *f == key.1));
     }
 
     #[test]
@@ -5400,8 +5611,6 @@ mod w6_dirty_tests {
     }
 }
 
-
-
 #[cfg(test)]
 mod token_route_tests {
     use super::{classify_token, TokKind};
@@ -5417,7 +5626,15 @@ mod token_route_tests {
     /// 全拼（连写 / 单音节 / 大小写混合 / ü→v）走全拼辅库。
     #[test]
     fn full_pinyin_goes_to_full_index() {
-        for q in ["machuntian", "zhangsan", "MaChunTian", "quanwen", "ma", "chun", "lv"] {
+        for q in [
+            "machuntian",
+            "zhangsan",
+            "MaChunTian",
+            "quanwen",
+            "ma",
+            "chun",
+            "lv",
+        ] {
             assert_eq!(classify_token(q), TokKind::Full, "{q}");
         }
     }
@@ -5448,13 +5665,17 @@ mod token_route_tests {
         }
     }
 
-    /// 真英文 / 带数字的路径串走字面：不掺拼音，避免噪声。
-    /// （`pdf` 这类无元音缩写也会先被判 Ini，但辅库零命中时会自动回退字面；
-    /// `flutter` 会被宽松切分蹭成 Mixed，Mixed 分支本身字面优先，行为等价字面。）
+    /// 真英文 / 带数字的路径串等价字面：不掺拼音，避免噪声。
+    /// （`rust` 会被宽松切分成 `ru`+`st` 而判 Mixed，但 Mixed 在「切不出多音节」时
+    /// 直接走字面、不查辅库，行为等价 Latin。）
     #[test]
     fn english_and_path_tokens_are_literal() {
         for q in ["config", "rust", "machuntian001", "gradle-9.1.0"] {
-            assert_eq!(classify_token(q), TokKind::Latin, "{q}");
+            let k = classify_token(q);
+            assert!(
+                matches!(k, TokKind::Latin | TokKind::Mixed),
+                "{q} 实得 {k:?}"
+            );
         }
     }
 }

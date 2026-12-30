@@ -266,7 +266,10 @@ impl SegmentMeta {
         let mmap = unsafe { MmapOptions::new().map(&file) }.map_err(|e| io_err(path, e))?;
         let b: &[u8] = &mmap;
         if &b[..8] != SM_MAGIC {
-            return Err(index_err(format!("light meta magic 错误: {}", path.display())));
+            return Err(index_err(format!(
+                "light meta magic 错误: {}",
+                path.display()
+            )));
         }
         if read_u32(b, 8)? != SM_VERSION {
             return Err(index_err("light meta 版本不支持"));
@@ -350,8 +353,7 @@ impl SegmentMeta {
             return Err(index_err("light meta 记录区间非法"));
         }
         let raw = self.bytes(start, (end - start) as usize)?;
-        serde_json::from_slice(raw)
-            .map_err(|e| index_err(format!("light meta 记录解析失败: {e}")))
+        serde_json::from_slice(raw).map_err(|e| index_err(format!("light meta 记录解析失败: {e}")))
     }
 
     /// key 有序表二分：返回 doc_id。
@@ -462,7 +464,6 @@ fn is_exact_gram_word(word: &str) -> bool {
     !word.is_empty() && word.len() <= 2 && word.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SegmentDef {
     id: u64,
@@ -546,12 +547,7 @@ struct KeyIndex {
 
 impl KeyIndex {
     fn build(state: &LoadedState) -> Self {
-        Self::from_tables(
-            state
-                .segments
-                .iter()
-                .map(|s| (s.def.id, s.meta.as_ref())),
-        )
+        Self::from_tables(state.segments.iter().map(|s| (s.def.id, s.meta.as_ref())))
     }
 
     fn from_snapshot(snapshot: &SnapshotClone) -> Self {
@@ -634,10 +630,7 @@ fn write_manifest_atomic(dir: &Path, manifest: &LightManifest) -> Result<()> {
 }
 
 fn tmp_sibling(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tmp");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     path.with_file_name(format!("{name}.tmp-{}", std::process::id()))
 }
 
@@ -1108,10 +1101,7 @@ impl LightContentIndex {
             if p.docs.is_empty() && p.deletes.is_empty() {
                 return Ok(());
             }
-            (
-                std::mem::take(&mut p.docs),
-                std::mem::take(&mut p.deletes),
-            )
+            (std::mem::take(&mut p.docs), std::mem::take(&mut p.deletes))
         };
 
         // 先 reload，确保 generation/segments 与磁盘一致（单写者场景通常无变化）。
@@ -1368,8 +1358,12 @@ impl LightContentIndex {
         // （2026-12-28 教训：早先这里把 has_tombstones 也算进整库合并条件，真实库
         //  118 万篇一旦存在墓碑就退化成一次性全库合并，两个进程各吃 8GB、机器换页到卡死。）
         for _ in 0..TIERED_MERGE_MAX_ROUNDS {
-            let Some(ids) =
-                self.pick_merge_subset(target_segments, batch_docs, batch_bytes, max_source_segments)?
+            let Some(ids) = self.pick_merge_subset(
+                target_segments,
+                batch_docs,
+                batch_bytes,
+                max_source_segments,
+            )?
             else {
                 break;
             };
@@ -1380,7 +1374,8 @@ impl LightContentIndex {
 
     /// 文本仍是旧格式（整篇一条 zstd）的段 id 列表。这些段吃不到块级剪枝，
     /// 需要对它们做一次「重编码迁移」。
-    pub fn legacy_text_segment_ids(&self) -> Vec<u64> {        let st = self.state.read();
+    pub fn legacy_text_segment_ids(&self) -> Vec<u64> {
+        let st = self.state.read();
         let mut out = Vec::new();
         for seg in st.segments.iter() {
             if seg.index.print_count() == 0 {
@@ -1440,7 +1435,8 @@ impl LightContentIndex {
     /// 挑选本轮要合并的段：按文档数升序取最小的一批，累计不超过 `batch_docs` 篇、
     /// 且正文合计不超过 `batch_bytes`（`0` = 不限字节）；段数已收敛到 `target_segments`
     /// 就不再合并。
-    fn pick_merge_subset(        &self,
+    fn pick_merge_subset(
+        &self,
         target_segments: usize,
         batch_docs: u64,
         batch_bytes: u64,
@@ -1535,8 +1531,7 @@ impl LightContentIndex {
             prints,
             bytes,
         };
-        let mut segments: Vec<SegmentDef> =
-            kept.iter().map(|s| s.def.clone()).collect();
+        let mut segments: Vec<SegmentDef> = kept.iter().map(|s| s.def.clone()).collect();
         segments.push(new_def.clone());
         segments.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         // 子集合并：文档既没新增也没删除，live_docs 与墓碑都原样保留
@@ -2138,8 +2133,11 @@ impl LightContentIndex {
                         }
                         continue;
                     }
-                    let docs: HashSet<u32> =
-                        seg.index.candidate_docs_for_grams(&grams, cap)?.into_iter().collect();
+                    let docs: HashSet<u32> = seg
+                        .index
+                        .candidate_docs_for_grams(&grams, cap)?
+                        .into_iter()
+                        .collect();
                     result = Some(match result {
                         None => docs,
                         Some(prev) => prev.intersection(&docs).copied().collect(),
@@ -2165,8 +2163,11 @@ impl LightContentIndex {
                         }
                         continue;
                     }
-                    let docs: HashSet<u32> =
-                        seg.index.candidate_docs_for_grams(&grams, cap)?.into_iter().collect();
+                    let docs: HashSet<u32> = seg
+                        .index
+                        .candidate_docs_for_grams(&grams, cap)?
+                        .into_iter()
+                        .collect();
                     result = Some(match result {
                         None => docs,
                         Some(prev) => prev.intersection(&docs).copied().collect(),
@@ -2216,6 +2217,24 @@ impl LightContentIndex {
                 break;
             }
             let candidates = pinyin_candidates_in_segment(seg, &terms, for_full, scan_cap)?;
+            if !for_full {
+                // 首字母侧不再逐篇解压校验：3 阶连写 gram 已经表达「连续三首字母」，
+                // 命中即足够；旧口径校验 200 篇要解压 200 次（实测 `content:mct` 865ms）。
+                // 代价是「跨音节边界的偶发三连」会带少量误报，首字母查询本来就是宽召回。
+                for doc_id in candidates {
+                    if hits.len() >= limit {
+                        break;
+                    }
+                    let Ok(record) = seg.meta.record(doc_id) else {
+                        continue;
+                    };
+                    let key = doc_key(&record.volume_id, record.frn);
+                    if seen_keys.insert(key) {
+                        hits.push((record.volume_id, record.frn, 1.0));
+                    }
+                }
+                continue;
+            }
             let batch: Vec<u32> = candidates.into_iter().take(check_budget).collect();
             check_budget -= batch.len();
             // 候选是「模糊音节前缀」粗召回，必须逐篇解压正文 + 全文转拼音二次确认；
@@ -2306,7 +2325,11 @@ impl LightContentIndex {
         // 并行取摘要：单篇要整篇解压再定位命中（实测大 docx 单篇数以百毫秒），
         // 串行 10 篇就是 500ms 长尾（`content:zhangsan` 历史 format_ms=559）。
         // 每篇独立只读，par_iter 安全；`cap` 已按页大小截断；超时单篇会被拉黑。
-        let cand: Vec<u64> = keys.iter().take(cap.min(SNIPPET_PAR_MAX)).copied().collect();
+        let cand: Vec<u64> = keys
+            .iter()
+            .take(cap.min(SNIPPET_PAR_MAX))
+            .copied()
+            .collect();
         let hit: Vec<(u64, (String, usize, usize))> = cand
             .par_iter()
             .filter_map(|key| {
@@ -2373,7 +2396,9 @@ impl LightContentIndex {
         }
         let text = seg.index.text_for_doc(doc_id)?;
         drop(state);
-        Ok(crate::snippet::windows_for_text(&text, query_text, &terms, cap))
+        Ok(crate::snippet::windows_for_text(
+            &text, query_text, &terms, cap,
+        ))
     }
 
     pub fn full_text_for_key(
@@ -2625,8 +2650,7 @@ fn score_print_pruned(
     let cand_res = seg
         .index
         .print_block_word_candidates(print_id, &grams, &grams_tri);
-    let Some((blocks, candidates)) = cand_res?
-    else {
+    let Some((blocks, candidates)) = cand_res? else {
         // 旧格式（整篇一条 zstd）：没有块信息，只能整篇解压。
         return fallback(seg);
     };
@@ -2667,19 +2691,32 @@ fn score_print_pruned(
         // 首块没验全（巨文档里常见词散落的布隆伪阳性），其余候选块按 8 块批量
         // 校验：每批只解析一次 500+ 块头，相邻块（含窗口借用下一块 64 字节）只解一次，
         // 命中即停。外层 par_iter 已按文档并行，不在这里再嵌套并行（避免重复解压）。
-        let all_mask: u64 = if words.len() >= 64 { u64::MAX } else { (1u64 << words.len()) - 1 };
+        let all_mask: u64 = if words.len() >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << words.len()) - 1
+        };
         let mut found_mask = 0u64;
         let mut idx = 0usize;
         while idx < candidates.len() && found_mask != all_mask {
-            let take = if idx == 0 { 1 } else { 8.min(candidates.len() - idx) };
-            let blocks: Vec<u32> = candidates[idx..idx + take].iter().map(|(b, _)| *b).collect();
+            let take = if idx == 0 {
+                1
+            } else {
+                8.min(candidates.len() - idx)
+            };
+            let blocks: Vec<u32> = candidates[idx..idx + take]
+                .iter()
+                .map(|(b, _)| *b)
+                .collect();
             let windows = seg.index.print_block_windows(print_id, &blocks)?;
             for (j, (_, word_ids)) in candidates[idx..idx + take].iter().enumerate() {
                 found_mask |= eval_window(&windows[j], word_ids, found_mask);
             }
             idx += take;
         }
-        found = (0..words.len()).map(|i| (found_mask >> i) & 1 != 0).collect();
+        found = (0..words.len())
+            .map(|i| (found_mask >> i) & 1 != 0)
+            .collect();
     } else {
         let mut f = vec![false; words.len()];
         for (b, word_ids) in &candidates {
@@ -2732,7 +2769,8 @@ fn score_print_pruned(
     }
 }
 
-fn score_text_raw(hay: &str, words: &[String], mode: MatchMode) -> Option<f32> {    if words.is_empty() {
+fn score_text_raw(hay: &str, words: &[String], mode: MatchMode) -> Option<f32> {
+    if words.is_empty() {
         return Some(1.0);
     }
     let q: Vec<String> = words
@@ -2791,11 +2829,7 @@ fn score_text_raw(hay: &str, words: &[String], mode: MatchMode) -> Option<f32> {
 // ---------------------------------------------------------------------------
 
 /// 词前缀候选：>=3 字节用 3-gram，1–2 字节用前缀 token。
-fn prefix_candidate_docs(
-    seg: &LoadedSegment,
-    token: &str,
-    cap: usize,
-) -> Result<Vec<u32>> {
+fn prefix_candidate_docs(seg: &LoadedSegment, token: &str, cap: usize) -> Result<Vec<u32>> {
     let grams = prefix_query_grams(token);
     if grams.is_empty() {
         return Ok((0..seg.index.doc_count()).collect());
@@ -2820,7 +2854,26 @@ fn pinyin_candidates_in_segment(
         return Ok(Vec::new());
     }
     if !for_full {
-        // 首字母侧：单 token 前缀 OR（多 token 也 OR，对齐旧路径）。
+        // 首字母侧：先按 3 阶连写（`mct`）求交——任意位置的「连续三首字母」都能命中，
+        // 不再受 20 音节分块的块首限制。命中不了（辅库还没写完 gram）再回退旧前缀 OR。
+        let mut lseq: Vec<String> = Vec::new();
+        if terms
+            .iter()
+            .all(|t| t.chars().all(|c| c.is_ascii_alphabetic()))
+        {
+            lseq = if terms.len() > 1 {
+                terms.to_vec()
+            } else {
+                terms[0].chars().map(|c| c.to_string()).collect()
+            };
+        }
+        if lseq.len() >= 3 {
+            let docs = ngram_and_docs(seg, &lseq, 3)?;
+            if !docs.is_empty() {
+                return Ok(docs.into_iter().take(cap).collect());
+            }
+        }
+        // 回退：单 token 前缀 OR（旧路径）。
         let mut union = Vec::new();
         let mut seen = HashSet::new();
         for t in terms {
@@ -2836,8 +2889,13 @@ fn pinyin_candidates_in_segment(
         return Ok(union);
     }
     if terms.len() > 1 {
-        // 多词条按 AND 求交：`ma chun tian` 要求三个音节都在同一篇。
-        // （旧实现是并集，等于「任一音节命中」，宽泛到失去判别力。）
+        // 多音节按「连写 n-gram 连续」求交：`ma chun tian` 要求 machun/chuntian
+        // （或 3 阶 machuntian）真的相邻，不是「三个音节都在篇内」。
+        let docs = ngram_and_docs(seg, terms, terms.len().clamp(2, 3))?;
+        if !docs.is_empty() {
+            return Ok(docs);
+        }
+        // 回退：逐音节 AND 求交（旧路径）。
         let mut acc: Option<HashSet<u32>> = None;
         for t in terms {
             let set: HashSet<u32> = prefix_candidate_docs(seg, t, cap)?.into_iter().collect();
@@ -2866,6 +2924,15 @@ fn pinyin_candidates_in_segment(
     if heads.is_empty() || (heads.len() < 2 && tail.is_empty()) {
         // 单音节整词：直接前缀候选（模糊音由验证侧兜底；单音节模糊需求低）。
         return prefix_candidate_docs(seg, t, cap);
+    }
+    if heads.len() >= 2 && tail.is_empty() {
+        // 连写多音节（`machuntian`）→ 连写 n-gram 求交：3 音节用 3 阶一次命中，
+        // 不再拉「含 ma、含 chun、含 tian」的大交集然后逐篇解压校验。
+        let docs = ngram_and_docs(seg, &heads, heads.len().clamp(2, 3))?;
+        if !docs.is_empty() {
+            return Ok(docs.into_iter().take(cap.max(2_000)).collect());
+        }
+        // 回退：下面的逐音节前缀交集（辅库还没写 gram 时）。
     }
     // 连写多音节（或单音节 + 半截尾音）：模糊音展开候选（上限 16 组合）：
     // 每音节精确 + 模糊变体取交集后并集；尾音作为前缀候选再交集。
@@ -2926,11 +2993,74 @@ fn pinyin_candidates_in_segment(
     Ok(union)
 }
 
+/// n 阶连写 n-gram「连续」求交：`seq = ["ma","chun","tian"]`、n=3 →
+/// 查 `machuntian`（按 3-gram 包含匹配）。
+///
+/// 辅库里每个位置都写了 2 阶/3 阶连写 gram（见 `findx2_pinyin::pinyin_texts`），
+/// 同时命中即证明音节连续出现——不需要位置信息，也不用为了「相邻」逐篇解压校验
+/// （旧口径上千篇校验 ≈1.5s，候选一多还会被预算截断漏召回：`content:machuntian`
+/// 长期只 8–15 条，而 `content:马春田` 13 条、集合还不一致）。
+///
+/// n 越大越稀有：3 音节人名用 3 阶一次就能命中小集合，2 阶要多路求交且贴片更大。
+fn ngram_and_docs(seg: &LoadedSegment, seq: &[String], n: usize) -> Result<Vec<u32>> {
+    let seg_docs = seg.index.doc_count() as usize;
+    if seq.len() < n || n < 2 {
+        return Ok(Vec::new());
+    }
+    let grams = |s: &[String]| -> Vec<String> {
+        s.windows(n)
+            .map(|w| w.concat())
+            .filter(|g| g.len() >= 3)
+            .collect()
+    };
+    let g0 = grams(seq);
+    if g0.is_empty() {
+        return Ok(Vec::new());
+    }
+    let docs = and_prefix_docs(seg, &g0, seg_docs)?;
+    if !docs.is_empty() {
+        return Ok(docs);
+    }
+    // 模糊兜底：逐音节单点替换（组合数 = 音节数 × 变体数，最坏 3×4）。
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut out: Vec<u32> = Vec::new();
+    for i in 0..seq.len() {
+        for f in crate::pinyin_aux::fuzzy_variants(&seq[i]) {
+            let mut alt = seq.to_vec();
+            alt[i] = f.to_string();
+            let g = grams(&alt);
+            if g.is_empty() {
+                continue;
+            }
+            for d in and_prefix_docs(seg, &g, seg_docs)? {
+                if seen.insert(d) {
+                    out.push(d);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// 多个前缀 gram 集合求交（每个 gram 走 `prefix_candidate_docs`，上限 = 段内全部文档）。
+fn and_prefix_docs(seg: &LoadedSegment, grams: &[String], cap: usize) -> Result<Vec<u32>> {
+    let mut acc: Option<Vec<u32>> = None;
+    for g in grams {
+        let docs = prefix_candidate_docs(seg, g, cap)?;
+        acc = Some(match acc {
+            None => docs,
+            Some(prev) => intersect_doc_sets(prev, &docs),
+        });
+        if acc.as_ref().is_some_and(|c| c.is_empty()) {
+            break;
+        }
+    }
+    Ok(acc.unwrap_or_default())
+}
+
 fn fuzzy_eq(a: &str, b: &str) -> bool {
-    a == b
-        || crate::pinyin_aux::fuzzy_variants(b)
-            .iter()
-            .any(|v| *v == a)
+    a == b || crate::pinyin_aux::fuzzy_variants(b).iter().any(|v| *v == a)
 }
 
 /// 首字母音节（长度 1）按前缀比，完整音节按模糊音比。
@@ -3310,7 +3440,10 @@ mod tests {
             let hits2 = idx.search_ids(q, 50).unwrap();
             let second_ms = t2.elapsed().as_secs_f64() * 1e3;
             assert_eq!(hits.len(), hits2.len(), "同一查询两次结果必须一致");
-            println!("{q}: 首次 {first_ms:.1} ms · 二次 {second_ms:.1} ms · 返回 {} 条", hits.len());
+            println!(
+                "{q}: 首次 {first_ms:.1} ms · 二次 {second_ms:.1} ms · 返回 {} 条",
+                hits.len()
+            );
         }
 
         // 诊断：候选集规模。慢路径的成本 ≈ 候选篇数 × (取 key + 查归属 + 解压校验)，
@@ -3379,7 +3512,12 @@ mod tests {
         }
 
         // 非精确 gram 词的真实命中量级：用来核对「篇数预算」到底有没有卡住召回。
-        for (q, lim, md) in [("有限公司", 60000usize, MatchMode::All), ("有限公司", 60000, MatchMode::Exact), ("企业所得税", 60000, MatchMode::All), ("企业所得税", 60000, MatchMode::Exact)] {
+        for (q, lim, md) in [
+            ("有限公司", 60000usize, MatchMode::All),
+            ("有限公司", 60000, MatchMode::Exact),
+            ("企业所得税", 60000, MatchMode::All),
+            ("企业所得税", 60000, MatchMode::Exact),
+        ] {
             let t = std::time::Instant::now();
             let hits = idx.search_ids_mode(q, lim, md).unwrap();
             println!(
@@ -3521,7 +3659,13 @@ mod tests {
             let _ = st.key_index.get_or_init(|| KeyIndex::build(&st));
         }
         let build_ms = t.elapsed().as_millis();
-        let idx_entries = main.state.read().key_index.get().map(|i| i.ents.len()).unwrap_or(0);
+        let idx_entries = main
+            .state
+            .read()
+            .key_index
+            .get()
+            .map(|i| i.ents.len())
+            .unwrap_or(0);
 
         let mut hit_i = 0u64;
         let t = Instant::now();
@@ -3566,7 +3710,8 @@ mod tests {
         light.reload().unwrap();
         let (picked, docs, all_docs, segs) = {
             let st = light.state.read();
-            let mut v: Vec<(u64, u64)> = st.segments.iter().map(|s| (s.def.id, s.def.docs)).collect();
+            let mut v: Vec<(u64, u64)> =
+                st.segments.iter().map(|s| (s.def.id, s.def.docs)).collect();
             v.sort_unstable_by_key(|(_, d)| *d);
             let picked: Vec<u64> = v.iter().take(want).map(|(id, _)| *id).collect();
             let docs: u64 = v.iter().take(want).map(|(_, d)| *d).sum();
@@ -3595,7 +3740,8 @@ mod tests {
             println!("跳过：未设 FINDX_P2_REAL_CONTENT");
             return;
         };
-        let out = std::env::var("FINDX_P2_AUX_OUT").unwrap_or_else(|_| "D:\\build\\p2-aux-bench".into());
+        let out =
+            std::env::var("FINDX_P2_AUX_OUT").unwrap_or_else(|_| "D:\\build\\p2-aux-bench".into());
         let out = Path::new(&out);
         let ini_dir = out.join("aux-ini");
         let full_dir = out.join("aux-full");
@@ -3630,23 +3776,35 @@ mod tests {
             aux_full.commit().unwrap();
             println!(
                 "PINYIN_AUX_AB serial: {} ms docs={} ini={} full={}",
-                t.elapsed().as_millis(), st.docs, st.docs_ini, st.docs_full
+                t.elapsed().as_millis(),
+                st.docs,
+                st.docs_ini,
+                st.docs_full
             );
             remove_aux(&ini_dir, &full_dir);
         }
         let t = Instant::now();
         let mut last = 0u64;
-        let st = build_pinyin_aux_from_light_main(Path::new(&dir), &ini_dir, &full_dir, true, &mut |scanned, _| {
-            if scanned / 200_000 != last / 200_000 {
-                last = scanned;
-                println!("  … 已扫 {scanned} 篇");
-            }
-            true
-        })
+        let st = build_pinyin_aux_from_light_main(
+            Path::new(&dir),
+            &ini_dir,
+            &full_dir,
+            true,
+            &mut |scanned, _| {
+                if scanned / 200_000 != last / 200_000 {
+                    last = scanned;
+                    println!("  … 已扫 {scanned} 篇");
+                }
+                true
+            },
+        )
         .unwrap();
         println!(
             "PINYIN_AUX_AB batched: {} ms docs={} ini={} full={}",
-            t.elapsed().as_millis(), st.docs, st.docs_ini, st.docs_full
+            t.elapsed().as_millis(),
+            st.docs,
+            st.docs_ini,
+            st.docs_full
         );
         remove_aux(&ini_dir, &full_dir);
     }
@@ -3672,18 +3830,25 @@ mod tests {
         let aux_ini = open_or_create(&tmp.path().join("aux-ini")).unwrap();
         let aux_full = open_or_create(&tmp.path().join("aux-full")).unwrap();
 
-        let (mut docs, mut sampled, mut chars, mut cjk, mut sampled_cjk) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut docs, mut sampled, mut chars, mut cjk, mut sampled_cjk) =
+            (0u64, 0u64, 0u64, 0u64, 0u64);
         let (mut ref_us, mut fast_us, mut index_us) = (0u128, 0u128, 0u128);
         let t_all = Instant::now();
         main.for_each_active_doc(|record, text| {
             docs += 1;
             chars += text.chars().count() as u64;
-            cjk += text.chars().filter(|c| crate::pinyin_aux::is_cjk(*c)).count() as u64;
+            cjk += text
+                .chars()
+                .filter(|c| crate::pinyin_aux::is_cjk(*c))
+                .count() as u64;
             if docs % every != 0 {
                 return Ok(());
             }
             sampled += 1;
-            sampled_cjk += text.chars().filter(|c| crate::pinyin_aux::is_cjk(*c)).count() as u64;
+            sampled_cjk += text
+                .chars()
+                .filter(|c| crate::pinyin_aux::is_cjk(*c))
+                .count() as u64;
             let t0 = Instant::now();
             let (ri, rf) = crate::pinyin_aux::pinyin_texts_reference(text);
             ref_us += t0.elapsed().as_micros();
@@ -3717,8 +3882,14 @@ mod tests {
             sampled_cjk,
             sampled_cjk as f64 / sampled.max(1) as f64
         );
-        println!("旧 pinyin_texts（两趟+每字 to_string）：{:.1} µs/篇", per(ref_us));
-        println!("新 pinyin_texts（单趟+查表，单线程）：{:.1} µs/篇", per(fast_us));
+        println!(
+            "旧 pinyin_texts（两趟+每字 to_string）：{:.1} µs/篇",
+            per(ref_us)
+        );
+        println!(
+            "新 pinyin_texts（单趟+查表，单线程）：{:.1} µs/篇",
+            per(fast_us)
+        );
         println!(
             "提速 {:.2}×；折算单线程全量：旧 {:.1}s / 新 {:.1}s",
             per(ref_us) / per(fast_us).max(0.001),
@@ -3732,7 +3903,8 @@ mod tests {
         );
 
         if std::env::var("FINDX_P2_AUX_FULL").ok().as_deref() == Some("1") {
-            let out = std::env::var("FINDX_P2_AUX_OUT").unwrap_or_else(|_| "D:\\build\\p2-aux-bench".into());
+            let out = std::env::var("FINDX_P2_AUX_OUT")
+                .unwrap_or_else(|_| "D:\\build\\p2-aux-bench".into());
             let ini_dir = Path::new(&out).join("aux-ini");
             let full_dir = Path::new(&out).join("aux-full");
             // FINDX_P2_AUX_LEGACY=1：同一次运行里再跑一遍「改造前」的串行实现，
@@ -3819,7 +3991,8 @@ mod tests {
             idx.commit().unwrap();
         }
         // 跨段 upsert：新段把第 1 段的 frn=5 覆盖掉。
-        idx.index_doc(&meta(5, "v"), "覆盖后的正文 cover v2").unwrap();
+        idx.index_doc(&meta(5, "v"), "覆盖后的正文 cover v2")
+            .unwrap();
         idx.commit().unwrap();
         // 墓碑：删掉第 1 段的 frn=7。
         idx.delete_by_frn("v", 7).unwrap();
@@ -3852,9 +4025,16 @@ mod tests {
             reader.doc_for_key(doc_key("v", 7)).is_none(),
             "已删除的必须查不到（墓碑生效）"
         );
-        assert!(reader.doc_for_key(doc_key("v", 9999)).is_none(), "不存在的 key 不能误命中");
+        assert!(
+            reader.doc_for_key(doc_key("v", 9999)).is_none(),
+            "不存在的 key 不能误命中"
+        );
         let (_, t) = reader.doc_for_key(doc_key("v", 5)).unwrap();
-        assert_eq!(t.as_str(), "覆盖后的正文 cover v2", "跨段 upsert 必须拿最新版本");
+        assert_eq!(
+            t.as_str(),
+            "覆盖后的正文 cover v2",
+            "跨段 upsert 必须拿最新版本"
+        );
         assert!(
             reader.state.read().key_index.get().is_some(),
             "doc_for_key 必须真的走了全局索引，而不是又退回逐段查"
@@ -3871,12 +4051,16 @@ mod tests {
         for seg in 0..3u64 {
             for i in 0..20u64 {
                 let frn = seg * 20 + i;
-                idx.index_doc(&meta(frn, "v"), &format!("seg{seg} doc{frn} 空调 系统 报告"))
-                    .unwrap();
+                idx.index_doc(
+                    &meta(frn, "v"),
+                    &format!("seg{seg} doc{frn} 空调 系统 报告"),
+                )
+                .unwrap();
             }
             idx.commit().unwrap();
         }
-        idx.index_doc(&meta(5, "v"), "覆盖后的正文 cover v2 绿证").unwrap();
+        idx.index_doc(&meta(5, "v"), "覆盖后的正文 cover v2 绿证")
+            .unwrap();
         idx.commit().unwrap();
         idx.delete_by_frn("v", 7).unwrap();
         idx.commit().unwrap();
@@ -3886,7 +4070,11 @@ mod tests {
         let mut serial: Vec<(u64, String, String)> = Vec::new();
         reader
             .for_each_active_doc(|rec, text| {
-                serial.push((doc_key(&rec.volume_id, rec.frn), rec.path.clone(), text.to_string()));
+                serial.push((
+                    doc_key(&rec.volume_id, rec.frn),
+                    rec.path.clone(),
+                    text.to_string(),
+                ));
                 Ok(())
             })
             .unwrap();
@@ -3908,9 +4096,15 @@ mod tests {
         serial.sort();
         batched.sort();
         assert_eq!(batched, serial, "批读取与串行遍历必须逐篇逐字一致");
-        let hit5 = batched.iter().find(|(k, _, _)| *k == doc_key("v", 5)).unwrap();
+        let hit5 = batched
+            .iter()
+            .find(|(k, _, _)| *k == doc_key("v", 5))
+            .unwrap();
         assert!(hit5.2.contains("覆盖后的正文"), "upsert 必须取最新段正文");
-        assert!(batched.iter().all(|(k, _, _)| *k != doc_key("v", 7)), "墓碑文档不能出现");
+        assert!(
+            batched.iter().all(|(k, _, _)| *k != doc_key("v", 7)),
+            "墓碑文档不能出现"
+        );
     }
 
     /// 辅库重建被取消/失败时，**旧辅库必须原样可用**，且不留临时目录。
@@ -3978,13 +4172,14 @@ mod tests {
 
         let st = crate::pinyin_aux::build_aux_from_index(&index_bin, true, |_, _| true).unwrap();
         assert!(st.docs > 0, "首次建辅库必须有内容");
-        let ini_dir = crate::pinyin_aux::aux_dir_for(&index_bin, crate::pinyin_aux::AUX_INITIALS_SUFFIX);
+        let ini_dir =
+            crate::pinyin_aux::aux_dir_for(&index_bin, crate::pinyin_aux::AUX_INITIALS_SUFFIX);
         let before = LightContentIndex::open_reader(&ini_dir).unwrap().num_docs();
         assert!(before > 0, "首次辅库应可读且非空");
 
         // 通过顶层入口重建并立刻取消：旧辅库必须原样可用。
-        let err = crate::pinyin_aux::build_aux_from_index(&index_bin, true, |_, _| false)
-            .unwrap_err();
+        let err =
+            crate::pinyin_aux::build_aux_from_index(&index_bin, true, |_, _| false).unwrap_err();
         assert!(matches!(err, Error::Cancelled), "取消要如实返回 Cancelled");
         let after = LightContentIndex::open_reader(&ini_dir).unwrap().num_docs();
         assert_eq!(after, before, "取消不能把线上旧辅库清掉或留成空库");
@@ -4013,7 +4208,8 @@ mod tests {
         }
         // 再来一批没有 CJK 的文档：辅库里必须一篇都不出现（旧行为）。
         for i in n..n + 50 {
-            idx.index_doc(&meta(i as u64, "v"), &format!("ascii only {i}")).unwrap();
+            idx.index_doc(&meta(i as u64, "v"), &format!("ascii only {i}"))
+                .unwrap();
         }
         idx.commit().unwrap();
 
@@ -4081,8 +4277,18 @@ mod tests {
         let fast = LightContentIndex::open_reader(&fast_dir.join("full")).unwrap();
         let reff = LightContentIndex::open_reader(&ref_dir.join("full")).unwrap();
         for q in ["lv zheng", "ma chun tian", "nv zhuang", "kong tiao"] {
-            let mut a: Vec<u64> = fast.search_ids(q, 100).unwrap().iter().map(|(_, f, _)| *f).collect();
-            let mut b: Vec<u64> = reff.search_ids(q, 100).unwrap().iter().map(|(_, f, _)| *f).collect();
+            let mut a: Vec<u64> = fast
+                .search_ids(q, 100)
+                .unwrap()
+                .iter()
+                .map(|(_, f, _)| *f)
+                .collect();
+            let mut b: Vec<u64> = reff
+                .search_ids(q, 100)
+                .unwrap()
+                .iter()
+                .map(|(_, f, _)| *f)
+                .collect();
             a.sort();
             b.sort();
             assert_eq!(a, b, "拼音查询 {q:?} 两侧命中必须相同");
@@ -4106,7 +4312,8 @@ mod tests {
     }
 
     #[test]
-    fn multi_segment_commit_upsert_delete_and_reload() {        let dir = tempdir().unwrap();
+    fn multi_segment_commit_upsert_delete_and_reload() {
+        let dir = tempdir().unwrap();
         let idx = open_or_create(dir.path()).unwrap();
         assert!(idx.is_light());
         idx.index_doc(&meta(1, "v"), "青松数赋教育平台").unwrap();
@@ -4124,19 +4331,29 @@ mod tests {
         let hit = idx.search_ids_mode("马春天", 10, MatchMode::All).unwrap();
         assert_eq!(hit.len(), 1);
         assert_eq!(hit[0].1, 1);
-        assert!(idx.search_ids_mode("青松数赋", 10, MatchMode::All).unwrap().is_empty());
+        assert!(idx
+            .search_ids_mode("青松数赋", 10, MatchMode::All)
+            .unwrap()
+            .is_empty());
 
         // 删除 2，再删后搜不到；live_docs 同步减。
         idx.delete_by_frn("v", 2).unwrap();
         idx.commit().unwrap();
         assert_eq!(idx.num_docs(), 2);
-        assert!(idx.search_ids_mode("马加入春天", 10, MatchMode::All).unwrap().is_empty());
+        assert!(idx
+            .search_ids_mode("马加入春天", 10, MatchMode::All)
+            .unwrap()
+            .is_empty());
 
         // 只读打开模拟 reload：看到最新 generation / 墓碑。
         let r = LightContentIndex::open_reader(dir.path()).unwrap();
         assert_eq!(r.num_docs(), 2);
         assert_eq!(r.search_ids("马春天", 10).unwrap().len(), 1);
-        assert!(r.search_ids("山东", 10).unwrap().iter().any(|(_, f, _)| *f == 3));
+        assert!(r
+            .search_ids("山东", 10)
+            .unwrap()
+            .iter()
+            .any(|(_, f, _)| *f == 3));
     }
 
     #[test]
@@ -4159,7 +4376,10 @@ mod tests {
             let hits = idx.search_ids("空调", limit).unwrap();
             assert!(hits.len() <= limit, "limit={limit} got {}", hits.len());
             for (_, frn, _) in &hits {
-                assert!((1..=300).contains(frn), "limit={limit} false positive frn={frn}");
+                assert!(
+                    (1..=300).contains(frn),
+                    "limit={limit} false positive frn={frn}"
+                );
             }
         }
         // 小 limit 必须真的拿得到命中（预算不能被瞬间耗尽导致空结果）。
@@ -4216,14 +4436,22 @@ mod tests {
         }
         idx.commit().unwrap();
 
-        let all = idx.search_ids_mode("空调 维修", 5000, MatchMode::All).unwrap();
+        let all = idx
+            .search_ids_mode("空调 维修", 5000, MatchMode::All)
+            .unwrap();
         assert_eq!(all.len(), 50, "All 必须精确召回同时含两词的文档");
         for (_, frn, _) in &all {
             assert!((1..=50).contains(frn), "All false positive frn={frn}");
         }
 
-        let any = idx.search_ids_mode("空调 维修", 5000, MatchMode::Any).unwrap();
-        assert_eq!(any.len(), 2950, "Any 必须召回含任一词的全部文档（不得被解压预算截断）");
+        let any = idx
+            .search_ids_mode("空调 维修", 5000, MatchMode::Any)
+            .unwrap();
+        assert_eq!(
+            any.len(),
+            2950,
+            "Any 必须召回含任一词的全部文档（不得被解压预算截断）"
+        );
         for (_, frn, _) in &any {
             assert!(
                 (1..=50).contains(frn) || (100..=2999).contains(frn),
@@ -4232,7 +4460,9 @@ mod tests {
         }
         // 分页：同一查询不同 limit 的前缀必须一致（页间不丢不重）。
         for lim in [1usize, 7, 60, 150] {
-            let page = idx.search_ids_mode("空调 维修", lim, MatchMode::Any).unwrap();
+            let page = idx
+                .search_ids_mode("空调 维修", lim, MatchMode::Any)
+                .unwrap();
             assert_eq!(page.len(), lim.min(2950), "limit={lim}");
             assert_eq!(
                 page.iter().map(|x| x.1).collect::<Vec<_>>(),
@@ -4536,8 +4766,14 @@ mod tests {
                 })
                 .collect();
             assert_eq!(after, before, "合并前后每个 key 的元数据与正文都必须全等");
-            assert!(light.lookup_doc(doc_key("v", 5)).is_none(), "删除的不能复活");
-            assert!(light.lookup_doc(doc_key("v", 21)).is_none(), "删除的不能复活");
+            assert!(
+                light.lookup_doc(doc_key("v", 5)).is_none(),
+                "删除的不能复活"
+            );
+            assert!(
+                light.lookup_doc(doc_key("v", 21)).is_none(),
+                "删除的不能复活"
+            );
             let (_, t) = light.lookup_doc(doc_key("v", 3)).unwrap();
             assert_eq!(t.as_str(), "第三段覆盖 甲", "upsert 必须留最新正文");
         }
@@ -4616,7 +4852,11 @@ mod tests {
         }
         let seg_bytes: Vec<u64> = {
             let st = light.state.read();
-            st.segments.iter().map(|s| s.def.bytes).filter(|b| *b > 0).collect()
+            st.segments
+                .iter()
+                .map(|s| s.def.bytes)
+                .filter(|b| *b > 0)
+                .collect()
         };
         assert_eq!(seg_bytes.len(), 8, "应有 8 个非空段");
         let max_seg = *seg_bytes.iter().max().unwrap();
@@ -4798,7 +5038,8 @@ mod tests {
         idx.index_doc(&meta(1, "v"), &big).unwrap();
         idx.index_doc(&meta(2, "v"), "小文档 只有首块命中词甲 而已")
             .unwrap();
-        idx.index_doc(&meta(3, "v"), "无关文档 完全不含目标").unwrap();
+        idx.index_doc(&meta(3, "v"), "无关文档 完全不含目标")
+            .unwrap();
         idx.commit().unwrap();
 
         let crate::ContentIndex::Light(light) = &idx else {
@@ -4902,7 +5143,10 @@ mod tests {
         assert!(expect.is_none(), "本文本确实不含连续词企业所得税");
         let t = std::time::Instant::now();
         let got = score_print_pruned(seg, pid, &words, MatchMode::All).unwrap();
-        assert!(got.is_none(), "剪枝不能把 gram 都在但整词不在的文档判成命中");
+        assert!(
+            got.is_none(),
+            "剪枝不能把 gram 都在但整词不在的文档判成命中"
+        );
         // 剪枝路径不该整篇解压：1.3MB 文本整篇解压虽不算慢，但候选块数必须远小于总块数。
         let blocks = seg.index.print_block_count(pid).unwrap() as usize;
         let blooms = seg.index.print_block_blooms(pid).unwrap().unwrap();
@@ -4924,7 +5168,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let idx = open_or_create(dir.path()).unwrap();
         idx.index_doc(&meta(1, "v"), "青松数赋 迁移测试").unwrap();
-        idx.index_doc(&meta(2, "v"), &"填充内容。".repeat(300_000)).unwrap();
+        idx.index_doc(&meta(2, "v"), &"填充内容。".repeat(300_000))
+            .unwrap();
         idx.commit().unwrap();
         assert!(
             idx.legacy_text_segment_ids().is_empty(),
@@ -4940,8 +5185,10 @@ mod tests {
     fn migrate_text_format_is_idempotent_on_v2_library() {
         let dir = tempdir().unwrap();
         let idx = open_or_create(dir.path()).unwrap();
-        idx.index_doc(&meta(1, "v"), "青松数赋 迁移入口测试").unwrap();
-        idx.index_doc(&meta(2, "v"), &"填充内容。".repeat(200_000)).unwrap();
+        idx.index_doc(&meta(1, "v"), "青松数赋 迁移入口测试")
+            .unwrap();
+        idx.index_doc(&meta(2, "v"), &"填充内容。".repeat(200_000))
+            .unwrap();
         idx.commit().unwrap();
         let before = idx.search_ids("迁移入口测试", 10).unwrap().len();
         drop(idx);
@@ -5036,7 +5283,10 @@ mod tests {
                 .iter()
                 .map(|w| crate::light::analyze_block_bloom_grams(w))
                 .collect();
-            println!("== {q}: 查询 gram 数 = {:?}", grams.iter().map(|g| g.len()).collect::<Vec<_>>());
+            println!(
+                "== {q}: 查询 gram 数 = {:?}",
+                grams.iter().map(|g| g.len()).collect::<Vec<_>>()
+            );
             let state = idx.state.read();
             let t_cand = std::time::Instant::now();
             let mut all: Vec<(usize, u32, usize)> = Vec::new();
@@ -5097,11 +5347,18 @@ mod tests {
                 if let Ok(Some(blooms)) = seg.index.print_block_blooms(*pid) {
                     let nb = blooms.len();
                     let nonzero = blooms.iter().filter(|b| !b.is_empty()).count();
-                    let lens: Vec<usize> = blooms.iter().filter(|b| !b.is_empty()).map(|b| b.len()).collect();
+                    let lens: Vec<usize> = blooms
+                        .iter()
+                        .filter(|b| !b.is_empty())
+                        .map(|b| b.len())
+                        .collect();
                     let fill: f64 = blooms
                         .iter()
                         .filter(|b| !b.is_empty())
-                        .map(|b| b.iter().map(|x| x.count_ones() as usize).sum::<usize>() as f64 / (b.len() * 8) as f64)
+                        .map(|b| {
+                            b.iter().map(|x| x.count_ones() as usize).sum::<usize>() as f64
+                                / (b.len() * 8) as f64
+                        })
                         .sum::<f64>()
                         / nonzero.max(1) as f64;
                     println!(
@@ -5125,7 +5382,12 @@ mod tests {
         };
         let idx = LightContentIndex::open_reader(Path::new(&dir)).unwrap();
         let state = idx.state.read();
-        let buckets = [(0u64, 64u64 << 10), (64 << 10, 256 << 10), (256 << 10, 1 << 20), (1 << 20, u64::MAX)];
+        let buckets = [
+            (0u64, 64u64 << 10),
+            (64 << 10, 256 << 10),
+            (256 << 10, 1 << 20),
+            (1 << 20, u64::MAX),
+        ];
         let mut cnt = [0u64; 4];
         let mut raw = [0u64; 4];
         let mut bloom = [0u64; 4];
@@ -5144,13 +5406,20 @@ mod tests {
                 total_blocks += b as u64;
                 total_raw += r;
                 total_bloom += bl;
-                let bi = buckets.iter().position(|&(lo, hi)| r >= lo && r < hi).unwrap_or(3);
+                let bi = buckets
+                    .iter()
+                    .position(|&(lo, hi)| r >= lo && r < hi)
+                    .unwrap_or(3);
                 cnt[bi] += 1;
                 raw[bi] += r;
                 bloom[bi] += bl;
                 blocks[bi] += b as u64;
             }
-            println!("seg {} ({:.0} ms)", seg.def.id, t0.elapsed().as_secs_f64() * 1e3);
+            println!(
+                "seg {} ({:.0} ms)",
+                seg.def.id,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
         }
         println!(
             "合计 prints={total_prints} blocks={total_blocks} raw={:.1} GB bloom={:.2} GB",
@@ -5161,7 +5430,11 @@ mod tests {
             println!(
                 "  [{}, {}): docs={} raw={:.2} GB blocks={} bloom={:.2} GB (bloom/dos={:.2})",
                 lo,
-                if hi == u64::MAX { "inf".to_string() } else { hi.to_string() },
+                if hi == u64::MAX {
+                    "inf".to_string()
+                } else {
+                    hi.to_string()
+                },
                 cnt[i],
                 raw[i] as f64 / 1e9,
                 blocks[i],
