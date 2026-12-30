@@ -941,6 +941,7 @@ pub(crate) fn search_ipc(
     };
     let parse_ms = t_parse.elapsed().as_micros() as u64;
     let t_search = std::time::Instant::now();
+    findx2_core::search::qphase::reset();
     let (hits, total) = engine
         .search_paged(
             query,
@@ -1070,6 +1071,8 @@ pub(crate) fn search_ipc(
     }
     let format_us = t_format.elapsed().as_micros() as u64;
     let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    // 慢查询分段：只保留 `content_ms`（内容倒排查询本身耗时）与 format，
+    // 用来区分"索引侧慢"和"当页装配慢"。阈值 120ms，正常查询不写日志。
     if elapsed_ms >= 120 {
         tracing::info!(
             kind = "search_split",
@@ -1078,6 +1081,7 @@ pub(crate) fn search_ipc(
             total = total,
             parse_ms = parse_ms / 1000,
             core_ms = search_us / 1000,
+            content_ms = findx2_core::search::qphase::get(&findx2_core::search::qphase::CONTENT_NS) as f64 / 1e6,
             format_ms = format_us / 1000,
             elapsed_ms = elapsed_ms,
             "搜索分段耗时"

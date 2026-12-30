@@ -122,7 +122,7 @@ const DIRTY_CAP: usize = 8192;
 const CLOSE_SETTLE_MS: u64 = 1200;
 /// 单次搜索最多直读的脏文档数 / 总时间预算 / 单文件大小上限（避免慢盘长尾拖死搜索）。
 const DIRTY_DIRECT_MAX_FILES: usize = 8;
-const DIRTY_DIRECT_BUDGET_MS: u64 = 60;
+const DIRTY_DIRECT_BUDGET_MS: u64 = 12;
 
 /// 增量每批 commit 都会落一个新段。段数超过这个阈值就后台做一次分层合并，
 /// 否则一天编辑下来段数会从十几涨到几百（实测 15 → 437），冷启动触页与
@@ -273,7 +273,12 @@ fn dirty_clear_before(cutoff_ms: u64, touched: &[(u8, u64)]) {
 }
 
 fn dirty_snapshot() -> Vec<((u8, u64), DirtyDoc)> {
-    let Ok(d) = dirty_map().lock() else { return Vec::new() };
+    // 查询路径调用：try_lock —— 提取/commit 线程持锁做 IO 时，查询不能在这里排队
+    //（实测排队 40ms+，比索引查询本身还贵）。拿不到锁就当作「暂无脏项」，
+    // 用索引结果直接返回；下一轮查询再补。
+    let Ok(d) = dirty_map().try_lock() else {
+        return Vec::new()
+    };
     let mut v: Vec<_> = d.iter().map(|(k, e)| (*k, *e)).collect();
     // 最近写过的优先验证。
     v.sort_by_key(|(_, e)| std::cmp::Reverse(e.last_event_ms));
@@ -304,18 +309,18 @@ pub(crate) fn notify_close(volume: u8, frn: u64) {
 }
 
 fn request_commit_wake() {
+    // 查询路径调用：hub 一律 try_lock，拿不到锁就跳过（下一轮查询/定时器还会唤醒），
+    // 绝不在查询线程里排队等构建/commit 线程的锁。
     if dirty_map().lock().map(|d| d.is_empty()).unwrap_or(true) {
         return;
     }
-    if let Ok(g) = hub().lock() {
-        if g.tx.is_some() {
-            if let Some(tx) = g.tx.as_ref() {
-                let _ = tx.send(vec![Job {
-                    volume: 0,
-                    frn: 0,
-                    kind: JobKind::Commit,
-                }]);
-            }
+    if let Ok(g) = hub().try_lock() {
+        if let Some(tx) = g.tx.as_ref() {
+            let _ = tx.send(vec![Job {
+                volume: 0,
+                frn: 0,
+                kind: JobKind::Commit,
+            }]);
         }
     }
 }
@@ -959,8 +964,12 @@ impl findx2_core::ContentSearch for DirtyContentSearch {
         }
         let dirty = dirty_snapshot();
         let dirty_len = dirty.len();
+        // 有脏文件时先唤醒后台 commit：让增量尽早收敛，查询侧不必反复为同一批脏文件付费。
+        if !dirty.is_empty() {
+            request_commit_wake();
+        }
         if dirty.is_empty() {
-            if inner_ms >= 120 {
+            if inner_ms >= 20 {
                 tracing::info!(
                     kind = "content_search_slow",
                     query = query,
@@ -972,12 +981,19 @@ impl findx2_core::ContentSearch for DirtyContentSearch {
             }
             return Ok(hits);
         }
+        // 脏集过大（增量提取落后于文件变更）：查询侧不再逐条 overlay，直接用索引结果。
+        // 否则每次查询都要为几百条脏文件付 30ms 级随机 IO，构建/编辑高峰查询必然抖动。
+        // 后台 commit 会逐步收敛；日常稳态（脏集很小）仍然走逐条 overlay，语义不退化。
+        const DIRTY_OVERLAY_MAX_SNAPSHOT: usize = 64;
+        if dirty_len > DIRTY_OVERLAY_MAX_SNAPSHOT {
+            return Ok(hits);
+        }
         let t_resolve = std::time::Instant::now();
         let mut candidates = Vec::new();
         // 解析上限：脏集合可能有几百上千条（今天编辑/重建的残留），逐条 `resolve_dirty_target`
         // 是「查 FRN → 拼全路径」的随机访问，实测每条 0.2–1ms；只看前若干个就够，
         // 否则每条查询都要为几十万条无关脏文件付固定成本。
-        const DIRTY_RESOLVE_ATTEMPTS: usize = 64;
+        const DIRTY_RESOLVE_ATTEMPTS: usize = 8;
         let mut attempts = 0usize;
         for ((vol, frn), _) in dirty {
             if candidates.len() >= DIRTY_DIRECT_MAX_FILES || attempts >= DIRTY_RESOLVE_ATTEMPTS {
@@ -1001,7 +1017,7 @@ impl findx2_core::ContentSearch for DirtyContentSearch {
         // 搜索结束后触发一次提前 commit（不重抽，只唤醒 worker）。
         request_commit_wake();
         let overlay_ms = t1.elapsed().as_millis();
-        if inner_ms + overlay_ms + resolve_ms >= 120 {
+        if inner_ms + overlay_ms + resolve_ms >= 20 {
             tracing::info!(
                 kind = "content_search_slow",
                 query = query,

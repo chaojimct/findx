@@ -179,6 +179,19 @@ impl FrnIdxMap {
         need.sort_unstable();
         need.dedup();
         let sorted = &self.sorted[..];
+        // 小批量（页级命中、几十到几百条）用二分：归并要从下标 0 顺序扫到每个键所在位置，
+        // 1400 万条 `sorted` ≈ 280MB，扫一遍就是 40ms 级——这就是纯 `content:` 查询在
+        // 内容索引只要 5ms 的情况下仍然悬着 50ms 的原因。少量键二分只有 ~24 次比较/键。
+        // 大批量（几万命中）仍走归并：一遍顺序扫完所有键，比几万次随机二分更快。
+        const BATCH_BINARY_MAX: usize = 4096;
+        if need.len() <= BATCH_BINARY_MAX {
+            for key in &need {
+                if let Ok(pos) = sorted.binary_search_by(|s| (s.frn, s.volume_slot).cmp(key)) {
+                    out.push(sorted[pos].idx);
+                }
+            }
+            return out;
+        }
         let (mut i, mut j) = (0usize, 0usize);
         while i < need.len() && j < sorted.len() {
             let s = &sorted[j];

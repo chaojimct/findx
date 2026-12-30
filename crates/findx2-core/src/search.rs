@@ -1,5 +1,28 @@
 //! 搜索执行：RoaringBitmap 候选 → SIMD / glob / regex /（optional pinyin）
 
+/// 内容倒排查询耗时探针：每次查询前 `reset()`，`content_candidate_ids` 结束累加。
+///
+/// 只保留这一项——`content:` 查询的全部成本几乎都落在这段里，service 侧
+/// `search_split` 日志用它把"索引扫描慢"和"结果装配慢"区分开。一次 atomic
+/// 读改写，纳秒级开销。
+pub mod qphase {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub static CONTENT_NS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn add(a: &AtomicU64, v: u64) {
+        a.fetch_add(v, Ordering::Relaxed);
+    }
+
+    pub fn get(a: &AtomicU64) -> u64 {
+        a.load(Ordering::Relaxed)
+    }
+
+    pub fn reset() {
+        CONTENT_NS.store(0, Ordering::Relaxed);
+    }
+}
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1193,8 +1216,8 @@ impl SearchEngine {
             }
         };
 
-        let (top, total, fresh_scan) = match cached {
-            Some(c) => (c.top, c.total, false),
+        let mut scan_done_ns = 0u64;
+        let (top, total, fresh_scan) = match cached {            Some(c) => (c.top, c.total, false),
             None => {
                 // miss：读锁下全量扫描 + 排到 K（K 覆盖将来翻页，见 CachedTop）。
                 // 读锁持有期间 writer 进不来，扫完再取 revision 打标签，
@@ -1234,6 +1257,7 @@ impl SearchEngine {
                     self.session_full_scans.fetch_add(1, Ordering::Relaxed);
                     Arc::new(Self::search_unordered(&store, &self.metadata_overlay, q, opt, pin_res_ref, cancel, dir_table_ref)?)
                 };
+                scan_done_ns = cpu_started.elapsed().as_nanos() as u64;
                 // 扫描后检查点：扫完才置位的取消，在排序前拦截（P0-1）。
                 if is_cancelled(cancel) {
                     return Err(Error::Cancelled);
@@ -1528,6 +1552,16 @@ impl SearchEngine {
         // 决策记录：硬跳（字面非空即跳）会丢 headline 拼音召回，见 pinyin_initials；
         // 故按"盖住首屏"阈值软跳。
         const PIN_SKIP_THRESHOLD: usize = PAGE_CACHE_TOP;
+        // 含 `content:` 谓词的查询：内容倒排直接给候选（体积小、精确），再交给同一套
+        // 融合过滤 / 名字匹配 / 拼音匹配。否则内容词会被当成名字 needle，退化成
+        // 14M 条全表扫描（实测 66–80ms，占整条查询 99%）。
+        let content_cands: Option<Vec<u32>> = if q.content_substring.is_some()
+            || q.utf8content_substring.is_some()
+        {
+            content_candidate_ids(store, q, opt)
+        } else {
+            None
+        };
         // 纯 `content:` 查询（没有任何名字谓词）的候选集就是「内容命中的条目」。
         // 这里直接用内容倒排当候选，再交给同一套融合过滤（属性/大小/时间/路径都还在），
         // 省掉一次百万级全表扫描（实测纯 content: 查询因此从 ~250ms 降到几十毫秒）。
@@ -1541,8 +1575,8 @@ impl SearchEngine {
             && no_complex_name
             && (q.content_substring.is_some() || q.utf8content_substring.is_some())
         {
-            if let Some(ids) = content_candidate_ids(store, q, opt) {
-                return fused_scan_cand(store, overlay, q, &ids, cancel);
+            if let Some(ids) = content_cands.as_ref() {
+                return fused_scan_cand(store, overlay, q, ids, cancel);
             }
         }
         let mut hits = if !pin_res.is_empty() && no_ext_filter && no_complex_name {
@@ -1551,22 +1585,31 @@ impl SearchEngine {
                 if matches!(opt.pinyin_match_mode, PinyinMatchMode::Auto)
                     && ascii_needles_only(q)
                 {
-                    let literal = match trigram_candidate_ids(store, q) {
-                        Some(ids) => fused_scan_cand(store, overlay, q, &ids, cancel)?,
-                        None => fused_scan(store, overlay, q, cancel)?,
+                    let literal = match content_cands.as_ref() {
+                        Some(ids) => fused_scan_cand(store, overlay, q, ids, cancel)?,
+                        None => match trigram_candidate_ids(store, q) {
+                            Some(ids) => fused_scan_cand(store, overlay, q, &ids, cancel)?,
+                            None => fused_scan(store, overlay, q, cancel)?,
+                        },
                     };
                     if literal.len() >= PIN_SKIP_THRESHOLD {
                         literal
                     } else {
                         // 拼音候选剪枝：lita 匹配要求名字含 needle 字面（trigram 可检）
                         // 或含拼音字符（cjk_names 可检），二者必居其一 → 候选是命中超集。
-                        let cands = pinyin_candidate_ids(store, q);
+                        let cands = match content_cands.clone() {
+                            Some(ids) => Some(ids),
+                            None => pinyin_candidate_ids(store, q),
+                        };
                         fused_scan_pinyin(store, overlay, q, pin_res, cands, cancel)?
                     }
                 } else {
                     // 拼音候选剪枝：lita 匹配要求名字含 needle 字面（trigram 可检）
                     // 或含拼音字符（cjk_names 可检），二者必居其一 → 候选是命中超集。
-                    let cands = pinyin_candidate_ids(store, q);
+                    let cands = match content_cands.clone() {
+                        Some(ids) => Some(ids),
+                        None => pinyin_candidate_ids(store, q),
+                    };
                     fused_scan_pinyin(store, overlay, q, pin_res, cands, cancel)?
                 }
             }
@@ -1577,9 +1620,13 @@ impl SearchEngine {
             }
         } else if no_ext_filter && no_complex_name && name_terms_compatible {
             // trigram 剪枝：字面 case-insensitive 查询先求交倒排候选，命中稀疏时直接省掉全表扫描。
-            match trigram_candidate_ids(store, q) {
-                Some(ids) => fused_scan_cand(store, overlay, q, &ids, cancel)?,
-                None => fused_scan(store, overlay, q, cancel)?,
+            // 含 content: 时以内容命中集为准（同样走同一套融合过滤）。
+            match content_cands.as_ref() {
+                Some(ids) => fused_scan_cand(store, overlay, q, ids, cancel)?,
+                None => match trigram_candidate_ids(store, q) {
+                    Some(ids) => fused_scan_cand(store, overlay, q, &ids, cancel)?,
+                    None => fused_scan(store, overlay, q, cancel)?,
+                },
             }
         } else {
             // === Slow / 复杂 path：属性过滤单遍并行（slow_attr_candidates，
@@ -4722,6 +4769,20 @@ fn filter_tags(
 /// 纯 `content:` 查询的候选集就该是这些条目本身；返回 `None` 表示没有内容索引可用，
 /// 调用方回退全表扫描。返回的列表不排序、可能有重复，只当作候选集用。
 fn content_candidate_ids(
+    store: &IndexStore,
+    q: &ParsedQuery,
+    opt: &SearchOptions,
+) -> Option<Vec<u32>> {
+    let t0 = std::time::Instant::now();
+    let out = content_candidate_ids_inner(store, q, opt);
+    qphase::add(
+        &qphase::CONTENT_NS,
+        t0.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+    );
+    out
+}
+
+fn content_candidate_ids_inner(
     store: &IndexStore,
     q: &ParsedQuery,
     opt: &SearchOptions,
