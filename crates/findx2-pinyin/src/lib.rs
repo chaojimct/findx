@@ -1,28 +1,84 @@
 #![allow(
-    dead_code, unused_imports, unused_variables, unused_mut, unused_assignments, unused_must_use,
-    unused_unsafe, unused_doc_comments, deprecated, unreachable_patterns, unreachable_code, duplicate_macro_attributes,
+    dead_code,
+    unused_imports,
+    unused_variables,
+    unused_mut,
+    unused_assignments,
+    unused_must_use,
+    unused_unsafe,
+    unused_doc_comments,
+    deprecated,
+    unreachable_patterns,
+    unreachable_code,
+    duplicate_macro_attributes,
     forgetting_copy_types,
-    clippy::field_reassign_with_default, clippy::doc_lazy_continuation, clippy::manual_is_multiple_of,
-    clippy::chunks_exact_to_as_chunks, clippy::type_complexity, clippy::too_many_arguments,
-    clippy::unnecessary_cast, clippy::redundant_closure, clippy::useless_conversion,
-    clippy::manual_div_ceil, clippy::needless_range_loop, clippy::needless_return,
-    clippy::needless_borrow, clippy::unnecessary_map_or, clippy::unnecessary_sort_by,
-    clippy::suspicious_open_options, clippy::extend_with_drain, clippy::ptr_arg,
-    clippy::explicit_counter_loop, clippy::manual_clamp, clippy::derivable_impls,
-    clippy::bool_assert_comparison, clippy::manual_is_ascii_check, clippy::cloned_ref_to_slice_refs,
-    clippy::collapsible_if, clippy::single_char_add_str, clippy::manual_range_contains,
-    clippy::useless_vec, clippy::drain_collect, clippy::useless_format, clippy::explicit_auto_deref,
-    clippy::items_after_test_module, clippy::empty_line_after_doc_comments, clippy::manual_contains,
-    clippy::redundant_locals, clippy::manual_inspect, clippy::single_match, clippy::byte_char_slices,
-    clippy::identity_op, clippy::manual_ignore_case_cmp, clippy::clone_on_copy,
-    clippy::manual_checked_ops, clippy::manual_str_repeat, clippy::manual_pattern_char_comparison,
-    clippy::match_single_binding, clippy::needless_bool, clippy::collapsible_match,
-    clippy::manual_repeat_n, clippy::let_and_return, clippy::possible_missing_else,
-    clippy::question_mark, clippy::needless_borrows_for_generic_args, clippy::if_same_then_else,
-    clippy::large_enum_variant, clippy::doc_overindented_list_items, clippy::manual_ok_err,
-    clippy::incompatible_msrv, clippy::unused_unit, clippy::drop_non_drop, clippy::len_zero,
-    clippy::unnecessary_min_or_max, clippy::assertions_on_constants, clippy::empty_line_after_outer_attr,
-    clippy::manual_non_exhaustive, clippy::duplicated_attributes, clippy::option_map_unit_fn, clippy::manual_c_str_literals
+    clippy::field_reassign_with_default,
+    clippy::doc_lazy_continuation,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::type_complexity,
+    clippy::too_many_arguments,
+    clippy::unnecessary_cast,
+    clippy::redundant_closure,
+    clippy::useless_conversion,
+    clippy::manual_div_ceil,
+    clippy::needless_range_loop,
+    clippy::needless_return,
+    clippy::needless_borrow,
+    clippy::unnecessary_map_or,
+    clippy::unnecessary_sort_by,
+    clippy::suspicious_open_options,
+    clippy::extend_with_drain,
+    clippy::ptr_arg,
+    clippy::explicit_counter_loop,
+    clippy::manual_clamp,
+    clippy::derivable_impls,
+    clippy::bool_assert_comparison,
+    clippy::manual_is_ascii_check,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::collapsible_if,
+    clippy::single_char_add_str,
+    clippy::manual_range_contains,
+    clippy::useless_vec,
+    clippy::drain_collect,
+    clippy::useless_format,
+    clippy::explicit_auto_deref,
+    clippy::items_after_test_module,
+    clippy::empty_line_after_doc_comments,
+    clippy::manual_contains,
+    clippy::redundant_locals,
+    clippy::manual_inspect,
+    clippy::single_match,
+    clippy::byte_char_slices,
+    clippy::identity_op,
+    clippy::manual_ignore_case_cmp,
+    clippy::clone_on_copy,
+    clippy::manual_checked_ops,
+    clippy::manual_str_repeat,
+    clippy::manual_pattern_char_comparison,
+    clippy::match_single_binding,
+    clippy::needless_bool,
+    clippy::collapsible_match,
+    clippy::manual_repeat_n,
+    clippy::let_and_return,
+    clippy::possible_missing_else,
+    clippy::question_mark,
+    clippy::needless_borrows_for_generic_args,
+    clippy::if_same_then_else,
+    clippy::large_enum_variant,
+    clippy::doc_overindented_list_items,
+    clippy::manual_ok_err,
+    clippy::incompatible_msrv,
+    clippy::unused_unit,
+    clippy::drop_non_drop,
+    clippy::len_zero,
+    clippy::unnecessary_min_or_max,
+    clippy::assertions_on_constants,
+    clippy::empty_line_after_outer_attr,
+    clippy::manual_non_exhaustive,
+    clippy::duplicated_attributes,
+    clippy::option_map_unit_fn,
+    clippy::manual_c_str_literals
 )]
 // 2.8.7 clippy -D warnings 基线：历史遗留低风险风格/测试 lint 集中豁免，新增逻辑仍需编译与测试通过。
 //! 拼音字母表（全仓唯一实现）。
@@ -55,6 +111,9 @@ pub fn pinyin_texts(text: &str) -> (String, String) {
     let mut full = String::new();
     let mut syllables = 0usize;
     let mut full_syllables = 0usize;
+    // 归一化后的音节序列（供末尾追加 n-gram；只为表达「相邻出现」，见下方注释）。
+    let mut syls: Vec<String> = Vec::new();
+    let mut letters: Vec<char> = Vec::new();
     for ch in text.chars() {
         if !is_cjk(ch) {
             continue;
@@ -68,24 +127,65 @@ pub fn pinyin_texts(text: &str) -> (String, String) {
         }
         ini.push(first);
         syllables += 1;
+        if letters.len() < MAX_FULL_CHARS {
+            letters.push(first);
+        }
         // 全拼：空格分隔，超 MAX_FULL_CHARS 截断（与 reference 的 break 等价：
         // 截断后剩下的字既不查表也不写出）。
         if full_syllables >= MAX_FULL_CHARS {
             continue;
         }
+        let cur: std::borrow::Cow<str> = if plain.is_ascii() {
+            std::borrow::Cow::Borrowed(plain)
+        } else {
+            std::borrow::Cow::Owned(plain.chars().map(normalize_umlaut).collect())
+        };
         if !full.is_empty() {
             full.push(' ');
         }
-        for c in plain.chars() {
-            full.push(match c {
-                'ü' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' => 'v',
-                'Ü' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' => 'V',
-                _ => c,
-            });
-        }
+        full.push_str(&cur);
+        syls.push(cur.into_owned());
         full_syllables += 1;
     }
+    // 音节 2 阶连写（`machun chuntian`）与首字母 3 阶连写（`mct`）**挂在末尾**。
+    //
+    // 为什么需要：辅库是倒排、不存位置信息。旧口径下「ma chun tian 必须连续出现」
+    // 只能靠逐篇解压 + 全文转拼音校验——候选几千篇时要么慢（上千篇 ≈1.5s）、
+    // 要么被预算截断漏召回（`content:machuntian` 长期只 8–15 条，而 `ma春田` 13 条）。
+    // 有了连写 gram，「连续」成了可直接求交的检索事实：同时命中 `machun` 与
+    // `chuntian` 即证明三个音节相邻，不用解压、也不受首字母块（20 音节）块首限制。
+    //
+    // 必须挂末尾而不是交错：校验（`pinyin_text_score`）按「音节相邻序列」判断，
+    // 交错会把 n-gram 插进音节流中间，把相邻性打断。
+    for w in syls.windows(2) {
+        full.push(' ');
+        full.push_str(&w[0]);
+        full.push_str(&w[1]);
+    }
+    // 3 阶连写（`machuntian`）：比 2 阶稀有得多，查询 3 音节人名时直接命中，
+    // 不必先拉「含 ma、含 chun、含 tian」的大交集再逐篇校验（那是 1.9s 的来源）。
+    for w in syls.windows(3) {
+        full.push(' ');
+        full.push_str(&w[0]);
+        full.push_str(&w[1]);
+        full.push_str(&w[2]);
+    }
+    for w in letters.windows(3) {
+        ini.push(' ');
+        ini.push(w[0]);
+        ini.push(w[1]);
+        ini.push(w[2]);
+    }
     (ini, full)
+}
+
+/// ü → ASCII 的 v（用户键盘打不出 ü；索引里存 ü 会永远搜不到绿/女/吕一族）。
+fn normalize_umlaut(c: char) -> char {
+    match c {
+        'ü' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' => 'v',
+        'Ü' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' => 'V',
+        _ => c,
+    }
 }
 
 /// 改造前的实现（两趟：先 `initials_text` 再 `full_text`，每字 `ch.to_string()`）。
@@ -163,7 +263,11 @@ pub fn pinyin_of(ch: char) -> Option<(&'static str, char)> {
     let s = ch.to_string();
     let mut it = s.as_str().to_pinyin();
     match it.next() {
-        Some(Some(p)) => p.first_letter().chars().next().map(|c| (plain_ascii(p.plain()), c)),
+        Some(Some(p)) => p
+            .first_letter()
+            .chars()
+            .next()
+            .map(|c| (plain_ascii(p.plain()), c)),
         _ => None,
     }
 }
@@ -180,6 +284,7 @@ pub fn is_cjk(c: char) -> bool {
 /// CJK 字序 → initials 文本（每 CHUNK_SYLLABLES 个音节一块，块内首字母直连）。
 pub fn initials_text(chars: &[char]) -> String {
     let mut out = String::new();
+    let mut letters: Vec<char> = Vec::new();
     let mut count = 0usize;
     for ch in chars {
         let Some((_, first)) = pinyin_of(*ch) else {
@@ -190,6 +295,16 @@ pub fn initials_text(chars: &[char]) -> String {
         }
         out.push(first);
         count += 1;
+        if letters.len() < MAX_FULL_CHARS {
+            letters.push(first);
+        }
+    }
+    // 首字母 3 阶连写，挂末尾（见 pinyin_texts 注释）。
+    for w in letters.windows(3) {
+        out.push(' ');
+        out.push(w[0]);
+        out.push(w[1]);
+        out.push(w[2]);
     }
     out
 }
@@ -198,6 +313,7 @@ pub fn initials_text(chars: &[char]) -> String {
 pub fn full_text(chars: &[char]) -> String {
     let mut out = String::new();
     let mut count = 0usize;
+    let mut syls: Vec<String> = Vec::new();
     for ch in chars {
         if count >= MAX_FULL_CHARS {
             break;
@@ -205,22 +321,31 @@ pub fn full_text(chars: &[char]) -> String {
         let Some((plain, _)) = pinyin_of(*ch) else {
             continue;
         };
-        if !out.is_empty() {
-            out.push(' ');
-        }
         // ü 必须归一化成 ASCII 的 v：用户键盘打不出 ü，查询侧 `split_pinyin_query`
         // 把 "lvzheng" 切成 ["lv","zheng"]。若索引里存 "lü zheng"，
         // 带 ü 的字（绿/女/吕/律/率/旅/铝…）永远不可能被拼音命中。
-        // 实测 `pinyin_texts("绿证")` 曾返回 "lü zheng"，与查询的 "lv" 不匹配 —— 
+        // 实测 `pinyin_texts("绿证")` 曾返回 "lü zheng"，与查询的 "lv" 不匹配 ——
         // 这就是「全拼搜 lvzheng 搜不到绿证」的直接原因。
-        for c in plain.chars() {
-            out.push(match c {
-                'ü' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' => 'v',
-                'Ü' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' => 'V',
-                _ => c,
-            });
+        let cur: String = plain.chars().map(normalize_umlaut).collect();
+        if !out.is_empty() {
+            out.push(' ');
         }
+        out.push_str(&cur);
+        syls.push(cur);
         count += 1;
+    }
+    // 音节 2 阶连写，挂末尾（见 pinyin_texts 注释）。
+    for w in syls.windows(2) {
+        out.push(' ');
+        out.push_str(&w[0]);
+        out.push_str(&w[1]);
+    }
+    // 3 阶连写（`machuntian`），同 pinyin_texts。
+    for w in syls.windows(3) {
+        out.push(' ');
+        out.push_str(&w[0]);
+        out.push_str(&w[1]);
+        out.push_str(&w[2]);
     }
     out
 }
@@ -331,53 +456,416 @@ pub fn fuzzy_variants(syl: &str) -> Vec<&'static str> {
 /// 覆盖 GB/T 16159 常用音节 + 口语残留（`dei`/`den`/`kei`/`lo` 等），贪心最长
 /// 匹配够用；漏收的生僻拼写走“已切分头 + 尾部前缀”降级，不会零命中。
 pub fn is_pinyin_syllable(s: &str) -> bool {
-    matches!(s,
-        "a" | "ai" | "an" | "ang" | "ao" | "ba" | "bai" | "ban" | "bang" | "bao"
-        | "bei" | "ben" | "beng" | "bi" | "bian" | "biao" | "bie" | "bin" | "bing"
-        | "bo" | "bu" | "ca" | "cai" | "can" | "cang" | "cao" | "ce" | "cen" | "ceng"
-        | "cha" | "chai" | "chan" | "chang" | "chao" | "che" | "chen" | "cheng"
-        | "chi" | "chong" | "chou" | "chu" | "chuai" | "chuan" | "chuang" | "chui"
-        | "chun" | "chuo" | "ci" | "cong" | "cou" | "cu" | "cuan" | "cui" | "cun"
-        | "cuo" | "da" | "dai" | "dan" | "dang" | "dao" | "de" | "dei" | "den"
-        | "deng" | "di" | "dian" | "diao" | "die" | "ding" | "diu" | "dong" | "dou"
-        | "du" | "duan" | "dui" | "dun" | "duo" | "e" | "ei" | "en" | "eng" | "er"
-        | "fa" | "fan" | "fang" | "fei" | "fen" | "feng" | "fo" | "fou" | "fu"
-        | "ga" | "gai" | "gan" | "gang" | "gao" | "ge" | "gei" | "gen" | "geng"
-        | "gong" | "gou" | "gu" | "gua" | "guai" | "guan" | "guang" | "gui" | "gun"
-        | "guo" | "ha" | "hai" | "han" | "hang" | "hao" | "he" | "hei" | "hen"
-        | "heng" | "hong" | "hou" | "hu" | "hua" | "huai" | "huan" | "huang" | "hui"
-        | "hun" | "huo" | "ji" | "jia" | "jian" | "jiang" | "jiao" | "jie" | "jin"
-        | "jing" | "jiong" | "jiu" | "ju" | "juan" | "jue" | "jun" | "ka" | "kai"
-        | "kan" | "kang" | "kao" | "ke" | "kei" | "ken" | "keng" | "kong" | "kou"
-        | "ku" | "kua" | "kuai" | "kuan" | "kuang" | "kui" | "kun" | "kuo" | "la"
-        | "lai" | "lan" | "lang" | "lao" | "le" | "lei" | "leng" | "li" | "lia"
-        | "lian" | "liang" | "liao" | "lie" | "lin" | "ling" | "liu" | "long"
-        | "lou" | "lu" | "luan" | "lun" | "luo" | "lue" | "lv" | "ma" | "mai"
-        | "man" | "mang" | "mao" | "me" | "mei" | "men" | "meng" | "mi" | "mian"
-        | "miao" | "mie" | "min" | "ming" | "miu" | "mo" | "mou" | "mu" | "na"
-        | "nai" | "nan" | "nang" | "nao" | "ne" | "nei" | "nen" | "neng" | "ni"
-        | "nian" | "niang" | "niao" | "nie" | "nin" | "ning" | "niu" | "nong"
-        | "nou" | "nu" | "nuan" | "nun" | "nuo" | "nue" | "nv" | "o" | "ou" | "pa"
-        | "pai" | "pan" | "pang" | "pao" | "pei" | "pen" | "peng" | "pi" | "pian"
-        | "piao" | "pie" | "pin" | "ping" | "po" | "pou" | "pu" | "qi" | "qia"
-        | "qian" | "qiang" | "qiao" | "qie" | "qin" | "qing" | "qiong" | "qiu"
-        | "qu" | "quan" | "que" | "qun" | "ran" | "rang" | "rao" | "re" | "ren"
-        | "reng" | "ri" | "rong" | "rou" | "ru" | "ruan" | "rui" | "run" | "ruo"
-        | "sa" | "sai" | "san" | "sang" | "sao" | "se" | "sen" | "seng" | "sha"
-        | "shai" | "shan" | "shang" | "shao" | "she" | "shei" | "shen" | "sheng"
-        | "shi" | "shou" | "shu" | "shua" | "shuai" | "shuan" | "shuang" | "shui"
-        | "shun" | "shuo" | "si" | "song" | "sou" | "su" | "suan" | "sui" | "sun"
-        | "suo" | "ta" | "tai" | "tan" | "tang" | "tao" | "te" | "tei" | "teng"
-        | "ti" | "tian" | "tiao" | "tie" | "ting" | "tong" | "tou" | "tu" | "tuan"
-        | "tui" | "tun" | "tuo" | "wa" | "wai" | "wan" | "wang" | "wei" | "wen"
-        | "weng" | "wo" | "wu" | "xi" | "xia" | "xian" | "xiang" | "xiao" | "xie"
-        | "xin" | "xing" | "xiong" | "xiu" | "xu" | "xuan" | "xue" | "xun" | "ya"
-        | "yan" | "yang" | "yao" | "ye" | "yi" | "yin" | "ying" | "yo" | "yong"
-        | "you" | "yu" | "yuan" | "yue" | "yun" | "za" | "zai" | "zan" | "zang"
-        | "zao" | "ze" | "zei" | "zen" | "zeng" | "zha" | "zhai" | "zhan" | "zhang"
-        | "zhao" | "zhe" | "zhei" | "zhen" | "zheng" | "zhi" | "zhong" | "zhou"
-        | "zhu" | "zhua" | "zhuai" | "zhuan" | "zhuang" | "zhui" | "zhun" | "zhuo"
-        | "zi" | "zong" | "zou" | "zu" | "zuan" | "zui" | "zun" | "zuo")
+    matches!(
+        s,
+        "a" | "ai"
+            | "an"
+            | "ang"
+            | "ao"
+            | "ba"
+            | "bai"
+            | "ban"
+            | "bang"
+            | "bao"
+            | "bei"
+            | "ben"
+            | "beng"
+            | "bi"
+            | "bian"
+            | "biao"
+            | "bie"
+            | "bin"
+            | "bing"
+            | "bo"
+            | "bu"
+            | "ca"
+            | "cai"
+            | "can"
+            | "cang"
+            | "cao"
+            | "ce"
+            | "cen"
+            | "ceng"
+            | "cha"
+            | "chai"
+            | "chan"
+            | "chang"
+            | "chao"
+            | "che"
+            | "chen"
+            | "cheng"
+            | "chi"
+            | "chong"
+            | "chou"
+            | "chu"
+            | "chuai"
+            | "chuan"
+            | "chuang"
+            | "chui"
+            | "chun"
+            | "chuo"
+            | "ci"
+            | "cong"
+            | "cou"
+            | "cu"
+            | "cuan"
+            | "cui"
+            | "cun"
+            | "cuo"
+            | "da"
+            | "dai"
+            | "dan"
+            | "dang"
+            | "dao"
+            | "de"
+            | "dei"
+            | "den"
+            | "deng"
+            | "di"
+            | "dian"
+            | "diao"
+            | "die"
+            | "ding"
+            | "diu"
+            | "dong"
+            | "dou"
+            | "du"
+            | "duan"
+            | "dui"
+            | "dun"
+            | "duo"
+            | "e"
+            | "ei"
+            | "en"
+            | "eng"
+            | "er"
+            | "fa"
+            | "fan"
+            | "fang"
+            | "fei"
+            | "fen"
+            | "feng"
+            | "fo"
+            | "fou"
+            | "fu"
+            | "ga"
+            | "gai"
+            | "gan"
+            | "gang"
+            | "gao"
+            | "ge"
+            | "gei"
+            | "gen"
+            | "geng"
+            | "gong"
+            | "gou"
+            | "gu"
+            | "gua"
+            | "guai"
+            | "guan"
+            | "guang"
+            | "gui"
+            | "gun"
+            | "guo"
+            | "ha"
+            | "hai"
+            | "han"
+            | "hang"
+            | "hao"
+            | "he"
+            | "hei"
+            | "hen"
+            | "heng"
+            | "hong"
+            | "hou"
+            | "hu"
+            | "hua"
+            | "huai"
+            | "huan"
+            | "huang"
+            | "hui"
+            | "hun"
+            | "huo"
+            | "ji"
+            | "jia"
+            | "jian"
+            | "jiang"
+            | "jiao"
+            | "jie"
+            | "jin"
+            | "jing"
+            | "jiong"
+            | "jiu"
+            | "ju"
+            | "juan"
+            | "jue"
+            | "jun"
+            | "ka"
+            | "kai"
+            | "kan"
+            | "kang"
+            | "kao"
+            | "ke"
+            | "kei"
+            | "ken"
+            | "keng"
+            | "kong"
+            | "kou"
+            | "ku"
+            | "kua"
+            | "kuai"
+            | "kuan"
+            | "kuang"
+            | "kui"
+            | "kun"
+            | "kuo"
+            | "la"
+            | "lai"
+            | "lan"
+            | "lang"
+            | "lao"
+            | "le"
+            | "lei"
+            | "leng"
+            | "li"
+            | "lia"
+            | "lian"
+            | "liang"
+            | "liao"
+            | "lie"
+            | "lin"
+            | "ling"
+            | "liu"
+            | "long"
+            | "lou"
+            | "lu"
+            | "luan"
+            | "lun"
+            | "luo"
+            | "lue"
+            | "lv"
+            | "ma"
+            | "mai"
+            | "man"
+            | "mang"
+            | "mao"
+            | "me"
+            | "mei"
+            | "men"
+            | "meng"
+            | "mi"
+            | "mian"
+            | "miao"
+            | "mie"
+            | "min"
+            | "ming"
+            | "miu"
+            | "mo"
+            | "mou"
+            | "mu"
+            | "na"
+            | "nai"
+            | "nan"
+            | "nang"
+            | "nao"
+            | "ne"
+            | "nei"
+            | "nen"
+            | "neng"
+            | "ni"
+            | "nian"
+            | "niang"
+            | "niao"
+            | "nie"
+            | "nin"
+            | "ning"
+            | "niu"
+            | "nong"
+            | "nou"
+            | "nu"
+            | "nuan"
+            | "nun"
+            | "nuo"
+            | "nue"
+            | "nv"
+            | "o"
+            | "ou"
+            | "pa"
+            | "pai"
+            | "pan"
+            | "pang"
+            | "pao"
+            | "pei"
+            | "pen"
+            | "peng"
+            | "pi"
+            | "pian"
+            | "piao"
+            | "pie"
+            | "pin"
+            | "ping"
+            | "po"
+            | "pou"
+            | "pu"
+            | "qi"
+            | "qia"
+            | "qian"
+            | "qiang"
+            | "qiao"
+            | "qie"
+            | "qin"
+            | "qing"
+            | "qiong"
+            | "qiu"
+            | "qu"
+            | "quan"
+            | "que"
+            | "qun"
+            | "ran"
+            | "rang"
+            | "rao"
+            | "re"
+            | "ren"
+            | "reng"
+            | "ri"
+            | "rong"
+            | "rou"
+            | "ru"
+            | "ruan"
+            | "rui"
+            | "run"
+            | "ruo"
+            | "sa"
+            | "sai"
+            | "san"
+            | "sang"
+            | "sao"
+            | "se"
+            | "sen"
+            | "seng"
+            | "sha"
+            | "shai"
+            | "shan"
+            | "shang"
+            | "shao"
+            | "she"
+            | "shei"
+            | "shen"
+            | "sheng"
+            | "shi"
+            | "shou"
+            | "shu"
+            | "shua"
+            | "shuai"
+            | "shuan"
+            | "shuang"
+            | "shui"
+            | "shun"
+            | "shuo"
+            | "si"
+            | "song"
+            | "sou"
+            | "su"
+            | "suan"
+            | "sui"
+            | "sun"
+            | "suo"
+            | "ta"
+            | "tai"
+            | "tan"
+            | "tang"
+            | "tao"
+            | "te"
+            | "tei"
+            | "teng"
+            | "ti"
+            | "tian"
+            | "tiao"
+            | "tie"
+            | "ting"
+            | "tong"
+            | "tou"
+            | "tu"
+            | "tuan"
+            | "tui"
+            | "tun"
+            | "tuo"
+            | "wa"
+            | "wai"
+            | "wan"
+            | "wang"
+            | "wei"
+            | "wen"
+            | "weng"
+            | "wo"
+            | "wu"
+            | "xi"
+            | "xia"
+            | "xian"
+            | "xiang"
+            | "xiao"
+            | "xie"
+            | "xin"
+            | "xing"
+            | "xiong"
+            | "xiu"
+            | "xu"
+            | "xuan"
+            | "xue"
+            | "xun"
+            | "ya"
+            | "yan"
+            | "yang"
+            | "yao"
+            | "ye"
+            | "yi"
+            | "yin"
+            | "ying"
+            | "yo"
+            | "yong"
+            | "you"
+            | "yu"
+            | "yuan"
+            | "yue"
+            | "yun"
+            | "za"
+            | "zai"
+            | "zan"
+            | "zang"
+            | "zao"
+            | "ze"
+            | "zei"
+            | "zen"
+            | "zeng"
+            | "zha"
+            | "zhai"
+            | "zhan"
+            | "zhang"
+            | "zhao"
+            | "zhe"
+            | "zhei"
+            | "zhen"
+            | "zheng"
+            | "zhi"
+            | "zhong"
+            | "zhou"
+            | "zhu"
+            | "zhua"
+            | "zhuai"
+            | "zhuan"
+            | "zhuang"
+            | "zhui"
+            | "zhun"
+            | "zhuo"
+            | "zi"
+            | "zong"
+            | "zou"
+            | "zu"
+            | "zuan"
+            | "zui"
+            | "zun"
+            | "zuo"
+    )
 }
 
 /// 连写全拼切音节（如 `quanwen` → 头 `["quan"]` + 尾 `"wen"` 全切；`quanwe` →
@@ -463,6 +951,29 @@ pub fn split_pinyin_query_loose(q: &str) -> Option<(Vec<String>, String)> {
             return Some((heads, String::new()));
         }
     }
+    // 全拼在前 + 尾部首字母串（`mact` = ma + c + t，即「马春田」的首字全拼 + 后两字首字母）。
+    for cut in (1..q.len()).rev() {
+        let (head, tail) = (&q[..cut], &q[cut..]);
+        if tail.is_empty() || tail.len() > 3 {
+            continue;
+        }
+        let head_heads: Vec<String> = if let Some((h, t)) = split_pinyin_query(head) {
+            if !t.is_empty() {
+                continue;
+            }
+            h
+        } else if is_pinyin_syllable(head) {
+            vec![head.to_string()]
+        } else {
+            continue;
+        };
+        if head_heads.is_empty() {
+            continue;
+        }
+        let mut heads = head_heads;
+        heads.extend(tail.chars().map(|c| c.to_string()));
+        return Some((heads, String::new()));
+    }
     None
 }
 #[cfg(test)]
@@ -473,7 +984,13 @@ mod ascii_contract_tests {
     /// 这是索引、命中定位、GUI 预览三处共用的唯一口径，任何改动都等于全仓行为变更。
     #[test]
     fn umlaut_syllables_are_ascii() {
-        for (ch, want) in [('绿', "lv"), ('女', "nv"), ('略', "lve"), ('虐', "nve"), ('旅', "lv")] {
+        for (ch, want) in [
+            ('绿', "lv"),
+            ('女', "nv"),
+            ('略', "lve"),
+            ('虐', "nve"),
+            ('旅', "lv"),
+        ] {
             let (plain, _) = pinyin_of(ch).expect("CJK");
             assert_eq!(plain, want, "{ch} 的拼音应为 {want}");
             assert!(plain.is_ascii(), "{ch} → {plain:?} 含非 ASCII");
@@ -487,9 +1004,10 @@ mod ascii_contract_tests {
     #[test]
     fn index_tokens_match_query_syllables() {
         let (_, full) = pinyin_texts("绿证");
-        assert_eq!(full, "lv zheng");
+        // 连续音节 + 2 阶连写 n-gram（`lvzheng` 用于表达「相邻出现」）。
+        assert_eq!(full, "lv zheng lvzheng");
         let (heads, tail) = split_pinyin_query("lvzheng").expect("可切分");
-        assert_eq!(heads, full.split(' ').collect::<Vec<_>>());
+        assert_eq!(heads, vec!["lv".to_string(), "zheng".to_string()]);
         assert!(tail.is_empty());
     }
 
@@ -498,6 +1016,8 @@ mod ascii_contract_tests {
     fn initials_ignore_umlaut() {
         assert_eq!(pinyin_texts("绿证").0, "lz");
         assert_eq!(pinyin_texts("女装").0, "nz");
+        // 三个音节起才有首字母 3 阶连写（`mct` 这种），交错紧跟块串。
+        assert_eq!(pinyin_texts("马春田").0, "mct mct");
     }
 
     /// 快路径必须与改造前实现**逐字节相同**：不许因为提速悄悄改召回口径。
@@ -532,8 +1052,18 @@ mod ascii_contract_tests {
         for (i, text) in cases.iter().enumerate() {
             let fast = pinyin_texts(text);
             let slow = pinyin_texts_reference(text);
-            assert_eq!(fast.0, slow.0, "case {i} initials 不一致（len {}）", text.chars().count());
-            assert_eq!(fast.1, slow.1, "case {i} full 不一致（len {}）", text.chars().count());
+            assert_eq!(
+                fast.0,
+                slow.0,
+                "case {i} initials 不一致（len {}）",
+                text.chars().count()
+            );
+            assert_eq!(
+                fast.1,
+                slow.1,
+                "case {i} full 不一致（len {}）",
+                text.chars().count()
+            );
         }
     }
 

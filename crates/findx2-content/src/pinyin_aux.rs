@@ -15,10 +15,10 @@
 use std::collections::{HashMap, HashSet};
 
 // pinyin 换算全部走 findx2-pinyin（见下方 pub use）；本文件不再直接依赖 pinyin crate。
-use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{DocAddress, DocSet, TERMINATED};
 use tantivy::postings::Postings;
 use tantivy::schema::Value;
+use tantivy::schema::{Field, IndexRecordOption};
+use tantivy::{DocAddress, DocSet, TERMINATED};
 
 use crate::{open_or_create, ContentIndex, DocMeta, Error, Result};
 
@@ -93,9 +93,9 @@ pub fn open_aux(index_bin: &std::path::Path) -> (Option<ContentIndex>, Option<Co
 // `plain()` 对 ü 返回 "lü"，而用户输入与索引都是 "lv" → 绿/女/吕/律/旅/略 全族
 // 「搜索能搜到、预览不高亮」。现在只有 `findx2-pinyin` 一份实现，两处共用。
 pub use findx2_pinyin::{
-    full_text, fuzzy_variants, initials_text, is_cjk, is_pinyin_syllable, pinyin_of, pinyin_of_fast,
-    pinyin_texts, pinyin_texts_reference, plain_ascii, split_pinyin_query, split_pinyin_query_loose,
-    CHUNK_SYLLABLES, MAX_FULL_CHARS,
+    full_text, fuzzy_variants, initials_text, is_cjk, is_pinyin_syllable, pinyin_of,
+    pinyin_of_fast, pinyin_texts, pinyin_texts_reference, plain_ascii, split_pinyin_query,
+    split_pinyin_query_loose, CHUNK_SYLLABLES, MAX_FULL_CHARS,
 };
 
 /// 从主索引倒排回填拼音辅库（initials + full 一次走完）。
@@ -126,8 +126,7 @@ pub fn build_aux_from_index(
     if rebuild {
         for d in [&ini_dir, &full_dir] {
             if d.exists() {
-                std::fs::remove_dir_all(d)
-                    .map_err(|e| Error::Io(d.display().to_string(), e))?;
+                std::fs::remove_dir_all(d).map_err(|e| Error::Io(d.display().to_string(), e))?;
             }
         }
     }
@@ -199,7 +198,6 @@ pub fn build_aux_from_index(
     Ok(st)
 }
 
-
 /// 单个 shard：收集该 doc 范围内所有 CJK token (pos, term)，重建字序，写辅库。
 /// 返回本 shard 写入的 aux doc 数。
 #[allow(clippy::too_many_arguments)]
@@ -252,31 +250,35 @@ fn walk_shard(
     let per_doc: HashMap<u32, Vec<(u32, u32)>> = terms
         .par_iter()
         .enumerate()
-        .fold(HashMap::new, |mut acc: HashMap<u32, Vec<(u32, u32)>>, (ti, tb)| {
-            let term = tantivy::Term::from_field_bytes(body_field, tb);
-            let postings = match inv.read_postings(&term, IndexRecordOption::WithFreqsAndPositions) {
-                Ok(Some(p)) => p,
-                _ => return acc,
-            };
-            let mut postings = postings;
-            let mut positions: Vec<u32> = Vec::new();
-            let mut doc = postings.doc();
-            while doc != TERMINATED {
-                if doc >= shard_end {
-                    break;
-                }
-                if doc >= shard_start && alive.contains(&doc) {
-                    positions.clear();
-                    postings.positions(&mut positions);
-                    let entry = acc.entry(doc).or_default();
-                    for &p in positions.iter() {
-                        entry.push((p, ti as u32));
+        .fold(
+            HashMap::new,
+            |mut acc: HashMap<u32, Vec<(u32, u32)>>, (ti, tb)| {
+                let term = tantivy::Term::from_field_bytes(body_field, tb);
+                let postings =
+                    match inv.read_postings(&term, IndexRecordOption::WithFreqsAndPositions) {
+                        Ok(Some(p)) => p,
+                        _ => return acc,
+                    };
+                let mut postings = postings;
+                let mut positions: Vec<u32> = Vec::new();
+                let mut doc = postings.doc();
+                while doc != TERMINATED {
+                    if doc >= shard_end {
+                        break;
                     }
+                    if doc >= shard_start && alive.contains(&doc) {
+                        positions.clear();
+                        postings.positions(&mut positions);
+                        let entry = acc.entry(doc).or_default();
+                        for &p in positions.iter() {
+                            entry.push((p, ti as u32));
+                        }
+                    }
+                    doc = postings.advance();
                 }
-                doc = postings.advance();
-            }
-            acc
-        })
+                acc
+            },
+        )
         .reduce(HashMap::new, |mut a, b| {
             for (k, mut v) in b {
                 a.entry(k).or_default().append(&mut v);
@@ -297,11 +299,28 @@ fn walk_shard(
             let doc: tantivy::TantivyDocument =
                 searcher.doc(DocAddress::new(segment_ord, doc_id)).ok()?;
             let meta = DocMeta {
-                frn: doc.get_first(fields.frn).and_then(|v| v.as_u64()).unwrap_or(0),
-                volume_id: doc.get_first(fields.volume).and_then(|v| v.as_str()).unwrap_or("").to_owned(),
-                path: doc.get_first(fields.path).and_then(|v| v.as_str()).unwrap_or("").to_owned(),
-                mtime: doc.get_first(fields.mtime).and_then(|v| v.as_u64()).unwrap_or(0),
-                size: doc.get_first(fields.size).and_then(|v| v.as_u64()).unwrap_or(0),
+                frn: doc
+                    .get_first(fields.frn)
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                volume_id: doc
+                    .get_first(fields.volume)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                path: doc
+                    .get_first(fields.path)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                mtime: doc
+                    .get_first(fields.mtime)
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                size: doc
+                    .get_first(fields.size)
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
                 meta: Default::default(),
                 tags: Vec::new(),
                 fingerprint: None,
@@ -350,7 +369,12 @@ fn rebuild_chars(tokpos: &[(u32, u32)], terms: &[String]) -> Option<Vec<char>> {
         (
             *pos,
             // 同序号理论上不会出现两个 token；若出现取更长者，保持稳定。
-            std::cmp::Reverse(terms.get(*ti as usize).map(|s| s.chars().count()).unwrap_or(0)),
+            std::cmp::Reverse(
+                terms
+                    .get(*ti as usize)
+                    .map(|s| s.chars().count())
+                    .unwrap_or(0),
+            ),
         )
     });
     v.dedup_by_key(|(pos, _)| *pos);
@@ -399,7 +423,6 @@ mod split_tests {
         assert!(split_pinyin_query("QuanWen").is_none(), "非全小写不切分");
     }
 
-
     /// v4 的 position 是 token 序号：同一条文档的每个 token 都必须参与重建，
     /// 不能像旧的“字符偏移 + 覆盖”逻辑那样隔一个丢一个。
     #[test]
@@ -444,7 +467,8 @@ mod umlaut_tests {
     /// （用户键盘打不出 ü，且查询入口只接受 ASCII）→ 绿/女/吕/律 全族失效。
     #[test]
     fn full_pinyin_normalizes_umlaut_to_v() {
-        assert_eq!(pinyin_texts("绿证").1, "lv zheng");
+        // 末段 `lvzheng` 是 2 阶连写 n-gram（表达「相邻出现」，见 pinyin_texts）。
+        assert_eq!(pinyin_texts("绿证").1, "lv zheng lvzheng");
         assert_eq!(pinyin_texts("女").1, "nv");
         for text in ["绿", "女", "吕", "律", "率", "旅", "铝", "略"] {
             let (_, full) = pinyin_texts(text);
@@ -459,9 +483,11 @@ mod umlaut_tests {
     #[test]
     fn query_syllables_match_index_tokens() {
         let (_, full) = pinyin_texts("绿证");
-        let idx: Vec<&str> = full.split(' ').collect();
         let (heads, tail) = split_pinyin_query("lvzheng").expect("应能切分");
-        assert_eq!(heads, idx);
+        let toks: Vec<&str> = full.split(' ').collect();
+        for h in &heads {
+            assert!(toks.contains(&h.as_str()), "{h} 不在索引 token {toks:?} 里");
+        }
         assert!(tail.is_empty());
     }
 }
