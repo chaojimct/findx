@@ -332,6 +332,76 @@ fn dirty_close_deadline(volume: u8, frn: u64) -> Option<u64> {
     d.get(&(volume, frn)).and_then(|e| e.close_ms)
 }
 
+/// 启动预热：服务起来后跑几条代表性查询，把内容段头 / 块布隆 / 条目表这些冷页
+/// 先读进页缓存。
+///
+/// 由来：服务重启后**第一次** `content:` 查询实测 max 112–142ms（`format_ms` 就能占
+/// 130ms，片段与条目表全是冷页），第二次就回落到 45ms 内。用户感受上"刚开机/刚更新完
+/// 第一次搜就顿一下"，属于纯冷页代价，和后端算法无关——这里提前付掉。
+///
+/// 只跑 3 条、每条间隔 400ms、等索引 Ready 之后才动，后台线程失败不影响服务。
+pub(crate) fn spawn_warmup(engine: std::sync::Arc<findx2_core::SearchEngine>) {
+    let spawned = std::thread::Builder::new()
+        .name("search-warmup".into())
+        .spawn(move || {
+            // 后台 IO 优先级：预热是"填补冷页"，绝不能和用户的首查抢盘。
+            findx2_content::guard::lower_current_thread_priority();
+            // 等内容索引挂载/构建结束：那期间预热只会和构建抢盘。
+            std::thread::sleep(Duration::from_secs(6));
+            let mut ready = false;
+            for _ in 0..60 {
+                match hub().lock() {
+                    Ok(g) => {
+                        if g.state == StateKind::Ready {
+                            ready = g.index.is_some();
+                            break;
+                        }
+                        if g.index.is_none() && g.state != StateKind::Building {
+                            break; // 没启用内容索引：无需预热内容路径
+                        }
+                    }
+                    Err(_) => break,
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            if !ready {
+                tracing::info!(kind = "warmup", "内容索引未就绪，跳过启动预热");
+                return;
+            }
+            // 8 个高频通用中文词、limit 与真实查询同量级：覆盖"内容倒排 → 段头/布隆 →
+            // FRN 解析 → 条目/路径 → 片段"整条链路，也顺带把更多段的头页读进缓存。
+            for query in [
+                "content:管理",
+                "content:公司",
+                "content:合同",
+                "content:项目",
+                "content:报告",
+                "content:资金",
+                "content:客户",
+                "content:系统",
+            ] {
+                // 用户已经在搜就先让路：实测预热与首查并发时，首查 max 被拖到 2s。
+                findx2_content::guard::yield_to_search(3000);
+                let t0 = Instant::now();
+                let r = crate::ipc_dispatch::search_ipc(
+                    &engine, query, true, 500, 0, true, true, 0, 0, None,
+                );
+                tracing::info!(
+                    kind = "warmup",
+                    query,
+                    ms = t0.elapsed().as_millis() as u64,
+                    ok = r.is_ok(),
+                    "启动预热查询"
+                );
+                std::thread::sleep(Duration::from_millis(400));
+                findx2_content::guard::yield_to_search(3000);
+            }
+        });
+    if spawned.is_err() {
+        tracing::warn!(kind = "warmup", "启动预热线程创建失败（不影响搜索）");
+    }
+}
+
 /// W6：USN CLOSE 到达（run.rs 在 flush 同批命名空间事件后调用）。
 pub(crate) fn notify_close(volume: u8, frn: u64) {
     // 纯 CLOSE（同批没有 Create/Data）：正文变化已经由前面的 Upsert 处理过，
