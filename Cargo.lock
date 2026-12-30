@@ -3014,6 +3014,7 @@ dependencies = [
  "findx2-actions",
  "findx2-archive",
  "findx2-ipc",
+ "findx2-mcp",
  "findx2-notify",
  "findx2-pinyin",
  "findx2-policy",
@@ -3087,6 +3088,7 @@ dependencies = [
  "findx2-notify",
  "serde",
  "serde_json",
+ "toml_edit 0.22.27",
  "windows 0.61.3",
 ]
 

@@ -68,6 +68,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod audit;
+pub mod integrations;
 pub mod jsonrpc;
 pub mod plugins;
 pub mod server;
