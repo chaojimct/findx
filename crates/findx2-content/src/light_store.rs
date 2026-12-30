@@ -2765,11 +2765,11 @@ mod tests {
         }
 
         // 非精确 gram 词的真实命中量级：用来核对「篇数预算」到底有没有卡住召回。
-        for (q, lim) in [("有限公司", 50usize), ("有限公司", 1000), ("有限公司", 60000), ("中华人民共和国", 1000)] {
+        for (q, lim, md) in [("有限公司", 60000usize, MatchMode::All), ("有限公司", 60000, MatchMode::Exact), ("企业所得税", 60000, MatchMode::All), ("企业所得税", 60000, MatchMode::Exact)] {
             let t = std::time::Instant::now();
-            let hits = idx.search_ids(q, lim).unwrap();
+            let hits = idx.search_ids_mode(q, lim, md).unwrap();
             println!(
-                "{q} limit={lim}: 命中 {} 篇 · {:.0} ms（新预算）",
+                "{q} limit={lim} mode={md:?}: 命中 {} 篇 · {:.0} ms",
                 hits.len(),
                 t.elapsed().as_secs_f64() * 1e3
             );
