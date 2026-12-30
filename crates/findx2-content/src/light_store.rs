@@ -1925,8 +1925,19 @@ impl LightContentIndex {
         // 的篇数上限先卡住 —— 后面段里的命中全丢，用户看到的就是「搜不全」。
         // 因此改为**以字节为唯一主预算**，篇数上限只保留一个宽松的兜底，
         // 再加一道墙钟保险丝（只在病态语料上触发，正常查询碰不到）。
-        let decode_budget_cap = 65_536usize;
-        let scan_budget_cap = 200_000usize;
+        // 2026-12-30 实测：`content:machuntian`（10 字节 ASCII 串，118 万文档语料）
+        // 3-gram 交集候选 5 万、真命中 420；逐篇校验是**冷随机页读取**主导，
+        // 40 万次 4KB 随机读 ≈ 53s（limit=500 与 50000 一样慢，与请求 limit 无关）。
+        // 一次这样的查询还会把服务端串行化：并发进来的 status/其它 search 全部排队
+        // 25–50s，GUI 15s 超时 → 用户看到「搜索失败」。
+        // 口径修正：候选上限（CONTENT_FAST_CAP）不变，但**单次查询的正文校验成本**
+        // 必须封顶在百毫秒级；宽泛稀疏词只返回探针阶段已确认的命中（宁少不全），
+        // 常见词因为命中率高会继续推进，召回不受影响。
+        let decode_budget_cap = 4_096usize;
+        let scan_budget_cap = 24_000usize;
+        // 探针阶段：先验证这么多篇，命中率低于阈值就认定剩余候选同分布、直接收。
+        const PROBE_DOCS: usize = 256;
+        const PROBE_MIN_HIT_RATE: f32 = 0.05;
         let mut decode_budget: usize = limit.saturating_mul(16).clamp(4_096, decode_budget_cap);
         // 候选扫描预算：高频词每段候选可达 2 万（scan_cap），15 个段累加就是三十万次
         // doc_key_at（每次要摸 mmap 页）。冷缓存下这就是 10–40s 的随机读（实测
@@ -1938,8 +1949,11 @@ impl LightContentIndex {
         // 累计超过预算就停。预算是主控：大文档少解、小文档多解。
         let mut decode_bytes_budget: u64 = (limit as u64)
             .saturating_mul(64 << 10)
-            .clamp(32 << 20, 512 << 20);
+            .clamp(8 << 20, 24 << 20);
         let scan_cap = limit.saturating_mul(24).max(20_000);
+        let decode_total = decode_budget;
+        // 探针早停后要连外层「按段推进」一起收，否则下一段会重新开一轮扫描。
+        let mut stop_all = false;
         // 不做墙钟熔断：结果必须可复现（同样的查询在任何机器上召回一致）。
         // 成本由字节预算 + 篇数兜底决定，两者都是确定值。
 
@@ -2047,12 +2061,23 @@ impl LightContentIndex {
                         break;
                     }
                 }
+                if !exhausted {
+                    let decoded = decode_total.saturating_sub(decode_budget);
+                    if decoded >= PROBE_DOCS
+                        && (hits.len() as f32) < decoded as f32 * PROBE_MIN_HIT_RATE
+                    {
+                        // 命中率 < 5%：剩余候选大概率同分布，继续扫只是用 1ms/篇的
+                        // 冷随机读换零星命中，收。
+                        exhausted = true;
+                        stop_all = true;
+                    }
+                }
                 if exhausted || hits.len() >= limit {
                     break;
                 }
                 start = end;
             }
-            if hits.len() >= limit || scan_budget == 0 || decode_budget == 0 {
+            if stop_all || hits.len() >= limit || scan_budget == 0 || decode_budget == 0 {
                 break;
             }
         }
@@ -2174,32 +2199,41 @@ impl LightContentIndex {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
-        let mut hits = Vec::new();
-        let mut seen = HashSet::new();
-        let scan_cap = limit.saturating_mul(24).max(20_000);
+        let mut hits: Vec<(String, u64, f32)> = Vec::new();
+        let mut seen_keys: HashSet<u64> = HashSet::new();
+        // 拼音候选逐条还要「解压正文 + 全文转拼音」二次确认（单篇 ~1ms），
+        // 旧口径 scan_cap=limit*24（下限 2 万）会让宽泛拼音串在多段间累加扫到几万篇，
+        // 又是几十秒（实测 content:machuntian 走拼音路径同样 50s+）。
+        // 按「够填当页」封顶：每段候选 2 千、累计校验篇数 2000。
+        let scan_cap = limit.saturating_mul(8).max(2_000);
+        let mut check_budget: usize = limit.saturating_mul(4).clamp(96, 320);
         for seg in state.segments.iter().rev() {
+            if check_budget == 0 || hits.len() >= limit {
+                break;
+            }
             let candidates = pinyin_candidates_in_segment(seg, &terms, for_full, scan_cap)?;
-            for doc_id in candidates {
+            let batch: Vec<u32> = candidates.into_iter().take(check_budget).collect();
+            check_budget -= batch.len();
+            // 候选是「模糊音节前缀」粗召回，必须逐篇解压正文 + 全文转拼音二次确认；
+            // 单篇 ~5ms，串行扫 1000 篇就是 5s（实测 content:machuntian 11s）。
+            // 这里按批并行（rayon），把校验摊到多核上。
+            let scored: Vec<(String, u64, f32)> = batch
+                .par_iter()
+                .filter_map(|&doc_id| {
+                    let record = seg.meta.record(doc_id).ok()?;
+                    let text = seg.index.text_for_doc(doc_id).ok()?;
+                    let score = pinyin_text_score(&text, &terms, for_full)?;
+                    Some((record.volume_id, record.frn, score))
+                })
+                .collect();
+            for (v, f, s) in scored {
                 if hits.len() >= limit {
                     break;
                 }
-                let key = seg.index.doc_key_at(doc_id)?;
-                if seen.contains(&key) {
-                    continue;
+                let key = doc_key(&v, f);
+                if seen_keys.insert(key) {
+                    hits.push((v, f, s));
                 }
-                if Self::lookup_in_state(&state, key) != Some((seg.def.id, doc_id)) {
-                    continue;
-                }
-                let record = seg.meta.record(doc_id)?;
-                let text = seg.index.text_for_doc(doc_id)?;
-                let Some(score) = pinyin_text_score(&text, &terms, for_full) else {
-                    continue;
-                };
-                seen.insert(key);
-                hits.push((record.volume_id, record.frn, score));
-            }
-            if hits.len() >= limit {
-                break;
             }
         }
         hits.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));

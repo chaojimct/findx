@@ -1202,52 +1202,59 @@ impl findx2_core::ContentSearch for MergedContentSearch {
             findx2_core::ContentMatchMode::All => findx2_content::MatchMode::All,
             findx2_core::ContentMatchMode::Any => findx2_content::MatchMode::Any,
         };
-        let main_hits = self
-            .main
-            .search_ids_mode(query, limit, content_mode)
-            .map_err(map_err)?;
-        if !query.is_ascii() || limit == 0 {
-            return Ok(main_hits
-                .into_iter()
-                .map(|(v, f, _)| (v, f))
-                .collect());
-        }
-        let mut seen: HashSet<(String, u64)> = HashSet::with_capacity(limit * 2);
-        let mut out: Vec<(String, u64)> = Vec::with_capacity(limit);
-        for (v, f, _) in main_hits {
-            if out.len() >= limit {
-                break;
+        // ASCII 查询先走拼音辅库。
+        //
+        // 反例（2026-12-30 生产日志）：`content:machuntian` 是用户输入的**拼音**，
+        // 旧顺序先跑主库字面扫描 —— 10 字节串在 118 万文档里 3-gram 交集 5 万候选，
+        // 逐篇冷随机页校验 53s，把服务端串行队列全堵住、GUI 15s 超时；
+        // 拼音辅库压根没机会跑，用户看到的就是「全文搜不出来 + 搜索失败」。
+        // 现在：拼音命中先填结果（辅库是倒排 term 精确命中，毫秒级），主库字面只做
+        // 有界补充；辅库空（`config` 这类真英文查询）时行为与原来一致。
+        let aux_first = query.is_ascii() && limit > 0 && (self.ini.is_some() || self.full.is_some());
+        let mut seen: HashSet<(String, u64)> = HashSet::with_capacity(limit.min(4096) * 2);
+        let mut out: Vec<(String, u64)> = Vec::with_capacity(limit.min(4096));
+        let mut aux_all: Vec<(String, u64, f32)> = Vec::new();
+        if aux_first {
+            // 辅库候选同样要逐篇解压做拼音校验，5 万级 TopDocs 会重蹈「秒级首命中」，
+            // 因此先按 AUX_FIRST_CAP 封顶取，够填当页即可。
+            let aux_cap = limit.min(AUX_FIRST_CAP);
+            if let Some(ini) = self.ini.as_ref() {
+                if let Ok(h) = ini.search_pinyin(query, aux_cap, false) {
+                    aux_all.extend(h);
+                }
             }
-            seen.insert((v.clone(), f));
-            out.push((v, f));
+            if let Some(full) = self.full.as_ref() {
+                if let Ok(h) = full.search_pinyin(query, aux_cap, true) {
+                    aux_all.extend(h);
+                }
+            }
+            note_aux_marks(
+                query,
+                self.ini.is_some(),
+                self.full.is_some(),
+                aux_cap,
+                aux_all.iter().map(|(v, f, _)| (v.clone(), *f)),
+            );
+            aux_all.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+            for (v, f, _) in aux_all {
+                if out.len() >= limit {
+                    break;
+                }
+                if seen.insert((v.clone(), f)) {
+                    out.push((v, f));
+                }
+            }
         }
         if out.len() >= limit {
             return Ok(out);
         }
-        // 辅库各取 limit 条（score 截断由主合并 cap 兜底），合并去重。
-        let mut aux_all: Vec<(String, u64, f32)> = Vec::new();
-        if let Some(ini) = self.ini.as_ref() {
-            if let Ok(h) = ini.search_pinyin(query, limit, false) {
-                aux_all.extend(h);
-            }
-        }
-        if let Some(full) = self.full.as_ref() {
-            if let Ok(h) = full.search_pinyin(query, limit, true) {
-                aux_all.extend(h);
-            }
-        }
-        // 顺手喂打标缓存：同 needle 的徽标判定免重查（与打标同源同 limit）。
-        // main 填满提前返回的路径不写（辅库根本没查，写了会毒化缓存）。
-        note_aux_marks(
-            query,
-            self.ini.is_some(),
-            self.full.is_some(),
-            limit,
-            aux_all.iter().map(|(v, f, _)| (v.clone(), *f)),
-        );
-        // 按 score 降序，让更像的拼音命中靠前。
-        aux_all.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-        for (v, f, _) in aux_all {
+        // 主库字面命中：辅库已占满就不再跑病态扫描；否则按上限补齐。
+        let literal_cap = if aux_first { limit.min(AUX_FIRST_CAP) } else { limit };
+        let main_hits = self
+            .main
+            .search_ids_mode(query, literal_cap, content_mode)
+            .map_err(map_err)?;
+        for (v, f, _) in main_hits {
             if out.len() >= limit {
                 break;
             }
@@ -1258,6 +1265,10 @@ impl findx2_core::ContentSearch for MergedContentSearch {
         Ok(out)
     }
 }
+
+/// 拼音优先路径的取数上限：辅库候选还要逐篇解压校验（`search_pinyin` 内 `text_for_doc`），
+/// 首屏只需几百条，封顶在这里避免宽泛首字母串再次变秒级。
+const AUX_FIRST_CAP: usize = 500;
 
 /// 构建刚开始、既无旧库也无已提交新段时的占位查询：立即返回空集合，
 /// 避免落到按盘抽取的慢路径（还要和构建线程抢 IO）。
