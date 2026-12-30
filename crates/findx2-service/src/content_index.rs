@@ -64,7 +64,9 @@ fn should_skip_aux_rebuild(
 /// 构建期间暂存增量上限，超了计数丢弃（构建完是全量快照，丢的只是重复 upsert）。
 const STASH_CAP: usize = 100_000;
 /// snippet 每页填充上限（tantivy 按 doc 生成，有界成本）。
-pub(crate) const SNIPPET_PER_PAGE: usize = 10;
+/// 首屏 6 条足够看出「命中在哪」，再多就是拿 format 时间换满屏摘要
+/// （`content:zhangsan` 10 条摘要实测吃掉 325ms）。
+pub(crate) const SNIPPET_PER_PAGE: usize = 6;
 /// 全窗口摘要上限（AnyTXT 式编号命中列表；单文档一次回读，多窗渲染）。
 pub(crate) const SNIPPET_ALL_CAP: usize = 50;
 
@@ -1200,6 +1202,8 @@ enum TokKind {
     Full,
     /// 首字母（`mct` / `lxy`）：首字母辅库。
     Ini,
+    /// 首字母 + 全拼混写（`mchuntian` = m + chun + tian）：全拼辅库（单字母按前缀展开）。
+    Mixed,
     /// 纯英文 / 带数字的路径串（`config` / `rust` / `machuntian001`）：主库字面。
     Latin,
 }
@@ -1233,6 +1237,14 @@ fn classify_token(t: &str) -> TokKind {
             {
                 return TokKind::Full;
             }
+        }
+    }
+    // 首字母 + 全拼混写（`mchuntian`）：严格切分切不动单个字母，宽松切分能切出
+    // `m`+`chun`+`tian` → 走全拼辅库，单字母按前缀展开。穿帮判据在泛型函数里
+    // （单字母后面必须还能切出音节），所以 `config`/`pdf` 不会被误判成拼音。
+    if let Some((heads, tail)) = findx2_content::split_pinyin_query_loose(&lower) {
+        if !heads.is_empty() && tail.is_empty() && heads.iter().any(|h| h.len() > 1) {
+            return TokKind::Mixed;
         }
     }
     // 无元音的纯字母串（`mct` / `lxy`）按首字母处理；含 a/e/i/o/u/v 的多半是英文词。
@@ -1278,9 +1290,13 @@ impl findx2_core::ContentSearch for MergedContentSearch {
             return Ok(hits.into_iter().map(|(v, f, _)| (v, f)).collect());
         }
         let single = toks.len() == 1;
-        // 单 token 保留旧的字面上限（total 才准）；多 token 每路先取小候选再求交。
+        // 字面（汉字 / 英文 / 路径）走主库字面扫描：3-gram + 布隆很快，单/多 token
+        // 都取全量上限 50_000，否则多词 AND 会因每路只留 2_000 而被截成几十条
+        // （`content:项目 content:资金` 历史 1218 条一度掉到 52 条）。
         // 50_000 与 core 侧 `CONTENT_FAST_CAP` 同口径。
-        let cap_per = if single { 50_000 } else { 2_000 };
+        let lit_cap = 50_000usize;
+        // 混写探字面只要知道「有没有」，不需要全量。
+        let probe_cap = 2_000usize;
         // 辅库候选还要逐篇解压 + 全文转拼音二次确认（单篇 ~5ms），
         // 首屏够用即可，不能按 5 万级往下扫（旧口径 content:machuntian 53s）。
         let aux_cap = if single {
@@ -1289,6 +1305,25 @@ impl findx2_core::ContentSearch for MergedContentSearch {
             limit.min(AUX_FIRST_CAP).max(64)
         };
         let mut sets: Vec<Vec<(String, u64, f32)>> = Vec::with_capacity(toks.len());
+        // 多词条全拼（引号整串进来的 `content:"ma chun tian"`）：走辅库的连续音节序列，
+        // 音节之间有相邻约束，比逐词求交精确得多；整串零命中再退回逐词路径。
+        if toks.len() > 1 && toks.iter().all(|t| classify_token(t) == TokKind::Full) {
+            if let Some(full) = self.full.as_ref() {
+                let mut hits = full.search_pinyin(query, aux_cap, true).map_err(map_err)?;
+                if !hits.is_empty() {
+                    hits.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+                    hits.truncate(limit);
+                    tracing::info!(
+                        kind = "content_route",
+                        query = %query,
+                        toks = format!("{} => FullSeq={}", query, hits.len()),
+                        out = hits.len(),
+                        "content 分词路由"
+                    );
+                    return Ok(hits.into_iter().map(|(v, f, _)| (v, f)).collect());
+                }
+            }
+        }
         // 可观测性：一次查询打一条分词路由（哪个词走了哪套索引、各命中多少），
         // 拼音搜不出来时能一眼看出是分类错、辅库空还是字面过长。
         let mut route: Vec<String> = Vec::with_capacity(toks.len());
@@ -1320,13 +1355,33 @@ impl findx2_core::ContentSearch for MergedContentSearch {
                         );
                     }
                 }
+                TokKind::Mixed => {
+                    // 混写先撞字面（`flutter` 这类会被宽松切分蹭到的英文词直接命中，
+                    // 不额外付辅库开销）；字面为零再走全拼库的单字母前缀展开。
+                    hits = self
+                        .main
+                        .search_ids_mode(t, probe_cap, content_mode)
+                        .map_err(map_err)?;
+                    if hits.is_empty() {
+                        if let Some(full) = self.full.as_ref() {
+                            hits = full.search_pinyin(t, aux_cap, true).map_err(map_err)?;
+                            note_aux_marks(
+                                t,
+                                false,
+                                true,
+                                aux_cap,
+                                hits.iter().map(|(v, f, _)| (v.clone(), *f)),
+                            );
+                        }
+                    }
+                }
                 TokKind::Text | TokKind::Latin => {}
             }
             // 拼音没命中（真英文、或人名不在库里）→ 回退字面，不要静默丢词。
             if hits.is_empty() {
                 hits = self
                     .main
-                    .search_ids_mode(t, cap_per, content_mode)
+                    .search_ids_mode(t, lit_cap, content_mode)
                     .map_err(map_err)?;
             }
             route.push(format!("{}:{:?}={}", t, kind, hits.len()));
@@ -1491,6 +1546,18 @@ pub(crate) fn aux_pinyin_keys(
     if let Some(cached) = read_aux_marks(query, use_ini, use_full, limit) {
         return cached;
     }
+    // 合并查询是按「单路」回填的（`content:zhangsan` 只走全拼库 → 键是 (false, true)），
+    // 打标却按「两路都要」来查（true, true）——键对不上，缓存永远 miss，
+    // 于是同一个查询每次都要重跑一次全文转拼音校验（实测 45 篇 381ms）。
+    // 这里先按单路取，命中就用：徽标只需知道「这一页里哪些是拼音命中」，单路足够。
+    if use_ini && use_full {
+        if let Some(cached) = read_aux_marks(query, false, true, limit) {
+            return cached;
+        }
+        if let Some(cached) = read_aux_marks(query, true, false, limit) {
+            return cached;
+        }
+    }
     let g = match hub().lock() {
         Ok(g) => g,
         Err(_) => return out,
@@ -1522,8 +1589,10 @@ pub(crate) fn aux_pinyin_keys(
     out
 }
 
-/// 打标缓存上限（needle 级，每项约 5 万 × (短串+u64) ≈ 2~3MB）。
-const AUX_MARK_CACHE_CAP: usize = 4;
+/// 打标缓存上限（needle 级，每项按当页 limit 条计，通常数百字节~数十 KB）。
+/// 只留 4 条时，矩阵式轮流查询会把刚填的项立刻逐出，等于没缓存（实测 zhangsan
+/// 每次都要重算 381ms），放到 64 条足够覆盖一段连续操作。
+const AUX_MARK_CACHE_CAP: usize = 64;
 
 /// 合并查询顺手填入 / miss 时回填（FIFO 逐出最老）。
 fn note_aux_marks(
@@ -5361,11 +5430,30 @@ mod token_route_tests {
         }
     }
 
+    /// 首字母 + 全拼混写（`mchuntian` = m+chun+tian）走全拼库（单字母按前缀展开）；
+    /// 真英文（`config`/`rust`/`flutter`）必须留在字面，不能被宽松切分吃掉。
+    #[test]
+    fn mixed_initials_full_goes_to_full_index() {
+        for q in ["mchuntian", "lxyzhang", "lxymachuntian"] {
+            assert_eq!(classify_token(q), TokKind::Mixed, "{q}");
+        }
+        for q in ["machuntian", "zhangsan"] {
+            assert_eq!(classify_token(q), TokKind::Full, "{q}");
+        }
+        // 真英文不能被判成「纯拼音全拼」（章全拼会绕过字面、召回一堆噪声）；
+        // 混写分支本身字面优先，所以偶被宽松切分蹭到也无损。
+        for q in ["config", "rust", "flutter", "pdf", "xlsx", "gradle"] {
+            let k = classify_token(q);
+            assert!(k != TokKind::Full, "{q} 不该被判成全拼，实得 {k:?}");
+        }
+    }
+
     /// 真英文 / 带数字的路径串走字面：不掺拼音，避免噪声。
-    /// （`pdf` 这类无元音缩写也会先被判 Ini，但辅库零命中时会自动回退字面。）
+    /// （`pdf` 这类无元音缩写也会先被判 Ini，但辅库零命中时会自动回退字面；
+    /// `flutter` 会被宽松切分蹭成 Mixed，Mixed 分支本身字面优先，行为等价字面。）
     #[test]
     fn english_and_path_tokens_are_literal() {
-        for q in ["config", "rust", "flutter", "machuntian001", "gradle-9.1.0"] {
+        for q in ["config", "rust", "machuntian001", "gradle-9.1.0"] {
             assert_eq!(classify_token(q), TokKind::Latin, "{q}");
         }
     }

@@ -996,6 +996,8 @@ pub(crate) fn search_ipc(
     // 注意：只取各分支的 content: 取值做分词/打标，不拿整串 query
     // （否则操作符名 `content` 本身会被当关键词高亮，见 content:machuntian 误标）。
     let needles = content_needles(&pq);
+    let mut snip_ms: u64 = 0;
+    let mut aux_ms: u64 = 0;
     if !needles.is_empty() {
         // 徽标判定集只需覆盖当页行（`pinyin_hit` 只打在返回的 dtos 上）：
         // 按 `hits.len()` 取 TopDocs，与合并查询同量级（百级），毫秒级完成。
@@ -1003,6 +1005,7 @@ pub(crate) fn search_ipc(
         // 短拼音串（如 `mct`）首命中即数秒、稍有负载即超 GUI 15 秒超时 → 大面积「搜索失败」。
         // 合并查询已按同量级 limit 顺手喂过打标缓存，多数情况此处直接命中缓存、零查询。
         let aux_limit = hits.len().max(1);
+        let t_aux = std::time::Instant::now();
         for needle in &needles {
             if needle.is_ascii() && (pinyin_initials || pinyin_full) {
                 let aux_set = crate::content_index::aux_pinyin_keys(
@@ -1036,8 +1039,10 @@ pub(crate) fn search_ipc(
                 }
             }
         }
+        aux_ms = t_aux.elapsed().as_millis() as u64;
         let needle_text = needles.join(" ");
         let idxs: Vec<u32> = hits.iter().map(|h| h.entry_idx).collect();
+        let t_snip = std::time::Instant::now();
         let map = crate::content_index::snippets_for(
             &engine,
             &needle_text,
@@ -1045,6 +1050,8 @@ pub(crate) fn search_ipc(
             crate::content_index::SNIPPET_PER_PAGE,
             0,
         );
+        let snip_ms_v = t_snip.elapsed().as_millis() as u64;
+        snip_ms = snip_ms_v;
         if !map.is_empty() {
             for (h, dto) in hits.iter().zip(dtos.iter_mut()) {
                 if let Some((html, total, window_used)) = map.get(&h.entry_idx) {
@@ -1056,6 +1063,7 @@ pub(crate) fn search_ipc(
         }
     }
     // 内容徽标：对当页全部 hits 查 FAST 列（文件名命中也显示宏/加密/不完整）。
+    let t_flags = std::time::Instant::now();
     {
         let idxs: Vec<u32> = hits.iter().map(|h| h.entry_idx).collect();
         let flags = crate::content_index::flags_for(&engine, &idxs, idxs.len().max(1));
@@ -1069,10 +1077,11 @@ pub(crate) fn search_ipc(
             }
         }
     }
+    let flags_ms = t_flags.elapsed().as_millis() as u64;
     let format_us = t_format.elapsed().as_micros() as u64;
     let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-    // 慢查询分段：只保留 `content_ms`（内容倒排查询本身耗时）与 format，
-    // 用来区分"索引侧慢"和"当页装配慢"。阈值 120ms，正常查询不写日志。
+    // 慢查询分段：`content_ms` 是内容倒排查询本身，`snip_ms` 列表摘要，
+    // `flags_ms` 内容徽标——把"索引侧慢"和"当页装配慢"分开。阈值 120ms。
     if elapsed_ms >= 120 {
         tracing::info!(
             kind = "search_split",
@@ -1082,6 +1091,9 @@ pub(crate) fn search_ipc(
             parse_ms = parse_ms / 1000,
             core_ms = search_us / 1000,
             content_ms = findx2_core::search::qphase::get(&findx2_core::search::qphase::CONTENT_NS) as f64 / 1e6,
+            aux_ms = aux_ms,
+            snip_ms = snip_ms,
+            flags_ms = flags_ms,
             format_ms = format_us / 1000,
             elapsed_ms = elapsed_ms,
             "搜索分段耗时"
