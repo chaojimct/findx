@@ -12,6 +12,8 @@ FindX 提供本地索引搜索 + 文件系统只读工具。两种接入方式�
 
 ## MCP 配置（Claude Desktop / Cursor / Codex）
 
+最省事：打开 FindX → 设置 → 「AI 接入」页，对已安装的客户端点「一键接入」即可自动写入下面这段配置（原配置备份为 `*.findx-bak`）。也可手动写入：
+
 ```json
 {
   "mcpServers": {

@@ -510,4 +510,66 @@ service 返回 `None`，`usage_top` 明确告知口径。
    不会写 NTFS ADS 或扩展属性——好处是零污染、卸载干净，
    代价是别的软件看不到这些标签。
 
+## 12. AI 接入（MCP）GUI 面板（2026-12-27）
+
+> 在此之前，`findx2 mcp` 只有 CLI 子命令，GUI 里没有任何入口、没有工具/状态展示，
+> 也没有给 AI 客户端写配置的一键接入——能力在，但用户几乎摸不到。本节记录补齐的闭环。
+
+**入口**（三个都能到同一页）：
+
+- 设置 → 左侧「AI 接入」（canonical tab id `mcp`，图标 `icons/plug.svg`，排在「服务」之后）；
+- 命令面板：`设置：AI 接入（MCP）`；
+- 托盘右键菜单：`AI 接入（MCP）…`（`native_tray::Event::Mcp`，主窗口激活后打开嵌入式设置页到 `mcp`）；
+- 设置搜索：`mcp` / `ai 接入` / `claude` / `cursor` / `codex` / `审计` 等都能命中该页条目；
+  深链接 `settings:mcp`、`findx://settings/mcp` 同样可用。
+
+**页面四张卡**（`crates/findx2-gui-native/src/ui/settings_window.rs::render_mcp_tab`）：
+
+| 卡片 | 内容 |
+|---|---|
+| MCP 服务 | 就绪状态点（找到/未找到 `findx2.exe`）、工具分级计数、启动命令（可复制）、传输方式（本机 stdio，不监听端口）、服务管道、可执行文件路径与来源（同目录 / 安装目录 / PATH 回退）、最近一次调用、写操作审批队列数量 + 「打开审批窗口」、刷新、复制通用 JSON 配置 |
+| 一键接入 AI 工具 | 8 个客户端逐行展示：状态徽标、配置文件路径、一键接入 / 更新配置（命令不一致时）/ 移除 / 复制配置 |
+| 开放的工具 | 默认注册表 + 只读脚本插件的全部工具（名称、级别、说明；悬停看参数摘要），插件加载错误与插件目录 |
+| 最近调用 | 审计日志 `%LOCALAPPDATA%\FindX\audit\mcp.jsonl` 最近 8 条（时间、工具、级别、客户端、成功/失败原因、耗时） |
+
+**数据装配与动作**：
+
+- 纯逻辑在 `crates/findx2-mcp/src/integrations.rs`（不依赖 GUI，可单测）：
+  `ToolCatalog` / `ClientTarget` / `ClientEnv` / `ClientState` / `inspect_client` /
+  `install_client` / `uninstall_client` / `config_snippet` / `recent_audit`。
+- GUI 侧装配在 `crates/findx2-gui-native/src/mcp_panel.rs`：解析 CLI 可执行文件
+  （GUI 同目录 `findx2.exe`/`fx.exe` → `%ProgramFiles%\FindX\findx2.exe` → 回退裸命令 `findx2`），
+  把当前会话的 `--pipe` 写进 `args`，并在后台线程收集快照（读文件/枚举插件/读审计，不卡 UI 线程）。
+
+**支持的客户端与落盘位置**（服务名 key 固定为 `findx`，只增删这一项，不动其它 MCP 服务）：
+
+| id | 客户端 | 配置文件 | 格式 |
+|---|---|---|---|
+| `claude_desktop` | Claude Desktop | `%APPDATA%\Claude\claude_desktop_config.json` | `mcpServers.findx` |
+| `claude_code` | Claude Code | `%USERPROFILE%\.claude.json` | 顶层 `mcpServers.findx` |
+| `cursor` | Cursor | `%USERPROFILE%\.cursor\mcp.json` | `mcpServers.findx` |
+| `codex` | Codex CLI | `%USERPROFILE%\.codex\config.toml` | `[mcp_servers.findx]`（`toml_edit` 保留注释/格式） |
+| `windsurf` | Windsurf | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | `mcpServers.findx` |
+| `cline` | Cline（VS Code） | `%APPDATA%\Code\User\globalStorage\saoudrizwan.claude-dev\settings\cline_mcp_settings.json` | `mcpServers.findx` |
+| `gemini_cli` | Gemini CLI | `%USERPROFILE%\.gemini\settings.json` | `mcpServers.findx` |
+| `vscode_copilot` | VS Code Copilot | `COPILOT_HOME` 或 `%USERPROFILE%\.copilot` 下的 `mcp-config.json` | `mcpServers.findx` |
+
+**写入安全**：
+
+- 修改前把原配置备份为同目录 `<文件名>.findx-bak`；写入走临时文件 + 原子替换；
+- 损坏/无法解析的配置**报错不覆盖**（界面显示「配置异常」，禁用写入）；
+- 已一致则不改文件（提示「已是最新配置」）；Windows 上命令路径比较忽略大小写；
+- 恢复客户端默认配置后可点「移除」，只删 `findx` 这一项。
+
+**验证**：
+
+- `cargo test -p findx2-mcp --lib -- --test-threads=1` 56 passed（含 `integrations` 的 JSON/TOML
+  增删改、备份、损坏不覆盖、命令比较、审计尾部读取等）；
+- `findx2-gui-native --lib mcp_panel` 4 passed；`settings_search` 11 passed；
+- 离屏截图模式新增 `FINDX_SCREENSHOT_SETTINGS_TAB=<tab>`（仅 `FINDX_SCREENSHOT_DIR` 激活时生效），
+  用于无人值守抓设置页截图（见 `scripts/screenshot-regression.ps1` 同一套主窗口 PrintWindow 流程）。
+- release 版实拍（默认窗口 1100×720，隔离 `--mock` 管道，真实用户目录只读）：[`docs/screenshots/mcp-access-page.png`](screenshots/mcp-access-page.png)；
+  另用临时夹具目录核对过「已接入 / 已接入·命令待更新 / 未接入 / 未检测到该工具 / 配置异常」五种行状态、
+  17 个工具清单（含计划/写操作分色）与审计列表渲染。
+
 
