@@ -318,8 +318,9 @@ pub(crate) fn process_request_with_caller(
             Some(eng),
         ) => {
             let flag = register_search(request_id);
-            // S4 SearchGuard：交互搜索活跃期间，内容索引在批边界让路（见 content_index::note_search_*）。
-            crate::content_index::note_search_begin();
+            // S4 SearchGuard：交互搜索活跃期间，内容索引在批边界/文件边界让路；
+            // RAII 保证错误/提前返回路径也会归还计数。
+            let _search_activity = crate::content_index::SearchActivity::enter();
             // 压缩包条目命中排在全部文件命中之后：先取 [0, offset+limit) 的文件命中前缀，
             // 再由 merge_archive_page 按合并序列切出当前页（limit=0 时保持旧的第一页行为）。
             let fetch_limit = if limit == 0 {
@@ -341,7 +342,6 @@ pub(crate) fn process_request_with_caller(
                 flag.as_deref(),
             );
             unregister_search(request_id);
-            crate::content_index::note_search_end();
             match outcome {
                 Ok((hits, total, elapsed_ms)) => {
                     let (hits, total) =
@@ -653,6 +653,7 @@ pub(crate) fn process_request_with_caller(
             IpcResponse::Pong
         }
         (IpcRequest::ContentSnippets { query, entry_indices, window }, Some(eng)) => {
+            let _search_activity = crate::content_index::SearchActivity::enter();
             // 按需补摘要（选中行场景一次 1 个）：截断防刷，无摘要行缺席。
             // query 取原文，service 侧自行提取 content: 取值（与 Search 一致）。
             const SNIPPET_FETCH_CAP: usize = 64;
@@ -705,6 +706,7 @@ pub(crate) fn process_request_with_caller(
             },
             Some(eng),
         ) => {
+            let _search_activity = crate::content_index::SearchActivity::enter();
             // 编号命中列表：单文档全窗一次回读（cap 钳制，逐窗 DTO 复用展示）。
             if !caller_allows_entry(&eng, caller, entry_index) {
                 return IpcResponse::ContentSnippets { snippets: vec![] };
@@ -753,6 +755,7 @@ pub(crate) fn process_request_with_caller(
             },
             Some(eng),
         ) => {
+            let _search_activity = crate::content_index::SearchActivity::enter();
             if !caller_allows_entry(&eng, caller, entry_index) {
                 return IpcResponse::ContentPdfBoxes {
                     rects: Vec::new(),
@@ -785,6 +788,7 @@ pub(crate) fn process_request_with_caller(
             }
         }
         (IpcRequest::ContentPdfHitPages { query, entry_index }, Some(eng)) => {
+            let _search_activity = crate::content_index::SearchActivity::enter();
             if !caller_allows_entry(&eng, caller, entry_index) {
                 return IpcResponse::ContentPdfHitPages { pages: Vec::new() };
             }
@@ -806,6 +810,7 @@ pub(crate) fn process_request_with_caller(
             },
             Some(eng),
         ) => {
+            let _search_activity = crate::content_index::SearchActivity::enter();
             if !caller_allows_entry(&eng, caller, entry_index) {
                 return IpcResponse::ContentImageBoxes { rects: Vec::new() };
             }
@@ -831,6 +836,7 @@ pub(crate) fn process_request_with_caller(
             },
             Some(eng),
         ) => {
+            let _search_activity = crate::content_index::SearchActivity::enter();
             if !caller_allows_entry(&eng, caller, entry_index) {
                 return IpcResponse::ContentFullText {
                     text: String::new(),

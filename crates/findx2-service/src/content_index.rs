@@ -462,6 +462,35 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
+/// 辅库磁盘占用缓存（不放进 hub 锁里做磁盘 I/O）。
+///
+/// 旧实现 `status_snapshot()` 在持 `hub()` 互斥锁的期间递归 `dir_size` 扫描两个
+/// 拼音辅库目录；GUI/探针每 2s 轮询 Status 时，一旦磁盘被构建尾段占满，这两次
+/// 目录遍历能阻塞几十秒，把同一把锁上的查询装配（`content_opt_with`）与摘要
+/// （`snippets_for`）全部堵成 41s / 75s 长尾。现在锁内只抄计数器，锁外读缓存；
+/// 构建期（disk 可能饱和）完全不碰磁盘，返回构建前缓存的体积。
+fn aux_dir_bytes_cached(dir: &Path, allow_io: bool) -> u64 {
+    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, (u64, Instant)>>> = OnceLock::new();
+    const TTL: Duration = Duration::from_secs(120);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((bytes, at)) = map.get(dir) {
+            if !allow_io || at.elapsed() < TTL {
+                return *bytes;
+            }
+        } else if !allow_io {
+            return 0;
+        }
+    } else {
+        return 0;
+    }
+    let bytes = dir_size(dir);
+    if let Ok(mut map) = cache.lock() {
+        map.insert(dir.to_path_buf(), (bytes, Instant::now()));
+    }
+    bytes
+}
+
 /// 指纹判定（纯函数，可单测）：无边车→旧版可用；版本/规模/卷集合任一对不上→Stale。
 fn classify(fp: Option<&Fingerprint>, now: &Fingerprint) -> (StateKind, String) {
     match fp {
@@ -555,6 +584,24 @@ pub(crate) fn search_priority_active() -> bool {
         || now_unix_ms() < SEARCH_QUIET_AFTER_MS.load(Ordering::Acquire)
 }
 
+/// 交互查询活动 RAII 守卫：查询/摘要/全文/PDF 定位等任何读内容索引的 IPC
+/// 进入时创建，返回（含提前 return / ? 错误路径）时自动 drop，保证构建让路
+/// 能覆盖「搜索完立刻点开摘要/全文」的连续交互，而不只是 Search 本身。
+pub(crate) struct SearchActivity;
+
+impl SearchActivity {
+    pub(crate) fn enter() -> Self {
+        note_search_begin();
+        Self
+    }
+}
+
+impl Drop for SearchActivity {
+    fn drop(&mut self) {
+        note_search_end();
+    }
+}
+
 fn stop_incremental_locked(m: &mut Manager) {
     m.tx.take();
     if let Some(h) = m.worker.take() {
@@ -578,6 +625,9 @@ fn start_incremental_locked(
     std::thread::Builder::new()
         .name("findx2-content-index".into())
         .spawn(move || {
+            // 增量 worker 也读盘/提交，单独降为后台线程（CPU+IO 低优先级），
+            // 不拖累同进程的查询线程；原来进程级优先级降级已移除。
+            findx2_content::guard::lower_current_thread_priority();
             worker_loop(engine, index, aux_ini, aux_full, rx, move |docs| {
                 if let Ok(mut g) = hub().lock() {
                     g.docs = docs;
@@ -1549,59 +1599,72 @@ pub(crate) struct ContentStatusSnapshot {
 
 /// Status 轮询用快照（2s 一次；只读计数器，不碰 tantivy）。
 pub(crate) fn status_snapshot() -> ContentStatusSnapshot {
-    let g = hub().lock().expect("content hub 锁中毒");
-    let (scanned, extracted, skipped, failed, entry_total) = match &g.build {
-        Some(b) => (b.scanned, b.extracted, b.skipped, b.failed, b.entry_total),
-        None => (0, 0, 0, 0, g.entry_total),
-    };
-    let mut error = None;
-    if g.state == StateKind::Failed {
-        error = Some(g.detail.clone());
-    } else if g.dropped_batches > 0 {
-        error = Some(format!(
-            "增量丢批 {} 次（增量线程异常退出；重建可自愈）",
-            g.dropped_batches
-        ));
-    } else if let Some(b) = g.build.as_ref() {
-        // 构建进行中：把失败样本前几条挂出来，直接能看到「失败原因」，
-        // 不用再等一轮全量跑完去猜。
-        if !b.failed_samples.is_empty() {
-            let brief: Vec<String> = b
-                .failed_samples
-                .iter()
-                .take(3)
-                .map(|s| s.chars().take(140).collect::<String>())
-                .collect();
-            error = Some(format!("失败样本 {} 条：{}", b.failed, brief.join(" ｜ ")));
+    // 锁内只抄内存计数器；辅库体积的目录遍历放到锁外（构建期直接走缓存，
+    // 不碰磁盘），避免 Status 轮询把同锁上的查询装配/摘要一起堵住。
+    let (mut snap, allow_aux_io, ini_dir, full_dir) = {
+        let g = hub().lock().expect("content hub 锁中毒");
+        let (scanned, extracted, skipped, failed, entry_total) = match &g.build {
+            Some(b) => (b.scanned, b.extracted, b.skipped, b.failed, b.entry_total),
+            None => (0, 0, 0, 0, g.entry_total),
+        };
+        let mut error = None;
+        if g.state == StateKind::Failed {
+            error = Some(g.detail.clone());
+        } else if g.dropped_batches > 0 {
+            error = Some(format!(
+                "增量丢批 {} 次（增量线程异常退出；重建可自愈）",
+                g.dropped_batches
+            ));
+        } else if let Some(b) = g.build.as_ref() {
+            // 构建进行中：把失败样本前几条挂出来，直接能看到「失败原因」，
+            // 不用再等一轮全量跑完去猜。
+            if !b.failed_samples.is_empty() {
+                let brief: Vec<String> = b
+                    .failed_samples
+                    .iter()
+                    .take(3)
+                    .map(|s| s.chars().take(140).collect::<String>())
+                    .collect();
+                error = Some(format!("失败样本 {} 条：{}", b.failed, brief.join(" ｜ ")));
+            }
         }
-    }
-    ContentStatusSnapshot {
-        state: g.state.as_str(),
-        detail: g.detail.clone(),
-        docs: g.docs,
-        bytes: g.bytes,
-        entry_total,
-        scanned,
-        extracted,
-        skipped,
-        failed,
-        error,
-        content_dir: findx2_content::content_dir_for(&g.index_bin)
-            .display()
-            .to_string(),
-        aux_ini_docs: g.aux_ini.as_ref().map(|a| a.num_docs()).unwrap_or(0),
-        aux_ini_bytes: g
+        let snap = ContentStatusSnapshot {
+            state: g.state.as_str(),
+            detail: g.detail.clone(),
+            docs: g.docs,
+            bytes: g.bytes,
+            entry_total,
+            scanned,
+            extracted,
+            skipped,
+            failed,
+            error,
+            content_dir: findx2_content::content_dir_for(&g.index_bin)
+                .display()
+                .to_string(),
+            aux_ini_docs: g.aux_ini.as_ref().map(|a| a.num_docs()).unwrap_or(0),
+            aux_ini_bytes: 0,
+            aux_full_docs: g.aux_full.as_ref().map(|a| a.num_docs()).unwrap_or(0),
+            aux_full_bytes: 0,
+        };
+        let allow_aux_io = g.state == StateKind::Ready;
+        let ini_dir = g
             .aux_ini
             .as_ref()
-            .map(|_| dir_size(&findx2_content::aux_dir_for(&g.index_bin, findx2_content::AUX_INITIALS_SUFFIX)))
-            .unwrap_or(0),
-        aux_full_docs: g.aux_full.as_ref().map(|a| a.num_docs()).unwrap_or(0),
-        aux_full_bytes: g
+            .map(|_| findx2_content::aux_dir_for(&g.index_bin, findx2_content::AUX_INITIALS_SUFFIX));
+        let full_dir = g
             .aux_full
             .as_ref()
-            .map(|_| dir_size(&findx2_content::aux_dir_for(&g.index_bin, findx2_content::AUX_FULL_SUFFIX)))
-            .unwrap_or(0),
-    }
+            .map(|_| findx2_content::aux_dir_for(&g.index_bin, findx2_content::AUX_FULL_SUFFIX));
+        (snap, allow_aux_io, ini_dir, full_dir)
+    };
+    snap.aux_ini_bytes = ini_dir
+        .map(|d| aux_dir_bytes_cached(&d, allow_aux_io))
+        .unwrap_or(0);
+    snap.aux_full_bytes = full_dir
+        .map(|d| aux_dir_bytes_cached(&d, allow_aux_io))
+        .unwrap_or(0);
+    snap
 }
 
 /// PDF 单页命中框（预览高亮用）：entry_idx → 文件路径 → `pdf_boxes` 常驻 worker。
@@ -3332,8 +3395,8 @@ fn run_build(
             let small_is_last =
                 end >= active_len && phase == last_phase && large_backlog.is_empty();
             want_optimize = small_is_last;
-            // S4：分片边界让路（分片内每个抽取批也有 content::guard 让路点）。
-            findx2_content::guard::yield_to_search(200);
+            // S4：分片边界让路（分片内每个抽取批/文件也有 guard 让路点）。
+            findx2_content::guard::yield_to_search(1500);
             if !small.is_empty() {
                 if let Some(b) = builder.as_ref() {
                     if let Err(e) = run(b, &small, None, &mut st) {
@@ -3406,7 +3469,9 @@ fn run_build(
                     save_resume_tail(&final_cdir, &tail_items[tail_done..]);
                 }
                 if let Some(b) = builder.as_ref() {
-                    if let Err(e) = run(b, &tail_items[tail_done..tail_end], None, &mut st) {
+                    // 尾段积压都是大文件：走低速通道（4 线程），不让十几路大
+                    // PDF/Office 解析同时把磁盘队列和页缓存打满，把交互查询拖慢。
+                    if let Err(e) = run(b, &tail_items[tail_done..tail_end], Some(low_threads), &mut st) {
                         result = Err(e);
                         break;
                     }
@@ -3819,8 +3884,8 @@ fn worker_loop(
     let mut deletes = 0u64;
     let mut failed = 0u64;
     loop {
-        // S4：交互搜索活跃/刚结束时，增量 worker 在批边界让路（最多 100 ms），避免抢锁抢 CPU。
-        findx2_content::guard::yield_to_search(100);
+        // S4：交互搜索活跃/刚结束时，增量 worker 在批边界让路（最多 1.5s），避免抢盘抢 CPU。
+        findx2_content::guard::yield_to_search(1500);
         // S5 保存即搜：1 秒一批（原 5 s），批次内是 USN 写入/关闭/改名事件；忙时仍按 5000 条封顶攒批。
         let mut batch: Vec<Job> = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(j) => j,
@@ -3837,7 +3902,7 @@ fn worker_loop(
         let mut settle_until = 0u64;
         for (job_i, job) in batch.iter().enumerate() {
             if job_i > 0 && job_i % 8 == 0 {
-                findx2_content::guard::yield_to_search(60);
+                findx2_content::guard::yield_to_search(1500);
             }
             if matches!(job.kind, JobKind::Commit) {
                 // W6：CLOSE 唤醒 → 按本次 CLOSE 时间 + settle 等待后提交（不重抽）。
@@ -3872,6 +3937,9 @@ fn worker_loop(
         // S5 保存即搜：不再等「≥500 条或 30 s」——每批增量处理完立即 commit，
         // 另存 Word/PDF 后约 1–2 s 即可按新词搜到（原口径最坏 30 s+）。
         if since_commit > 0 {
+            // 增量 commit 同样会写段落盘；搜索活跃时先让路，避免新建文档后的
+            // 提交把用户正在看的搜索/摘要拖慢。
+            findx2_content::guard::yield_to_search(2000);
             let cutoff = now_unix_ms();
             if index.commit().is_ok() {
                 if let Some(a) = aux_ini.as_ref() {
@@ -4835,6 +4903,18 @@ mod w6_dirty_tests {
         assert!(dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1), "events newer than cutoff stay dirty");
         dirty_clear_before(now_unix_ms() + 1, &[key]);
         assert!(!dirty_snapshot().iter().any(|((v, f), _)| *v == key.0 && *f == key.1));
+    }
+
+    #[test]
+    fn aux_dir_bytes_cache_avoids_disk_io_when_disallowed() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::write(td.path().join("a.bin"), vec![0u8; 1234]).unwrap();
+        assert_eq!(aux_dir_bytes_cached(td.path(), true), 1234);
+        // 文件删掉但 TTL 内缓存仍返回旧值；构建期 allow_io=false 更是零磁盘访问。
+        std::fs::remove_file(td.path().join("a.bin")).unwrap();
+        assert_eq!(aux_dir_bytes_cached(td.path(), false), 1234);
+        let missing = td.path().join("cache-not-populated-yet");
+        assert_eq!(aux_dir_bytes_cached(&missing, false), 0);
     }
 }
 

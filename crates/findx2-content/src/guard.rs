@@ -24,6 +24,11 @@ pub fn priority_search_active() -> bool {
 }
 
 /// 批边界让路：搜索活跃时每 10 ms 复查一次，最多让 `cap_ms`。
+///
+/// `cap_ms` 要覆盖一次完整的交互查询（含冷查询/宽查询），不能只给几十毫秒：
+/// 以前批边界只让 150–200 ms，长查询还在跑时构建线程已经恢复抢盘，导致
+/// 构建高峰期查询出现秒级长尾。调用方重载IO处用 1500–3000 ms；持续键入时
+/// 每个工作项最多等 cap 后只做一个工作项，再检查再让路，不会把构建永久饿死。
 pub fn yield_to_search(cap_ms: u64) {
     if !priority_search_active() {
         return;
@@ -34,6 +39,28 @@ pub fn yield_to_search(cap_ms: u64) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// 把当前线程降为 Windows 后台模式（`THREAD_MODE_BACKGROUND_BEGIN`）：
+/// 同时降低该线程自己的 CPU 优先级与磁盘 I/O 优先级，但**不改变整个进程**的
+/// 优先级类。service 的 IPC/查询线程和构建线程在同一进程里，旧实现调用
+/// `SetPriorityClass(BELOW_NORMAL_PRIORITY_CLASS)` 把整个服务（连同查询线程）
+/// 一起降级，构建高峰期查询反而被自己的构建线程压住。
+#[cfg(windows)]
+pub fn lower_current_thread_priority() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+    }
+    // WinBase.h: THREAD_MODE_BACKGROUND_BEGIN = 0x00010000
+    const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn lower_current_thread_priority() {}
 #[cfg(test)]
 mod tests {
     use super::*;

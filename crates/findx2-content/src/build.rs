@@ -131,12 +131,66 @@ fn prefetch_batch(
             mtime: item.mtime,
         });
     }
-    bulk.prefetch(&reqs)
+    // 把预取切成按字节封顶的小块（≤4MiB），每块之间让交互搜索先行。
+    // 原实现一次最多把 512MiB 顺序读全发出去（大文本文件 16 个一批时很容易
+    // 触发），搜索期间无法刹车，查询/摘要回读会被磁盘队列拖到近 1 秒。
+    // 超过单块上限的文件不走预取，改由抽取线程按 256KiB 分块读并逐块让路。
+    const PREFETCH_GUARD_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+    let mut out = HashMap::new();
+    let mut i = 0usize;
+    while i < reqs.len() {
+        if reqs[i].size > PREFETCH_GUARD_CHUNK_BYTES {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut bytes = 0u64;
+        while j < reqs.len() {
+            let sz = reqs[j].size;
+            if sz > PREFETCH_GUARD_CHUNK_BYTES
+                || (j > i && bytes.saturating_add(sz) > PREFETCH_GUARD_CHUNK_BYTES)
+            {
+                break;
+            }
+            bytes = bytes.saturating_add(sz);
+            j += 1;
+        }
+        if j == i {
+            i += 1;
+            continue;
+        }
+        crate::guard::yield_to_search(3000);
+        out.extend(bulk.prefetch(&reqs[i..j]));
+        i = j;
+    }
+    out
+}
+
+/// 分块读小文本文件：每次最多 256KiB，读一块就让一次交互搜索，
+/// 避免单篇 4–16MiB 的 fallback 整读在查询到来时仍连续占盘。
+fn read_plain_file_guarded(path: &std::path::Path, size: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let cap = size.min(32 * 1024 * 1024) as usize;
+    let mut out = Vec::with_capacity(cap);
+    let mut chunk = vec![0u8; 256 * 1024];
+    crate::guard::yield_to_search(2000);
+    loop {
+        let n = f.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n]);
+        crate::guard::yield_to_search(1500);
+    }
+    Ok(out)
 }
 
 /// 富文档顺序预热：单篇超过这个体积就不预热。大文件在 worker 里本来就是一整篇
-/// 顺序读（`WHOLE_READ_PDF_MIN_BYTES = 0`），提前读一遍只会把页缓存挤爆。
-const WARM_RICH_MAX_BYTES: u64 = 96 * 1024 * 1024;
+/// 顺序读（`WHOLE_READ_PDF_MIN_BYTES = 0`），提前读一遍只会把页缓存挤爆
+/// （实测尾段 32 篇大富文档预热读 ~3GB，把交互查询的倒排/摘要页全挤冷，
+/// 构建高峰查询从百毫秒抬到秒级；4MiB 以上交给抽取线程按需读）。
+const WARM_RICH_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 预热结果：篇数、字节数、**打开**与**读取**各自耗掉的微秒，外加 PDF 的已开句柄。
 ///
@@ -166,7 +220,7 @@ struct WarmStats {
 ///
 /// 预热只读不解析，失败静默跳过（文件被删/占用交给抽取侧统计）。
 fn warm_rich_batch(batch: &[PlanItem], reuse: Option<&ReuseSource>) -> (WarmStats, HashMap<usize, std::fs::File>) {
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut st = WarmStats::default();
     let mut handle_files: HashMap<usize, std::fs::File> = HashMap::new();
     for (idx, item) in batch.iter().enumerate() {
@@ -187,12 +241,15 @@ fn warm_rich_batch(batch: &[PlanItem], reuse: Option<&ReuseSource>) -> (WarmStat
         if should_extract_known(Path::new(&item.path), item.size, item.attrs).is_none() {
             continue;
         }
+        // 搜索活跃/刚结束时先停在文件边界，不再启动新的富文档顺序读。
+        crate::guard::yield_to_search(2000);
         let t_open = std::time::Instant::now();
         let opened = std::fs::File::open(&item.path);
         st.open_us += t_open.elapsed().as_micros() as u64;
         let Ok(mut f) = opened else {
             continue;
         };
+        crate::guard::yield_to_search(1500);
         use std::io::Read;
         let mut total = 0u64;
         let t_read = std::time::Instant::now();
@@ -202,6 +259,9 @@ fn warm_rich_batch(batch: &[PlanItem], reuse: Option<&ReuseSource>) -> (WarmStat
                 Ok(n) => total += n as u64,
                 Err(_) => break,
             }
+            // 每次 256KiB 读完就检查搜索让路：比 4MiB 边界响应快一个数量级，
+            // 查询/摘要回读不必等大文件预读批完成。
+            crate::guard::yield_to_search(1500);
         }
         st.read_us += t_read.elapsed().as_micros() as u64;
         st.docs += 1;
@@ -728,24 +788,11 @@ fn available_physical_mb() -> Option<(u64, u64)> {
     }
 }
 
-/// 把自己降为后台优先级（Windows `BELOW_NORMAL`：CPU/IO/内存优先级全降，
-/// 前台干活时自动让路；空闲时照样跑满）。CLI/service 共用构建入口，调一次即可。
+/// 构建线程（调用 `open` 的构建线程、抽取池、预取/预热线程、异步 commit 线程）
+/// 各自降为后台模式（CPU + IO 低优先级），但**不降整个进程**：service 的查询
+/// 线程与构建线程同进程，必须让查询保持 Normal CPU/IO 优先级。
 fn lower_self_priority() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        #[cfg(windows)]
-        {
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn SetPriorityClass(h: *mut std::ffi::c_void, c: u32) -> i32;
-                fn GetCurrentProcess() -> *mut std::ffi::c_void;
-            }
-            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-            unsafe {
-                SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-            }
-        }
-    });
+    crate::guard::lower_current_thread_priority();
 }
 
 /// 读盘令牌桶：按秒窗口统计已读字节，超配额 sleep 补齐。开销一次时间检查。
@@ -753,6 +800,21 @@ struct IoThrottle {
     mbps: u64,
     window_start: std::time::Instant,
     window_bytes: u64,
+}
+
+const SEARCH_ACTIVE_READ_MBPS: u64 = 8;
+
+fn effective_read_mbps(base_mbps: u64, search_active: bool) -> u64 {
+    if !search_active {
+        return base_mbps;
+    }
+    // 搜索激活/刚结束静默窗口内，即使构建配置是「不限速」也压到 8MB/s；
+    // 原本已经更低的配置（低配机 40MB/s 或显式更小值）取更小者。
+    if base_mbps == 0 {
+        SEARCH_ACTIVE_READ_MBPS
+    } else {
+        base_mbps.min(SEARCH_ACTIVE_READ_MBPS)
+    }
 }
 
 impl IoThrottle {
@@ -765,11 +827,15 @@ impl IoThrottle {
     }
 
     fn add(&mut self, bytes: u64) {
-        if self.mbps == 0 {
+        let mbps = effective_read_mbps(self.mbps, crate::guard::priority_search_active());
+        if mbps == 0 {
+            // 非搜索期不限速：清掉旧窗口，避免下次搜索激活时被陈年字节数误罚睡。
+            self.window_start = std::time::Instant::now();
+            self.window_bytes = 0;
             return;
         }
         self.window_bytes += bytes;
-        let quota = self.mbps * 1_048_576;
+        let quota = mbps * 1_048_576;
         if self.window_bytes >= quota {
             let el = self.window_start.elapsed();
             if el < std::time::Duration::from_secs(1) {
@@ -1596,6 +1662,7 @@ impl ContentBuilder {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(pool_threads)
             .thread_name(|i| format!("findx-extract-{i}"))
+            .start_handler(|_| lower_self_priority())
             .build()
             .map_err(|e| Error::Index(format!("抽取线程池创建失败: {e}")))?;
         let light_commit_bytes = std::env::var("FINDX_LIGHT_COMMIT_MB")
@@ -1812,6 +1879,7 @@ impl ContentBuilder {
             tmp_pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(n.max(1))
                 .thread_name(|i| format!("findx-extract-low-{i}"))
+                .start_handler(|_| lower_self_priority())
                 .build()
                 .map_err(|e| Error::Index(format!("抽取线程池创建失败: {e}")))?;
             &tmp_pool
@@ -1890,6 +1958,7 @@ impl ContentBuilder {
         let cancel_ref = &cancel;
         let chunk_size = run_chunk_size(cfg.batch, extract_threads_override);
         let producer = scope.spawn(move || {
+            lower_self_priority();
             let mut throttle = IoThrottle::new(cfg.read_mbps);
             let chunks: Vec<&[PlanItem]> = items.chunks(chunk_size).collect();
             if chunks.is_empty() {
@@ -1911,6 +1980,7 @@ impl ContentBuilder {
                     reuse_ref
                 };
                 let pf_handle = pf.spawn(move || {
+                    lower_self_priority();
                     for ci in pf_req_rx {
                         let map = prefetch_batch(
                             chunks_for_pf[ci],
@@ -1947,8 +2017,8 @@ impl ContentBuilder {
                     if cancel_ref.load(Ordering::Relaxed) {
                         break;
                     }
-                    // S4：交互搜索活跃时在批边界让路（最多 150 ms），搜索静默后自动继续。
-                    crate::guard::yield_to_search(150);
+                    // S4：交互搜索活跃时在批边界让路（最多 1500 ms），搜索静默后自动继续。
+                    crate::guard::yield_to_search(1500);
                     let next_requested = if ci + 1 < chunks.len() {
                         pf_req_tx.send(ci + 1).is_ok()
                     } else {
@@ -2039,6 +2109,9 @@ impl ContentBuilder {
                                         };
                                     }
                                 }
+                                // 交互搜索优先：每个文件开始读盘前检查一次，搜索活跃时先让路
+                                // （16 个抽取线程都会停在这里，只保留已在解析的那几个文件）。
+                                crate::guard::yield_to_search(3000);
                                 // 用索引里的 size/attrs 判定，免掉这次 stat：
                                 // 冷盘上 metadata() 13–18ms/篇，10 万篇就是 1800s
                                 // 线程累计（占 42%），而它要的信息索引里全有。
@@ -2120,7 +2193,7 @@ impl ContentBuilder {
                                     && item.size > 0
                                     && item.size <= SINGLE_READ_MAX_BYTES
                                 {
-                                    if let Ok(bytes) = std::fs::read(path) {
+                                    if let Ok(bytes) = read_plain_file_guarded(path, item.size) {
                                         fp = Some(crate::doctext::fingerprint_bytes(&bytes));
                                         pre = Some(bytes);
                                     }
@@ -2432,6 +2505,11 @@ impl ContentBuilder {
         for msg in rx {
             match msg {
                 BuildMsg::Doc(mut meta, text, raw_bytes, _dedup_hit) => {
+                    // 入库消费者也定期让路：搜索活跃时暂停继续压入倒排/CPU，
+                    // 而不是在队头继续消化 512 篇积压把查询 CPU 挤掉。
+                    if self.since_commit.get() % 64 == 0 {
+                        crate::guard::yield_to_search(1500);
+                    }
                     let t0 = std::time::Instant::now();
                     st.encrypted += u64::from(meta.meta.facts.encrypted);
                     st.rights_managed += u64::from(meta.meta.facts.rights_managed);
@@ -2481,6 +2559,9 @@ impl ContentBuilder {
                     self.since_commit_bytes
                         .set(self.since_commit_bytes.get() + body.len() as u64);
                     if self.should_commit() {
+                        // 段构建/落盘是整轮构建里最重的写 IO 之一；搜索活跃时
+                        // 先等查询/静默窗口过去再提交，避免提交把查询盘面占满。
+                        crate::guard::yield_to_search(3000);
                         let mut committed: Result<()> = Ok(());
                         if light_engine {
                             if let Some(handle) = async_commit.take() {
@@ -2509,6 +2590,7 @@ impl ContentBuilder {
                                     .clear();
                                 let cidx_ref = cidx;
                                 async_commit = Some(scope.spawn(move || {
+                                    lower_self_priority();
                                     let t_commit = std::time::Instant::now();
                                     let r = commit_retry(cidx_ref);
                                     (r, t_commit.elapsed().as_micros() as u64)
@@ -2700,11 +2782,13 @@ impl ContentBuilder {
         let t_tail = std::time::Instant::now();
         // 删除对账必须排在 commit 之前：墓碑要跟这一轮一起落盘。
         st.purged += self.purge_stale();
+        crate::guard::yield_to_search(3000);
         let t_commit = std::time::Instant::now();
         let committed = commit_retry(&self.cidx);
         st.commit_us += t_commit.elapsed().as_micros() as u64;
         committed?;
         if optimize {
+            crate::guard::yield_to_search(3000);
             if let Err(e) = self.cidx.optimize() {
                 eprintln!("[content] 终局合并跳过（不影响使用）: {e}");
             }
@@ -4154,6 +4238,33 @@ mod tests {
         let names = super::doc_tag_names(9, "v9", 7, r"E:\orders\a.xlsx");
         assert!(names.contains(&"妈妈".to_string()));
         assert!(names.contains(&"补货".to_string()));
+    }
+
+    #[test]
+    fn search_active_throttle_caps_read_budget() {
+        // 非搜索期：尊重用户/档位配置（0 = 不限速）；搜索激活后：不限速也要
+        // 压到 8MB/s，原本就低于 8MB/s 的配置不动。
+        assert_eq!(super::effective_read_mbps(0, false), 0);
+        assert_eq!(super::effective_read_mbps(0, true), super::SEARCH_ACTIVE_READ_MBPS);
+        assert_eq!(super::effective_read_mbps(40, true), super::SEARCH_ACTIVE_READ_MBPS);
+        assert_eq!(super::effective_read_mbps(40, false), 40);
+        assert_eq!(super::effective_read_mbps(4, true), 4);
+        assert_eq!(super::effective_read_mbps(4, false), 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_thread_priority_does_not_downgrade_process_class() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn GetPriorityClass(h: isize) -> u32;
+        }
+        let before = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        crate::guard::lower_current_thread_priority();
+        let after = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        assert_eq!(before, after, "线程后台化不得改写整个进程优先级（会拖慢查询线程）");
+        assert!(after > 0, "GetPriorityClass 查询有效");
     }
 }
 

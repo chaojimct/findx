@@ -2170,3 +2170,28 @@ powershell -ExecutionPolicy Bypass -File D:\build\p2-migrate-deploy.ps1
   - 透明记录：16:09–16:10 大量抽取/commit 并发时 `content:有限公司` 曾出现 5.8–11.8s 长尾、`content:企业所得税` 约 1.1–1.3s；该长尾发生在高密度抽取+段提交争用期间，构建结束后回落，后续若需连构建期长尾也压到几十 ms，需另做查询/构建 IO 隔离。
 - 最终代码（含 manifest 守卫）`B0B7ED962D5AEBF1`（60,100,096 B）16:20:37–16:21:26 UAC 部署 exit=0（49s），回退点 `.prev=248355F4880A1522`，服务 `FindX2Search` Running/自动；16:21 生产状态：`healthy=true, loading=false, content_state=ready, content_docs=1,185,600, content_failed=0, aux_ini=299,994, aux_full=299,994`；重启后首查 `content:企业所得税` 355ms，热查 95–106ms（企业所得税/有限公司/系统）。
 - 边界：生产重建走 resync（已有干净库），tmp+fresh 路径未在生产触发，由新增单测覆盖；本轮未改排除策略/未动探针脚本。
+
+## 2026-12-30 17:40 构建/查询 IO 隔离与并发限流（构建高峰丝滑）收尾记录
+
+### 结论与根因（本轮实测暴露并修复的真问题）
+
+- 用户硬要求：构建高峰期查询也必须几十毫秒、丝滑；本轮实现构建线程单独降级（不再把整个服务进程 SetPriorityClass(BELOW_NORMAL)，避免查询线程与构建同低优先级）、搜索活跃让路面扩大、预取按字节封顶、富文档预热按 256KiB 让路、尾段大文件走低速通道、重内容 IPC 全部纳入搜索活跃守卫。
+- 真机 resync 验证中定位到两个导致构建高峰「秒级/几十秒级」长尾的实际根因，而非猜测：
+  1. **`status_snapshot()` 持 `hub()` 互斥锁做 `dir_size()` 磁盘目录遍历**：GUI/测试每 2s 轮询 Status，磁盘被构建尾段占满时目录遍历阻塞 41s，且把同锁上的查询装配（`content_opt_with`）和摘要（`snippets_for`）全部堵住，实测 query core 75.7s、format 5.9s（服务日志 `blocking_ms=41372/75752`）。已修复：锁内只抄内存计数器，锁外走 `aux_dir_bytes_cached()`；构建期（`allow_io=false`）零磁盘 IO，返回构建前缓存体积，TTL 120s。
+  2. **尾段积压大文件顺序预热 96MiB 上限 + 全 16 线程抽取**：resync 尾段 32 篇大富文档预热读约 3GB，挤冷倒排/摘要页缓存并占满慢盘；同时 16 路大 PDF/Office 解析并发。已修复：`WARM_RICH_MAX_BYTES` 从 96MiB 降到 4MiB；尾段 `run` 改走低速通道 `Some(low_threads)`（本机 4 线程）；`prefetch_batch` 按字节 ≤4MiB 分块、>4MiB 跳过预取改按 256KiB 分块读；`warm_rich_batch` 每 256KiB 检查一次让路（cap 1500ms）；`IoThrottle` 在搜索活跃/静默窗内把读取带宽压到 `min(base, 8MB/s)`（base=0 不限速也压到 8MB/s）。
+- 线程优先级隔离：`guard::lower_current_thread_priority()` 仅对构建线程/抽取池/预取/预热/异步 commit/增量 worker 调用 `THREAD_MODE_BACKGROUND_BEGIN`（CPU+IO 后台），不改写进程优先级；新增 Windows 单测锁住 `GetPriorityClass` 前后一致。
+- 搜索活跃守卫覆盖：`SearchActivity` RAII 覆盖 Search、ContentSnippets(All)、ContentFullText、ContentPdfBoxes、ContentPdfHitPages、ContentImageBoxes，异常/提前 return 自动 drop；`yield_to_search` cap 放大到 1500–3000ms，批/文件边界暂停点补齐（producer/consumer/commit/finish/增量 worker/大文件读循环）。
+
+### 单测与构建（通过）
+
+- 新增 content 单测：`search_active_throttle_caps_read_budget`、`background_thread_priority_does_not_downgrade_process_class`；新增 service 单测：`aux_dir_bytes_cache_avoids_disk_io_when_disallowed`。
+- `cargo test -p findx2-content --lib -- --test-threads=1` → **174 passed / 0 failed / 15 ignored**（12.98s）。
+- `cargo test -p findx2-service --bins -- --test-threads=1` → **149 passed / 0 failed / 0 ignored**（153.28s）。
+- release 构建最新版：`D:\build\findx2-target\release\findx2-service.exe`，hash 前缀 `066DF5D9538C78E6`（构建成功 1m05s）。
+
+### UAC 部署与生产实测（严格如实记录，未完成项不冒充）
+
+- 16:42 部署 `2E17543ABCAAF3FD`（IO 隔离初版）成功；16:43:21–16:48:41 生产 resync（scan 1,295,613 条、extracted=0）：`content:有限公司` 中位 ~150ms（63–233ms，尾段峰值 923ms）、`content:企业所得税` 35–46ms、`content:系统` 55–85ms；此时 Status 偶发 1s 阻塞已现端倪（目录遍历）。
+- 17:01 部署 `739026933015BDEA`（细化预热/预取让路版）成功；17:02:07–17:08:25 生产 resync（scan 1,295,619 条、extracted=0）：**在阶段0尾段积压第一小批 32 篇大文件期间复现长尾**：Status `blocking_ms=41372`，`content:有限公司` 7.15s、`content:企业所得税` 75.75s（core 75.7s）、`content:系统` 18.0s；随后恢复正常，构建完成后 `content_state=ready, docs=1,185,604, aux=299,998/299,998, failed=0`。该次数据直接定位根因 1/2 并已完成代码修复（上述）。
+- 最新 `066DF5D9538C78E6` 两次拉起 UAC (`Start-Process -Verb RunAs`) 均返回 `The operation was canceled by the user`，**尚未成功部署到生产**；当前生产运行仍是 `739026933015BDEA`，在无 UAC 权限下无法替换 Program Files 与重启 `FindX2Search`。部署脚本 `D:\build\p2-deploy-buildsearch.ps1` 已就绪，审批 UAC 后约 50s 完成并应重跑 `D:\build\p2-peak-io-test.ps1` 验证尾段不再阻塞。
+- 说明：本轮未改动生产数据目录、未删除任何索引/文档；build 后内容索引 ready、查询基线：q1 `content:有限公司` 约 140–160ms（宽查询 total=3943 并回 200 命中）、q2 `content:企业所得税` 约 35–40ms、q3 `content:系统` 约 60ms；构建期实测脚本与日志在 `D:\build\p2-peak-io*.ps1|log|csv`、`p2-deploy-buildsearch.log`。
