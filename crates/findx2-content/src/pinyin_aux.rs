@@ -56,8 +56,29 @@ pub fn open_aux(index_bin: &std::path::Path) -> (Option<ContentIndex>, Option<Co
         if !dir.join("meta.json").is_file() {
             return None;
         }
-        if crate::index::read_schema_version(dir) != Some(crate::SCHEMA_VERSION) {
-            return None;
+        // 辅库有两种引擎形态：
+        // - 旧 tantivy：`schema_version` 必须等于 SCHEMA_VERSION；
+        // - 现役 light：`meta.json` 里 engine=light + format_version=1，另有 light_manifest.json。
+        //
+        // 这里曾经只认 tantivy（`read_schema_version` 对 light 目录恒为 None），
+        // 结果 1.1GB 首字母库 + 1.0GB 全拼库建好后**从未被加载**：
+        // 所有拼音查询静默退回主库字面扫描，用户看到的「拼音搜不出来」就是这个。
+        if let Some(sv) = crate::index::read_schema_version(dir) {
+            if sv != crate::SCHEMA_VERSION {
+                return None;
+            }
+        } else {
+            let meta = std::fs::read_to_string(dir.join("meta.json")).ok()?;
+            let v: serde_json::Value = serde_json::from_str(&meta).ok()?;
+            if v.get("engine")?.as_str()? != "light" {
+                return None;
+            }
+            if v.get("format_version")?.as_u64()? != 1 {
+                return None;
+            }
+            if !dir.join("light_manifest.json").is_file() {
+                return None;
+            }
         }
         open_or_create(dir).ok()
     };

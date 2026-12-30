@@ -861,12 +861,16 @@ pub(crate) fn init(index_bin: &std::path::Path, engine: Arc<SearchEngine>) -> bo
     }
     let docs = m.docs;
     let state = m.state;
+    let has_ini = m.aux_ini.is_some();
+    let has_full = m.aux_full.is_some();
     drop(m);
     tracing::info!(
-        "内容索引已挂载：{}（{} docs，{:?}），增量跟随启动",
+        "内容索引已挂载：{}（{} docs，{:?}），拼音辅库 首字母={} 全拼={}，增量跟随启动",
         cdir.display(),
         docs,
-        state
+        state,
+        if has_ini { "已挂载" } else { "未建" },
+        if has_full { "已挂载" } else { "未建" }
     );
     true
 }
@@ -1179,11 +1183,63 @@ impl findx2_core::ContentSearch for DirtyContentSearch {
     }
 }
 
-/// 主库 + 拼音辅库合并查询：主库精确命中在前，辅库拼音命中补后（按键去重，截断到 limit）。
+/// 主库 + 拼音辅库合并查询：按 token 形态分发到主库字面 / 全拼辅库 / 首字母辅库，
+/// 多 token 按 `All`（AND）求交、`Any`（OR）求并，最后按键去重截断到 limit。
 struct MergedContentSearch {
     main: Arc<findx2_content::ContentIndex>,
     ini: Option<Arc<findx2_content::ContentIndex>>,
     full: Option<Arc<findx2_content::ContentIndex>>,
+}
+
+/// 查询 token 形态：决定这一个词条去哪儿查。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TokKind {
+    /// 含非 ASCII（汉字 / 日文等）：主库字面子串。
+    Text,
+    /// 全拼（`machuntian` / `ma` / `zhangsan`）：全拼辅库。
+    Full,
+    /// 首字母（`mct` / `lxy`）：首字母辅库。
+    Ini,
+    /// 纯英文 / 带数字的路径串（`config` / `rust` / `machuntian001`）：主库字面。
+    Latin,
+}
+
+/// 词条形态判定。
+///
+/// 拼音辅库按音节建索引：首字母库存 `mct` 这类连写串，全拼库存 `ma chun tian`。
+/// 同一个搜索框里用户可能写汉字、全拼、首字母，甚至 `马春田 mct` 这种混搭，
+/// 所以先逐词定性，再分子句查询求交，不能把整串当子串去字面撞。
+fn classify_token(t: &str) -> TokKind {
+    if t.chars().any(|c| !c.is_ascii()) {
+        return TokKind::Text;
+    }
+    if !t.chars().all(|c| c.is_ascii_alphabetic()) {
+        return TokKind::Latin;
+    }
+    let lower = t.to_ascii_lowercase();
+    // 单音节（`ma` / `chun`）：`split_pinyin_query` 对整串单音节返回 None，先认掉。
+    if findx2_content::pinyin_aux::is_pinyin_syllable(&lower) {
+        return TokKind::Full;
+    }
+    if let Some((heads, tail)) = findx2_content::split_pinyin_query(&lower) {
+        if !heads.is_empty() && tail.is_empty() {
+            // 全切成单字母（`ma`+`c`+`t` 之类）→ 首字母连写。
+            if heads.iter().all(|h| h.len() == 1) {
+                return TokKind::Ini;
+            }
+            if heads
+                .iter()
+                .all(|h| findx2_content::pinyin_aux::is_pinyin_syllable(h))
+            {
+                return TokKind::Full;
+            }
+        }
+    }
+    // 无元音的纯字母串（`mct` / `lxy`）按首字母处理；含 a/e/i/o/u/v 的多半是英文词。
+    if lower.len() >= 2 && lower.len() <= 12 && !lower.chars().any(|c| "aeiouv".contains(c)) {
+        return TokKind::Ini;
+    }
+    TokKind::Latin
 }
 
 impl findx2_core::ContentSearch for MergedContentSearch {
@@ -1193,76 +1249,157 @@ impl findx2_core::ContentSearch for MergedContentSearch {
         limit: usize,
         mode: findx2_core::ContentMatchMode,
     ) -> Result<Vec<(String, u64)>, findx2_core::Error> {
-        use std::collections::HashSet;
+        use findx2_core::ContentMatchMode as CM;
+        use std::collections::{HashMap, HashSet};
         let map_err = |e: findx2_content::Error| {
             findx2_core::Error::Persist(format!("内容索引查询失败: {e}"))
         };
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let content_mode = match mode {
-            findx2_core::ContentMatchMode::Exact => findx2_content::MatchMode::Exact,
-            findx2_core::ContentMatchMode::All => findx2_content::MatchMode::All,
-            findx2_core::ContentMatchMode::Any => findx2_content::MatchMode::Any,
+            CM::Exact => findx2_content::MatchMode::Exact,
+            CM::All => findx2_content::MatchMode::All,
+            CM::Any => findx2_content::MatchMode::Any,
         };
-        // ASCII 查询先走拼音辅库。
-        //
-        // 反例（2026-12-30 生产日志）：`content:machuntian` 是用户输入的**拼音**，
-        // 旧顺序先跑主库字面扫描 —— 10 字节串在 118 万文档里 3-gram 交集 5 万候选，
-        // 逐篇冷随机页校验 53s，把服务端串行队列全堵住、GUI 15s 超时；
-        // 拼音辅库压根没机会跑，用户看到的就是「全文搜不出来 + 搜索失败」。
-        // 现在：拼音命中先填结果（辅库是倒排 term 精确命中，毫秒级），主库字面只做
-        // 有界补充；辅库空（`config` 这类真英文查询）时行为与原来一致。
-        let aux_first = query.is_ascii() && limit > 0 && (self.ini.is_some() || self.full.is_some());
-        let mut seen: HashSet<(String, u64)> = HashSet::with_capacity(limit.min(4096) * 2);
-        let mut out: Vec<(String, u64)> = Vec::with_capacity(limit.min(4096));
-        let mut aux_all: Vec<(String, u64, f32)> = Vec::new();
-        if aux_first {
-            // 辅库候选同样要逐篇解压做拼音校验，5 万级 TopDocs 会重蹈「秒级首命中」，
-            // 因此先按 AUX_FIRST_CAP 封顶取，够填当页即可。
-            let aux_cap = limit.min(AUX_FIRST_CAP);
-            if let Some(ini) = self.ini.as_ref() {
-                if let Ok(h) = ini.search_pinyin(query, aux_cap, false) {
-                    aux_all.extend(h);
+        let toks: Vec<&str> = query
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .collect();
+        if toks.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 精确匹配（引号串）只认整串字面，不掺拼音。
+        if matches!(mode, CM::Exact) {
+            let hits = self
+                .main
+                .search_ids_mode(query, limit, content_mode)
+                .map_err(map_err)?;
+            return Ok(hits.into_iter().map(|(v, f, _)| (v, f)).collect());
+        }
+        let single = toks.len() == 1;
+        // 单 token 保留旧的字面上限（total 才准）；多 token 每路先取小候选再求交。
+        // 50_000 与 core 侧 `CONTENT_FAST_CAP` 同口径。
+        let cap_per = if single { 50_000 } else { 2_000 };
+        // 辅库候选还要逐篇解压 + 全文转拼音二次确认（单篇 ~5ms），
+        // 首屏够用即可，不能按 5 万级往下扫（旧口径 content:machuntian 53s）。
+        let aux_cap = if single {
+            limit.min(AUX_FIRST_CAP)
+        } else {
+            limit.min(AUX_FIRST_CAP).max(64)
+        };
+        let mut sets: Vec<Vec<(String, u64, f32)>> = Vec::with_capacity(toks.len());
+        // 可观测性：一次查询打一条分词路由（哪个词走了哪套索引、各命中多少），
+        // 拼音搜不出来时能一眼看出是分类错、辅库空还是字面过长。
+        let mut route: Vec<String> = Vec::with_capacity(toks.len());
+        for t in &toks {
+            let kind = classify_token(t);
+            let mut hits: Vec<(String, u64, f32)> = Vec::new();
+            match kind {
+                TokKind::Ini => {
+                    if let Some(ini) = self.ini.as_ref() {
+                        hits = ini.search_pinyin(t, aux_cap, false).map_err(map_err)?;
+                        note_aux_marks(
+                            t,
+                            true,
+                            false,
+                            aux_cap,
+                            hits.iter().map(|(v, f, _)| (v.clone(), *f)),
+                        );
+                    }
+                }
+                TokKind::Full => {
+                    if let Some(full) = self.full.as_ref() {
+                        hits = full.search_pinyin(t, aux_cap, true).map_err(map_err)?;
+                        note_aux_marks(
+                            t,
+                            false,
+                            true,
+                            aux_cap,
+                            hits.iter().map(|(v, f, _)| (v.clone(), *f)),
+                        );
+                    }
+                }
+                TokKind::Text | TokKind::Latin => {}
+            }
+            // 拼音没命中（真英文、或人名不在库里）→ 回退字面，不要静默丢词。
+            if hits.is_empty() {
+                hits = self
+                    .main
+                    .search_ids_mode(t, cap_per, content_mode)
+                    .map_err(map_err)?;
+            }
+            route.push(format!("{}:{:?}={}", t, kind, hits.len()));
+            sets.push(hits);
+        }
+        let final_out: Vec<(String, u64)> = if sets.len() == 1 {
+            let mut v = sets.pop().unwrap_or_default();
+            v.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+            v.truncate(limit);
+            v.into_iter().map(|(v, f, _)| (v, f)).collect()
+        } else if matches!(mode, CM::Any) {
+            let mut best: HashMap<(String, u64), f32> = HashMap::new();
+            let mut order: Vec<(String, u64)> = Vec::new();
+            for set in &sets {
+                for (v, f, s) in set {
+                    let key = (v.clone(), *f);
+                    match best.get_mut(&key) {
+                        Some(cur) => {
+                            if *s > *cur {
+                                *cur = *s;
+                            }
+                        }
+                        None => {
+                            best.insert(key.clone(), *s);
+                            order.push(key);
+                        }
+                    }
                 }
             }
-            if let Some(full) = self.full.as_ref() {
-                if let Ok(h) = full.search_pinyin(query, aux_cap, true) {
-                    aux_all.extend(h);
-                }
-            }
-            note_aux_marks(
-                query,
-                self.ini.is_some(),
-                self.full.is_some(),
-                aux_cap,
-                aux_all.iter().map(|(v, f, _)| (v.clone(), *f)),
-            );
-            aux_all.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-            for (v, f, _) in aux_all {
+            let mut scored: Vec<(String, u64, f32)> = order
+                .into_iter()
+                .map(|(v, f)| {
+                    let s = best.get(&(v.clone(), f)).copied().unwrap_or(1.0);
+                    (v, f, s)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+            scored.truncate(limit);
+            scored.into_iter().map(|(v, f, _)| (v, f)).collect()
+        } else {
+            // AND：从小集合出发，其余各路按键存在性校验；顺序按候选最少的先走。
+            let mut order: Vec<usize> = (0..sets.len()).collect();
+            order.sort_by_key(|&i| sets[i].len());
+            let base_idx = order[0];
+            let others: Vec<HashSet<(String, u64)>> = order[1..]
+                .iter()
+                .map(|&i| {
+                    sets[i]
+                        .iter()
+                        .map(|(v, f, _)| (v.clone(), *f))
+                        .collect::<HashSet<_>>()
+                })
+                .collect();
+            let mut out: Vec<(String, u64, f32)> = Vec::new();
+            for (v, f, s) in sets[base_idx].iter() {
                 if out.len() >= limit {
                     break;
                 }
-                if seen.insert((v.clone(), f)) {
-                    out.push((v, f));
+                let key = (v.clone(), *f);
+                if others.iter().all(|set| set.contains(&key)) {
+                    out.push((v.clone(), *f, *s));
                 }
             }
-        }
-        if out.len() >= limit {
-            return Ok(out);
-        }
-        // 主库字面命中：辅库已占满就不再跑病态扫描；否则按上限补齐。
-        let literal_cap = if aux_first { limit.min(AUX_FIRST_CAP) } else { limit };
-        let main_hits = self
-            .main
-            .search_ids_mode(query, literal_cap, content_mode)
-            .map_err(map_err)?;
-        for (v, f, _) in main_hits {
-            if out.len() >= limit {
-                break;
-            }
-            if seen.insert((v.clone(), f)) {
-                out.push((v, f));
-            }
-        }
-        Ok(out)
+            out.into_iter().map(|(v, f, _)| (v, f)).collect()
+        };
+        tracing::info!(
+            kind = "content_route",
+            query = %query,
+            toks = route.join(" | "),
+            out = final_out.len(),
+            "content 分词路由"
+        );
+        Ok(final_out)
     }
 }
 
@@ -5194,3 +5331,42 @@ mod w6_dirty_tests {
     }
 }
 
+
+
+#[cfg(test)]
+mod token_route_tests {
+    use super::{classify_token, TokKind};
+
+    /// 汉字（含标点混排）走主库字面子串。
+    #[test]
+    fn chinese_tokens_are_literal() {
+        for q in ["马春田", "有限公司", "项目", "税务管理", "马春田，"] {
+            assert_eq!(classify_token(q), TokKind::Text, "{q}");
+        }
+    }
+
+    /// 全拼（连写 / 单音节 / 大小写混合 / ü→v）走全拼辅库。
+    #[test]
+    fn full_pinyin_goes_to_full_index() {
+        for q in ["machuntian", "zhangsan", "MaChunTian", "quanwen", "ma", "chun", "lv"] {
+            assert_eq!(classify_token(q), TokKind::Full, "{q}");
+        }
+    }
+
+    /// 首字母连写（无元音）走首字母辅库。
+    #[test]
+    fn initials_go_to_initials_index() {
+        for q in ["mct", "lxy", "zhx"] {
+            assert_eq!(classify_token(q), TokKind::Ini, "{q}");
+        }
+    }
+
+    /// 真英文 / 带数字的路径串走字面：不掺拼音，避免噪声。
+    /// （`pdf` 这类无元音缩写也会先被判 Ini，但辅库零命中时会自动回退字面。）
+    #[test]
+    fn english_and_path_tokens_are_literal() {
+        for q in ["config", "rust", "flutter", "machuntian001", "gradle-9.1.0"] {
+            assert_eq!(classify_token(q), TokKind::Latin, "{q}");
+        }
+    }
+}
