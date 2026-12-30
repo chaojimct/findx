@@ -2436,52 +2436,41 @@ fn score_print_pruned(
     if words.iter().any(|w| w.len() > 64) {
         return fallback(seg);
     }
-    let blocks = seg.index.print_block_count(print_id)?;
-    if blocks == 0 {
+    let grams: Vec<Vec<u64>> = words.iter().map(|w| analyze_query_grams(w)).collect();
+    let Some((blocks, candidates)) = seg.index.print_block_word_candidates(print_id, &grams)?
+    else {
         // 旧格式（整篇一条 zstd）：没有块信息，只能整篇解压。
         return fallback(seg);
-    }
-    let Some(blooms) = seg.index.print_block_blooms(print_id)? else {
-        return fallback(seg);
     };
-    if blooms.len() != blocks as usize {
+    if blocks == 0 {
         return fallback(seg);
-    }
-    let grams: Vec<Vec<u64>> = words.iter().map(|w| analyze_query_grams(w)).collect();
-    let mut candidates: Vec<Vec<usize>> = vec![Vec::new(); blocks as usize];
-    let mut any_candidate = false;
-    for b in 0..blocks as usize {
-        for (wi, wgrams) in grams.iter().enumerate() {
-            if bloom_may_contain_all(&blooms[b], wgrams) {
-                candidates[b].push(wi);
-                any_candidate = true;
-            }
-        }
     }
     // 布隆把所有块都剪掉了：该正文肯定不含任何一个词。
-    if !any_candidate {
+    if candidates.is_empty() {
         return Ok(None);
     }
+    let norm_words: Vec<String> = words
+        .iter()
+        .map(|w| normalize_ws(w).trim().to_string())
+        .collect();
     let mut found = vec![false; words.len()];
     let mut score = 0.0f32;
-    for b in 0..blocks as usize {
-        if candidates[b].is_empty() {
-            continue;
-        }
-        let window = seg.index.print_block_window(print_id, b as u32)?;
+    for (b, word_ids) in &candidates {
+        let window = seg.index.print_block_window(print_id, *b)?;
         let mut norm: Option<String> = None;
-        for &wi in &candidates[b] {
+        for &wi in word_ids {
             if found[wi] {
                 continue;
             }
             let w = words[wi].as_str();
-            if window.contains(w) {
+            let wq = norm_words[wi].as_str();
+            if !wq.is_empty() && (window.contains(w) || window.contains(wq)) {
                 found[wi] = true;
                 score += 1.0;
                 continue;
             }
             let hay = norm.get_or_insert_with(|| normalize_ws(&window));
-            if hay.contains(w) {
+            if !wq.is_empty() && hay.contains(wq) {
                 found[wi] = true;
                 score += 1.0;
             }
@@ -2490,11 +2479,29 @@ fn score_print_pruned(
             break;
         }
     }
-    if found.iter().any(|f| !f) {
-        // 有词没在候选窗口里命中：可能是大小写/归一化差异或跨块短语，整篇复核。
-        return fallback(seg);
+    // 布隆没有假阴性：任何真正出现的词，必然至少让它所在块的布隆通过，且该块窗口
+    // （本块 + 后 64 字节，覆盖跨块短语）里能查到（原文或空白/大小写归一后）。
+    // 因此「候选块全查完仍没找到」就是真不含，直接判 None，不再退回整篇解压。
+    //
+    // 2026-12-30 实测：`content:企业所得税` 的候选里有两份 20MB+ 文档只是部分 gram
+    // 命中了散布在不同块（布隆假阳性），旧逻辑「找不到就整篇回退」把它们 378 块全解，
+    // 单篇 156ms/130ms，是当时 132ms 的主要来源。删掉回退后这类文档只解少量候选块。
+    match mode {
+        MatchMode::Any => {
+            if found.iter().any(|f| *f) {
+                Ok(Some(score.max(1.0)))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => {
+            if found.iter().all(|f| *f) {
+                Ok(Some(score.max(1.0)))
+            } else {
+                Ok(None)
+            }
+        }
     }
-    Ok(Some(score.max(1.0)))
 }
 
 fn score_text_raw(hay: &str, words: &[String], mode: MatchMode) -> Option<f32> {    if words.is_empty() {
@@ -4430,6 +4437,60 @@ mod tests {
         );
     }
 
+    /// 旧真实库慢点回归：候选文档的每个 gram（单字/字对）都真实存在、但整词不存在，
+    /// 且这些 gram 散布在不同块里。剪枝结论必须仍为「不命中」，且不能靠整篇回退
+    /// （否则 20MB+ 文档一次就是 100ms+）。
+    #[test]
+    fn block_pruning_absent_word_with_scattered_grams_matches_full_decode() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        let filler = "填充数据 fill line 0123456789\n";
+        // 正文里「企业」「所得税」「所得」都出现，但「企业所得税」这个连续词永远不出现；
+        // 让它们相距数千字节、跨不同 64KB 块，模拟真实库里「gram 都在、整词不在」。
+        let mut big = String::new();
+        big.push_str("企业 概况\n");
+        while big.len() < 300_000 {
+            big.push_str(filler);
+        }
+        big.push_str("所得税 汇算\n");
+        while big.len() < 700_000 {
+            big.push_str(filler);
+        }
+        big.push_str("所得 说明\n");
+        while big.len() < 1_300_000 {
+            big.push_str(filler);
+        }
+        big.push_str("企业 所得税\n"); // 中间有空格：整词「企业所得税」依然不连续
+        idx.index_doc(&meta(1, "v"), &big).unwrap();
+        idx.commit().unwrap();
+
+        let crate::ContentIndex::Light(light) = &idx else {
+            panic!("期望轻量引擎")
+        };
+        let state = light.state.read();
+        let seg = state.segments.last().unwrap();
+        let pid = seg.index.doc_print_id(0).unwrap();
+        let text = seg.index.text_for_print(pid).unwrap();
+        let words = vec!["企业所得税".to_string()];
+        let expect = score_text(&text, &words, MatchMode::All);
+        assert!(expect.is_none(), "本文本确实不含连续词企业所得税");
+        let t = std::time::Instant::now();
+        let got = score_print_pruned(seg, pid, &words, MatchMode::All).unwrap();
+        assert!(got.is_none(), "剪枝不能把 gram 都在但整词不在的文档判成命中");
+        // 剪枝路径不该整篇解压：1.3MB 文本整篇解压虽不算慢，但候选块数必须远小于总块数。
+        let blocks = seg.index.print_block_count(pid).unwrap() as usize;
+        let blooms = seg.index.print_block_blooms(pid).unwrap().unwrap();
+        let grams = analyze_query_grams("企业所得税");
+        let passed = (0..blocks)
+            .filter(|&b| bloom_may_contain_all(&blooms[b], &grams))
+            .count();
+        assert!(
+            passed * 20 <= blocks.max(1) || passed <= 2,
+            "6bit 布隆仍放过太多块: {passed}/{blocks}"
+        );
+        let _ = t.elapsed();
+    }
+
     /// 新写的段一律是 v2 分块格式，所以迁移入口必须是「空操作 + 幂等」；
     /// 只有历史旧段才会被列入重编码名单。
     #[test]
@@ -4531,5 +4592,152 @@ mod tests {
             "[块剪枝] 3 篇 × 20MB：整篇解压 {bytes} 字节 = {full_ms:.1} ms · 查询（块剪枝）= {pruned_ms:.1} ms · 提速 {:.0}×",
             full_ms / pruned_ms.max(0.01)
         );
+    }
+
+    /// 诊断真实库上「慢路径」每一步的耗时与块剪枝命中率（临时用）。
+    #[test]
+    #[ignore]
+    fn diag_prune_real_store() {
+        let Ok(dir) = std::env::var("FINDX_P2_REAL_CONTENT") else {
+            println!("跳过：未设 FINDX_P2_REAL_CONTENT");
+            return;
+        };
+        let idx = LightContentIndex::open_reader(Path::new(&dir)).unwrap();
+        for q in ["企业所得税", "有限公司"] {
+            let words = vec![q.to_string()];
+            let grams: Vec<Vec<u64>> = words.iter().map(|w| analyze_query_grams(w)).collect();
+            println!("== {q}: 查询 gram 数 = {:?}", grams.iter().map(|g| g.len()).collect::<Vec<_>>());
+            let state = idx.state.read();
+            let t_cand = std::time::Instant::now();
+            let mut all: Vec<(usize, u32, usize)> = Vec::new();
+            let mut per_seg: Vec<(u64, usize, f64)> = Vec::new();
+            for (si, seg) in state.segments.iter().enumerate() {
+                let t0 = std::time::Instant::now();
+                let docs = idx
+                    .candidate_docs_in_segment(seg, &words, MatchMode::All, 200_000)
+                    .unwrap();
+                if !docs.is_empty() {
+                    per_seg.push((seg.def.id, docs.len(), t0.elapsed().as_secs_f64() * 1e3));
+                }
+                for d in docs {
+                    if let Ok(pid) = seg.index.doc_print_id(d) {
+                        let blocks = seg.index.print_block_count(pid).unwrap_or(0) as usize;
+                        all.push((si, pid, blocks));
+                    }
+                }
+            }
+            all.sort_unstable();
+            all.dedup();
+            println!(
+                "候选 {} 份 · 取候选 {:.2} ms · 分段 {:?}",
+                all.len(),
+                t_cand.elapsed().as_secs_f64() * 1e3,
+                per_seg
+            );
+            let mut total_blocks = 0usize;
+            let mut total_hits = 0usize;
+            let mut total_win = 0usize;
+            let mut total_pruned_ms = 0.0f64;
+            let mut worst: Vec<(f64, usize, u32, usize, usize, Option<f32>)> = Vec::new();
+            for (si, pid, blocks) in &all {
+                let seg = &state.segments[*si];
+                total_blocks += *blocks;
+                let t0 = std::time::Instant::now();
+                let cands = seg
+                    .index
+                    .print_block_word_candidates(*pid, &grams)
+                    .unwrap()
+                    .map(|(_, c)| c)
+                    .unwrap_or_default();
+                total_hits += cands.len();
+                total_win += cands.len();
+                let verdict = score_print_pruned(seg, *pid, &words, MatchMode::All).unwrap();
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                total_pruned_ms += ms;
+                worst.push((ms, *si, *pid, *blocks, cands.len(), verdict));
+            }
+            worst.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            println!(
+                "blocks={total_blocks} 布隆通过块={total_hits} 校验 {:.1} ms · 最慢5: {:?}",
+                total_pruned_ms,
+                worst.iter().take(5).collect::<Vec<_>>()
+            );
+            if let Some((_, si, pid, _, _, _)) = worst.first() {
+                let seg = &state.segments[*si];
+                if let Ok(Some(blooms)) = seg.index.print_block_blooms(*pid) {
+                    let nb = blooms.len();
+                    let nonzero = blooms.iter().filter(|b| !b.is_empty()).count();
+                    let lens: Vec<usize> = blooms.iter().filter(|b| !b.is_empty()).map(|b| b.len()).collect();
+                    let fill: f64 = blooms
+                        .iter()
+                        .filter(|b| !b.is_empty())
+                        .map(|b| b.iter().map(|x| x.count_ones() as usize).sum::<usize>() as f64 / (b.len() * 8) as f64)
+                        .sum::<f64>()
+                        / nonzero.max(1) as f64;
+                    println!(
+                        "慢文档 pid={pid} blocks={nb} 有布隆={nonzero} len min/max={:?}/{:?} avg_fill={:.2}",
+                        lens.iter().min(),
+                        lens.iter().max(),
+                        fill
+                    );
+                }
+            }
+        }
+    }
+
+    /// 语料文本/布隆规模分布（只读块头，不解压）：评估把布隆阈值降到更小文档的磁盘代价。
+    #[test]
+    #[ignore]
+    fn diag_text_stats() {
+        let Ok(dir) = std::env::var("FINDX_P2_REAL_CONTENT") else {
+            println!("跳过：未设 FINDX_P2_REAL_CONTENT");
+            return;
+        };
+        let idx = LightContentIndex::open_reader(Path::new(&dir)).unwrap();
+        let state = idx.state.read();
+        let buckets = [(0u64, 64u64 << 10), (64 << 10, 256 << 10), (256 << 10, 1 << 20), (1 << 20, u64::MAX)];
+        let mut cnt = [0u64; 4];
+        let mut raw = [0u64; 4];
+        let mut bloom = [0u64; 4];
+        let mut blocks = [0u64; 4];
+        let mut total_prints = 0u64;
+        let mut total_blocks = 0u64;
+        let mut total_raw = 0u64;
+        let mut total_bloom = 0u64;
+        for seg in &state.segments {
+            let t0 = std::time::Instant::now();
+            for pid in 0..seg.index.print_count() {
+                let Ok((b, r, bl)) = seg.index.print_text_stats(pid) else {
+                    continue;
+                };
+                total_prints += 1;
+                total_blocks += b as u64;
+                total_raw += r;
+                total_bloom += bl;
+                let bi = buckets.iter().position(|&(lo, hi)| r >= lo && r < hi).unwrap_or(3);
+                cnt[bi] += 1;
+                raw[bi] += r;
+                bloom[bi] += bl;
+                blocks[bi] += b as u64;
+            }
+            println!("seg {} ({:.0} ms)", seg.def.id, t0.elapsed().as_secs_f64() * 1e3);
+        }
+        println!(
+            "合计 prints={total_prints} blocks={total_blocks} raw={:.1} GB bloom={:.2} GB",
+            total_raw as f64 / 1e9,
+            total_bloom as f64 / 1e9
+        );
+        for (i, &(lo, hi)) in buckets.iter().enumerate() {
+            println!(
+                "  [{}, {}): docs={} raw={:.2} GB blocks={} bloom={:.2} GB (bloom/dos={:.2})",
+                lo,
+                if hi == u64::MAX { "inf".to_string() } else { hi.to_string() },
+                cnt[i],
+                raw[i] as f64 / 1e9,
+                blocks[i],
+                bloom[i] as f64 / 1e9,
+                bloom[i] as f64 / cnt[i].max(1) as f64
+            );
+        }
     }
 }

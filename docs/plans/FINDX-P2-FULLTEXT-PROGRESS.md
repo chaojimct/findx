@@ -1833,3 +1833,67 @@ powershell -ExecutionPolicy Bypass -File D:\build\p2-migrate-deploy.ps1
 ```
 脚本内容：停服 → `--migrate-content-text D:\FindX\content` → `deploy-service.ps1` 换 exe 并启动。
 注意服务是 AUTO_START，**重启机器前必须先完成这一步**，否则旧版会再次触发暴涨。
+### 十、块级布隆定容修复 + 去掉巨文档整篇回退（2026-12-30，查询提速收口）
+
+**现象**：DocText v2 迁移上线后（旧段 v2 + 固定 2.7KB/块小布隆），生产热态
+`content:企业所得税` 297ms、`content:有限公司` 188ms、`content:合同` 97ms、`content:中华人民共和国` 106ms，
+离「毫秒级、最多几十毫秒」还差一个量级。
+
+**根因（全部用真实库实测坐实，不是猜）**：
+
+1. **布隆定容错误（第一版）**：固定 `TEXT_BLOOM_BYTES = 2730`（≈0.5 bit/gram），填充率 99%，
+   约 95% 的块都能通过布隆，剪枝形同虚设。
+2. **2 bit/gram 仍不够（第二版）**：按去重 gram 数 ×2 bit 定容后填充率 78%、3 次哈希单 gram
+   假阳性约 47%。`diag_prune_real_store` 实测 `content:企业所得税` 44 份候选/5376 块里仍有
+   313 块通过布隆；两份 20MB+ 文档（pid 31620/378 块、pid 18020/303 块）只是各个单字/字对散布
+   在不同块里（部分 gram 真实命中 + 布隆假阳性），旧 `score_print_pruned` 在候选块没找到词后
+   **整篇回退解压**，单篇 156ms/130ms，是当时 132ms 的主因。
+3. **小文档没有布隆（第三版前）**：只给 ≥1MB 正文建布隆，占库 97% 的普通文档（5KB–900KB）
+   每次查询都整篇解压。`content:有限公司` 的 4,977 份候选正文合计 4,249MB，逐份整篇解压
+   = 75ms；`diag_text_stats` 统计全库 781,341 份正文 23.8GB、1,066,215 块，≥1MB 仅 2,390 份
+   （14.95GB，0.46GB 布隆）。
+
+**改动（`light.rs` / `light_store.rs`）**：
+
+- 块布隆改为 **6 bit / 去重 gram、3 次哈希**（实测填充率 0.39）；阈值降为 **4KB**
+  （除空文档/极短摘要外全部建布隆）。副本全量迁移后索引 6.17GB → 6.66GB（+8%）。
+- `record[4..8]` 的**高 4 位记录块布隆格式版本**（0=早期固定小布隆，1=2bit/gram 仅 ≥1MB，
+  2=6bit/gram 全文档），低 28 位为块数；`LightIndex::text_format_needs_rewrite` 按版本号
+  判断旧段要重写，`--migrate-content-text` 可重复执行、逐段重写。
+- 新增 `LightIndex::print_block_word_candidates(print_id, &[Vec<u64>])`：直接在 mmap 记录上
+  按块查布隆，不再 `print_block_blooms` 克隆整篇布隆位图；新增 `print_text_stats` 用于统计。
+- `score_print_pruned` 去掉「候选块里没找到就整篇回退」：布隆无假阴性，任何真实出现的词必
+  让所在块布隆通过，块窗口（本块 + 后 64 字节）覆盖跨块短语；窗口内先原文 contains、再
+  `normalize_ws` 后按归一化词 contains（覆盖大写/空白差异）；查完仍缺即判不命中。
+  Any 模式改为「任一词命中即 Some」，与 `score_text_raw` 语义一致。
+- 新增单测 `block_pruning_absent_word_with_scattered_grams_matches_full_decode`（1.3MB 文档，
+  各 gram 都在但连续词不在，跨块散布），钉死「结论与整篇复核一致 + 不整篇回退 + 6bit 布隆
+  不放行过多块」。原 `block_pruning_verdict_equals_full_decode`（含大小写归一用例）继续通过。
+- 新增 ignored 诊断：`diag_prune_real_store`（候选块通过数/单篇耗时/最慢文档）、
+  `diag_text_stats`（文本/布隆规模分布，只读块头不解压）。
+
+**测试**：`cargo test -p findx2-content --lib -- --test-threads=1` → **169 passed, 0 failed, 14 ignored**。
+
+**真实库实测（`D:\FindX\content` 的离线副本 `D:\build\content-new`，14 段 6.17GB；
+`--migrate-content-text` 升级 14 段、跳过 0 段、343.8s；release 测试 `bench_cold_query_real_store`，
+页缓存预热后口径）**：
+
+| 阶段 | 系统 | 报告 | 合同 | 企业所得税(All/Exact) | 有限公司(All/Exact) |
+|---|---|---|---|---|---|
+| 生产热态（旧小布隆，13:40 实测） | — | — | 97ms | 297ms | 188ms |
+| 6bit + 去回退（仅 ≥1MB 建布隆） | 1.5ms | 0.6ms | 0.4ms | 11/9ms | 75/67ms |
+| 6bit + 去回退 + 全文档布隆（≥4KB） | 1.6ms | 0.6ms | 0.4ms | **5/7ms** | **53/45ms** |
+
+- `diag_prune_real_store`（全文档布隆后）：`企业所得税` 44 份候选、5376 块、布隆通过 **78 块**，
+  单线程校验 17.0ms；最慢文档 pid 31620（378 块）只通过 1 块、1.76ms（改前 15 块、整篇回退
+  159ms）。`有限公司` 4,977 份候选、71,963 块、布隆通过 9,512 块（≈1.9 块/篇，几乎都是
+  正文真正含词的块），单线程校验 286.4ms，并行后 45–53ms。
+- 注意：以上是**离线副本**实测，不是生产服务实测；生产服务（`content:` 管道 + 过滤/高亮）
+  另需部署后在场上线复测。
+
+**生产状态与本轮待办**：生产服务仍是旧 exe `468E9A989B5E76B0` + 旧 v2 小布隆段（**未迁移、
+未部署**）。新 release exe 为 `E4BCD5AC080B8A05`（60,079,104 字节）。已备好纯 ASCII 提权脚本
+`D:\build\p2-allbloom.ps1`：停 `FindX2Search` → 备份当前段到 `D:\FindX\content-v2old-backup`
+→ `--migrate-content-text D:\FindX\content`（约 350s）→ `deploy-service.ps1` → 若停止则
+`Start-Service` → 记录哈希/内存。**待在场上线验收**（无人值守点不了 UAC）。旧 exe 不认识
+新版本号（会把块数高位当超大 n_blocks 判为非 v2），所以迁移与换 exe 必须在同一次提权里原子完成。

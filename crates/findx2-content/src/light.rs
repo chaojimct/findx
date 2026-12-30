@@ -50,14 +50,29 @@ const TEXT_BLOCK_BYTES: usize = 64 * 1024;
 /// 块窗口向后多看 64 字节：让「起点在本块、终点跨到下一块」的短语仍能完整匹配。
 /// 因此长度不超过 64 字节的查询词可以只靠单块窗口判定。
 const TEXT_BLOCK_EXT: usize = 64;
-/// 只有大文档才建块级布隆：小文档整篇解压本来就是微秒级，给它们建布隆只是白占磁盘。
-/// 阈值取 1MB——真实语料里 1MB 以上的正文才有「解压一次几十毫秒」的代价。
-const TEXT_BLOOM_MIN_DOC: usize = 1 << 20;
-/// 每块布隆位数 ≈ 3 bit / gram。CJK 平均 3 字节一个 char，每 char 一个 char-pair gram，
-/// 所以每 64KB 块约 2.1 万 gram → 8KB 布隆（3 bit/gram）单 gram 假阳性约 24%；
-/// 4 字词要 3 个 pair gram 全部命中，假阳性降到 1.4%，实际几乎只剩真正含词的块要解。
-const TEXT_BLOOM_BYTES: usize = (TEXT_BLOCK_BYTES / 3) / 8;
+/// 是否给某个块建布隆的阈值：≥ 4KB 的正文（即除空文档/极短摘要外全部）都建。
+/// 2026-12-30 实测（D:\FindX\content 真实库，781,341 份正文 23.8GB）：
+/// - 只给 ≥1MB 的 2,390 份巨文档建档，`content:企业所得税` 已降到 9–11ms；
+///   但 `content:有限公司` 的 4,977 份候选里绝大多数是 5KB–900KB 的普通文档，没布隆
+///   → 整篇解压，仍需 67–75ms。
+/// - 全量给块建布隆的磁盘代价：按真实块头统计，≥1MB 部分 0.46GB；补上 64KB–1MB 的
+///   约 0.17GB；再加上 <64KB 的 75.8 万份小文档按实测密度估算约 +0.9GB，
+///   相对 6GB 文本索引约 +15–18%，D: 盘完全放得下，换来全部查询都只解命中块。
+const TEXT_BLOOM_MIN_DOC: usize = 4 << 10;
+/// 布隆密度：每块实际去重 gram 数 × 6 bit（3 次哈希，填充率约 39%，单 gram 假阳性约 6%）。
+/// 实测（2026-12-30，D:\FindX\content 真实库）：
+/// - 2 bit/gram（初版）填充率 78%，单 gram 假阳性约 47%；`content:企业所得税` 44 份候选
+///   中有 313/5376 个块通过布隆，其中两份 20MB+ 的文档在候选块里没找到词后整篇回退解压，
+///   单篇 156ms/130ms —— 这就是改完还没到几十毫秒的真凶。
+/// - 6 bit/gram 下单 gram 假阳性约 6%，连续 9 个 gram 的假阳性可忽略；布隆体积从约
+///   3KB/块 涨到 9KB/块（64KB 块，正文膨胀约 14%），只给 ≥1MB 正文建。
+const TEXT_BLOOM_BITS_PER_GRAM: usize = 6;
 const TEXT_BLOOM_HASHES: u64 = 3;
+/// `record[4..8]`：高 4 位 = 块布隆格式版本（0=早期迁移的固定 2.7KB 小布隆，
+/// 1=2bit/gram 仅 ≥1MB 文档，2=6bit/gram 全文档），低 28 位 = 块数。
+/// `text_format_needs_rewrite` 据此判断旧段需要重写。
+const TEXT_BLOOM_FORMAT_VERSION: u32 = 2;
+const TEXT_RECORD_BLOCK_COUNT_MASK: u32 = 0x0FFF_FFFF;
 
 fn bloom_insert(bloom: &mut [u8], h: u64) {
     let bits = bloom.len() * 8;
@@ -104,15 +119,14 @@ fn encode_text_record(text: &str) -> Result<Vec<u8>> {
     if bounds.is_empty() {
         bounds.push((0, 0));
     }
-    let bloom_bytes = if raw.len() >= TEXT_BLOOM_MIN_DOC {
-        TEXT_BLOOM_BYTES
-    } else {
-        0
-    };
     let n_blocks = bounds.len();
-    let mut header = Vec::with_capacity(8 + n_blocks * (16 + bloom_bytes));
+    let mut header = Vec::with_capacity(8 + n_blocks * 16);
     header.extend_from_slice(&TEXT_RECORD_V2_MAGIC.to_le_bytes());
-    header.extend_from_slice(&(n_blocks as u32).to_le_bytes());
+    // 高 4 位记录块布隆格式版本，低 28 位是块数。早期迁移的 v2 段高 4 位为 0，
+    // 靠它识别出来重写，不必重新扫 bloom 长度猜。
+    let n_blocks_code = (TEXT_BLOOM_FORMAT_VERSION << 28)
+        | (n_blocks as u32 & TEXT_RECORD_BLOCK_COUNT_MASK);
+    header.extend_from_slice(&n_blocks_code.to_le_bytes());
     let mut payload: Vec<u8> = Vec::with_capacity(raw.len() / 2 + 1024);
     TEXT_COMPRESSOR.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -127,20 +141,24 @@ fn encode_text_record(text: &str) -> Result<Vec<u8>> {
             let z_len = compressor
                 .compress_to_buffer(block, scratch)
                 .map_err(|e| Error::Index(format!("light: 文本压缩失败: {e}")))?;
-            let mut bloom = vec![0u8; bloom_bytes];
-            if bloom_bytes > 0 {
+            // 布隆按该块实际 gram 数定容（2 bit/gram），小文档不建。
+            let mut bloom: Vec<u8> = Vec::new();
+            if raw.len() >= TEXT_BLOOM_MIN_DOC {
                 let mut win_end = (end + TEXT_BLOCK_EXT).min(raw.len());
                 while win_end < raw.len() && !text.is_char_boundary(win_end) {
                     win_end += 1;
                 }
-                for g in analyze_grams_inner(&text[start..win_end], true) {
+                let grams = analyze_grams_inner(&text[start..win_end], true);
+                let bytes = ((grams.len() * TEXT_BLOOM_BITS_PER_GRAM + 7) / 8).max(8);
+                bloom = vec![0u8; bytes];
+                for g in grams {
                     bloom_insert(&mut bloom, g);
                 }
             }
             header.extend_from_slice(&(z_len as u32).to_le_bytes());
             header.extend_from_slice(&(block.len() as u32).to_le_bytes());
             header.extend_from_slice(&crc32fast::hash(block).to_le_bytes());
-            header.extend_from_slice(&(bloom_bytes as u32).to_le_bytes());
+            header.extend_from_slice(&(bloom.len() as u32).to_le_bytes());
             header.extend_from_slice(&bloom);
             payload.extend_from_slice(&scratch[..z_len]);
         }
@@ -164,6 +182,7 @@ struct BlockEntry {
 struct TextRecordV2<'a> {
     entries: Vec<BlockEntry>,
     record: &'a [u8],
+    dense_bloom: bool,
 }
 
 impl<'a> TextRecordV2<'a> {
@@ -174,7 +193,9 @@ impl<'a> TextRecordV2<'a> {
         if u32::from_le_bytes(record[..4].try_into().ok()?) != TEXT_RECORD_V2_MAGIC {
             return None;
         }
-        let n_blocks = u32::from_le_bytes(record[4..8].try_into().ok()?) as usize;
+        let raw_n_blocks = u32::from_le_bytes(record[4..8].try_into().ok()?);
+        let dense_bloom = (raw_n_blocks >> 28) == TEXT_BLOOM_FORMAT_VERSION;
+        let n_blocks = (raw_n_blocks & TEXT_RECORD_BLOCK_COUNT_MASK) as usize;
         if n_blocks == 0 || n_blocks > 1 << 20 {
             return None;
         }
@@ -215,6 +236,7 @@ impl<'a> TextRecordV2<'a> {
         Some(TextRecordV2 {
             entries,
             record,
+            dense_bloom,
         })
     }
 
@@ -1319,9 +1341,57 @@ impl LightIndex {
     }
 
     /// v2 文本的块数；返回 0 表示旧格式（整篇一块），调用方应回退整篇解压。
-    pub fn print_block_count(&self, print_id: u32) -> Result<u32> {        Ok(TextRecordV2::parse(self.print_text_record(print_id)?)
+    pub fn print_block_count(&self, print_id: u32) -> Result<u32> {
+        Ok(TextRecordV2::parse(self.print_text_record(print_id)?)
             .map(|v| v.n_blocks() as u32)
             .unwrap_or(0))
+    }
+
+    /// 读一条文本记录的块级统计（不解压）：(块数, 原文字节数, 布隆字节数)。
+    pub fn print_text_stats(&self, print_id: u32) -> Result<(u32, u64, u64)> {
+        let record = self.print_text_record(print_id)?;
+        if let Some(v2) = TextRecordV2::parse(record) {
+            let mut raw = 0u64;
+            let mut bloom = 0u64;
+            for b in 0..v2.n_blocks() {
+                raw += v2.entries[b].raw_len as u64;
+                bloom += v2.entries[b].bloom_len as u64;
+            }
+            return Ok((v2.n_blocks() as u32, raw, bloom));
+        }
+        if record.len() >= 8 {
+            let raw_len = u32::from_le_bytes(record[..4].try_into().unwrap()) as u64;
+            return Ok((0, raw_len, 0));
+        }
+        Ok((0, 0, 0))
+    }
+
+    /// 直接按块布隆筛出「可能命中」的块，不拷贝布隆位图。
+    /// 返回 `None` 表示该 print 不是 v2 记录（调用方应整篇解压）。
+    /// 返回 `Some((n_blocks, hits))`，`hits` 是 `(块号, 该块通过布隆的词下标)`。
+    pub fn print_block_word_candidates(
+        &self,
+        print_id: u32,
+        word_grams: &[Vec<u64>],
+    ) -> Result<Option<(u32, Vec<(u32, Vec<usize>)>)>> {
+        let record = self.print_text_record(print_id)?;
+        let Some(v2) = TextRecordV2::parse(record) else {
+            return Ok(None);
+        };
+        let mut hits: Vec<(u32, Vec<usize>)> = Vec::new();
+        for b in 0..v2.n_blocks() {
+            let bloom = v2.bloom(b);
+            let mut words: Vec<usize> = Vec::new();
+            for (wi, grams) in word_grams.iter().enumerate() {
+                if bloom_may_contain_all(bloom, grams) {
+                    words.push(wi);
+                }
+            }
+            if !words.is_empty() {
+                hits.push((b as u32, words));
+            }
+        }
+        Ok(Some((v2.n_blocks() as u32, hits)))
     }
 
     /// 该 print 每块的布隆（小文档为空 vec，表示该块没有布隆、只能直接解压）。
@@ -1360,8 +1430,27 @@ impl LightIndex {
     /// 只解压/重压**单篇**正文，不重建倒排，所以内存占用≈单篇正文大小（几十 MB 级），
     /// 可以安全地跑在几 GB 的巨段上。这一点很关键：走 `merge_segments` 迁移时要在
     /// 内存里重建整段 postings，实测 1.68GB 的巨段把服务私有内存推到 28GB。
+    /// 该段文本区是否需要重编码为当前的「v2 + 定容布隆」：旧格式，或早期 v2（固定
+    /// 2.7KB/块小布隆，没有 `TEXT_RECORD_DENSE_BLOOM_FLAG` 位）。
+    pub fn text_format_needs_rewrite(&self) -> Result<bool> {
+        if self.print_count == 0 {
+            return Ok(false);
+        }
+        if !self.print_text_has_v2_magic(0)? {
+            return Ok(true);
+        }
+        for pid in 0..self.print_count {
+            let record = self.print_text_record(pid)?;
+            match TextRecordV2::parse(record) {
+                Some(v2) if v2.dense_bloom => {}
+                _ => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
     pub fn reencode_text_section_to(&self, out: &Path) -> Result<bool> {
-        if self.print_count == 0 || self.print_text_has_v2_magic(0)? {
+        if self.print_count == 0 || !self.text_format_needs_rewrite()? {
             return Ok(false);
         }
         let prefix_len = self.off_text_offsets;
