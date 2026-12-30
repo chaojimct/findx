@@ -2572,7 +2572,15 @@ fn score_print_pruned(
         return fallback(seg);
     }
     let grams: Vec<Vec<u64>> = words.iter().map(|w| analyze_query_grams(w)).collect();
-    let Some((blocks, candidates)) = seg.index.print_block_word_candidates(print_id, &grams)?
+    // 块级布隆判定用的 gram：再加 CJK 三字 shingle（旧版本段没有 tri，函数内会自动退回）。
+    let grams_tri: Vec<Vec<u64>> = words
+        .iter()
+        .map(|w| crate::light::analyze_block_bloom_grams(w))
+        .collect();
+    let cand_res = seg
+        .index
+        .print_block_word_candidates(print_id, &grams, &grams_tri);
+    let Some((blocks, candidates)) = cand_res?
     else {
         // 旧格式（整篇一条 zstd）：没有块信息，只能整篇解压。
         return fallback(seg);
@@ -4933,6 +4941,10 @@ mod tests {
         for q in ["企业所得税", "有限公司"] {
             let words = vec![q.to_string()];
             let grams: Vec<Vec<u64>> = words.iter().map(|w| analyze_query_grams(w)).collect();
+            let grams_tri: Vec<Vec<u64>> = words
+                .iter()
+                .map(|w| crate::light::analyze_block_bloom_grams(w))
+                .collect();
             println!("== {q}: 查询 gram 数 = {:?}", grams.iter().map(|g| g.len()).collect::<Vec<_>>());
             let state = idx.state.read();
             let t_cand = std::time::Instant::now();
@@ -4972,7 +4984,7 @@ mod tests {
                 let t0 = std::time::Instant::now();
                 let cands = seg
                     .index
-                    .print_block_word_candidates(*pid, &grams)
+                    .print_block_word_candidates(*pid, &grams, &grams_tri)
                     .unwrap()
                     .map(|(_, c)| c)
                     .unwrap_or_default();

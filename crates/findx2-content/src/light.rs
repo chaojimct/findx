@@ -75,7 +75,7 @@ const TEXT_BLOOM_HASHES: u64 = 3;
 /// `record[4..8]`：高 4 位 = 块布隆格式版本（0=早期迁移的固定 2.7KB 小布隆，
 /// 1=2bit/gram 仅 ≥1MB 文档，2=6bit/gram 全文档），低 28 位 = 块数。
 /// `text_format_needs_rewrite` 据此判断旧段需要重写。
-const TEXT_BLOOM_FORMAT_VERSION: u32 = 2;
+const TEXT_BLOOM_FORMAT_VERSION: u32 = 3;
 const TEXT_RECORD_BLOCK_COUNT_MASK: u32 = 0x0FFF_FFFF;
 
 fn bloom_insert(bloom: &mut [u8], h: u64) {
@@ -152,7 +152,7 @@ fn encode_text_record(text: &str) -> Result<Vec<u8>> {
                 while win_end < raw.len() && !text.is_char_boundary(win_end) {
                     win_end += 1;
                 }
-                let grams = analyze_grams_inner(&text[start..win_end], true);
+                let grams = analyze_grams_inner(&text[start..win_end], true, true);
                 let bytes = ((grams.len() * TEXT_BLOOM_BITS_PER_GRAM + 7) / 8).max(8);
                 bloom = vec![0u8; bytes];
                 for g in grams {
@@ -313,6 +313,8 @@ const TAG_ASCII: u64 = 3 << 62;
 const TAG_ASCII_SHORT: u64 = 4 << 62;
 /// 1–2 字节 ASCII 前缀（拼音辅库前缀查询用；主库短查询不走这里）。
 const TAG_ASCII_PREFIX: u64 = 5 << 62;
+/// CJK 相邻三字（只进块级布隆，不进倒排，用于压掉「字对分散同块」的假阳性）。
+const TAG_CJK_TRI: u64 = 6 << 62;
 const CP_BITS: u32 = 21;
 const CP_MASK: u64 = (1 << CP_BITS) - 1;
 
@@ -438,7 +440,7 @@ fn flush_ascii(buf: &mut Vec<u8>, out: &mut Vec<u64>, include_short_tokens: bool
 
 /// 流式 gram 提取：ASCII 语料（代码/日志）按字节单趟滚动生成 3-gram，不再先攒一份
 /// 规范化 ASCII 缓冲再二次扫描；短词/前缀 token 在扫描时顺带产生，输出集合与旧实现一致。
-fn analyze_grams_inner(text: &str, include_short_tokens: bool) -> Vec<u64> {
+fn analyze_grams_inner(text: &str, include_short_tokens: bool, include_cjk_tri: bool) -> Vec<u64> {
     let mut out = Vec::with_capacity(text.len() / 2 + 8);
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -446,6 +448,7 @@ fn analyze_grams_inner(text: &str, include_short_tokens: bool) -> Vec<u64> {
     let mut wlen = 0usize;
     let mut last_norm: Option<u8> = None;
     let mut prev_cjk: Option<u64> = None;
+    let mut prev2_cjk: Option<u64> = None;
     let mut word = [0u8; 2];
     let mut word_len = 0usize;
 
@@ -462,6 +465,7 @@ fn analyze_grams_inner(text: &str, include_short_tokens: bool) -> Vec<u64> {
         if b < 0x80 {
             i += 1;
             prev_cjk = None;
+            prev2_cjk = None;
             let nb = if b.is_ascii_whitespace() {
                 b' '
             } else {
@@ -516,10 +520,22 @@ fn analyze_grams_inner(text: &str, include_short_tokens: bool) -> Vec<u64> {
                 out.push(TAG_CJK | cp);
                 if let Some(prev) = prev_cjk {
                     out.push(TAG_CJK_PAIR | (prev << CP_BITS) | cp);
+                    if include_cjk_tri {
+                        if let Some(p2) = prev2_cjk {
+                            let mut h = p2.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                            h ^= prev.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+                            h ^= cp;
+                            h = (h ^ (h >> 31)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                            h ^= h >> 29;
+                            out.push(TAG_CJK_TRI | (h & ((1u64 << 44) - 1)));
+                        }
+                    }
                 }
+                prev2_cjk = prev_cjk;
                 prev_cjk = Some(cp);
             } else {
                 prev_cjk = None;
+                prev2_cjk = None;
             }
         }
     }
@@ -576,7 +592,17 @@ fn analyze_grams_reference(text: &str, include_short_tokens: bool) -> Vec<u64> {
 
 /// 建库侧 gram：CJK 单字/相邻字对、ASCII 3-gram + 短词/前缀 token。
 pub fn analyze_grams(text: &str) -> Vec<u64> {
-    analyze_grams_inner(text, true)
+    analyze_grams_inner(text, true, false)
+}
+
+/// 块级布隆判定用 gram（查询侧）：在字/字对之上再加 CJK 三字 shingle。
+///
+/// 只用于块布隆剪枝、不进倒排：4 字词「税务管理」在块内若只出现分散的
+/// 「税务」「管理」「务管」，旧的字/字对布隆会让该块通过（实测巨文档里
+/// 13% 块通过 → 单次查询解压 2235 个块），加上「税务管」「务管理」两个三字
+/// shingle 后只有真正连续出现才可能通过。
+pub fn analyze_block_bloom_grams(text: &str) -> Vec<u64> {
+    analyze_grams_inner(text, false, true)
 }
 
 /// 查询侧 gram：整串只有 1–2 字节 ASCII 单词时走短词 token（Tantivy 整词语义），
@@ -593,7 +619,7 @@ pub fn analyze_query_grams(text: &str) -> Vec<u64> {
         let lower = trimmed.to_ascii_lowercase();
         return vec![ascii_short_token(lower.as_bytes())];
     }
-    analyze_grams_inner(text, false)
+    analyze_grams_inner(text, false, false)
 }
 
 fn read_u32(bytes: &[u8], off: usize) -> Result<u32> {
@@ -1412,16 +1438,25 @@ impl LightIndex {
         &self,
         print_id: u32,
         word_grams: &[Vec<u64>],
+        word_grams_tri: &[Vec<u64>],
     ) -> Result<Option<(u32, Vec<(u32, Vec<usize>)>)>> {
         let record = self.print_text_record(print_id)?;
         let Some(v2) = TextRecordV2::parse(record) else {
             return Ok(None);
         };
+        // 只有当前版本（含 CJK 三字 shingle）的布隆才能用 tri gram 判定；
+        // 旧版本布隆里没有 tri，拿它判定会产生假阴性（漏查）。
+        let use_tri = v2.dense_bloom && !word_grams_tri.is_empty();
         let mut hits: Vec<(u32, Vec<usize>)> = Vec::new();
         for b in 0..v2.n_blocks() {
             let bloom = v2.bloom(b);
             let mut words: Vec<usize> = Vec::new();
-            for (wi, grams) in word_grams.iter().enumerate() {
+            for wi in 0..word_grams.len() {
+                let grams = if use_tri {
+                    &word_grams_tri[wi]
+                } else {
+                    &word_grams[wi]
+                };
                 if bloom_may_contain_all(bloom, grams) {
                     words.push(wi);
                 }
@@ -1973,7 +2008,7 @@ mod tests {
         for text in samples {
             for include_short in [false, true] {
                 assert_eq!(
-                    analyze_grams_inner(text, include_short),
+                    analyze_grams_inner(text, include_short, false),
                     analyze_grams_reference(text, include_short),
                     "streaming analyzer diverged for {text:?} include_short={include_short}"
                 );
