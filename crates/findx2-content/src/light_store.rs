@@ -1759,55 +1759,109 @@ impl LightContentIndex {
             } else {
                 self.candidate_docs_in_segment(seg, &words, mode, scan_cap.min(seg_docs as usize))?
             };
-            for doc_id in candidates {
-                if hits.len() >= limit {
-                    break;
-                }
-                if scan_budget == 0 {
-                    break;
-                }
-                scan_budget -= 1;
-                let key = seg.index.doc_key_at(doc_id)?;
-                if seen.contains(&key) {
-                    continue;
-                }
-                if Self::lookup_in_state(&state, key) != Some((seg.def.id, doc_id)) {
-                    continue;
-                }
-                let record = seg.meta.record(doc_id)?;
-                if !doc_matches_filters(&record, &parsed.filters) {
-                    continue;
-                }
-                let score = if words.is_empty() {
-                    1.0
-                } else {
-                    if decode_budget == 0 {
+            let mut start = 0usize;
+            while start < candidates.len()
+                && hits.len() < limit
+                && scan_budget > 0
+                && (words.is_empty() || decode_budget > 0)
+            {
+                let end = (start + 4096).min(candidates.len());
+                // 阶段一（并行）：取 key、校验归属、过滤。全是只读 mmap 探测，冷缓存下
+                // 每次要摸随机页，串行是主要成本（与精确 gram 快路径同款处理）。
+                let evaluated: Vec<Option<(u64, u32, String, u64, u64)>> = candidates[start..end]
+                    .par_iter()
+                    .map(|&doc_id| -> Result<Option<(u64, u32, String, u64, u64)>> {
+                        let key = seg.index.doc_key_at(doc_id)?;
+                        if Self::lookup_in_state(&state, key) != Some((seg.def.id, doc_id)) {
+                            return Ok(None);
+                        }
+                        let record = seg.meta.record(doc_id)?;
+                        if !doc_matches_filters(&record, &parsed.filters) {
+                            return Ok(None);
+                        }
+                        Ok(Some((
+                            key,
+                            doc_id,
+                            record.volume_id,
+                            record.frn,
+                            record.size.max(1),
+                        )))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                // 阶段二（串行）：扣预算、去重，挑出需要解压校验的文档。
+                let mut batch: Vec<(u64, u32, String, u64, u64)> = Vec::new();
+                let mut exhausted = false;
+                for item in evaluated.into_iter().flatten() {
+                    if scan_budget == 0 {
+                        exhausted = true;
                         break;
                     }
-                    let est_bytes = record.size.max(1);
-                    if est_bytes > decode_bytes_budget {
+                    scan_budget -= 1;
+                    let (key, doc_id, volume_id, frn, size) = item;
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    if words.is_empty() {
+                        seen.insert(key);
+                        hits.push((volume_id, frn, 1.0));
+                        if hits.len() >= limit {
+                            break;
+                        }
+                        continue;
+                    }
+                    if decode_budget == 0 || size > decode_bytes_budget {
                         // 预算不够再解一篇这么大的正文：停止扫描（宁可少召回）。
+                        exhausted = true;
                         break;
                     }
-                    decode_bytes_budget -= est_bytes;
+                    decode_bytes_budget -= size;
                     decode_budget -= 1;
-                    let text = seg.index.text_for_doc(doc_id)?;
-                    match score_text(&text, &words, mode) {
-                        Some(s) => s,
-                        None => continue,
+                    batch.push((key, doc_id, volume_id, frn, size));
+                }
+                // 阶段三（并行）：解压正文 + 校验打分。旧实现逐篇串行解压，
+                // 5 字词候选上千篇时就是 3s 级，而多核完全没被用上。
+                //
+                // 再进一步：库里同一份正文只存一次（96-bit 内容指纹去重），所以先按
+                // print 归并，一份正文只解压一次、只校验一次，再把结论分发给共享该
+                // print 的所有文档。语料里重复文件越多，收益越大，且语义完全等价。
+                let mut print_ids: Vec<u32> = Vec::with_capacity(batch.len());
+                for (_, doc_id, _, _, _) in &batch {
+                    print_ids.push(seg.index.doc_print_id(*doc_id)?);
+                }
+                let mut uniq_prints = print_ids.clone();
+                uniq_prints.sort_unstable();
+                uniq_prints.dedup();
+                let verdicts: Vec<Option<f32>> = uniq_prints
+                    .par_iter()
+                    .map(|&pid| -> Result<Option<f32>> {
+                        let text = seg.index.text_for_print(pid)?;
+                        Ok(score_text(&text, &words, mode))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut by_print: std::collections::HashMap<u32, Option<f32>> =
+                    std::collections::HashMap::with_capacity(uniq_prints.len());
+                for (pid, verdict) in uniq_prints.into_iter().zip(verdicts) {
+                    by_print.insert(pid, verdict);
+                }
+                for (i, (key, _doc_id, volume_id, frn, _size)) in batch.into_iter().enumerate() {
+                    let Some(score) = by_print.get(&print_ids[i]).copied().flatten() else {
+                        continue;
+                    };
+                    if !seen.insert(key) {
+                        continue;
                     }
-                };
-                seen.insert(key);
-                hits.push((record.volume_id, record.frn, score));
-            }
-            if hits.len() >= limit {
-                break;
-            }
-            if decode_budget == 0 || scan_budget == 0 {
-                // 预算已用完，后续段不再扫（避免白跑候选构造与触页）。
-                if !words.is_empty() {
+                    hits.push((volume_id, frn, score));
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+                if exhausted || hits.len() >= limit {
                     break;
                 }
+                start = end;
+            }
+            if hits.len() >= limit || scan_budget == 0 || decode_budget == 0 {
+                break;
             }
         }
         // 轻量打分：稳定按分数降序（同分保持段/文档顺序）。
@@ -2271,7 +2325,10 @@ fn count_occurrences(hay: &str, needle: &str) -> usize {
     while let Some(p) = hay[from..].find(needle) {
         n += 1;
         from += p + needle.len().max(1);
-        if n >= 200 {
+        // 打分只需要「出现几次」的相对强弱，不需要精确计数：数到 4 次就停，
+        // 命中越多越早停，越是高频词省得越多。旧实现数到 200，等于把大文档
+        // 通篇扫 200 遍（实测 5 字词单查询 3s 里绝大部分耗在这里）。
+        if n >= 4 {
             break;
         }
     }
@@ -2279,11 +2336,25 @@ fn count_occurrences(hay: &str, needle: &str) -> usize {
 }
 
 /// 文本验证 + 轻量打分；不匹配返回 None（score>0，无命中词但过滤命中时可 0）。
+///
+/// 性能要点：`normalize_ws` 会给每篇文档**整篇复制一份 String**，几十万字节的大文档
+/// 单这一项就是几十微秒到毫秒；而绝大多数查询词在原文里就能直接找到。因此先按原文
+/// 直查（零分配），查不到才退回落空白归一化，宽松语义（跨换行/连续空白仍算命中）不变。
 fn score_text(text: &str, words: &[String], mode: MatchMode) -> Option<f32> {
     if words.is_empty() {
         return Some(1.0);
     }
+    if let Some(score) = score_text_raw(text, words, mode) {
+        return Some(score);
+    }
     let hay = normalize_ws(text);
+    score_text_raw(&hay, words, mode)
+}
+
+fn score_text_raw(hay: &str, words: &[String], mode: MatchMode) -> Option<f32> {
+    if words.is_empty() {
+        return Some(1.0);
+    }
     let q: Vec<String> = words
         .iter()
         .map(|w| normalize_ws(w).trim().to_string())
@@ -2295,7 +2366,7 @@ fn score_text(text: &str, words: &[String], mode: MatchMode) -> Option<f32> {
     match mode {
         MatchMode::Exact => {
             // 整串按空白分词后要求按顺序连续出现（允许词间只隔空白/标点，复刻短语语义）。
-            let mut rest = hay.as_str();
+            let mut rest = hay;
             let mut score = 0.0f32;
             for w in &q {
                 let pos = rest.find(w.as_str())?;
@@ -2762,6 +2833,35 @@ mod tests {
             let second_ms = t2.elapsed().as_secs_f64() * 1e3;
             assert_eq!(hits.len(), hits2.len(), "同一查询两次结果必须一致");
             println!("{q}: 首次 {first_ms:.1} ms · 二次 {second_ms:.1} ms · 返回 {} 条", hits.len());
+        }
+
+        // 诊断：候选集规模。慢路径的成本 ≈ 候选篇数 × (取 key + 查归属 + 解压校验)，
+        // 要把查询压到毫秒级，先要知道候选到底有多少、总字节多大。
+        for q in ["有限公司", "企业所得税", "合同"] {
+            let words = vec![q.to_string()];
+            let st = idx.state.read();
+            let (mut total, mut bytes, mut dup) = (0usize, 0u64, 0usize);
+            let mut prints = std::collections::HashSet::new();
+            for seg in &st.segments {
+                let docs = idx
+                    .candidate_docs_in_segment(seg, &words, MatchMode::All, 200_000)
+                    .unwrap();
+                total += docs.len();
+                for d in &docs {
+                    if let Ok(pid) = seg.index.doc_print_id(*d) {
+                        prints.insert((seg.def.id, pid));
+                    }
+                    if let Ok(r) = seg.meta.record(*d) {
+                        bytes += r.size;
+                    }
+                    dup += 1;
+                }
+            }
+            println!(
+                "[候选] {q}: {total} 篇 · 去重后正文 {} 份 · 正文合计 {:.1} MB",
+                prints.len(),
+                bytes as f64 / 1048576.0
+            );
         }
 
         // 非精确 gram 词的真实命中量级：用来核对「篇数预算」到底有没有卡住召回。
