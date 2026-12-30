@@ -102,8 +102,13 @@ pub struct ParsedQuery {
     pub empty_dir: Option<bool>,
     /// `dupe:` / `sizedupe:` 等简记
     pub dupe_kind: Option<String>,
-    /// `content:` 慢路径子串
+    /// `content:` 慢路径子串（多子句时取最后一支，兼容旧行为；完整列表见 `content_substrings`）
     pub content_substring: Option<String>,
+    /// 全部 `content:` 子串（按出现顺序，AND 语义）。
+    ///
+    /// 以前重复写 `content:项目 content:资金` 只会留下最后一个 —— 前面的条件被静默丢弃，
+    /// 用户以为在「两个词都要有」，实际只按最后一个词过滤。现在逐条累积，搜索层求交。
+    pub content_substrings: Vec<String>,
     /// `utf8content:`
     pub utf8content_substring: Option<String>,
     /// `tag:合同` / `tag:合同;工作`：命中「挂有**任一**指定标签」的条目（OR 语义）。
@@ -169,6 +174,7 @@ impl Default for ParsedQuery {
             empty_dir: None,
             dupe_kind: None,
             content_substring: None,
+            content_substrings: Vec::new(),
             utf8content_substring: None,
             tag_include: Vec::new(),
             tag_exclude: Vec::new(),
@@ -456,7 +462,10 @@ fn apply_func(q: &mut ParsedQuery, key: &str, val: &str) -> std::result::Result<
         }
         "dupe" => q.dupe_kind = Some(val.trim().to_ascii_lowercase()),
         "sizedupe" => q.dupe_kind = Some("size".into()),
-        "content" => q.content_substring = Some(val.to_string()),
+        "content" => {
+            q.content_substrings.push(val.to_string());
+            q.content_substring = Some(val.to_string());
+        }
         "utf8content" => q.utf8content_substring = Some(val.to_string()),
         "tag" => {
             // 标签名以 `;` 分隔，OR 语义；大小写不敏感（与 GUI 侧一致）。

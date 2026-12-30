@@ -4788,10 +4788,16 @@ fn content_candidate_ids_inner(
     opt: &SearchOptions,
 ) -> Option<Vec<u32>> {
     let cs = opt.content.as_ref()?;
-    let ns = q
-        .content_substring
-        .as_ref()
-        .or(q.utf8content_substring.as_ref())?;
+    // 多个 `content:` 子句按 AND 求交（历史上只保留最后一个，前面的条件被静默丢弃）。
+    let needles: Vec<String> = if !q.content_substrings.is_empty() {
+        q.content_substrings.clone()
+    } else {
+        vec![q
+            .content_substring
+            .as_ref()
+            .or(q.utf8content_substring.as_ref())?
+            .to_string()]
+    };
     let mode = if q.or_mode {
         ContentMatchMode::Any
     } else if q.exact {
@@ -4799,7 +4805,16 @@ fn content_candidate_ids_inner(
     } else {
         ContentMatchMode::All
     };
-    let matches = cs.search_content(ns, CONTENT_FAST_CAP, mode).ok()?;
+    // 多个 `content:` 子句合成一条查询串交给内容层：内容层对多 token 做 AND
+    // （全拼还会走「连续音节序列」），比在这里对各路「前 5 万候选」求交更准更快。
+    // 各路只取前 N 条时交集会莫名变空，是历史上 `content:ma content:chun content:tian`
+    // 返回 0 的根因。
+    let query_str = needles.join(" ");
+    let matches: Vec<(String, u64)> = cs
+        .search_content(&query_str, CONTENT_FAST_CAP, mode)
+        .ok()?
+        .into_iter()
+        .collect();
     let slot_of: HashMap<&str, u32> = store
         .volumes
         .iter()
@@ -4824,80 +4839,99 @@ fn filter_content(
     hits: &[u32],
     q: &ParsedQuery,
     opt: &SearchOptions,
-) -> Result<Vec<u32>> {    let needle_opt = q
-        .content_substring
-        .as_ref()
-        .or(q.utf8content_substring.as_ref());
-    let Some(ns) = needle_opt else {
-        return Ok(hits.to_vec());
+) -> Result<Vec<u32>> {
+    // 多个 `content:` 子句按 AND 求交（历史上重复写只保留最后一个，前条件被丢弃）。
+    let needles: Vec<String> = if !q.content_substrings.is_empty() {
+        q.content_substrings.clone()
+    } else {
+        match q
+            .content_substring
+            .as_ref()
+            .or(q.utf8content_substring.as_ref())
+        {
+            Some(ns) => vec![ns.clone()],
+            None => return Ok(hits.to_vec()),
+        }
+    };
+    // 口径（与 AnyTXT 的 Exact Match 对齐）：
+    // - 默认 All：每个空白分隔词都命中，词内多 token 用短语（原文连续）；
+    // - or_mode：任一空白词命中即可；
+    // - exact（全匹配）：整串 token 连成一个短语，原文严格连续。
+    let mode = if q.or_mode {
+        ContentMatchMode::Any
+    } else if q.exact {
+        ContentMatchMode::Exact
+    } else {
+        ContentMatchMode::All
     };
     // 快路径：内容倒排已建 → tantivy 查 (volume_id, frn) → 映射 entry_idx → 求交。
     // 其它谓词（path:/ext: 等）已在调用前过滤，hits 即交集定义域。
     if let Some(cs) = opt.content.as_ref() {
-        let cap = hits.len().min(CONTENT_FAST_CAP);
-        if cap == 0 {
-            return Ok(vec![]);
-        }
-        // 口径（与 AnyTXT 的 Exact Match 对齐）：
-        // - 默认 All：每个空白分隔词都命中，词内多 token 用短语（原文连续）；
-        // - or_mode：任一空白词命中即可；
-        // - exact（全匹配）：整串 token 连成一个短语，原文严格连续。
-        // 索引侧 position = 词序号，PhraseQuery 才真正生效，无需读原文校验。
-        let mode = if q.or_mode {
-            ContentMatchMode::Any
-        } else if q.exact {
-            ContentMatchMode::Exact
-        } else {
-            ContentMatchMode::All
-        };
-        let matches = cs.search_content(ns, cap, mode)?;
         let slot_of: HashMap<&str, u32> = store
             .volumes
             .iter()
             .enumerate()
             .map(|(i, v)| (v.volume_id.as_str(), i as u32))
             .collect();
-        let mut set = HashSet::with_capacity(matches.len());
-        {
-            // 批量归并查表：逐条 `get_scoped` 是 4M 级二分，命中几万条时是主要成本。
-            let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(matches.len());
-            for (vol, frn) in &matches {
-                // 建库侧存的是归一化键；老库 volume_id 为空时按槽位合成键回查。
-                let slot = slot_of.get(vol.as_str()).copied().or_else(|| {
-                    vol.strip_prefix("slot")
-                        .and_then(|s| s.parse::<u32>().ok())
-                });
-                if let Some(slot) = slot {
-                    pairs.push((*frn, slot));
+        let mut current: Vec<u32> = hits.to_vec();
+        for ns in &needles {
+            let cap = current.len().min(CONTENT_FAST_CAP);
+            if cap == 0 {
+                return Ok(vec![]);
+            }
+            let matches = cs.search_content(ns, cap, mode)?;
+            if matches.is_empty() {
+                return Ok(vec![]);
+            }
+            let mut set = HashSet::with_capacity(matches.len());
+            {
+                // 批量归并查表：逐条 `get_scoped` 是 4M 级二分，命中几万条时是主要成本。
+                let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(matches.len());
+                for (vol, frn) in &matches {
+                    // 建库侧存的是归一化键；老库 volume_id 为空时按槽位合成键回查。
+                    let slot = slot_of.get(vol.as_str()).copied().or_else(|| {
+                        vol.strip_prefix("slot")
+                            .and_then(|s| s.parse::<u32>().ok())
+                    });
+                    if let Some(slot) = slot {
+                        pairs.push((*frn, slot));
+                    }
+                }
+                for idx in store.frn_to_entry.lookup_scoped_batch(&mut pairs) {
+                    set.insert(idx);
                 }
             }
-            for idx in store.frn_to_entry.lookup_scoped_batch(&mut pairs) {
-                set.insert(idx);
-            }
-        }
-        // 纯 `content:` 查询 hits 常是数百万全表。
-        // 正向 `par_iter` 求交的成本随表线性增长（实测 4.1M 候选 ≈ 500ms）；
-        // 匹配集通常只有几千条，且候选按 entry_idx 升序，所以改成
-        // 「倒排匹配集 → 在候选上二分」：O(matches · log hits)，实测降到几毫秒。
-        let sorted_asc = hits.windows(2).all(|w| w[0] <= w[1]);
-        let mut out: Vec<u32>;
-        if sorted_asc && set.len().saturating_mul(8) < hits.len() {
-            let mut picked: Vec<u32> = set.iter().copied().collect();
-            picked.sort_unstable();
-            out = Vec::with_capacity(picked.len());
-            for idx in picked {
-                if hits.binary_search(&idx).is_ok() {
-                    out.push(idx);
+            // 纯 `content:` 查询 hits 常是数百万全表。
+            // 正向 `par_iter` 求交的成本随表线性增长（实测 4.1M 候选 ≈ 500ms）；
+            // 匹配集通常只有几千条，且候选按 entry_idx 升序，所以改成
+            // 「倒排匹配集 → 在候选上二分」：O(matches · log hits)，实测降到几毫秒。
+            let sorted_asc = current.windows(2).all(|w| w[0] <= w[1]);
+            current = if sorted_asc && set.len().saturating_mul(8) < current.len() {
+                let mut picked: Vec<u32> = set.iter().copied().collect();
+                picked.sort_unstable();
+                let mut next = Vec::with_capacity(picked.len());
+                for idx in picked {
+                    if current.binary_search(&idx).is_ok() {
+                        next.push(idx);
+                    }
                 }
+                next
+            } else {
+                current
+                    .par_iter()
+                    .filter(|i| set.contains(*i))
+                    .copied()
+                    .collect()
+            };
+            if current.is_empty() {
+                break;
             }
-        } else {
-            out = hits.par_iter().filter(|i| set.contains(*i)).copied().collect();
         }
-        return Ok(out);
+        return Ok(current);
     }
     // 超过此大小的文件跳过内容搜索，避免内存爆炸和长时间阻塞
     const MAX_CONTENT_FILE_SIZE: u64 = 100 * 1024 * 1024; // 100 MB
-    let low = ns.to_ascii_lowercase();
+    let lows: Vec<String> = needles.iter().map(|n| n.to_ascii_lowercase()).collect();
     let mut out = Vec::new();
     for &idx in hits {
         // 目录没有文本内容；不可读文件跳过（权限/占用），绝不让单个文件失败整个查询。
@@ -4915,8 +4949,9 @@ fn filter_content(
         let Ok(data) = std::fs::read(path) else {
             continue;
         };
-        let text = String::from_utf8_lossy(&data);
-        if text.to_ascii_lowercase().contains(&low) {
+        let text = String::from_utf8_lossy(&data).to_ascii_lowercase();
+        // 多子句 AND：每个子串都要出现。
+        if lows.iter().all(|l| text.contains(l.as_str())) {
             out.push(idx);
         }
     }
