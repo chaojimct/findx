@@ -329,6 +329,9 @@ pub struct BuildStats {
     pub bulk_fallback_reasons: Vec<String>,
     /// 前 100 个失败样本（路径 + 原因），供诊断失败构成用；多了不存。
     pub failed_samples: Vec<String>,
+    /// 删除对账实际打墓碑的篇数（文件已被删除、正文从库里清掉）。
+    /// 它应该 ≈ 构建日志里「含缺失路径」的数字，两个数差太多就是漏删或多删。
+    pub purged: u64,
 }
 
 /// 规划项：解析好的待抽取文件（service 分片规划后脱离锁执行）。
@@ -1392,6 +1395,14 @@ pub struct ContentBuilder {
     /// 只抽取新增/变化的条目。配合「构建前不清空目录」，就把「重建 = 从零重写
     /// 4.66GB」变成「只打补丁」，这是对齐 WinShun（只增量、从不整库重写）的关键。
     resync: bool,
+    /// 「索引里还有、磁盘上已经不存在」的文档键 `(卷, frn)`。
+    /// 收尾时对它们 `delete_by_frn` 打墓碑——否则已删除文件仍会被 `content:` 搜出来，
+    /// 点开却打不开，就是用户嘴里的「错查」。只记键，14.8 万条约 3.5MB。
+    stale_keys: Mutex<Vec<(String, u64)>>,
+    /// 本轮**至少成功入库过一篇**的卷。只有这些卷的 stale_keys 才会被真删：
+    /// 整块盘离线/未挂载时，全部条目都会报「找不到文件」，那种情况一篇都成功不了，
+    /// 于是全部保留，不会因为拔了个移动硬盘就把那盘正文清空。
+    vol_ok: Mutex<std::collections::HashSet<String>>,
 }
 
 /// 全量重建（tmp + promote）时的正文复用源。
@@ -1554,6 +1565,8 @@ const COMMIT_SECS: u64 = 60;
 const LIGHT_COMMIT_DOCS: u64 = 120_000;
 const LIGHT_COMMIT_SECS: u64 = 120;
 const LIGHT_COMMIT_BYTES: u64 = 1024 << 20;
+/// 删除对账的待删键上限：14.8 万条实测约 3.5MB，给到 60 万条留足余量又不至于失控。
+const STALE_KEYS_CAP: usize = 600_000;
 
 impl ContentBuilder {
     /// 打开（或按 `rebuild` 重建）构建目录，建好 writer 与抽取线程池。
@@ -1604,6 +1617,8 @@ impl ContentBuilder {
             preserve_batch_order: false,
             reuse: None,
             resync: false,
+            stale_keys: Mutex::new(Vec::new()),
+            vol_ok: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -1745,6 +1760,8 @@ impl ContentBuilder {
         stat_us: u64,
         extract_us: u64,
         volume: String,
+        /// 文件引用号。删除对账要靠它定位库里的旧文档（`delete_by_frn`）。
+        frn: u64,
         dedup_hit: bool,
         bulk_read_bytes: u64,
         bulk_fallback: Option<&'static str>,
@@ -1759,6 +1776,9 @@ impl ContentBuilder {
     // 不加这行就会把 271s 的线程累计当成 23s 的实际耗时来读。
     let t_build = std::time::Instant::now();
     let cidx = &self.cidx;
+    // 删除对账的收集器：只能借引用进 producer 闭包（self 带 Cell，不是 Sync）。
+    let stale_keys_ref = &self.stale_keys;
+    let vol_ok_ref = &self.vol_ok;
     // 重建复用源（`None` 时就等价于原来的「全部重新抽取」）。
     let reuse_ref = self.reuse.as_deref();
     let mut cancelled = false;
@@ -1938,6 +1958,7 @@ impl ContentBuilder {
                                         stat_us: 0,
                                         extract_us: 0,
                                         volume: item.volume_key.clone(),
+                                        frn: item.frn,
                                         dedup_hit: false,
                                         bulk_read_bytes: 0,
                                         bulk_fallback: None,
@@ -1963,6 +1984,7 @@ impl ContentBuilder {
                                                 stat_us: 0,
                                                 extract_us: 0,
                                                 volume: item.volume_key.clone(),
+                                        frn: item.frn,
                                                 dedup_hit: false,
                                                 bulk_read_bytes: 0,
                                                 bulk_fallback: None,
@@ -1989,6 +2011,7 @@ impl ContentBuilder {
                                             stat_us: 0,
                                             extract_us: 0,
                                             volume: item.volume_key.clone(),
+                                        frn: item.frn,
                                             dedup_hit: false,
                                             bulk_read_bytes: 0,
                                             bulk_fallback: None,
@@ -2015,6 +2038,7 @@ impl ContentBuilder {
                                         stat_us,
                                         extract_us: 0,
                                         volume: item.volume_key.clone(),
+                                        frn: item.frn,
                                         dedup_hit: false,
                                         bulk_read_bytes: 0,
                                         bulk_fallback: None,
@@ -2224,6 +2248,7 @@ impl ContentBuilder {
                                     stat_us,
                                     extract_us,
                                     volume: item.volume_key.clone(),
+                                        frn: item.frn,
                                     dedup_hit,
                                     bulk_read_bytes,
                                     bulk_fallback,
@@ -2272,14 +2297,32 @@ impl ContentBuilder {
                             bulk_reasons.push(reason.to_string());
                         }
                     }
-                    let vol = per_volume.entry(item.volume).or_default();
+                    let vol = per_volume.entry(item.volume.clone()).or_default();
                     vol.0 += 1;
                     vol.1 += item.extract_us;
                     match item.outcome {
-                        None => skipped += 1,
+                        None => {
+                            skipped += 1;
+                            // 跳过也证明这条路径是活的（resync 命中 / 直接复用旧正文 /
+                            // 类型不抽取）：只要不是"找不到文件"，这个卷就是可读的。
+                            if matches!(item.kind, "unchanged" | "reused") {
+                                if let Ok(mut ok) = vol_ok_ref.lock() {
+                                    if !ok.contains(&item.volume) {
+                                        ok.insert(item.volume.clone());
+                                    }
+                                }
+                            }
+                        }
                         Some(Err(e)) if e.is_path_missing() => {
                             skipped += 1;
                             missing += 1;
+                            // 索引里还有、磁盘上已经没了：库里若还留着它的正文，
+                            // 用户会搜到一篇打不开的文档（假命中）。收尾统一打墓碑。
+                            if let Ok(mut v) = stale_keys_ref.lock() {
+                                if v.len() < STALE_KEYS_CAP {
+                                    v.push((item.volume.clone(), item.frn));
+                                }
+                            }
                         }
                         Some(Err(e)) => {
                             failed += 1;
@@ -2299,6 +2342,11 @@ impl ContentBuilder {
                         }
                         Some(Ok((meta, text, raw_bytes))) => {
                             throttle.add(raw_bytes);
+                            if let Ok(mut ok) = vol_ok_ref.lock() {
+                                if !ok.contains(&item.volume) {
+                                    ok.insert(item.volume.clone());
+                                }
+                            }
                             // 阻塞在这里 = 入库侧跟不上（队列满），这正是要量出来的背压。
                             let t_send = std::time::Instant::now();
                             let sent = tx.send(BuildMsg::Doc(meta, text, raw_bytes, item.dedup_hit));
@@ -2629,6 +2677,8 @@ impl ContentBuilder {
     /// 只该在整轮最后一刻用一次）；否则只等后台合并把段数收敛到个位数。
     pub fn finish(self, optimize: bool, st: &mut BuildStats) -> Result<u64> {
         let t_tail = std::time::Instant::now();
+        // 删除对账必须排在 commit 之前：墓碑要跟这一轮一起落盘。
+        st.purged += self.purge_stale();
         let t_commit = std::time::Instant::now();
         let committed = commit_retry(&self.cidx);
         st.commit_us += t_commit.elapsed().as_micros() as u64;
@@ -2654,6 +2704,43 @@ impl ContentBuilder {
         drop(cidx);
         st.tail_us += t_tail.elapsed().as_micros() as u64;
         Ok(docs)
+    }
+
+    /// 删除对账：把「索引里还有、磁盘上已经没了」的文档打墓碑。
+    ///
+    /// 这是「不能错查」的兜底：文件被删掉后，正文若还留在库里，`content:` 会把它
+    /// 搜出来，点开却打不开，用户就是在被错查。判定信号来自本轮抽取时的
+    /// `NotFound`（`Error::is_path_missing`），不需要再扫一遍全库。
+    ///
+    /// 只删「本轮至少成功入库过一篇」的卷：整块盘离线时所有条目都会报找不到，
+    /// 这种全盘级信号不能拿来清正文。
+    fn purge_stale(&self) -> u64 {
+        let stale = match self.stale_keys.lock() {
+            Ok(mut v) => std::mem::take(&mut *v),
+            Err(_) => return 0,
+        };
+        if stale.is_empty() {
+            return 0;
+        }
+        let ok = match self.vol_ok.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => return 0,
+        };
+        let mut deleted = 0u64;
+        for (vol, frn) in &stale {
+            if !ok.contains(vol) {
+                continue;
+            }
+            // 库里本来就没有这篇（上一轮已经没写进去）时不要打空墓碑：
+            // 14.8 万条空墓碑只是白写一遍段、白占空间。
+            if self.cidx.indexed_size_mtime(vol, *frn).is_none() {
+                continue;
+            }
+            if self.cidx.delete_by_frn(vol, *frn).is_ok() {
+                deleted += 1;
+            }
+        }
+        deleted
     }
 }
 
@@ -3629,8 +3716,77 @@ mod tests {
         );
     }
 
-    /// 复用只对「一字未变」成立：内容变了 / 只改 mtime，都必须重新抽取。
+    /// 文件被删除后必须从内容库里消失。
     ///
+    /// 这是「不能错查」的硬要求：正文若还留着，用户搜到的是一条点开就打不开的结果。
+    /// 判定信号是抽取时拿到的 `NotFound`（`is_path_missing`），不额外扫全库。
+    #[test]
+    fn path_missing_document_is_purged_and_can_no_longer_be_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        let p1 = src.join("gone.txt");
+        let p2 = src.join("kept.txt");
+        std::fs::write(&p1, "purgecandidate stays until deleted\n").unwrap();
+        std::fs::write(&p2, "purgekeeper must remain searchable\n").unwrap();
+        let items = vec![plan_item_real("c", &p1, 1), plan_item_real("c", &p2, 2)];
+        let cdir = dir.path().join("live.content");
+        let mut st0 = BuildStats::default();
+        build_from_plan(&items, &cdir, true, &mut st0, false, Some(2), |_| true).unwrap();
+        assert_eq!(st0.extracted, 2);
+
+        // 文件被删，索引条目与库里正文都还在：这一轮的抽取必然报「找不到文件」。
+        std::fs::remove_file(&p1).unwrap();
+        let mut st = BuildStats::default();
+        let builder = ContentBuilder::open(&cdir, false, &mut st).unwrap();
+        builder.run(&items, &mut st, Some(2), |_| true).unwrap();
+        assert_eq!(st.missing, 1, "被删除的那篇必须识别成「路径已不存在」");
+        let docs = builder.finish(false, &mut st).unwrap();
+        assert_eq!(st.purged, 1, "路径已消失的文档必须打墓碑");
+        assert_eq!(docs, 1, "库里只剩还活着的那篇");
+
+        let idx = crate::index::open_reader(&cdir).unwrap();
+        assert!(
+            idx.search_ids("purgecandidate", 10).unwrap().is_empty(),
+            "已删除文件不许再被搜出来（那就是错查）"
+        );
+        assert_eq!(
+            idx.search_ids("purgekeeper", 10).unwrap().len(),
+            1,
+            "没被删的文档必须照旧可搜"
+        );
+    }
+
+    /// 整块盘离线（全盘都报找不到）时绝不能清正文。
+    ///
+    /// 拔掉移动硬盘会得到一堆 `NotFound`；若照删，用户插回去就发现整盘搜不到了。
+    #[test]
+    fn offline_volume_never_wipes_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        let p1 = src.join("e1.txt");
+        std::fs::write(&p1, "offlinevolume body one\n").unwrap();
+        let items = vec![plan_item_real("e", &p1, 11)];
+        let cdir = dir.path().join("live.content");
+        let mut st0 = BuildStats::default();
+        build_from_plan(&items, &cdir, true, &mut st0, false, Some(2), |_| true).unwrap();
+        assert_eq!(st0.extracted, 1);
+
+        // 模拟整盘拔掉：路径全部找不到，且这一轮该卷没有任何成功入库。
+        std::fs::remove_file(&p1).unwrap();
+        let mut st = BuildStats::default();
+        let builder = ContentBuilder::open(&cdir, false, &mut st).unwrap();
+        builder.run(&items, &mut st, Some(2), |_| true).unwrap();
+        assert_eq!(st.missing, 1);
+        let docs = builder.finish(false, &mut st).unwrap();
+        assert_eq!(st.purged, 0, "该卷这轮零成功 = 整盘离线，绝不允许清正文");
+        assert_eq!(docs, 1, "正文必须原样保留");
+        let idx = crate::index::open_reader(&cdir).unwrap();
+        assert_eq!(idx.search_ids("offlinevolume", 10).unwrap().len(), 1);
+    }
+
+    /// 复用只对「一字未变」成立：内容变了 / 只改 mtime，都必须重新抽取。
     /// 这两种情况一旦被复用命中，用户搜到的就是旧正文——即「错查」，
     /// 所以这里既断言正文，也断言旧正文从倒排里彻底消失。
     #[test]

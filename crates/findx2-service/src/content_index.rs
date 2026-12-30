@@ -2836,7 +2836,7 @@ fn run_build(
                     None => String::new(),
                 };
                 let line = format!(
-                    "[{}] 累计 | 墙钟 {:.1}s · 并发度 {:.2}/{:.0} 线程 · 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}（含缺失路径 {}）· 未变复用 {}{} | bulk 直读 {} / 回退 {} | MFT raw 命中 {} / 回退 {} · 缓存条目 {} · 启用卷 {}/{}\n",
+                    "[{}] 累计 | 墙钟 {:.1}s · 并发度 {:.2}/{:.0} 线程 · 抽取(线程累计) {:.1}s · stat {:.1}s · 等入库 {:.1}s · 入库 {:.1}s · commit {:.1}s · 开库 {:.2}s · 收尾 {:.2}s · 尾段 {:.2}s | 成功 {} 失败 {} 跳过 {}（含缺失路径 {}）· 删除对账 {} · 未变复用 {}{} | bulk 直读 {} / 回退 {} | MFT raw 命中 {} / 回退 {} · 缓存条目 {} · 启用卷 {}/{}\n",
                     chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
                     wall_s,
                     conc,
@@ -2852,6 +2852,7 @@ fn run_build(
                     st.extracted,
                     st.failed,
                     st.skipped, st.missing,
+                    st.purged,
                     st.unchanged_reused,
                     reuse_txt,
                     st.bulk_reads,
@@ -3198,13 +3199,14 @@ fn run_build(
             match b.finish(optimize_at_end, &mut st) {
                 Ok(d) => {
                     append_content_timing(&format!(
-                        "[{}] 收尾完成：入库 {} 篇 · 用时 {:.1}s（commit {:.1}s · 收尾 {:.1}s · 尾段 {:.1}s）\n",
+                        "[{}] 收尾完成：入库 {} 篇 · 用时 {:.1}s（commit {:.1}s · 收尾 {:.1}s · 尾段 {:.1}s · 删除对账 {} 篇）\n",
                         chrono::Local::now().format("%H:%M:%S%.3f"),
                         d,
                         t_fin.elapsed().as_secs_f64(),
                         st.commit_us as f64 / 1e6,
                         st.finish_us as f64 / 1e6,
                         st.tail_us as f64 / 1e6,
+                        st.purged,
                     ));
                     final_docs = Some(d);
                 }

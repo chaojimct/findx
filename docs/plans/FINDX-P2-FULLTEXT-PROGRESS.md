@@ -1565,4 +1565,39 @@ PDF 诊断计数改为全轮共享 `AtomicU32`（否则并发下每条目各打 
 它们既不算失败也不算成功，直接跳过。库里这些旧文档的正文还留着 → 需要一次
 「删除对账」：用 `for_each_active_meta` 遍历库里 active 文档，凡 (卷,frn) 已不在文件索引
 或路径已消失的，`delete_by_frn` 打墓碑（库层能力 `c5260b7` 已备好，本轮刻意没接进
-重建路径，避免漏收集计划集合导致误删）。这也解释了 `excluded_count` 差 183 条的历史遗留。
+重建路径，避免漏收集计划集合导致误删）。这也解释了 `excluded_count` 差 183 条的历史遗留。## 2026-12-30 09:15 删除对账（文件已删除但正文还留在库里 → 假命中）已落地并在生产跑通
+
+**问题**：构建日志「含缺失路径 147,831」——这些条目在文件索引里还在，磁盘上已经没了。
+如果库里还留着它们的正文，用户搜到的就是一条点开打不开的结果，即用户定义的「错查」。
+
+**做法（不扫全库、不加新判定）**：抽取阶段本来就会拿到 `NotFound`，直接复用这个信号。
+1. `ExtractOutcome` 增加 `frn`；统计到 `is_path_missing()` 时把 `(卷, frn)` 收进
+   `ContentBuilder::stale_keys`（上限 `STALE_KEYS_CAP = 600_000`，14.8 万条实测约 3.5MB）。
+2. **整盘离线保护**：`vol_ok` 记录「本轮至少成功入库过一篇」的卷，只有这些卷的键才会被真删。
+   拔掉移动硬盘时整盘全部 NotFound、该卷零成功 → 一篇都不删（有单测锁死）。
+3. `finish()` 在 commit **之前**调 `purge_stale()`：先 `indexed_size_mtime` 确认库里真有这篇
+   （避免写 14.8 万条空墓碑），再 `delete_by_frn` 打墓碑，随本轮一起落盘。
+4. 仪表：`BuildStats::purged`；`累计` 行加 `· 删除对账 N`，`收尾完成` 行加 `删除对账 N 篇`。
+
+**测试（实跑）**
+- 新增 `path_missing_document_is_purged_and_can_no_longer_be_found`：
+  3→2 篇场景，断言 `st.missing=1`、`st.purged=1`、`num_docs` 减少、被删文档的 `search_ids` 为空、
+  另一篇仍然命中。
+- 新增 `offline_volume_never_wipes_documents`：整卷 NotFound（零成功）时
+  `purged=0`、文档数不变、仍可搜到——防止拔盘/掉线把正文清空。
+- `cargo test -p findx2-content --lib -- --test-threads=1` → **162 passed / 0 failed / 8 ignored**（原 160 + 2）。
+- `cargo test -p findx2-service --bins -- --test-threads=1` → **143 passed / 0 failed**。
+
+**生产验证（新包 `3D0466AE9C4A8E6C`→ 实为 `3D0466AE9C4A8E8C`，59,991,552 B）**
+`DEPLOY_OK total_ms=53730 stop_ms=4390 ready_ms=45752`。随后触发一轮 rebuild（resync）：
+
+- `[09:04:38.179] 重建语义：resync（打开旧库只打补丁）`
+- `[09:09:35.339] 收尾完成：入库 1,073,976 篇 · 用时 10.1s（commit 0.1s · 尾段 10.1s · **删除对账 0 篇**）`
+- 触发 09:04:29 → 收尾 09:09:35 = **5.1 min**（上一轮 resync 5.0 min，稳定；第四轮从零重建 80.6 min）
+- `删除对账 0` 是**正确结果**，不是没生效：现有库是第四轮「从零重建」出来的，那 14.8 万条
+  路径已消失的条目当时就没能写进库，所以库里没有可删的孤儿。机制由两条单测锁死。
+- 查询回归：`content:系统` 25,118 / `报告` 8,602 / `合同` 5,055（上一轮 25,119 / 8,603 / 5,056，
+  各少 1 条是这半小时内增量跟随按 USN 删掉的一篇真实删除文件，属正常churn；docs 1,073,976 ↑5）。
+
+**下一步**：冷启动冷查询（当前热 222ms，冷口径未测）；WinShun 同机同语料 A/B；安装器进度页；
+`excluded_count` 差 183 条对账。这些都不影响「日常重建分钟级」这条主目标。
