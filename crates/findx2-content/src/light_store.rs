@@ -3572,6 +3572,44 @@ mod tests {
         );
     }
 
+    /// 顶层入口 `build_aux_from_index` 走轻量主库时也必须遵守「先建临时目录、原子替换」：
+    /// 以前入口在分派到轻量实现之前就把正式辅库删了，下面的原子替换形同虚设——
+    /// 重建一开始线上拼音搜索就降级，中途取消/失败则辅库只剩个位数篇。
+    #[test]
+    fn pinyin_aux_entrypoint_rebuild_cancel_keeps_previous_aux() {
+        let dir = tempdir().unwrap();
+        let index_bin = dir.path().join("index.bin");
+        let main_dir = crate::content_dir_for(&index_bin);
+        let idx = open_or_create(&main_dir).unwrap();
+        for i in 0..40u64 {
+            idx.index_doc(&meta(i, "v"), &format!("第{i}篇 空调维修记录 绿证 马春天"))
+                .unwrap();
+        }
+        idx.commit().unwrap();
+        drop(idx);
+
+        let st = crate::pinyin_aux::build_aux_from_index(&index_bin, true, |_, _| true).unwrap();
+        assert!(st.docs > 0, "首次建辅库必须有内容");
+        let ini_dir = crate::pinyin_aux::aux_dir_for(&index_bin, crate::pinyin_aux::AUX_INITIALS_SUFFIX);
+        let before = LightContentIndex::open_reader(&ini_dir).unwrap().num_docs();
+        assert!(before > 0, "首次辅库应可读且非空");
+
+        // 通过顶层入口重建并立刻取消：旧辅库必须原样可用。
+        let err = crate::pinyin_aux::build_aux_from_index(&index_bin, true, |_, _| false)
+            .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "取消要如实返回 Cancelled");
+        let after = LightContentIndex::open_reader(&ini_dir).unwrap().num_docs();
+        assert_eq!(after, before, "取消不能把线上旧辅库清掉或留成空库");
+
+        // 正常重建仍应原子替换成功。
+        let st2 = crate::pinyin_aux::build_aux_from_index(&index_bin, true, |_, _| true).unwrap();
+        assert_eq!(st2.docs, st.docs);
+        assert_eq!(
+            LightContentIndex::open_reader(&ini_dir).unwrap().num_docs(),
+            before
+        );
+    }
+
     /// 并行分块重建的辅库必须与「逐篇串行 + 旧算法」的辅库**逐篇逐字节相同**：
     /// 分块、并行、查表快路径都不许改变落库内容（拼音查询漏一个字就是漏查）。
     #[test]

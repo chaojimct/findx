@@ -87,6 +87,21 @@ pub fn build_aux_from_index(
     let main_cdir = crate::content_dir_for(index_bin);
     let ini_dir = aux_dir_for(index_bin, AUX_INITIALS_SUFFIX);
     let full_dir = aux_dir_for(index_bin, AUX_FULL_SUFFIX);
+    if crate::light_store::is_light_dir(&main_cdir) {
+        // P2 轻量主库：文本直接存于压缩区（无需从 postings 重建 CJK 字序），
+        // 遍历有效文档后写入同一轻量引擎的拼音辅库。
+        //
+        // rebuild 必须原样交给轻量实现：它内部先建到 `.building-<pid>` 临时目录、
+        // 完成后原子替换，重建期间/取消/失败时旧辅库始终在线。不能在这里先删正式目录，
+        // 否则原子替换永远走不到，线上拼音搜索会在重建一开始就降级。
+        return crate::light_store::build_pinyin_aux_from_light_main(
+            &main_cdir,
+            &ini_dir,
+            &full_dir,
+            rebuild,
+            &mut progress,
+        );
+    }
     if rebuild {
         for d in [&ini_dir, &full_dir] {
             if d.exists() {
@@ -94,17 +109,6 @@ pub fn build_aux_from_index(
                     .map_err(|e| Error::Io(d.display().to_string(), e))?;
             }
         }
-    }
-    if crate::light_store::is_light_dir(&main_cdir) {
-        // P2 轻量主库：文本直接存于压缩区（无需从 postings 重建 CJK 字序），
-        // 遍历有效文档后写入同一轻量引擎的拼音辅库。
-        return crate::light_store::build_pinyin_aux_from_light_main(
-            &main_cdir,
-            &ini_dir,
-            &full_dir,
-            false,
-            &mut progress,
-        );
     }
     // 旧 Tantivy 主库：只读打开主库（不建 writer，不抢服务持有的写锁）。
     let main_index = tantivy::Index::open_in_dir(&main_cdir)

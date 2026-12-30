@@ -1937,3 +1937,37 @@ powershell -ExecutionPolicy Bypass -File D:\build\p2-migrate-deploy.ps1
 
   结论：分页有效且正常；之前的百毫秒级数字只出现在「一次拉全量」的探针口径里。首屏冷查询约
   50–170ms 来自页缓存未命中，热态全部 1–7ms。
+
+## 2026-12-30 P2 收尾：拼音辅库重建入口的错误删除修复（重建期间不再降级、取消不毁旧辅库）
+
+**排查发现的真缺陷**：`build_pinyin_aux_from_light_main` 内部已实现「先写 `.building-<pid>` 临时目录，
+成功后原子替换、取消/失败只丢临时目录」并已有单测覆盖；但顶层入口 `pinyin_aux::build_aux_from_index`
+在分派到轻量实现**之前**就按 `rebuild=true` 把正式辅库目录 `remove_dir_all` 了，然后对轻量实现传
+`rebuild=false`。后果：
+1. 原子替换路径从线上入口永远走不到，重建一开始线上拼音搜索就降级（目录为空）；
+2. 重建中途被取消/失败（生产上真发生过 cancel 打断辅库重建）会把正式辅库留成空库/个位数篇。
+之前单测只直接调 `build_pinyin_aux_from_light_main`，因此没抓到入口层的破坏。
+
+**改动**（`crates/findx2-content/src/pinyin_aux.rs`）：
+- 先判断 `is_light_dir(&main_cdir)`：轻量主库直接把 `rebuild` 原样传给
+  `build_pinyin_aux_from_light_main`（走 `.building-<pid>` → 原子替换）；不再提前删除正式目录。
+- 旧 Tantivy 主库分支保持原逻辑（重建前删旧目录），不影响旧引擎兼容路径。
+
+**回归单测（先验证旧代码必红，再修到绿）**
+- 新增 `light_store::tests::pinyin_aux_entrypoint_rebuild_cancel_keeps_previous_aux`：通过顶层
+  `build_aux_from_index` 建 40 篇 CJK 辅库（`before=40`），再以立即返回 false 的 progress 触发重建：
+  修复前断言失败 `left: 0 right: 40`（正式辅库被入口清空）；修复后返回 `Cancelled` 且旧辅库仍 40 篇，
+  正常重建后篇数一致。
+- `cargo test -p findx2-content --lib -- --test-threads=1` → **170 passed / 0 failed / 14 ignored**。
+- `cargo test -p findx2-service --bins -- --test-threads=1` → **143 passed / 0 failed**。
+- release 构建通过：`D:\build\findx2-target\release\findx2-service.exe` =
+  `3D4CDA5F0A7CEB9F`（60,079,104 B）。
+
+**上线状态**：未部署（本轮无人值守、无 UAC）。生产仍是 `E4BCD5AC080B8A05`，即线上仍带上述入口缺陷：
+下一次重建拼音辅库期间拼音搜索会暂时为空、若中途取消旧辅库会被清空。**待用户在场部署验收**；
+此改动不触碰生产索引/服务/数据。
+
+**下一步（P2 收尾）**：
+1. 部署 `3D4CDA5F0A7CEB9F`（需用户在场 UAC），验证一次辅库重建期间拼音查询不降级、取消后旧辅库可用。
+2. 拼音辅库 60s 重读主库仍未消除（已定位：应在内容构建时顺手产出拼音写双辅库，避免重建后再扫一遍主库）。
+3. WinShun 同机同口径 A/B、安装器进度页、`excluded_count` 差 183 条对账仍待收尾。
