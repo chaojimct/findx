@@ -15,7 +15,9 @@ use crate::index::{
     doc_key, ContentDocFlags, ContentHit, DocMeta, MatchMode, SNIPPET_LIST_BUDGET_MS,
     SNIPPET_LIST_MAX_BYTES,
 };
-use crate::light::{analyze_query_grams, prefix_query_grams, LightIndex, LightIndexBuilder};
+use crate::light::{
+    analyze_query_grams, bloom_may_contain_all, prefix_query_grams, LightIndex, LightIndexBuilder,
+};
 use crate::{Error, Result};
 use memmap2::{Mmap, MmapOptions};
 use parking_lot::{Mutex, RwLock};
@@ -1833,10 +1835,7 @@ impl LightContentIndex {
                 uniq_prints.dedup();
                 let verdicts: Vec<Option<f32>> = uniq_prints
                     .par_iter()
-                    .map(|&pid| -> Result<Option<f32>> {
-                        let text = seg.index.text_for_print(pid)?;
-                        Ok(score_text(&text, &words, mode))
-                    })
+                    .map(|&pid| score_print_pruned(seg, pid, &words, mode))
                     .collect::<Result<Vec<_>>>()?;
                 let mut by_print: std::collections::HashMap<u32, Option<f32>> =
                     std::collections::HashMap::with_capacity(uniq_prints.len());
@@ -2351,8 +2350,96 @@ fn score_text(text: &str, words: &[String], mode: MatchMode) -> Option<f32> {
     score_text_raw(&hay, words, mode)
 }
 
-fn score_text_raw(hay: &str, words: &[String], mode: MatchMode) -> Option<f32> {
+/// 块剪枝后的正文校验：只解压「布隆认为可能含某个词」的块窗口。
+///
+/// 语义与 `score_text` 等价：布隆没有假阴性，命中块内仍做原文校验；只要有一个词
+/// 在任何候选窗口里都没找到，就退回整篇解压复核（大小写归一、跨块短语等边界），
+/// 因此只会多解压、绝不漏查。真实语料里慢的根因是「为确认几个字把 50MB 巨文档
+/// 整篇解压」，分块 + 块级布隆后一份 9MB 正文通常只需解 1–2 个 64KB 块。
+fn score_print_pruned(
+    seg: &LoadedSegment,
+    print_id: u32,
+    words: &[String],
+    mode: MatchMode,
+) -> Result<Option<f32>> {
+    let fallback = |seg: &LoadedSegment| -> Result<Option<f32>> {
+        let text = seg.index.text_for_print(print_id)?;
+        Ok(score_text(&text, words, mode))
+    };
     if words.is_empty() {
+        return Ok(Some(1.0));
+    }
+    // 多词 Exact（短语）要求「按顺序、允许中间只隔空白」，单块窗口无法保证顺序语义，
+    // 直接整篇复核；单词 Exact 等价于子串存在性，可以走剪枝。
+    if mode == MatchMode::Exact && words.len() > 1 {
+        return fallback(seg);
+    }
+    // 超过窗口覆盖长度的词（> 64 字节）在单块窗口里可能被切断，也整篇复核。
+    if words.iter().any(|w| w.len() > 64) {
+        return fallback(seg);
+    }
+    let blocks = seg.index.print_block_count(print_id)?;
+    if blocks == 0 {
+        // 旧格式（整篇一条 zstd）：没有块信息，只能整篇解压。
+        return fallback(seg);
+    }
+    let Some(blooms) = seg.index.print_block_blooms(print_id)? else {
+        return fallback(seg);
+    };
+    if blooms.len() != blocks as usize {
+        return fallback(seg);
+    }
+    let grams: Vec<Vec<u64>> = words.iter().map(|w| analyze_query_grams(w)).collect();
+    let mut candidates: Vec<Vec<usize>> = vec![Vec::new(); blocks as usize];
+    let mut any_candidate = false;
+    for b in 0..blocks as usize {
+        for (wi, wgrams) in grams.iter().enumerate() {
+            if bloom_may_contain_all(&blooms[b], wgrams) {
+                candidates[b].push(wi);
+                any_candidate = true;
+            }
+        }
+    }
+    // 布隆把所有块都剪掉了：该正文肯定不含任何一个词。
+    if !any_candidate {
+        return Ok(None);
+    }
+    let mut found = vec![false; words.len()];
+    let mut score = 0.0f32;
+    for b in 0..blocks as usize {
+        if candidates[b].is_empty() {
+            continue;
+        }
+        let window = seg.index.print_block_window(print_id, b as u32)?;
+        let mut norm: Option<String> = None;
+        for &wi in &candidates[b] {
+            if found[wi] {
+                continue;
+            }
+            let w = words[wi].as_str();
+            if window.contains(w) {
+                found[wi] = true;
+                score += 1.0;
+                continue;
+            }
+            let hay = norm.get_or_insert_with(|| normalize_ws(&window));
+            if hay.contains(w) {
+                found[wi] = true;
+                score += 1.0;
+            }
+        }
+        if found.iter().all(|f| *f) {
+            break;
+        }
+    }
+    if found.iter().any(|f| !f) {
+        // 有词没在候选窗口里命中：可能是大小写/归一化差异或跨块短语，整篇复核。
+        return fallback(seg);
+    }
+    Ok(Some(score.max(1.0)))
+}
+
+fn score_text_raw(hay: &str, words: &[String], mode: MatchMode) -> Option<f32> {    if words.is_empty() {
         return Some(1.0);
     }
     let q: Vec<String> = words
@@ -2861,6 +2948,42 @@ mod tests {
                 "[候选] {q}: {total} 篇 · 去重后正文 {} 份 · 正文合计 {:.1} MB",
                 prints.len(),
                 bytes as f64 / 1048576.0
+            );
+        }
+
+        // 诊断 2：真正解压出来多少字节、要多久。record.size 是原始文件大小，不等于正文
+        // 大小；判断「块级剪枝」到底能省多少，必须看真实解压量。
+        for q in ["有限公司", "企业所得税"] {
+            let words = vec![q.to_string()];
+            let st = idx.state.read();
+            let mut prints: Vec<(usize, u32)> = Vec::new();
+            for (si, seg) in st.segments.iter().enumerate() {
+                let docs = idx
+                    .candidate_docs_in_segment(seg, &words, MatchMode::All, 200_000)
+                    .unwrap();
+                for d in &docs {
+                    if let Ok(pid) = seg.index.doc_print_id(*d) {
+                        prints.push((si, pid));
+                    }
+                }
+            }
+            prints.sort_unstable();
+            prints.dedup();
+            let t = std::time::Instant::now();
+            let mut text_bytes = 0usize;
+            let mut max_one = 0usize;
+            for (si, pid) in &prints {
+                if let Ok(text) = st.segments[*si].index.text_for_print(*pid) {
+                    text_bytes += text.len();
+                    max_one = max_one.max(text.len());
+                }
+            }
+            println!(
+                "[解压] {q}: {} 份正文 · 解压字数合计 {:.1} MB · 最大单篇 {:.1} MB · 纯解压 {:.0} ms",
+                prints.len(),
+                text_bytes as f64 / 1048576.0,
+                max_one as f64 / 1048576.0,
+                t.elapsed().as_secs_f64() * 1e3
             );
         }
 
@@ -4105,5 +4228,132 @@ mod tests {
         assert_eq!(idx.search_ids("token00", 20).unwrap().len(), 1);
         assert_eq!(idx.search_ids("token11", 20).unwrap().len(), 1);
         assert_eq!(idx.search_ids("青松", 20).unwrap().len(), 12);
+    }
+
+    /// 块剪枝是性能优化，不是语义变更：任何情况下它的结论必须与「整篇解压复核」
+    /// 完全一致（不能漏查、也不能错查）。这是允许它上生产的前提。
+    #[test]
+    fn block_pruning_verdict_equals_full_decode() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        let filler = "填充数据 fill line 0123456789\n";
+        let mut big = String::from("首块命中词甲\n");
+        while big.len() < 400_000 {
+            big.push_str(filler);
+        }
+        big.push_str("中部命中词乙\n");
+        while big.len() < 1_500_000 {
+            big.push_str(filler);
+        }
+        big.push_str("末块命中词丙\n");
+        idx.index_doc(&meta(1, "v"), &big).unwrap();
+        idx.index_doc(&meta(2, "v"), "小文档 只有首块命中词甲 而已")
+            .unwrap();
+        idx.index_doc(&meta(3, "v"), "无关文档 完全不含目标").unwrap();
+        idx.commit().unwrap();
+
+        let crate::ContentIndex::Light(light) = &idx else {
+            panic!("期望轻量引擎")
+        };
+        let state = light.state.read();
+        let seg = state.segments.last().unwrap();
+        let cases: Vec<(Vec<String>, MatchMode)> = vec![
+            (vec!["首块命中词甲".to_string()], MatchMode::All),
+            (vec!["中部命中词乙".to_string()], MatchMode::All),
+            (vec!["末块命中词丙".to_string()], MatchMode::All),
+            (vec!["首块命中词甲".to_string()], MatchMode::Exact),
+            (
+                vec!["首块命中词甲".to_string(), "末块命中词丙".to_string()],
+                MatchMode::All,
+            ),
+            (
+                vec!["首块命中词甲".to_string(), "不存在词".to_string()],
+                MatchMode::Any,
+            ),
+            (vec!["完全不存在".to_string()], MatchMode::All),
+            (vec!["填充数据".to_string()], MatchMode::Any),
+            // 大小写不一致：剪枝路径必须优雅回退整篇，结论仍要一致。
+            (vec!["FILL LINE".to_string()], MatchMode::All),
+        ];
+        for doc_id in 0..seg.index.doc_count() {
+            let pid = seg.index.doc_print_id(doc_id).unwrap();
+            let text = seg.index.text_for_print(pid).unwrap();
+            for (words, mode) in &cases {
+                let expect = score_text(&text, words, *mode);
+                let got = score_print_pruned(seg, pid, words, *mode).unwrap();
+                assert_eq!(
+                    expect.is_some(),
+                    got.is_some(),
+                    "doc={doc_id} words={words:?} mode={mode:?} 剪枝结论与整篇复核不一致"
+                );
+            }
+        }
+
+        // 剪枝必须真的生效：只出现在末块的词，通过布隆的块数要远小于总块数。
+        let mut pid = 0u32;
+        let mut best = 0usize;
+        for d in 0..seg.index.doc_count() {
+            let p = seg.index.doc_print_id(d).unwrap();
+            let len = seg.index.text_for_print(p).unwrap().len();
+            if len > best {
+                best = len;
+                pid = p;
+            }
+        }
+        let blocks = seg.index.print_block_count(pid).unwrap() as usize;
+        assert!(best > 1_000_000, "测试用语料必须 ≥1MB，实际 {best} 字节");
+        assert!(blocks > 10, "1.5MB 正文应切成多块，实际 {blocks}");
+        let blooms = seg.index.print_block_blooms(pid).unwrap().unwrap();
+        let grams = analyze_query_grams("末块命中词丙");
+        let passed = (0..blocks)
+            .filter(|&b| bloom_may_contain_all(&blooms[b], &grams))
+            .count();
+        assert!(
+            passed * 4 <= blocks,
+            "末块词通过布隆的块数 {passed}/{blocks}，剪枝没有起作用"
+        );
+    }
+
+    /// 实测块剪枝相对「整篇解压」的收益：造几篇几十 MB 的巨文档，对比
+    /// 「整篇解压 + 子串查找」与「真正查询（走块剪枝）」的耗时。
+    ///
+    /// `cargo test -p findx2-content --release --lib bench_block_pruning -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_block_pruning_vs_full_decode() {
+        let dir = tempdir().unwrap();
+        let idx = open_or_create(dir.path()).unwrap();
+        let filler = "填充行 数据 data line 0123456789 青松数赋\r\n";
+        // 3 篇 × 约 20MB，目标词只出现在每篇靠后的位置（模拟 SQL/HTML 巨物）。
+        for frn in 1..=3u64 {
+            let mut body = String::with_capacity(20 << 20);
+            while body.len() < 20 << 20 {
+                body.push_str(filler);
+            }
+            body.push_str("末段目标词 企业所得税 汇算清缴");
+            idx.index_doc(&meta(frn, "v"), &body).unwrap();
+        }
+        idx.commit().unwrap();
+
+        let t = std::time::Instant::now();
+        let hits = idx.search_ids("企业所得税", 50).unwrap();
+        let pruned_ms = t.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(hits.len(), 3, "三篇都要命中");
+
+        let crate::ContentIndex::Light(light) = &idx else {
+            panic!("期望轻量引擎")
+        };
+        let state = light.state.read();
+        let seg = state.segments.last().unwrap();
+        let t = std::time::Instant::now();
+        let mut bytes = 0usize;
+        for d in 0..seg.index.doc_count() {
+            bytes += seg.index.text_for_doc(d).unwrap().len();
+        }
+        let full_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "[块剪枝] 3 篇 × 20MB：整篇解压 {bytes} 字节 = {full_ms:.1} ms · 查询（块剪枝）= {pruned_ms:.1} ms · 提速 {:.0}×",
+            full_ms / pruned_ms.max(0.01)
+        );
     }
 }

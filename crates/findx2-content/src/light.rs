@@ -40,29 +40,220 @@ thread_local! {
         ));
 }
 
+/// v2 文本记录魔数。旧格式前 4 字节是 raw_len（上限 128MB），不可能等于这个值，
+/// 所以新旧格式可以在同一份索引里共存，不需要动 manifest 版本。
+const TEXT_RECORD_V2_MAGIC: u32 = 0x4658_5432;
+/// 文本分块大小：每块独立 zstd 压缩，配合块级布隆剪枝，只为「可能命中」的块付解压代价。
+/// 巨文档（实测最大单篇正文 63.6MB、`content:企业所得税` 45 份正文合计 334MB）是内容
+/// 查询慢的唯一根因；分块后一篇 63MB 的文档通常只需解 1–2 个块。
+const TEXT_BLOCK_BYTES: usize = 64 * 1024;
+/// 块窗口向后多看 64 字节：让「起点在本块、终点跨到下一块」的短语仍能完整匹配。
+/// 因此长度不超过 64 字节的查询词可以只靠单块窗口判定。
+const TEXT_BLOCK_EXT: usize = 64;
+/// 只有大文档才建块级布隆：小文档整篇解压本来就是微秒级，给它们建布隆只是白占磁盘。
+/// 阈值取 1MB——真实语料里 1MB 以上的正文才有「解压一次几十毫秒」的代价。
+const TEXT_BLOOM_MIN_DOC: usize = 1 << 20;
+/// 每块布隆位数 ≈ 3 bit / gram。CJK 平均 3 字节一个 char，每 char 一个 char-pair gram，
+/// 所以每 64KB 块约 2.1 万 gram → 8KB 布隆（3 bit/gram）单 gram 假阳性约 24%；
+/// 4 字词要 3 个 pair gram 全部命中，假阳性降到 1.4%，实际几乎只剩真正含词的块要解。
+const TEXT_BLOOM_BYTES: usize = (TEXT_BLOCK_BYTES / 3) / 8;
+const TEXT_BLOOM_HASHES: u64 = 3;
+
+fn bloom_insert(bloom: &mut [u8], h: u64) {
+    let bits = bloom.len() * 8;
+    let mut x = h;
+    for _ in 0..TEXT_BLOOM_HASHES {
+        x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (x >> 29);
+        let bit = ((x >> 20) as usize) % bits;
+        bloom[bit / 8] |= 1 << (bit % 8);
+    }
+}
+
+fn bloom_contains(bloom: &[u8], h: u64) -> bool {
+    let bits = bloom.len() * 8;
+    let mut x = h;
+    for _ in 0..TEXT_BLOOM_HASHES {
+        x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (x >> 29);
+        let bit = ((x >> 20) as usize) % bits;
+        if bloom[bit / 8] & (1 << (bit % 8)) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// 块级剪枝：该块的布隆是否「可能」包含全部给定 gram。布隆没有假阴性，返回 false
+/// 的块一定不含该词，可以安全跳过解压。空布隆（小文档/旧格式）一律视为「可能」。
+pub fn bloom_may_contain_all(bloom: &[u8], grams: &[u64]) -> bool {
+    bloom.is_empty() || grams.is_empty() || grams.iter().all(|g| bloom_contains(bloom, *g))
+}
+
 fn encode_text_record(text: &str) -> Result<Vec<u8>> {
     let raw = text.as_bytes();
+    // 块边界必须落在 UTF-8 字符边界上，否则切片会 panic。
+    let mut bounds: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let mut end = (pos + TEXT_BLOCK_BYTES).min(raw.len());
+        while end < raw.len() && !text.is_char_boundary(end) {
+            end += 1;
+        }
+        bounds.push((pos, end));
+        pos = end;
+    }
+    if bounds.is_empty() {
+        bounds.push((0, 0));
+    }
+    let bloom_bytes = if raw.len() >= TEXT_BLOOM_MIN_DOC {
+        TEXT_BLOOM_BYTES
+    } else {
+        0
+    };
+    let n_blocks = bounds.len();
+    let mut header = Vec::with_capacity(8 + n_blocks * (16 + bloom_bytes));
+    header.extend_from_slice(&TEXT_RECORD_V2_MAGIC.to_le_bytes());
+    header.extend_from_slice(&(n_blocks as u32).to_le_bytes());
+    let mut payload: Vec<u8> = Vec::with_capacity(raw.len() / 2 + 1024);
     TEXT_COMPRESSOR.with(|cell| {
         let mut guard = cell.borrow_mut();
         let (compressor, scratch) = &mut *guard;
-        // compress_bound 约为 raw + raw/128 + 64；预留 1/8 足够且避免额外依赖。
-        let need = raw.len() + raw.len() / 8 + 1024;
-        scratch.clear();
-        if scratch.capacity() < need {
-            scratch.reserve(need);
+        for &(start, end) in &bounds {
+            let block = &raw[start..end];
+            let need = block.len() + block.len() / 8 + 1024;
+            scratch.clear();
+            if scratch.capacity() < need {
+                scratch.reserve(need);
+            }
+            let z_len = compressor
+                .compress_to_buffer(block, scratch)
+                .map_err(|e| Error::Index(format!("light: 文本压缩失败: {e}")))?;
+            let mut bloom = vec![0u8; bloom_bytes];
+            if bloom_bytes > 0 {
+                let mut win_end = (end + TEXT_BLOCK_EXT).min(raw.len());
+                while win_end < raw.len() && !text.is_char_boundary(win_end) {
+                    win_end += 1;
+                }
+                for g in analyze_grams_inner(&text[start..win_end], true) {
+                    bloom_insert(&mut bloom, g);
+                }
+            }
+            header.extend_from_slice(&(z_len as u32).to_le_bytes());
+            header.extend_from_slice(&(block.len() as u32).to_le_bytes());
+            header.extend_from_slice(&crc32fast::hash(block).to_le_bytes());
+            header.extend_from_slice(&(bloom_bytes as u32).to_le_bytes());
+            header.extend_from_slice(&bloom);
+            payload.extend_from_slice(&scratch[..z_len]);
         }
-        let z_len = compressor
-            .compress_to_buffer(raw, scratch)
-            .map_err(|e| Error::Index(format!("light: 文本压缩失败: {e}")))?;
-        let mut out = Vec::with_capacity(8 + z_len);
-        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-        out.extend_from_slice(&crc32fast::hash(raw).to_le_bytes());
-        out.extend_from_slice(&scratch[..z_len]);
-        Ok(out)
-    })
+        Ok::<(), Error>(())
+    })?;
+    header.extend_from_slice(&payload);
+    Ok(header)
+}
+
+#[derive(Clone, Copy)]
+struct BlockEntry {
+    comp_len: usize,
+    raw_len: usize,
+    crc: u32,
+    bloom_off: usize,
+    bloom_len: usize,
+    payload_off: usize,
+}
+
+/// v2 文本记录读视图（零拷贝）。
+struct TextRecordV2<'a> {
+    entries: Vec<BlockEntry>,
+    record: &'a [u8],
+}
+
+impl<'a> TextRecordV2<'a> {
+    fn parse(record: &'a [u8]) -> Option<TextRecordV2<'a>> {
+        if record.len() < 8 {
+            return None;
+        }
+        if u32::from_le_bytes(record[..4].try_into().ok()?) != TEXT_RECORD_V2_MAGIC {
+            return None;
+        }
+        let n_blocks = u32::from_le_bytes(record[4..8].try_into().ok()?) as usize;
+        if n_blocks == 0 || n_blocks > 1 << 20 {
+            return None;
+        }
+        let mut cursor = 8usize;
+        let mut payload_off = 0usize;
+        let mut entries = Vec::with_capacity(n_blocks);
+        for _ in 0..n_blocks {
+            if cursor + 16 > record.len() {
+                return None;
+            }
+            let u32_at = |off: usize| u32::from_le_bytes(record[off..off + 4].try_into().unwrap());
+            let comp_len = u32_at(cursor) as usize;
+            let raw_len = u32_at(cursor + 4) as usize;
+            let crc = u32_at(cursor + 8);
+            let bloom_len = u32_at(cursor + 12) as usize;
+            let bloom_off = cursor + 16;
+            if bloom_off + bloom_len > record.len() {
+                return None;
+            }
+            entries.push(BlockEntry {
+                comp_len,
+                raw_len,
+                crc,
+                bloom_off,
+                bloom_len,
+                payload_off,
+            });
+            payload_off += comp_len;
+            cursor = bloom_off + bloom_len;
+        }
+        if cursor + payload_off > record.len() {
+            return None;
+        }
+        // payload 紧跟在所有块头之后
+        for e in entries.iter_mut() {
+            e.payload_off += cursor;
+        }
+        Some(TextRecordV2 {
+            entries,
+            record,
+        })
+    }
+
+    fn n_blocks(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn bloom(&self, block: usize) -> &[u8] {
+        let e = self.entries[block];
+        &self.record[e.bloom_off..e.bloom_off + e.bloom_len]
+    }
+
+    fn block_bytes(&self, block: usize) -> Result<Vec<u8>> {
+        let e = self.entries[block];
+        let end = e.payload_off + e.comp_len;
+        if end > self.record.len() {
+            return Err(Error::Index("light: 文本块区间非法".into()));
+        }
+        let raw = zstd::stream::decode_all(&self.record[e.payload_off..end])
+            .map_err(|e| Error::Index(format!("light: 文本块解压失败: {e}")))?;
+        if raw.len() != e.raw_len {
+            return Err(Error::Index("light: 文本块长度不符".into()));
+        }
+        if crc32fast::hash(&raw) != e.crc {
+            return Err(Error::Index("light: 文本块 CRC 校验失败".into()));
+        }
+        Ok(raw)
+    }
 }
 
 fn decode_text_record(record: &[u8]) -> Result<String> {
+    if let Some(v2) = TextRecordV2::parse(record) {
+        let mut out: Vec<u8> = Vec::new();
+        for i in 0..v2.n_blocks() {
+            out.extend_from_slice(&v2.block_bytes(i)?);
+        }
+        return String::from_utf8(out)
+            .map_err(|e| Error::Index(format!("light: 文本不是 UTF-8: {e}")));
+    }
     if record.len() < 8 {
         return Err(Error::Index("light: 文本记录过短".into()));
     }
@@ -1104,6 +1295,10 @@ impl LightIndex {
 
     /// 按唯一 print 读取并校验解压文本；相同内容指纹的文档共享这一份文本。
     pub fn text_for_print(&self, print_id: u32) -> Result<String> {
+        decode_text_record(self.print_text_record(print_id)?)
+    }
+
+    fn print_text_record(&self, print_id: u32) -> Result<&[u8]> {
         if print_id >= self.print_count {
             return Err(Error::Index("light: print_id 越界".into()));
         }
@@ -1112,7 +1307,44 @@ impl LightIndex {
         if start > end || end > self.mmap.len() as u64 {
             return Err(Error::Index("light: 文本区间非法".into()));
         }
-        decode_text_record(self.bytes_at(start, (end - start) as usize)?)
+        self.bytes_at(start, (end - start) as usize)
+    }
+
+    /// v2 文本的块数；返回 0 表示旧格式（整篇一块），调用方应回退整篇解压。
+    pub fn print_block_count(&self, print_id: u32) -> Result<u32> {
+        Ok(TextRecordV2::parse(self.print_text_record(print_id)?)
+            .map(|v| v.n_blocks() as u32)
+            .unwrap_or(0))
+    }
+
+    /// 该 print 每块的布隆（小文档为空 vec，表示该块没有布隆、只能直接解压）。
+    pub fn print_block_blooms(&self, print_id: u32) -> Result<Option<Vec<Vec<u8>>>> {
+        let record = self.print_text_record(print_id)?;
+        let Some(v2) = TextRecordV2::parse(record) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            (0..v2.n_blocks()).map(|i| v2.bloom(i).to_vec()).collect(),
+        ))
+    }
+
+    /// 读某块的校验窗口：本块全文 + 后续 64 字节（保证跨块短语能被完整匹配）。
+    pub fn print_block_window(&self, print_id: u32, block: u32) -> Result<String> {
+        let record = self.print_text_record(print_id)?;
+        let v2 = TextRecordV2::parse(record)
+            .ok_or_else(|| Error::Index("light: 非 v2 文本块".into()))?;
+        let block = block as usize;
+        if block >= v2.n_blocks() {
+            return Err(Error::Index("light: 文本块越界".into()));
+        }
+        let mut raw = v2.block_bytes(block)?;
+        if block + 1 < v2.n_blocks() {
+            let next = v2.block_bytes(block + 1)?;
+            let take = next.len().min(TEXT_BLOCK_EXT);
+            raw.extend_from_slice(&next[..take]);
+        }
+        // 窗口尾部可能切断多字节字符：用 lossy 解码即可，替换字符不可能凑成命中。
+        Ok(String::from_utf8_lossy(&raw).into_owned())
     }
 
     pub fn text_for_doc(&self, doc_id: u32) -> Result<String> {
@@ -1474,5 +1706,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 分块编码必须无损，且块边界跨在 UTF-8 字符中间时不能 panic、也不能丢字。
+    #[test]
+    fn text_record_blocks_roundtrip_and_legacy_records_still_decode() {
+        // 构造一段正文，让 64KB 块边界正好落在多字节字符内部（'青' 的 3 个字节中间）。
+        let mut text = "a".repeat(TEXT_BLOCK_BYTES - 2);
+        text.push_str("青松数赋跨块短语");
+        text.push_str(&"b".repeat(TEXT_BLOCK_BYTES + 4096));
+        let record = encode_text_record(&text).unwrap();
+        let v2 = TextRecordV2::parse(&record).unwrap();
+        assert!(v2.n_blocks() >= 2, "多块编码，实际 {}", v2.n_blocks());
+        assert_eq!(decode_text_record(&record).unwrap(), text);
+
+        // 大文档才带块级布隆；小文档不建布隆（省磁盘）。
+        let big_bloom = encode_text_record(&"x".repeat(TEXT_BLOOM_MIN_DOC + 1)).unwrap();
+        let big = TextRecordV2::parse(&big_bloom).unwrap();
+        assert!(!big.bloom(0).is_empty(), "≥1MB 正文应带块布隆");
+        let small_bloom = encode_text_record("青松数赋").unwrap();
+        let small = TextRecordV2::parse(&small_bloom).unwrap();
+        assert!(small.bloom(0).is_empty(), "小文档不该建布隆");
+
+        // 旧格式（raw_len + crc + 整篇 zstd）必须继续可读，否则老段全部失效。
+        let raw = "旧格式正文 青松数赋".as_bytes();
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        legacy.extend_from_slice(&crc32fast::hash(raw).to_le_bytes());
+        legacy.extend_from_slice(&zstd::stream::encode_all(raw, 1).unwrap());
+        assert_eq!(decode_text_record(&legacy).unwrap(), "旧格式正文 青松数赋");
+    }
+
+    /// 块级布隆不能有假阴性：正文里真实出现的词，至少有一个块会通过布隆判定。
+    #[test]
+    fn block_bloom_never_prunes_the_block_that_contains_the_word() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bloom.fxlight");
+        // 1MB 以上正文（才有块级布隆），目标词放在开头、中部、结尾三个位置。
+        let mut text = String::from("开头命中词甲\n");
+        while text.len() < 400_000 {
+            text.push_str("填充内容。");
+        }
+        text.push_str("\n边界命中词乙\n");
+        while text.len() < 1_100_000 {
+            text.push_str("填充内容。");
+        }
+        text.push_str("\n结尾命中词丙\n");
+        let mut builder = LightIndexBuilder::new();
+        builder.add_document(1, &text).unwrap();
+        builder.finish(&path).unwrap();
+        let index = LightIndex::open(&path).unwrap();
+        let pid = index.doc_print_id(0).unwrap();
+        let n = index.print_block_count(pid).unwrap();
+        assert!(n >= 3, "2MB 正文应切成多块，实际 {n}");
+        let blooms = index.print_block_blooms(pid).unwrap().unwrap();
+        assert_eq!(blooms.len(), n as usize);
+        for word in ["开头命中词甲", "边界命中词乙", "结尾命中词丙"] {
+            let grams = analyze_query_grams(word);
+            let hit_blocks: Vec<usize> = (0..n as usize)
+                .filter(|&b| bloom_may_contain_all(&blooms[b], &grams))
+                .collect();
+            assert!(!hit_blocks.is_empty(), "{word} 被布隆全部剪掉了（假阴性）");
+            // 通过布隆的块窗口里必须真的能找到该词，证明剪枝不误判。
+            let found = hit_blocks.iter().any(|&b| {
+                index
+                    .print_block_window(pid, b as u32)
+                    .unwrap()
+                    .contains(word)
+            });
+            assert!(found, "{word} 布隆通过但窗口里找不到");
+        }
+        assert!(blooms.iter().filter(|b| {
+            !b.is_empty()
+        })
+        .count()
+            == n as usize);
     }
 }
