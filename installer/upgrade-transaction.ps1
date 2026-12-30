@@ -8,6 +8,7 @@ param(
  [int]$InstallService=0,[int]$TimeoutSeconds=12,[int]$ServiceStopSeconds=0,[int]$AddPath=0,[string]$UninstallKey,[string]$GroupRoot,[string]$DesktopRoot,[int]$CreateGroup=0,
  [string]$TestVolumeImage='',
  [string]$InstallerLogPath='',
+ [string]$ResultPath='',
  [switch]$TestBuild,[switch]$QuitReporter,[string]$QuitReport,[ValidateSet('none','backup','health','stop-timeout','interrupt-after-copy','post-platform')][string]$Fault='none'
 )
 Set-StrictMode -Version Latest
@@ -40,6 +41,9 @@ function Write-FxTxBootstrapFailure($Record){
     [IO.File]::WriteAllText($QuitReport,($payload|ConvertTo-Json -Compress),$utf8)
    }
   }
+  if($ResultPath){
+   try{[IO.File]::WriteAllText([IO.Path]::GetFullPath($ResultPath),'1',[Text.UTF8Encoding]::new($false))}catch{}
+  }
  }catch{}
 }
 try{
@@ -61,6 +65,21 @@ function Save-State {
  if([IO.File]::Exists($dest)){[IO.File]::Replace($temp,$dest,(Join-Path $TransactionRoot ('journal.previous.'+[guid]::NewGuid().ToString('N')+'.json')))}else{[IO.File]::Move($temp,$dest)}
 }
 function Set-State([string]$name){$script:s.state=$name;Save-State}
+$script:progressPath=''
+$script:resultPath=$ResultPath
+function Write-TxPhaseResult([int]$code){
+ if(-not $script:resultPath){return}
+ try{[IO.File]::WriteAllText([IO.Path]::GetFullPath($script:resultPath),[string]$code,[Text.UTF8Encoding]::new($false))}catch{}
+}
+function Write-TxProgress([int]$percent,[string]$stage){
+ if(-not $script:progressPath){return}
+ $text="$percent`r`n$stage`r`n"
+ try{
+  $tmp=$script:progressPath+'.tmp'
+  [IO.File]::WriteAllText($tmp,$text,[Text.UTF8Encoding]::new($false))
+  if([IO.File]::Exists($script:progressPath)){[IO.File]::Replace($tmp,$script:progressPath,$script:progressPath+'.bak');[IO.File]::Delete($script:progressPath+'.bak')}else{[IO.File]::Move($tmp,$script:progressPath)}
+ }catch{try{[IO.File]::WriteAllText($script:progressPath,$text,[Text.UTF8Encoding]::new($false))}catch{}}
+}
 function Get-InstallerOwner {
  $parent=(Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
  $p=Get-Process -Id $parent -ErrorAction Stop
@@ -602,6 +621,7 @@ function Wait-NewServiceReady {
 }
 function Invoke-Rollback {
  if($script:s.state -eq 'committed' -or $script:s.state -eq 'rolled_back'){return}
+ Write-TxProgress 90 '升级未完成，正在回滚到升级前版本'
  if($script:s.backupVerified){
   # An existing originally-running service may now be the candidate writer.
   # Obtain its own fresh receipt before restoring ANY old files; never overwrite
@@ -646,11 +666,13 @@ function Invoke-Rollback {
    if(Get-CimInstance Win32_Service -Filter ("Name='"+$script:s.serviceName+"'")){throw 'Transaction service deletion not confirmed'}
   }
   Set-State 'restoring'
+  Write-TxProgress 95 '正在恢复升级前文件'
   $null=Restore-FxTxVerifiedBackup (Join-Path $TransactionRoot 'backup') (Join-Path $TransactionRoot 'failed-new')
   Set-State 'restoration_verified'
  }
  if($script:s.platform){Restore-FxTxPlatform $script:s.platform (Join-Path $TransactionRoot 'failed-shortcuts')}
  Restore-OriginalRuntime; Set-State 'rolled_back'
+ Write-TxProgress 100 '已回滚到升级前版本'
 }
 if($Phase -eq 'RequestQuit'){
  $root=Get-FxTxPath $InstallRoot
@@ -665,6 +687,7 @@ if($Phase -eq 'RequestQuit'){
 }
 try{
  $TransactionRoot=Get-FxTxPath $TransactionRoot
+ $script:progressPath=Join-Path $TransactionRoot 'progress.txt'
  $script:leaseStore=if($TestBuild){Join-Path ([IO.Path]::GetDirectoryName($TransactionRoot)) '.findx-upgrade-store'}else{[IO.Path]::GetDirectoryName($TransactionRoot)}
  if($Phase -eq 'Prepare'){
   $roots=[ordered]@{app=(Get-FxTxPath $InstallRoot);data=(Get-FxTxPath $DataRoot);nativeConfig=(Get-FxTxPath $NativeConfigRoot);legacyConfig=(Get-FxTxPath $LegacyConfigRoot)}
@@ -679,6 +702,7 @@ try{
   if(Test-Path -LiteralPath (Join-Path $TransactionRoot 'journal.json')){throw 'Unfinished/existing transaction requires recovery, not overwrite'}
   if(Test-Path -LiteralPath $TransactionRoot){throw 'Transaction root must be new; prior evidence retained'}
   Set-FxTxPrivateDirectory $TransactionRoot
+  Write-TxProgress 3 '正在检查升级环境'
   $effectiveScm=if($ServiceStopSeconds -gt 0){$ServiceStopSeconds}else{$TimeoutSeconds}
   $script:s=[pscustomobject]@{schema=2;installerOwner=$null;state='created';roots=[pscustomobject]$roots;serviceName=$ServiceName;pipeName=$PipeName;expectedVersion=$ExpectedVersion;installService=($InstallService -eq 1);timeoutSeconds=$TimeoutSeconds;serviceStopSeconds=$effectiveScm;testVolume='C:';ownedTestVolume=$false;testBuild=[bool]$TestBuild;fault=$Fault;platform=$null;backupVerified=$false;createdService=$false;candidateServiceStarted=$false;terminalHandoff=$null;original=[pscustomobject]@{serviceExists=$false;serviceRunning=$false;guiRunning=$false;guiStopped=$false;guiExitRequested=$false;serviceCommand='';serviceStartMode=''};error=''}
   $script:lock=[IO.File]::Open((Join-Path $TransactionRoot 'phase.lock'),'OpenOrCreate','ReadWrite','None')
@@ -699,6 +723,7 @@ try{
    if($vol.FileSystem -ne 'NTFS' -or $vol.FileSystemLabel -notmatch '^FXTX[0-9A-F]{8}$'){throw 'Owned NTFS label mismatch'}
    $script:s.testVolume=([string]$parts[0].DriveLetter)+':';$script:s.ownedTestVolume=$true
   }
+  Write-TxProgress 5 '正在检查升级锁'
   Save-State;Enter-InstallerLease
   $svc=Get-ExactService
   if($svc){$script:s.original.serviceExists=$true;$script:s.original.serviceRunning=($svc.State -eq 'Running');$script:s.original.serviceCommand=$svc.PathName;$script:s.original.serviceStartMode=$svc.StartMode;if($svc.State -notin @('Running','Stopped')){throw 'Service in transition; unchanged'}}
@@ -711,8 +736,10 @@ try{
   foreach($p in $roots.Values){if([IO.Path]::GetPathRoot($p) -ine [IO.Path]::GetPathRoot($TransactionRoot)){throw 'Cross-volume atomic recovery is unsupported; refused before replacement'}}
   # Quit the installed GUI before touching the service. 2.5.5 uses the shipped
   # tray caption; quitting does not itself stop the index service.
+  Write-TxProgress 10 '正在关闭 FindX 程序'
   Request-NormalGuiExit
   if($script:s.original.serviceRunning){
+   Write-TxProgress 25 '正在停止索引服务'
    # --version only proves this image is findx2-service. It is not a protocol2
    # receipt and is not compared to the installer version. Authenticated
    # capabilities choose the strict receipt. Source errors or metadata that is
@@ -722,6 +749,7 @@ try{
   }
   Enable-FxTxFullSecurity
   Set-State 'quiesced'
+  Write-TxProgress 40 '正在准备升级备份'
   $links=@();if($CreateGroup -eq 1){$links+=@(Join-Path $GroupRoot 'FindX.lnk');$links+=@(Join-Path $GroupRoot '卸载 FindX.lnk')};if($DesktopRoot){$links+=@(Join-Path $DesktopRoot 'FindX.lnk')}
   if($script:s.testBuild){foreach($link in $links){if(-not (Get-FxTxPath $link).StartsWith($allowed+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Test shortcut outside runner temp'}}}
   $script:s.platform=Get-FxTxPlatformSnapshot $UninstallKey $ServiceName $links $roots.app ($AddPath -eq 1);Save-State
@@ -730,8 +758,10 @@ try{
   # Reserve a second old-set copy for rollback, plus bounded candidate staging.
   $dataEstimate=Get-FxTxInventory ([ordered]@{data=$map.data})
   $candidateBytes=[decimal]$dataEstimate.bytes + 536870912
+  Write-TxProgress 55 '正在备份现有程序与数据'
   $null=New-FxTxVerifiedBackup $map (Join-Path $TransactionRoot 'backup') -CandidateBytes $candidateBytes -AdministratorsOnly
   $script:s.backupVerified=$true;Set-State 'backup_verified'
+  Write-TxProgress 70 '备份完成，准备安装新版本'
  }else{
   $script:lock=[IO.File]::Open((Join-Path $TransactionRoot 'phase.lock'),'Open','ReadWrite','None')
   $script:s=Get-Content -LiteralPath (Join-Path $TransactionRoot 'journal.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -739,12 +769,14 @@ try{
   Assert-FxTxPrivateDirectory $TransactionRoot;Assert-InstallerLease
   if($script:s.schema -ne 2){throw 'Unsupported transaction schema'}
   if($Phase -eq 'Verify'){
+   Write-TxProgress 72 '正在校验安装文件与索引'
    if($script:s.state -ne 'backup_verified'){throw 'Invalid verification transition'}
    Set-State 'installed'
    $gui=Join-Path $script:s.roots.app 'FindX.exe'
    if(-not [IO.File]::Exists($gui) -or (Get-Item -LiteralPath $gui).VersionInfo.ProductVersion -ne $script:s.expectedVersion){throw 'Installed GUI version mismatch'}
    # Never start a candidate writer before stored data and backup validate.
    Verify-PayloadAndIndex
+   Write-TxProgress 82 '正在启动索引服务'
    if($script:s.installService -and -not $script:s.original.serviceExists){
     # Registration is exact-name and happens ONLY after verified backup/file copy.
     $exe=Join-Path $script:s.roots.app 'findx2-service.exe'
@@ -812,6 +844,7 @@ try{
      }
     }
    }
+   Write-TxProgress 92 '正在校验程序健康状态'
    Verify-GuiHealth
    if($script:s.fault -eq 'health'){if($script:s.testBuild){[IO.File]::WriteAllText((Join-Path $script:s.roots.data 'index.bin'),'deliberately damaged CI fixture only')};throw 'Injected CI post-copy health failure'}
    Apply-FxTxPlatformPath $script:s.platform
@@ -825,11 +858,13 @@ try{
     throw 'Injected CI failure after actual PATH and shortcut changes'
    }
    Set-State 'health_verified'
+   Write-TxProgress 96 '升级校验完成'
   }elseif($Phase -eq 'Commit'){
    if($script:s.state -ne 'health_verified'){throw 'Cannot commit without verified health'}
-   Set-State 'committed';if($script:s.original.guiRunning -and $script:s.original.guiExitRequested -and @(Get-InstalledGui).Count -eq 0){[IO.File]::WriteAllText((Join-Path $TransactionRoot 'restart-original-user-gui.flag'),(Join-Path $script:s.roots.app 'FindX.exe'))}
+   Set-State 'committed';Write-TxProgress 100 '升级完成'if($script:s.original.guiRunning -and $script:s.original.guiExitRequested -and @(Get-InstalledGui).Count -eq 0){[IO.File]::WriteAllText((Join-Path $TransactionRoot 'restart-original-user-gui.flag'),(Join-Path $script:s.roots.app 'FindX.exe'))}
   }else{Invoke-Rollback}
  }
+ Write-TxPhaseResult 0
  exit 0
 }catch{
  $raw=$_.Exception.ToString()
@@ -856,6 +891,7 @@ try{
   [IO.File]::WriteAllText((Join-Path $TransactionRoot 'failure.detail.txt'),$raw,$utf8)
   if($script:reasonCode){ [IO.File]::WriteAllText((Join-Path $TransactionRoot 'reason.code'),$script:reasonCode,$utf8) }
  }
+ Write-TxPhaseResult 1
  Write-Error $message -ErrorAction Continue
  exit 1
 }finally{if($script:lock){$script:lock.Dispose()}}

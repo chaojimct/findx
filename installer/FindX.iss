@@ -198,6 +198,12 @@ end;
 var
   TxRoot: String;
   TxStarted, TxPrepared, TxCommitted: Boolean;
+  OutputProgressPage: TOutputProgressWizardPage;
+
+procedure InitializeWizard;
+begin
+  OutputProgressPage := CreateOutputProgressPage('正在升级 FindX', '请稍候，升级正在安全进行');
+end;
 
 function TxQuote(const Value: String): String;
 begin
@@ -253,11 +259,9 @@ begin
 #endif
 end;
 
-function TxCall(const Phase: String): Boolean;
+function TxBuildArgs(const Phase: String): String;
 var
   Args, Fault: String;
-  ErrorText: AnsiString;
-  Code: Integer;
 begin
   Args := '-NoProfile -NonInteractive -File ' + TxQuote(ExpandConstant('{tmp}\upgrade-transaction.ps1')) +
     ' -Phase ' + Phase + ' -TransactionRoot ' + TxQuote(TxRoot) +
@@ -287,11 +291,104 @@ begin
     Args := Args + ' -ServiceStopSeconds 180';
 #endif
   end;
+  Result := Args;
+end;
+
+procedure TxLogFailure(const Phase: String);
+var
+  ErrorText: AnsiString;
+begin
+  ErrorText := '';
+  if LoadStringFromFile(TxRoot + '\failure.txt', ErrorText) then
+    Log('FindX transaction ' + Phase + ' failed: ' + String(ErrorText))
+  else
+    Log('FindX transaction ' + Phase + ' failed');
+end;
+
+function TxCall(const Phase: String): Boolean;
+var
+  Args: String;
+  Code: Integer;
+begin
+  Args := TxBuildArgs(Phase);
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
   if not Result then begin
-    ErrorText := '';
-    LoadStringFromFile(TxRoot + '\failure.txt', ErrorText);
-    Log('FindX transaction ' + Phase + ' failed: ' + String(ErrorText));
+    TxLogFailure(Phase);
+  end;
+end;
+
+function TxReadProgress(const FileName: String; var Percent: Integer; var StageText: String): Boolean;
+var
+  Raw: AnsiString;
+  Text, First: String;
+  P, V: Integer;
+begin
+  Result := False;
+  if not LoadStringFromFile(FileName, Raw) then Exit;
+  try
+    Text := Utf8Decode(Raw);
+  except
+    Exit;
+  end;
+  P := Pos(#10, Text);
+  if P <= 0 then Exit;
+  First := Trim(Copy(Text, 1, P - 1));
+  V := StrToIntDef(First, -1);
+  if (V < 0) or (V > 100) then Exit;
+  StageText := Trim(Copy(Text, P + 1, Length(Text)));
+  if StageText = '' then Exit;
+  Percent := V;
+  Result := True;
+end;
+
+function TxCallProgress(const Phase: String): Boolean;
+var
+  Args, ProgressFile, ResultFile, StageText: String;
+  Raw: AnsiString;
+  Code, Percent, LastPercent: Integer;
+  Started, Finished: Boolean;
+begin
+  ProgressFile := TxRoot + '\progress.txt';
+  ResultFile := TxRoot + '\phase-result.txt';
+  DeleteFile(ProgressFile);
+  DeleteFile(ResultFile);
+  Args := TxBuildArgs(Phase) + ' -ResultPath ' + TxQuote(ResultFile);
+  if not WizardSilent then begin
+    OutputProgressPage.SetText('正在准备升级...', '');
+    OutputProgressPage.SetProgress(0, 100);
+    OutputProgressPage.Show;
+  end;
+  Result := False;
+  try
+    Started := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args, '', SW_HIDE, ewNoWait, Code);
+    if not Started then begin
+      Log('FindX transaction ' + Phase + ' could not start');
+      TxLogFailure(Phase);
+      Exit;
+    end;
+    LastPercent := -1;
+    Finished := False;
+    while not Finished do begin
+      if FileExists(ResultFile) then
+        Finished := True
+      else begin
+        if TxReadProgress(ProgressFile, Percent, StageText) and (Percent <> LastPercent) then begin
+          LastPercent := Percent;
+          if not WizardSilent then begin
+            OutputProgressPage.SetText(StageText, '');
+            OutputProgressPage.SetProgress(Percent, 100);
+          end;
+          Log('FindX transaction ' + Phase + ' progress: ' + IntToStr(Percent) + '%');
+        end;
+        Sleep(100);
+      end;
+    end;
+    Raw := '';
+    if LoadStringFromFile(ResultFile, Raw) then
+      Result := Trim(String(Raw)) = '0';
+    if not Result then TxLogFailure(Phase);
+  finally
+    if not WizardSilent then OutputProgressPage.Hide;
   end;
 end;
 
@@ -340,7 +437,7 @@ begin
   ExtractTemporaryFile('transaction-receipt.psm1');
   ExtractTemporaryFile('upgrade-transaction.ps1');
   TxStarted := True;
-  TxPrepared := TxCall('Prepare');
+  TxPrepared := TxCallProgress('Prepare');
   if not TxPrepared then begin
     Result := TxFailureMessage;
 #ifndef TxTestBuild
@@ -358,7 +455,7 @@ begin
 #ifdef TxTestBuild
     if ExpandConstant('{param:TXFAULT|none}') = 'interrupt-after-copy' then TxTestExitProcess(73);
 #endif
-    if not TxCall('Verify') then RaiseException('升级校验未通过，已要求回滚。日志: ' + TxRoot);
+    if not TxCallProgress('Verify') then RaiseException('升级校验未通过，已要求回滚。日志: ' + TxRoot);
     { PATH remains selected behavior, but runs before commit; registration/Run rollback
       values, types and security are captured before replacement. }
     if not TxCall('Commit') then RaiseException('升级提交失败。日志: ' + TxRoot);

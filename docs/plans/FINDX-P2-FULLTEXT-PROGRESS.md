@@ -2072,4 +2072,31 @@ powershell -ExecutionPolicy Bypass -File D:\build\p2-migrate-deploy.ps1
   resync/重建时从 `service.log` 核对「跳过拼音辅库全量重建」日志或新墙钟。
 - **回退点**：`C:\Program Files\FindX\findx2-service.exe.prev` = `3D4CDA5F0A7CEB9F`。
 
-**剩余 P2 收尾项**：WinShun 同机同口径 A/B、安装器进度页、`excluded_count` 差 183 条对账。
+**剩余 P2 收尾项**：WinShun 同机同口径 A/B、`excluded_count` 差 183 条对账。
+
+---
+
+## 2026-12-30 15:33｜安装器进度页：升级准备/校验阶段实时进度
+
+**问题**
+- `installer/FindX.iss` 的 `PrepareToInstall`（关程序、停服务、校验升级锁、备份、停写隔离）和 `ssPostInstall` 的 `Verify`（校验 payload/索引、起服务、等健康）此前都用
+  `Exec(..., ewWaitUntilTerminated)` 同步阻塞，期间安装器窗口完全静止；耗时 3–20s+ 时用户只能看到卡住。
+- 之前新增的 `C:\ProgramData\FindX\deploy-progress.json` 只在 `scripts/deploy-service.ps1` 写，安装器事务链路没有进度文件，安装器也无从展示。
+
+**改动**
+- `installer/upgrade-transaction.ps1`
+  - 新增 `-ResultPath`：Prepare/Verify 阶段正常退出写 `0`、异常退出写 `1`、bootstrap 导入失败也写 `1`，供安装器异步等待完成。
+  - 新增 `Write-TxProgress(percent, stage)`：向事务目录 `progress.txt` 原子写两行 UTF-8（百分比 + 中文阶段文案）。
+  - 关键节点上报进度：检查升级环境 3% → 检查升级锁 5% → 关闭 FindX 程序 10% → 停止索引服务 25% → 准备升级备份 40% → 备份现有程序与数据 55% → 备份完成 70%；Verify 校验安装文件与索引 72% → 启动索引服务 82% → 校验程序健康状态 92% → 升级校验完成 96%；Commit 100%；失败回滚 90% → 恢复文件 95% → 已回滚 100%。
+- `installer/FindX.iss`
+  - 新增 `TOutputProgressWizardPage`（标题「正在升级 FindX」）。
+  - 新增 `TxCallProgress('Prepare'/'Verify')`：`Exec(..., ewNoWait)` 异步启动 PowerShell，每 100ms 读取 `progress.txt`（`Utf8Decode` + `StrToIntDef` 安全解析），实时更新阶段文案和进度条；完成后读 `phase-result.txt` 判定成功/失败；`/VERYSILENT` 下不弹页但仍异步等待结果。
+  - `PrepareToInstall` 改用 `TxCallProgress('Prepare')`，`CurStepChanged(ssPostInstall)` 的 Verify 改用 `TxCallProgress('Verify')`；Commit/Rollback 保持原同步 `TxCall`。
+
+**验证（本机实测）**
+- **Inno 编译**：`ISCC.exe`（Inno Setup 6）对 `installer/FindX.iss` 的 TestBuild 分支（`/DTxTestBuild=1`）和生产分支（`/DUpgradeGatesApproved=1`）均编译成功（35.5s / 35.8s，仅保留既有 Hint 警告）；生成文件已清理。
+- **异步进度协议探针**：用同款 `CreateOutputProgressPage + Exec ewNoWait + progress.txt UTF-8 + phase-result.txt` 最小 Inno 探针实测，`/VERYSILENT` 下 Inno 日志完整记录 `progress=25/50/75/100`，结果文件 `result=1`（成功），退出码 0。
+- **PowerShell 5.1 语法/失败路径**：`upgrade-transaction.ps1` `parse_errors=0`；缺事务目录调用 `-Phase Commit -ResultPath ...` 退出 1 且结果文件正确写 `1`；文件 BOM 保持 `EF BB BF`；`scripts/test-installer-handoff-encoding.ps1` 通过（`isolated-handoff-unit-ok`、`ps51-handoff-encoding-ok 5.1.26100.10068`）。
+- **边界**：未对真实已安装 FindX 执行交互式/静默升级（需 UAC 且会替换生产程序），真实安装器 UI 待用户在场上线验收；现有 `test-installer-native.ps1` 需 CI 隔离夹具/管理员环境，本机未跑。
+
+**剩余 P2 收尾项**：WinShun 同机同口径 A/B、`excluded_count` 差 183 条对账。
