@@ -516,6 +516,28 @@ struct LoadedState {
     key_index: std::sync::OnceLock<KeyIndex>,
 }
 
+/// 内容段是否启用了常驻内存缓存（有任意段以 owned 模式载入即置位）。
+static MEMORY_CACHE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 查询热段允许常驻内存的磁盘字节预算（默认 9 GiB，可用
+/// `FINDX_CONTENT_MEMORY_MB` 覆盖；0 关闭；`FINDX_CONTENT_MEMORY=1/0` 仍兼容）。
+fn content_memory_budget_bytes() -> u64 {
+    match std::env::var("FINDX_CONTENT_MEMORY").ok().as_deref() {
+        Some("0") => return 0,
+        Some("1") => return u64::MAX,
+        _ => {}
+    }
+    let mb = std::env::var("FINDX_CONTENT_MEMORY_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(9 * 1024);
+    mb.saturating_mul(1024 * 1024)
+}
+
+pub(crate) fn memory_cache_active() -> bool {
+    MEMORY_CACHE_ACTIVE.load(Ordering::Relaxed)
+}
+
 /// key → (段号, 段内 doc)；按 key 排序，同 key 多版本时取最大段号（新版本）。
 #[derive(Default)]
 struct KeyIndex {
@@ -807,6 +829,7 @@ pub struct LightContentIndex {
     state: RwLock<LoadedState>,
     pending: Mutex<Pending>,
     commit_lock: Mutex<()>,
+    reload_lock: Mutex<()>,
     writer_released: AtomicBool,
     read_only: bool,
     snippets: Mutex<SnippetCache>,
@@ -866,6 +889,7 @@ impl LightContentIndex {
             state: RwLock::new(state),
             pending: Mutex::new(Pending::default()),
             commit_lock: Mutex::new(()),
+            reload_lock: Mutex::new(()),
             writer_released: AtomicBool::new(read_only),
             read_only,
             snippets: Mutex::new(SnippetCache::new()),
@@ -879,26 +903,73 @@ impl LightContentIndex {
         manifest: LightManifest,
         manifest_path: &Path,
     ) -> Result<LoadedState> {
+        Self::load_state_cached(dir, manifest, manifest_path, None)
+    }
+
+    fn load_state_cached(
+        dir: &Path,
+        manifest: LightManifest,
+        manifest_path: &Path,
+        prev: Option<&[(SegmentDef, Arc<LightIndex>, Arc<SegmentMeta>)]>,
+    ) -> Result<LoadedState> {
         let mut segments = Vec::with_capacity(manifest.segments.len());
+        let total_bytes: u64 = manifest
+            .segments
+            .iter()
+            .map(|def| {
+                fs::metadata(dir.join(&def.file))
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            })
+            .sum();
+        let budget = content_memory_budget_bytes();
+        let in_memory = budget > 0 && total_bytes > 0 && total_bytes <= budget;
+        if in_memory {
+            MEMORY_CACHE_ACTIVE.store(true, Ordering::Relaxed);
+        }
         for def in &manifest.segments {
             let idx_path = dir.join(&def.file);
             let meta_path = dir.join(&def.meta);
-            let index = Arc::new(LightIndex::open(&idx_path)?);
-            let meta = Arc::new(SegmentMeta::open(&meta_path)?);
-            if index.doc_count() != meta.doc_count {
-                return Err(index_err(format!(
-                    "light 段 {} 文档数与元数据不一致 ({} vs {})",
-                    def.id,
-                    index.doc_count(),
-                    meta.doc_count
-                )));
-            }
-            if meta.doc_count != def.docs as u32 {
-                return Err(index_err(format!(
-                    "light 段 {} manifest docs 不一致",
-                    def.id
-                )));
-            }
+            // 增量提交/合并只新增或移除段；未变的段直接复用已打开句柄（内存模式下
+            // 也就是复用同一份常驻字节），绝不能每来一个新 manifest 就把 7GB 重读一遍。
+            let reused = prev.and_then(|segs| {
+                segs.iter()
+                    .find(|(d, _, _)| {
+                        d.id == def.id
+                            && d.file == def.file
+                            && d.meta == def.meta
+                            && d.docs == def.docs
+                            && d.prints == def.prints
+                            && d.bytes == def.bytes
+                    })
+                    .map(|(_, idx, meta)| (idx.clone(), meta.clone()))
+            });
+            let (index, meta) = match reused {
+                Some((index, meta)) => (index, meta),
+                None => {
+                    let index = Arc::new(if in_memory {
+                        LightIndex::open_owned(&idx_path)?
+                    } else {
+                        LightIndex::open(&idx_path)?
+                    });
+                    let meta = Arc::new(SegmentMeta::open(&meta_path)?);
+                    if index.doc_count() != meta.doc_count {
+                        return Err(index_err(format!(
+                            "light 段 {} 文档数与元数据不一致 ({} vs {})",
+                            def.id,
+                            index.doc_count(),
+                            meta.doc_count
+                        )));
+                    }
+                    if meta.doc_count != def.docs as u32 {
+                        return Err(index_err(format!(
+                            "light 段 {} manifest docs 不一致",
+                            def.id
+                        )));
+                    }
+                    (index, meta)
+                }
+            };
             segments.push(LoadedSegment {
                 def: def.clone(),
                 index,
@@ -936,6 +1007,7 @@ impl LightContentIndex {
 
     /// 若磁盘 manifest 的 generation 前进，则刷新只读快照。
     pub fn reload(&self) -> Result<()> {
+        let _reload_guard = self.reload_lock.lock();
         let path = self.dir.join(MANIFEST_FILE);
         let Some(manifest) = load_manifest_file(&path)? else {
             return Ok(());
@@ -947,7 +1019,16 @@ impl LightContentIndex {
         if manifest.generation < gen {
             return Ok(());
         }
-        let new_state = Self::load_state(&self.dir, manifest, &path)?;
+        // 先短暂持读锁把旧段句柄克隆出来，读盘/新段载入期间不阻塞查询；未变段
+        // 直接复用（尤其内存模式不能重复吃一份常驻内存）。
+        let prev: Vec<(SegmentDef, Arc<LightIndex>, Arc<SegmentMeta>)> = {
+            let st = self.state.read();
+            st.segments
+                .iter()
+                .map(|s| (s.def.clone(), s.index.clone(), s.meta.clone()))
+                .collect()
+        };
+        let new_state = Self::load_state_cached(&self.dir, manifest, &path, Some(&prev))?;
         *self.state.write() = new_state;
         Ok(())
     }
@@ -2507,32 +2588,72 @@ fn score_print_pruned(
         .iter()
         .map(|w| normalize_ws(w).trim().to_string())
         .collect();
-    let mut found = vec![false; words.len()];
-    let mut score = 0.0f32;
-    for (b, word_ids) in &candidates {
-        let window = seg.index.print_block_window(print_id, *b)?;
+    let eval_window = |window: &str, word_ids: &[usize], already: u64| -> u64 {
+        let mut mask = 0u64;
         let mut norm: Option<String> = None;
         for &wi in word_ids {
-            if found[wi] {
+            if wi >= 64 || (already >> wi) & 1 != 0 || (mask >> wi) & 1 != 0 {
                 continue;
             }
             let w = words[wi].as_str();
             let wq = norm_words[wi].as_str();
             if !wq.is_empty() && (window.contains(w) || window.contains(wq)) {
-                found[wi] = true;
-                score += 1.0;
+                mask |= 1 << wi;
                 continue;
             }
-            let hay = norm.get_or_insert_with(|| normalize_ws(&window));
+            let hay = norm.get_or_insert_with(|| normalize_ws(window));
             if !wq.is_empty() && hay.contains(wq) {
-                found[wi] = true;
-                score += 1.0;
+                mask |= 1 << wi;
             }
         }
-        if found.iter().all(|f| *f) {
-            break;
+        mask
+    };
+    let found: Vec<bool>;
+    if words.len() <= 64 {
+        // 先看首个候选块：真实命中通常在首块就找全，直接走，不再解码其余块。
+        // 首块没验全（巨文档里常见词散落的布隆伪阳性），其余候选块按 8 块批量
+        // 校验：每批只解析一次 500+ 块头，相邻块（含窗口借用下一块 64 字节）只解一次，
+        // 命中即停。外层 par_iter 已按文档并行，不在这里再嵌套并行（避免重复解压）。
+        let all_mask: u64 = if words.len() >= 64 { u64::MAX } else { (1u64 << words.len()) - 1 };
+        let mut found_mask = 0u64;
+        let mut idx = 0usize;
+        while idx < candidates.len() && found_mask != all_mask {
+            let take = if idx == 0 { 1 } else { 8.min(candidates.len() - idx) };
+            let blocks: Vec<u32> = candidates[idx..idx + take].iter().map(|(b, _)| *b).collect();
+            let windows = seg.index.print_block_windows(print_id, &blocks)?;
+            for (j, (_, word_ids)) in candidates[idx..idx + take].iter().enumerate() {
+                found_mask |= eval_window(&windows[j], word_ids, found_mask);
+            }
+            idx += take;
         }
+        found = (0..words.len()).map(|i| (found_mask >> i) & 1 != 0).collect();
+    } else {
+        let mut f = vec![false; words.len()];
+        for (b, word_ids) in &candidates {
+            let window = seg.index.print_block_window(print_id, *b)?;
+            let mut norm: Option<String> = None;
+            for &wi in word_ids {
+                if f[wi] {
+                    continue;
+                }
+                let w = words[wi].as_str();
+                let wq = norm_words[wi].as_str();
+                if !wq.is_empty() && (window.contains(w) || window.contains(wq)) {
+                    f[wi] = true;
+                    continue;
+                }
+                let hay = norm.get_or_insert_with(|| normalize_ws(&window));
+                if !wq.is_empty() && hay.contains(wq) {
+                    f[wi] = true;
+                }
+            }
+            if f.iter().all(|x| *x) {
+                break;
+            }
+        }
+        found = f;
     }
+    let score = found.iter().filter(|f| **f).count() as f32;
     // 布隆没有假阴性：任何真正出现的词，必然至少让它所在块的布隆通过，且该块窗口
     // （本块 + 后 64 字节，覆盖跨块短语）里能查到（原文或空白/大小写归一后）。
     // 因此「候选块全查完仍没找到」就是真不含，直接判 None，不再退回整篇解压。

@@ -48,6 +48,11 @@ pub fn start_janitor() {
                 if findx2_content::guard::priority_search_active() {
                     continue;
                 }
+                // 内容段常驻内存模式下，EmptyWorkingSet 会把 7GB 私有热页刷回
+                // pagefile/standby，下一次查询重新缺页（正是秒级长尾的来源）；跳过回收。
+                if findx2_content::content_memory_cache_active() {
+                    continue;
+                }
                 LAST_TRIM_MS.store(now, Ordering::Relaxed);
                 findx2_core::mem::trim_working_set();
             }

@@ -89,6 +89,12 @@ pub use index::{
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// 轻量内容段是否已有常驻内存缓存（已加载段被整段读入私有内存）。
+/// 空闲工作集回收会把这些页刷进 pagefile/standby，必须避开。
+pub fn content_memory_cache_active() -> bool {
+    light_store::memory_cache_active()
+}
+
 /// 构建收尾回收所有富文档 worker 池里的空闲常驻进程。
 ///
 /// worker 进程池按需补位：构建结束后清掉空闲 worker 不影响后续增量抽取，

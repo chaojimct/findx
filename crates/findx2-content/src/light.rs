@@ -38,6 +38,10 @@ thread_local! {
             zstd::bulk::Compressor::new(1).expect("init zstd compressor"),
             Vec::new(),
         ));
+    /// 同理复用解压上下文：巨文档逐块校验会连续解压几十个 64KB 块，
+    /// 每块新建流式 Decoder 的固定开销会放大成几十毫秒长尾。
+    static TEXT_DECOMPRESSOR: RefCell<zstd::bulk::Decompressor<'static>> =
+        RefCell::new(zstd::bulk::Decompressor::new().expect("init zstd decompressor"));
 }
 
 /// v2 文本记录魔数。旧格式前 4 字节是 raw_len（上限 128MB），不可能等于这个值，
@@ -255,9 +259,13 @@ impl<'a> TextRecordV2<'a> {
         if end > self.record.len() {
             return Err(Error::Index("light: 文本块区间非法".into()));
         }
-        let raw = zstd::stream::decode_all(&self.record[e.payload_off..end])
-            .map_err(|e| Error::Index(format!("light: 文本块解压失败: {e}")))?;
-        if raw.len() != e.raw_len {
+        let mut raw = vec![0u8; e.raw_len];
+        let written = TEXT_DECOMPRESSOR.with(|cell| {
+            let mut d = cell.borrow_mut();
+            d.decompress_to_buffer(&self.record[e.payload_off..end], &mut raw[..])
+                .map_err(|e| Error::Index(format!("light: 文本块解压失败: {e}")))
+        })?;
+        if written != e.raw_len {
             return Err(Error::Index("light: 文本块长度不符".into()));
         }
         if crc32fast::hash(&raw) != e.crc {
@@ -1107,9 +1115,26 @@ impl LightIndexBuilder {
     }
 }
 
-/// 只读 mmap 打开的轻量段。
+/// 段文件字节承载：默认 mmap；内存模式把整段读入私有内存，避免查询时随机
+/// 访问触发 Windows mmap 页错误（工作集锁串行化后冷查询可达秒级）。
+enum SegmentBytes {
+    Mmap(Mmap),
+    Owned(std::sync::Arc<[u8]>),
+}
+
+impl std::ops::Deref for SegmentBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            SegmentBytes::Mmap(m) => m,
+            SegmentBytes::Owned(v) => v,
+        }
+    }
+}
+
+/// 只读打开的轻量段（mmap 或整段常驻内存）。
 pub struct LightIndex {
-    mmap: Mmap,
+    mmap: SegmentBytes,
     print_count: u32,
     doc_count: u32,
     gram_count: u32,
@@ -1148,6 +1173,20 @@ impl LightIndex {
         }
         let mmap = unsafe { MmapOptions::new().map(&file) }
             .map_err(|e| Error::Io(path.display().to_string(), e))?;
+        Self::from_bytes(path, SegmentBytes::Mmap(mmap), len)
+    }
+
+    /// 整段读入进程私有内存（绕过 mmap 随机页错误）。
+    pub fn open_owned(path: &Path) -> Result<Self> {
+        let data = std::fs::read(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+        let len = data.len() as u64;
+        if len < HEADER_LEN as u64 {
+            return Err(Error::Index("light: 段文件过短".into()));
+        }
+        Self::from_bytes(path, SegmentBytes::Owned(data.into()), len)
+    }
+
+    fn from_bytes(path: &Path, mmap: SegmentBytes, len: u64) -> Result<Self> {
         let bytes: &[u8] = &mmap;
         if &bytes[..8] != MAGIC {
             return Err(Error::Index("light: magic 不匹配".into()));
@@ -1422,6 +1461,39 @@ impl LightIndex {
         }
         // 窗口尾部可能切断多字节字符：用 lossy 解码即可，替换字符不可能凑成命中。
         Ok(String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    /// 批量读取若干块的校验窗口：只解析一次 v2 元数据，同一块（含被当作下一块
+    /// 截取 64 字节的相邻块）只解压一次，避免巨文档逐块校验时反复解析 500+ 块头。
+    pub fn print_block_windows(&self, print_id: u32, blocks: &[u32]) -> Result<Vec<String>> {
+        let record = self.print_text_record(print_id)?;
+        let v2 = TextRecordV2::parse(record)
+            .ok_or_else(|| Error::Index("light: 非 v2 文本块".into()))?;
+        let n = v2.n_blocks();
+        let mut cache: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut out = Vec::with_capacity(blocks.len());
+        for &b in blocks {
+            let bi = b as usize;
+            if bi >= n {
+                return Err(Error::Index("light: 文本块越界".into()));
+            }
+            if !cache.contains_key(&bi) {
+                let raw = v2.block_bytes(bi)?;
+                cache.insert(bi, raw);
+            }
+            let mut window = cache.get(&bi).unwrap().clone();
+            if bi + 1 < n {
+                if !cache.contains_key(&(bi + 1)) {
+                    let next = v2.block_bytes(bi + 1)?;
+                    cache.insert(bi + 1, next);
+                }
+                let next = cache.get(&(bi + 1)).unwrap();
+                let take = next.len().min(TEXT_BLOCK_EXT);
+                window.extend_from_slice(&next[..take]);
+            }
+            out.push(String::from_utf8_lossy(&window).into_owned());
+        }
+        Ok(out)
     }
 
     /// 把文本区整体重写成 v2（64KB 分块 + 块级布隆），其余区段与倒排字节原样保留。
@@ -1982,5 +2054,18 @@ mod tests {
         })
         .count()
             == n as usize);
+        let all: Vec<u32> = (0..n).collect();
+        let batch = index.print_block_windows(pid, &all).unwrap();
+        for b in all {
+            assert_eq!(
+                batch[b as usize],
+                index.print_block_window(pid, b).unwrap(),
+                "批量窗口与单块窗口必须逐字节一致（块 {b}）"
+            );
+        }
+        let odd = index.print_block_windows(pid, &[0, n - 1, 0]).unwrap();
+        assert_eq!(odd[0], batch[0]);
+        assert_eq!(odd[1], batch[(n - 1) as usize]);
+        assert_eq!(odd[2], batch[0]);
     }
 }
