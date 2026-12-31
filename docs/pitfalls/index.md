@@ -89,7 +89,7 @@
 - **两段式启动只替换槽位、不碰持久化指针**：上一代用 `load_from_dir(..., false)` 跳过 CRC 校验以尽快可用；当前代加载完成后仍按原逻辑覆盖 `slot`，不要在早挂上一代时调用 `persist_v6::v6_load` 或改写 `published`。
 - **GPUI `Button` 不在 `gpui_kit::*` 通配里**：需显式 `use gpui_kit::component::button::{Button, ButtonVariants as _};`（`result_table.rs` 曾 E0433）。`on_mouse_down` 双击列头用 `event.click_count == 2` 且 `cx.stop_propagation()` 防止触发列头排序点击。
 - **X2 悬停冻结要区分显示列表与模型列表**：`frozen_results` 存在时 `sync_table` 用快照 hits/more 且跳过 selection/scroll 重置，新结果只写 `self.hits` 并置 `results_pending_while_hovered`；移开悬停再 `sync_table(true)` 清冻结。页脚提示只在 `ViewMode::Search && frozen_results.is_some()` 拼到左侧状态后。
-- **沙箱继承 ACE 让系统 AccessCheck 报 1338**：本机 `C:\Users\Mact\dev\...` 目录继承了 `CodexSandboxUsers` 等 ACE，对其中文件调用 `AccessCheck` 会返回 1338（ERROR_INVALID_SECURITY_DESCR）而非 0 或拒绝；独立 C# 复现确认是系统行为，非 FFI 错误。X8 单测正例改用 `std::env::current_exe()`（构建目录常规 ACL），真实文件仍逐条 fail-closed。C 盘 `tmp-tests` 不可跑 `clone_large_file_in_chunks_stays_byte_identical`（需 ~400 MB，C 仅余 20–30 MB，报 os error 112），大测试临时目录必须指向 D。
+- **沙箱继承 ACE 让系统 AccessCheck 报 1338（旧误判已更正，见文末 2026-12-31 条）**：曾把 `AccessCheck` 的 1338 归因于 `CodexSandboxUsers` 继承 ACE，实际根因是 `GetNamedSecurityInfoW` 只请求 `DACL_SECURITY_INFORMATION`——对带 `SE_DACL_AUTO_INHERITED` 的继承 ACL 文件（占绝大多数）返回的 SD **不带 Owner/Group**，`AccessCheck` 就报 1338。请求 `OWNER|GROUP|DACL` 后同一批文件全部正常放行，与 SID 无关。X8 单测正例曾改用 `std::env::current_exe()`。C 盘 `tmp-tests` 不可跑 `clone_large_file_in_chunks_stays_byte_identical`（需 ~400 MB，C 仅余 20–30 MB，报 os error 112），大测试临时目录必须指向 D。
 - **慢盘上 300 ms 截止过于苛刻**：`terminal_lost_reply_and_expired_original_deadline_keep_committed_seal_and_retry_identity` 在 D 盘慢盘 prepare 300 ms 内偶尔完不成 checkpoint，导致本机 `test-scope` 与 CI Windows 偶发失败；把 prepare 截止放宽到 1500 ms、过期等待改 1600 ms（仍验证“原截止过期后不再回 ACK、已提交封存保留”）后稳定通过。CLI 上 `runtime_lifecycle.rs:1134` 报 checkpoint 超时先考虑此抖动，不要误判功能回归。
 
 ## W11（2.8.6）
@@ -128,3 +128,9 @@
 - **环境阈值不要用进程级 `OnceLock` 缓存**：`FINDX_LIGHT_COMMIT_MB` 曾被 `OnceLock` 固化，并行单测先跑别的轻量构建后会忽略测试设置的 8MiB，造成 `byte_capped_async_commit_keeps_all_docs` 随顺序偶发失败；改为构建器实例字段，测试直接注入实例阈值。
 - **环境布尔开关要识别 `0/false/off/no`**：`FINDX_MFT_DATA_FORCE=0`、`FINDX_NO_MFT_DATA_CACHE=0` 曾分别被 `.is_ok()` / `.is_some()` 误判为开启/停用；服务端统一走 `env_flag_enabled`。
 - **`scripts/clean-stale-target-dirs.ps1` `Measure-Object` 必须限定 `-File -Property Length`**：否则目录对象参与统计会异常，空目录求和为 `$null` 需按 0 处理。
+
+## 2.8.7 X8 调用者校验 1338（2026-12-31）
+- **现象**：WPS 云缓存副本 `...\wps cloud files\...\1-3年级美文晨读.pdf`（entry 14590810）能搜到（带「拼」角标与 snippet），但预览右栏无命中列表/无全文；`content_full_text`/`content_snippets_all` 恒回空，而内容索引里正文（18566 字节）完整存在。同类：`content:绿证` 两个非 WPS entry 的 `content_full_text` 也回 len=0。
+- **根因**：`caller_access.rs::allows_path` 用 `GetNamedSecurityInfoW(..., DACL_SECURITY_INFORMATION, ...)` 只取 DACL；对带 `SE_DACL_AUTO_INHERITED` 的继承 ACL 文件（绝大多数：temp、ProgramData 日志、win.ini、WPS 缓存…）返回的 SD `ownerOff=groupOff=0`，随后 `AccessCheck` 返回 `ok=false, err=1338`。`allows_path` 把“评估失败”当成“无权限”，`caller_allows_entry` 全 false → 6 个内容回包请求统统清空（搜索回包的 snippet 不走该校验，所以「能搜到却看不到正文」）。与 `CodexSandboxUsers` SID、与索引状态均无关（重启服务、重建索引都不解决）。实测：同一 SD 用 `OWNER|GROUP|DACL` 取，`AccessCheck` → `ok=true, granted=0x120089`。
+- **约定**：`GetNamedSecurityInfoW` 必须传 `OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION`（`CALLER_SECURITY_INFO`）。另外 `AccessCheck` 返回 false（报错而非明确拒绝）时兜底：`SetThreadToken(caller)` → `CreateFileW(GENERIC_READ, FILE_SHARE_RW|DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS)` 试开，成功=允许；`DuplicateTokenEx` 需带 `TOKEN_QUERY|TOKEN_IMPERSONATE`。回归测试 `x8_allows_path_handles_inherited_auto_inherited_dacl`（temp 目录建文件校验放行）。
+- **排查备忘**：手写 C# 复现 `AccessCheck` 时若拿到 1338，先 dump SD 头（`ctl` 0x8404 且 `ownerOff=0` 即中招），别再去查 DACL 里的 ACE/SID。

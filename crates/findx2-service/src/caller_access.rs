@@ -32,6 +32,7 @@ mod ffi {
     unsafe extern "system" {
         pub fn ImpersonateNamedPipeClient(pipe: *mut c_void) -> i32;
         pub fn RevertToSelf() -> i32;
+        pub fn SetThreadToken(thread: *mut c_void, token: *mut c_void) -> i32;
         pub fn OpenThreadToken(
             thread: *mut c_void,
             access: u32,
@@ -74,6 +75,15 @@ mod ffi {
         pub fn GetCurrentThread() -> *mut c_void;
         pub fn GetCurrentProcess() -> *mut c_void;
         pub fn LocalFree(p: *mut c_void) -> *mut c_void;
+        pub fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            attrs: *mut c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
     }
     #[repr(C)]
     pub struct GENERIC_MAPPING {
@@ -88,6 +98,9 @@ mod ffi {
 const TOKEN_QUERY: u32 = 0x0008;
 #[cfg(windows)]
 const TOKEN_DUPLICATE: u32 = 0x0002;
+/// 回退通道要 `SetThreadToken` 真模拟调用者去开文件，句柄必须带 TOKEN_IMPERSONATE。
+#[cfg(windows)]
+const TOKEN_IMPERSONATE: u32 = 0x0004;
 #[cfg(windows)]
 const SECURITY_IMPERSONATION: i32 = 2;
 /// AccessCheck 只接受模拟令牌（TokenImpersonation = 2），不能传主令牌。
@@ -97,6 +110,13 @@ const TOKEN_IMPERSONATION: i32 = 2;
 const SE_FILE_OBJECT: i32 = 1;
 #[cfg(windows)]
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+/// 关键：必须 Owner|Group|DACL 一起取。只取 DACL 时，对带 SE_DACL_AUTO_INHERITED 的
+/// 继承 ACL 文件（占绝大多数），GetNamedSecurityInfoW 返回的 SD 不带 Owner/Group，
+/// AccessCheck 会直接报 1338 ERROR_INVALID_SID（实测 win.ini、ProgramData 日志、
+/// WPS 缓存目录等全中招），于是有读权限的调用者被误判为无权限、内容类回包全空。
+/// 带上 Owner/Group 后同一批文件 AccessCheck 均正确返回 granted=0x120089。
+#[cfg(windows)]
+const CALLER_SECURITY_INFO: u32 = 0x0000_0001 | 0x0000_0002 | DACL_SECURITY_INFORMATION;
 /// STANDARD_RIGHTS_READ | FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_READ_EA | SYNCHRONIZE
 #[cfg(windows)]
 const FILE_READ_MASK: u32 = 0x0012_0089;
@@ -107,7 +127,7 @@ fn duplicate_handle(h: *mut std::ffi::c_void) -> Option<CallerToken> {
         let mut primary: *mut std::ffi::c_void = std::ptr::null_mut();
         let ok = ffi::DuplicateTokenEx(
             h,
-            TOKEN_QUERY,
+            TOKEN_QUERY | TOKEN_IMPERSONATE,
             std::ptr::null_mut(),
             SECURITY_IMPERSONATION,
             TOKEN_IMPERSONATION,
@@ -205,7 +225,9 @@ impl CallerToken {
 
 impl CallerToken {
     /// 该 token 是否对 `path` 拥有文件读取权限。
-    /// 路径不存在 / 安全描述符不可读 / AccessCheck 失败均视为无权限。
+    /// 路径不存在 / 安全描述符不可读 / AccessCheck 明确拒绝 → 无权限。
+    /// AccessCheck 自身报错（拿不到结论，不是“被拒绝”）时，用真身判定兜底：
+    /// 模拟调用者去 CreateFileW 试开文件，能打开=有权限。
     #[allow(unused_variables)]
     pub fn allows_path(&self, path: &str) -> bool {
         #[cfg(windows)]
@@ -219,7 +241,7 @@ impl CallerToken {
                 let err = ffi::GetNamedSecurityInfoW(
                     wide.as_ptr(),
                     SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION,
+                    CALLER_SECURITY_INFO,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
@@ -227,7 +249,7 @@ impl CallerToken {
                     &mut sd,
                 );
                 if err != 0 || sd.is_null() {
-                    return false;
+                    return self.open_as_caller(&wide);
                 }
                 let mut map = ffi::GENERIC_MAPPING {
                     generic_read: FILE_READ_MASK,
@@ -251,13 +273,45 @@ impl CallerToken {
                     &mut status,
                 ) != 0;
                 ffi::LocalFree(sd);
-                ok && granted != 0
+                if ok {
+                    return granted != 0;
+                }
+                // AccessCheck 报错：不是“被拒”而是“评估不了” → 真身试开兜底。
+                self.open_as_caller(&wide)
             }
         }
         #[cfg(not(windows))]
         {
             !self.deny && !path.trim().is_empty()
         }
+    }
+
+    /// 回退通道：把调用者令牌挂到当前线程上，直接 CreateFileW 试开（只开不读），
+    /// 开得到就说明它对该文件确有读取权限；随后立刻 RevertToSelf。
+    #[cfg(windows)]
+    unsafe fn open_as_caller(&self, wide: &[u16]) -> bool {
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const FILE_SHARE_ALL: u32 = 0x0000_0007; // READ | WRITE | DELETE
+        const OPEN_EXISTING: u32 = 3;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        if ffi::SetThreadToken(std::ptr::null_mut(), self.raw as *mut std::ffi::c_void) == 0 {
+            return false;
+        }
+        let h = ffi::CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_ALL,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        );
+        let opened = h as isize != -1; // INVALID_HANDLE_VALUE
+        if opened {
+            ffi::CloseHandle(h);
+        }
+        ffi::RevertToSelf();
+        opened
     }
 }
 
@@ -281,8 +335,6 @@ mod tests {
     #[test]
     fn x8_current_token_allows_readable_file_and_denies_missing() {
         // 用当前测试可执行文件做正例：它位于构建目录（常规继承 ACL，当前用户可读）。
-        // 不用 temp_dir：某些受限环境（如 CodexSandbox）给 C 盘临时目录继承了特殊 ACE，
-        // 系统 AccessCheck 对那种 DACL 会直接报 1338，不能代表真实用户文件。
         let exe = std::env::current_exe().expect("测试可执行文件路径");
         let missing = exe
             .parent()
@@ -292,6 +344,24 @@ mod tests {
         assert!(token.allows_path(&exe.to_string_lossy()));
         assert!(!token.allows_path(&missing.to_string_lossy()));
         assert!(!token.allows_path(""));
+    }
+
+    #[test]
+    fn x8_allows_path_handles_inherited_auto_inherited_dacl() {
+        // 回归：带 SE_DACL_AUTO_INHERITED 的继承 ACL 文件（占绝大多数：temp、WPS 缓存、
+        // ProgramData 日志…）如果 GetNamedSecurityInfoW 只取 DACL，返回的 SD 不带
+        // Owner/Group，AccessCheck 直接报 1338 → 被误判成“无权限”→ 预览全空。
+        // 现在必须 OWNER|GROUP|DACL 一起取；AccessCheck 仍有报错时模拟调用者试开兜底。
+        let dir = std::env::temp_dir().join(format!("findx-x8-acl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let f = dir.join("probe.txt");
+        std::fs::write(&f, b"x").expect("写临时文件");
+        let token = CallerToken::current_process().expect("当前进程 token 应可打开");
+        assert!(
+            token.allows_path(&f.to_string_lossy()),
+            "temp 下继承 ACL 的文件应判定为可读"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
