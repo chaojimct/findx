@@ -18,7 +18,7 @@ C 盘曾被 `target/` 下几十个历史任务 staging 目录塞满（192GB，�
 
 ## 可复用库（xdoc：独立仓库）
 
-`xdoc-model` / `xdoc-gpui` / `findx2-pinyin` 已拆到独立仓库
+`xdoc-model` / `xdoc-gpui` / `xdoc-pinyin` 已拆到独立仓库
 **https://github.com/chaojimct/xdoc**；本仓库以 git tag `xdoc-v<libversion>` 依赖它们
 （`Cargo.toml` 里 `git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.2.0"`）。
 

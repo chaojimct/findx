@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-// pinyin 换算全部走 findx2-pinyin（见下方 pub use）；本文件不再直接依赖 pinyin crate。
+// pinyin 换算全部走 xdoc-pinyin（见下方 pub use）；本文件不再直接依赖 pinyin crate。
 use tantivy::postings::Postings;
 use tantivy::schema::Value;
 use tantivy::schema::{Field, IndexRecordOption};
@@ -27,11 +27,11 @@ pub const AUX_INITIALS_SUFFIX: &str = ".pinyin-initials";
 pub const AUX_FULL_SUFFIX: &str = ".pinyin-full";
 
 /// initials 分块：每 N 个音节一切（前缀匹配的粒度）。
-// CHUNK_SYLLABLES / MAX_FULL_CHARS 由 findx2-pinyin 定义并再导出（见上）
+// CHUNK_SYLLABLES / MAX_FULL_CHARS 由 xdoc-pinyin 定义并再导出（见上）
 /// 按 doc 切片的大小（定界内存）。
 pub const DOC_SHARD: u32 = 50_000;
 /// 全拼单篇上限（字符数；病态大文档截断，构建不爆内存）。
-// CHUNK_SYLLABLES / MAX_FULL_CHARS 由 findx2-pinyin 定义并再导出（见上）
+// CHUNK_SYLLABLES / MAX_FULL_CHARS 由 xdoc-pinyin 定义并再导出（见上）
 
 pub fn aux_dir_for(index_bin: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     let mut dir = crate::content_dir_for(index_bin).as_os_str().to_owned();
@@ -99,14 +99,14 @@ pub fn open_aux(index_bin: &std::path::Path) -> (Option<ContentIndex>, Option<Co
     (open_if_compat(&ini, false), open_if_compat(&full, true))
 }
 
-// ── 拼音字母表：已抽到 `findx2-pinyin`（全仓唯一实现）────────────────────────
+// ── 拼音字母表：已抽到 `xdoc-pinyin`（全仓唯一实现）────────────────────────
 //
 // 这段（pinyin_of / plain_ascii / split_pinyin_query / full_text / initials_text
 // / fuzzy_variants / is_pinyin_syllable / pinyin_texts）原先只在这里，导致 GUI
 // 为了预览高亮又复制了一份 `pinyin::ToPinyin` 调用，两边字母表漂移：
 // `plain()` 对 ü 返回 "lü"，而用户输入与索引都是 "lv" → 绿/女/吕/律/旅/略 全族
-// 「搜索能搜到、预览不高亮」。现在只有 `findx2-pinyin` 一份实现，两处共用。
-pub use findx2_pinyin::{
+// 「搜索能搜到、预览不高亮」。现在只有 `xdoc-pinyin` 一份实现，两处共用。
+pub use xdoc_pinyin::{
     full_text, fuzzy_variants, initials_text, is_cjk, is_pinyin_syllable, pinyin_of,
     pinyin_of_fast, pinyin_texts, pinyin_texts_reference, plain_ascii, split_pinyin_query,
     split_pinyin_query_loose, syllables_with_prefix, CHUNK_SYLLABLES, MAX_FULL_CHARS,

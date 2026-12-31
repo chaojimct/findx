@@ -2341,7 +2341,7 @@ impl LightContentIndex {
 
     /// 全拼查询的整词倒排求交（`search_pinyin` 的 `for_full=true` 分支）。
     ///
-    /// 辅库正文的 token 形态（`findx2_pinyin::pinyin_texts`）：音节流 + 2 阶连写 +
+    /// 辅库正文的 token 形态（`xdoc_pinyin::pinyin_texts`）：音节流 + 2 阶连写 +
     /// 3 阶连写。查询的「相邻音节」在索引里就是一个整词 token：
     /// `ma chun tian` → `machuntian`（3 阶）；`ma chun` → `machun`（2 阶）；
     /// `chun` → `chun`（单音节）。直接查 posting 即精确命中（同音相邻音节全收，
@@ -3209,7 +3209,7 @@ fn pinyin_candidates_in_segment(seg: &LoadedSegment, terms: &[String], cap: usiz
 /// n 阶连写 n-gram「连续」求交：`seq = ["ma","chun","tian"]`、n=3 →
 /// 查 `machuntian`（按 3-gram 包含匹配）。
 ///
-/// 辅库里每个位置都写了 2 阶/3 阶连写 gram（见 `findx2_pinyin::pinyin_texts`），
+/// 辅库里每个位置都写了 2 阶/3 阶连写 gram（见 `xdoc_pinyin::pinyin_texts`），
 /// 同时命中即证明音节连续出现——不需要位置信息，也不用为了「相邻」逐篇解压校验
 /// （旧口径上千篇校验 ≈1.5s，候选一多还会被预算截断漏召回：`content:machuntian`
 /// 长期只 8–15 条，而 `content:马春田` 13 条、集合还不一致）。

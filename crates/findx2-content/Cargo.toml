@@ -6,9 +6,9 @@ license.workspace = true
 description = "findx2 全文内容索引 M0 PoC：文本抽取 + tantivy 倒排（与文件名索引解耦）"
 
 [dependencies]
-findx2-pinyin = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.3.0" }
+xdoc-pinyin = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.4.0" }
 # OCR 引擎（RapidOCR ONNX / 后处理）在共享库 xdoc-ocr：动态加载组件目录里的 onnxruntime.dll。
-xdoc-ocr = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.3.0", default-features = false, features = ["rapid-dynamic"] }
+xdoc-ocr = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.4.0", default-features = false, features = ["rapid-dynamic"] }
 calamine = "0.38"
 cfb = "0.10"
 tantivy = "0.27"

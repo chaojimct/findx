@@ -2869,15 +2869,15 @@ fn homophone_fallback_query(q: &ParsedQuery, opt: &SearchOptions) -> Option<Pars
     } else {
         return None;
     };
-    if src.is_empty() || !src.chars().any(findx2_pinyin::is_cjk) {
+    if src.is_empty() || !src.chars().any(xdoc_pinyin::is_cjk) {
         return None;
     }
     let mut py = String::new();
     for ch in src.chars() {
         if ch.is_ascii_alphanumeric() {
             py.push(ch.to_ascii_lowercase());
-        } else if findx2_pinyin::is_cjk(ch) {
-            let (full, _) = findx2_pinyin::pinyin_of(ch)?;
+        } else if xdoc_pinyin::is_cjk(ch) {
+            let (full, _) = xdoc_pinyin::pinyin_of(ch)?;
             py.push_str(full);
         } else {
             return None; // 含符号/空格等：不做同音改写
@@ -6376,7 +6376,7 @@ mod pinyin_fixture_tests {
     fn v_to_umlaut_normalised_to_ascii_lv() {
         // 键盘打不出 ü：索引侧与查询侧统一走 plain_ascii → "lv"。
         // 注意 pinyin_texts 末尾追加了连写 n-gram（`lvzheng`），这里只断言音节前缀部分。
-        let (initials, full) = findx2_pinyin::pinyin_texts("绿证");
+        let (initials, full) = xdoc_pinyin::pinyin_texts("绿证");
         let head: Vec<&str> = full.split(' ').take(2).collect();
         assert_eq!(head, ["lv", "zheng"], "ü 应归一为 v（full={full}）");
         assert!(initials.starts_with("lz"), "initials={initials}");
@@ -6384,10 +6384,10 @@ mod pinyin_fixture_tests {
 
     #[test]
     fn common_word_initials_fixture() {
-        let (ini, full) = findx2_pinyin::pinyin_texts("计算器");
+        let (ini, full) = xdoc_pinyin::pinyin_texts("计算器");
         assert!(ini.starts_with("jsq"), "initials={ini}");
         assert!(full.starts_with("ji suan qi"), "full={full}");
-        let (ini2, full2) = findx2_pinyin::pinyin_texts("微信");
+        let (ini2, full2) = xdoc_pinyin::pinyin_texts("微信");
         assert!(ini2.starts_with("wx"), "initials={ini2}");
         assert!(full2.starts_with("wei xin"), "full={full2}");
     }

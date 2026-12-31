@@ -7,9 +7,9 @@ def validate(root=ROOT, expected=None, require_ready=False):
     workspace=tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))
     version=workspace['workspace']['package']['version']
     if expected and expected != version: errors.append(f'tag/input {expected} != workspace {version}')
-    # 可复用库（findx2-pinyin / xdoc-model / xdoc-gpui）按自己的语义版本走
+    # 可复用库（xdoc-pinyin / xdoc-model / xdoc-gpui）按自己的语义版本走
     # （0.1.0 起步），不跟 App 版本绑定；其余成员必须继承 workspace 版本。
-    LIB_CRATES={'findx2-pinyin','xdoc-model','xdoc-gpui'}
+    LIB_CRATES={'xdoc-pinyin','xdoc-model','xdoc-gpui'}
     lib_versions=set()
     for member in workspace['workspace']['members']:
         data=tomllib.loads((root/member/'Cargo.toml').read_text(encoding='utf8'))

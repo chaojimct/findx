@@ -2957,7 +2957,6 @@ dependencies = [
  "crc32fast",
  "encoding_rs",
  "findx2-core",
- "findx2-pinyin",
  "findx2-windows",
  "image",
  "memmap2",
@@ -2975,6 +2974,7 @@ dependencies = [
  "thiserror 1.0.69",
  "windows 0.62.2",
  "xdoc-ocr",
+ "xdoc-pinyin",
  "zip",
  "zstd 0.13.4",
 ]
@@ -2986,7 +2986,6 @@ dependencies = [
  "chrono",
  "crc32fast",
  "dashmap 5.5.3",
- "findx2-pinyin",
  "findx2-policy",
  "fxhash",
  "getrandom 0.4.3",
@@ -3002,6 +3001,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "xdoc-pinyin",
  "zstd 0.13.4",
 ]
 
@@ -3016,7 +3016,6 @@ dependencies = [
  "findx2-ipc",
  "findx2-mcp",
  "findx2-notify",
- "findx2-pinyin",
  "findx2-policy",
  "flate2",
  "gpui-kit",
@@ -3046,6 +3045,7 @@ dependencies = [
  "windows-core 0.61.2",
  "xdoc-gpui",
  "xdoc-model",
+ "xdoc-pinyin",
  "zip",
 ]
 
@@ -3099,14 +3099,6 @@ dependencies = [
  "serde",
  "serde_json",
  "windows 0.61.3",
-]
-
-[[package]]
-name = "findx2-pinyin"
-version = "0.3.0"
-source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.3.0#fb1cdd98b4c5bb3fae0bcc72b327fb2f06acd675"
-dependencies = [
- "pinyin",
 ]
 
 [[package]]
@@ -12200,8 +12192,8 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xdoc-gpui"
-version = "0.3.0"
-source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.3.0#fb1cdd98b4c5bb3fae0bcc72b327fb2f06acd675"
+version = "0.4.0"
+source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.4.0#381256dd08b4df68f1a68f42a432cb95522619e8"
 dependencies = [
  "gpui-kit",
  "image",
@@ -12210,13 +12202,12 @@ dependencies = [
 
 [[package]]
 name = "xdoc-model"
-version = "0.3.0"
-source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.3.0#fb1cdd98b4c5bb3fae0bcc72b327fb2f06acd675"
+version = "0.4.0"
+source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.4.0#381256dd08b4df68f1a68f42a432cb95522619e8"
 dependencies = [
  "calamine",
  "cfb",
  "encoding_rs",
- "findx2-pinyin",
  "hayro",
  "image",
  "pulldown-cmark",
@@ -12224,13 +12215,14 @@ dependencies = [
  "rdocx",
  "rdocx-oxml",
  "rwml",
+ "xdoc-pinyin",
  "zip",
 ]
 
 [[package]]
 name = "xdoc-ocr"
-version = "0.3.0"
-source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.3.0#fb1cdd98b4c5bb3fae0bcc72b327fb2f06acd675"
+version = "0.4.0"
+source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.4.0#381256dd08b4df68f1a68f42a432cb95522619e8"
 dependencies = [
  "image",
  "objc2 0.6.5",
@@ -12239,6 +12231,14 @@ dependencies = [
  "serde",
  "windows 0.62.2",
  "xdoc-model",
+]
+
+[[package]]
+name = "xdoc-pinyin"
+version = "0.4.0"
+source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.4.0#381256dd08b4df68f1a68f42a432cb95522619e8"
+dependencies = [
+ "pinyin",
 ]
 
 [[package]]

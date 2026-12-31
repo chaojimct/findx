@@ -10,11 +10,11 @@
 
 ## [Unreleased] - 2026-12-31
 
-### 共用 xdoc 0.3.0：OCR 引擎与字格选区统一
+### 共用 xdoc 0.4.0：OCR 引擎与字格选区统一
 
 - **OCR 引擎抽出**：`findx2-content` 的 RapidOCR 调用改走独立仓库的 `xdoc-ocr`（`rapid-dynamic` 动态加载组件目录 `onnxruntime.dll`），不再在本仓库内嵌 `rapidocr-core` 适配代码；对外接口（`ocr`/`ocr_rgb`/`ocr_bytes`/`warm_up` 等）保持兼容。
 - **PDF 文本层选区共用实现**：`findx2-gui-native::pdf_text` 改为 `xdoc-model::text_select` 的薄封装（按字符分宽、盒内定位、拖选更新、选区文本拼接与中文无空格规则），与 ClipX OCR 选区共用同一套字格算法与单测。
-- **依赖同步**：`findx2-pinyin`/`xdoc-model`/`xdoc-gpui` 升级到 `xdoc-v0.3.0`。
+- **依赖同步**：xdoc 四库升级到 `xdoc-v0.4.0`；拼音库 `findx2-pinyin` 更名为 `xdoc-pinyin`（代码引用 `xdoc_pinyin`），`xdoc-model`、`xdoc-ocr`、`xdoc-gpui` 同版本 0.4.0。
 
 ## [2.8.8] - 2026-12-31
 
