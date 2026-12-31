@@ -2816,6 +2816,7 @@ fn mft_data_force_enabled() -> bool {
     env_flag_enabled(std::env::var("FINDX_MFT_DATA_FORCE").ok().as_deref())
 }
 
+#[cfg(windows)]
 fn mft_data_cache_reusable(root: &str, path: &Path) -> bool {
     let Ok(md) = std::fs::metadata(path) else {
         return false;
@@ -2847,11 +2848,22 @@ fn mft_data_cache_reusable(root: &str, path: &Path) -> bool {
     findx2_windows::mft_cache_usn_reusable(header.usn_journal_id, header.usn_next, id, first, next)
 }
 
+#[cfg(not(windows))]
+fn mft_data_cache_reusable(_root: &str, _path: &Path) -> bool {
+    false
+}
+
+#[cfg(windows)]
 fn mft_data_cache_disabled() -> bool {
     findx2_windows::mft_data_cache_env_disabled(
         std::env::var("FINDX_MFT_RAW").ok().as_deref(),
         env_flag_enabled(std::env::var("FINDX_NO_MFT_DATA_CACHE").ok().as_deref()),
     )
+}
+
+#[cfg(not(windows))]
+fn mft_data_cache_disabled() -> bool {
+    false
 }
 
 fn mft_data_cache_needs_build(letter: u8) -> bool {
@@ -4776,6 +4788,7 @@ mod fingerprint_tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn mft_data_cache_reusable_rejects_invalid_file_without_allocating_entries() {
         let case = tempfile::tempdir().unwrap();
         let path = case.path().join("mft-data-Z.bin");
