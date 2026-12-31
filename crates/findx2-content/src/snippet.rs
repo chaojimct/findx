@@ -71,13 +71,102 @@ fn escape(s: &str) -> String {
     o
 }
 
+/// 拼音查询词 → 「每个汉字一段约束」的序列（与检索侧切分/前缀展开同口径）。
+///
+/// 词元语义（对齐 service `classify_token` / `light_store::pinyin_full_lookup`）：
+/// - 完整音节（`ma` / `chun`）：该字拼音相等（含模糊音）；
+/// - 首字母（混写 `mchuntian` 的 `m`、纯首字母串 `mct` 的每个字母）：拼音以该字母开头；
+/// - 半截尾音（`machunti` 的 `ti`）：按前缀匹配（`tian` 也命中）；
+/// - 多音节查询的末音节即使完整也按前缀（检索侧 k≥2 时末位一律前缀展开）；
+/// - 纯英文词（`config` / `rust`）：返回 None，不做拼音对齐。
+struct PinyinUnit {
+    text: String,
+    /// true = 前缀匹配（该字拼音以 text 开头）；false = 整个音节相等（含模糊音）。
+    prefix: bool,
+}
+
+fn pinyin_query_units(q: &str) -> Option<Vec<PinyinUnit>> {
+    use crate::pinyin_aux::{is_pinyin_syllable, split_pinyin_query, split_pinyin_query_loose};
+    if q.len() < 2 || !q.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    if is_pinyin_syllable(q) || (q.contains('v') && is_pinyin_syllable(&q.replace('v', "u"))) {
+        // 单音节（`ma` / `zang`）：整个音节相等 + 模糊音，不放大成 mai/man/mang。
+        // ü 音节在音节表里写作 u（`lue`/`nue`），`pinyin_of` 给的是 v 写法（`lve`/`nve`），
+        // 两种写法都按单音节精确对齐（`content:lve` → 略）。
+        return Some(vec![PinyinUnit {
+            text: q.to_string(),
+            prefix: false,
+        }]);
+    }
+    let mut raw: Vec<String> = Vec::new();
+    match split_pinyin_query(q).or_else(|| split_pinyin_query_loose(q)) {
+        Some((heads, tail)) => {
+            raw.extend(heads);
+            if !tail.is_empty() {
+                split_tail_units(&tail, &mut raw);
+            }
+        }
+        None => {
+            // 纯首字母串（`mct` / `bpmf`）：逐字母都按「拼音以该字母开头」。
+            if q.len() <= 12 && !q.chars().any(|c| "aeiouv".contains(c)) {
+                raw.extend(q.chars().map(|c| c.to_string()));
+            } else {
+                return None;
+            }
+        }
+    }
+    let k = raw.len();
+    if k == 0 {
+        return None;
+    }
+    Some(
+        raw.into_iter()
+            .enumerate()
+            .map(|(i, u)| {
+                // 单字母（首字母/尾字母）、非音节半截音、以及多音节查询的末音节
+                // 都按前缀匹配（检索侧 `pinyin_full_lookup` 对 k≥2 的末位一律前缀展开）。
+                let prefix = u.len() == 1 || !is_pinyin_syllable(&u) || (i + 1 == k && k >= 2);
+                PinyinUnit { text: u, prefix }
+            })
+            .collect(),
+    )
+}
+
+/// 尾巴切分（与 `light_store::split_tail_into` 同口径）：整段尾巴能作音节前缀就整段收下
+/// （`ti` / `t` / `chunti`）；否则把能当单字母首字母的前缀逐字母拆开，余下仍是前缀
+/// （`ct` → c + t；`cti` → c + ti）。
+fn split_tail_units(tail: &str, out: &mut Vec<String>) {
+    use crate::pinyin_aux::syllables_with_prefix;
+    let bytes = tail.as_bytes();
+    let is_prefix = |s: &str| !syllables_with_prefix(s).is_empty();
+    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_lowercase()) || is_prefix(tail) {
+        out.push(tail.to_string());
+        return;
+    }
+    for i in 1..bytes.len() {
+        let head_ok = bytes[..i]
+            .iter()
+            .all(|b| is_prefix(&(*b as char).to_string()));
+        if head_ok && is_prefix(&tail[i..]) {
+            for b in &bytes[..i] {
+                out.push((*b as char).to_string());
+            }
+            out.push(tail[i..].to_string());
+            return;
+        }
+    }
+    out.push(tail.to_string());
+}
+
 /// 拼音对齐 spans（字节区间，文档序）：ascii 拼音词 → 原文 CJK 字串。
 /// 只在字面 spans 为空时调用（辅库拼音命中行）；扫描定界在正文前 1MB，
 /// 超界无命中返回空（调用方走头部预览，与过去行为一致）。
-/// 对齐口径与辅库查询一致：单音节全拼（`ma`）/ 连写全拼（`machuntian`，
-/// 半截尾巴按前缀）/ 首字母串（`mct`，长度≥2）。
+/// 覆盖全形态：单音节（`ma`）/ 连写全拼（`machuntian`）/ 混写（`mchuntian` =
+/// `m`+`chun`+`tian`、`mctian` = `m`+`c`+`tian`、`mact` = `ma`+`c`+`t`）/
+/// 纯首字母（`mct`）/ 半截尾音（`machunti`）。
 fn pinyin_spans(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
-    use crate::pinyin_aux::{is_cjk, pinyin_of, split_pinyin_query};
+    use crate::pinyin_aux::{is_cjk, pinyin_of};
     const SCAN_BYTES: usize = 1 << 20;
     let mut scan_end = text.len().min(SCAN_BYTES);
     while scan_end > 0 && !text.is_char_boundary(scan_end) {
@@ -88,19 +177,17 @@ fn pinyin_spans(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
         start: usize,
         end: usize,
         plain: &'static str,
-        first: char,
     }
     let mut seq: Vec<Item> = Vec::new();
     for (i, ch) in scan.char_indices() {
         if !is_cjk(ch) {
             continue;
         }
-        if let Some((plain, first)) = pinyin_of(ch) {
+        if let Some((plain, _first)) = pinyin_of(ch) {
             seq.push(Item {
                 start: i,
                 end: i + ch.len_utf8(),
                 plain,
-                first: first.to_ascii_lowercase(),
             });
         }
     }
@@ -108,60 +195,42 @@ fn pinyin_spans(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
         return Vec::new();
     }
     let mut hits: Vec<(usize, usize)> = Vec::new();
-    // 音节相等或互为模糊音即对齐（与辅库查询扩展同口径）。
-    let plain_matches = |plain: &str, syl: &str| {
-        plain == syl || crate::pinyin_aux::fuzzy_variants(syl).contains(&plain)
-    };
     for t in terms {
         let q = t.to_ascii_lowercase();
-        if q.len() < 2 || !q.bytes().all(|b| b.is_ascii_lowercase()) {
+        let Some(units) = pinyin_query_units(&q) else {
+            continue;
+        };
+        let k = units.len();
+        if k == 0 || k > seq.len() {
             continue;
         }
-        // 1) 单音节全拼（如 `ma` 命中“马”；`zang` 命中“张”）。
-        for it in &seq {
-            if plain_matches(it.plain, &q) {
-                hits.push((it.start, it.end));
-            }
-        }
-        // 2) 连写全拼（如 `machuntian` 命中“马春田”；`quanw` 的 `w` 按前缀）。
-        if let Some((heads, tail)) = split_pinyin_query(&q) {
-            let n = heads.len();
-            let mut i = 0;
-            while i + n <= seq.len() {
-                let full_ok = seq[i..i + n]
-                    .iter()
-                    .zip(heads.iter())
-                    .all(|(it, h)| plain_matches(it.plain, h));
-                if full_ok {
-                    if tail.is_empty() {
-                        hits.push((seq[i].start, seq[i + n - 1].end));
-                        i += n;
-                        continue;
-                    } else if i + n < seq.len() && seq[i + n].plain.starts_with(tail.as_str()) {
-                        hits.push((seq[i].start, seq[i + n].end));
-                        i += n + 1;
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-        }
-        // 3) 首字母串（如 `mct` 命中“马春田”）。
-        {
-            let qs: Vec<char> = q.chars().collect();
-            let m = qs.len();
-            let mut i = 0;
-            while i + m <= seq.len() {
-                if seq[i..i + m]
-                    .iter()
-                    .zip(qs.iter())
-                    .all(|(it, c)| it.first == *c)
-                {
-                    hits.push((seq[i].start, seq[i + m - 1].end));
-                    i += m;
+        // 每个约束预展开：精确音节带上模糊音变体，前缀约束直接 starts_with。
+        let matchers: Vec<(bool, &str, Vec<&'static str>)> = units
+            .iter()
+            .map(|u| {
+                let alts = if u.prefix {
+                    Vec::new()
                 } else {
-                    i += 1;
+                    crate::pinyin_aux::fuzzy_variants(&u.text)
+                };
+                (u.prefix, u.text.as_str(), alts)
+            })
+            .collect();
+        let mut i = 0usize;
+        while i + k <= seq.len() {
+            let ok = matchers.iter().enumerate().all(|(j, (prefix, txt, alts))| {
+                let plain = seq[i + j].plain;
+                if *prefix {
+                    plain.starts_with(*txt)
+                } else {
+                    plain == *txt || alts.contains(&plain)
                 }
+            });
+            if ok {
+                hits.push((seq[i].start, seq[i + k - 1].end));
+                i += k;
+            } else {
+                i += 1;
             }
         }
     }
@@ -785,6 +854,38 @@ mod tests {
         assert_eq!(&"这是全文检索"[spans3[0].0..spans3[0].1], "全文");
         // 纯拉丁无 CJK：拼音对齐不产出，不掩盖字面逻辑。
         assert!(match_spans("nothing here", &vec!["qw".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn pinyin_spans_cover_mixed_and_initials_forms() {
+        // 全形态都要在中文正文里定位到「马春天」：全拼 / 混写 / 全拼+首字母 /
+        // 纯首字母 / 半截尾音（`machunti` 的 `ti` 按前缀命中 `tian`）。
+        let text = "负责人马春天，负责模块";
+        for q in [
+            "machuntian",
+            "mchuntian",
+            "mctian",
+            "mact",
+            "mct",
+            "machunti",
+            "machunt",
+            "mchunt",
+            "mchunti",
+        ] {
+            let spans = match_spans(text, &[q.to_string()]);
+            let got: Vec<&str> = spans.iter().map(|&(a, b)| &text[a..b]).collect();
+            assert!(got.contains(&"马春天"), "{q} 未定位到马春天: {got:?}");
+        }
+        // 只打了两个字（`mchun`）定位到前两字「马春」。
+        let s1 = match_spans(text, &["mchun".to_string()]);
+        let g1: Vec<&str> = s1.iter().map(|&(a, b)| &text[a..b]).collect();
+        assert!(g1.contains(&"马春"), "{g1:?}");
+        // 英文词不做拼音对齐（不能把 `config` 之类硬凑成首字母序列）。
+        assert!(match_spans(text, &["config".to_string()]).is_empty());
+        assert!(match_spans(text, &["rust".to_string()]).is_empty());
+        // 单音节仍按精确音节，不放大成前缀（`ma` 只命中「马」，不命中「买」）。
+        let s2 = match_spans("买春天", &["ma".to_string()]);
+        assert!(s2.is_empty(), "{s2:?}");
     }
 
     #[test]
