@@ -4966,7 +4966,31 @@ mod merged_search_tests {
         dir: &std::path::Path,
         docs: &[(&str, u64, &str)],
     ) -> Arc<findx2_content::ContentIndex> {
+        tiny_index_with(dir, docs, false)
+    }
+
+    /// 全拼辅库必须带整词倒排（`word_tokens`）：生产的 `open_aux` 靠
+    /// `has_word_tokens()` 识别/拒挂旧库，`MergedContentSearch` 的整词 token
+    /// 查询也只在这种库上有命中。测试里的辅库若用普通 `tiny_index` 建，
+    /// 建出来的是「没有整词 posting 的旧库」，拼音查询必然零命中。
+    fn tiny_pinyin_index(
+        dir: &std::path::Path,
+        docs: &[(&str, u64, &str)],
+    ) -> Arc<findx2_content::ContentIndex> {
+        tiny_index_with(dir, docs, true)
+    }
+
+    fn tiny_index_with(
+        dir: &std::path::Path,
+        docs: &[(&str, u64, &str)],
+        word_tokens: bool,
+    ) -> Arc<findx2_content::ContentIndex> {
         let idx = Arc::new(findx2_content::open_or_create(dir).unwrap());
+        if word_tokens {
+            if let findx2_content::ContentIndex::Light(l) = idx.as_ref() {
+                l.set_word_tokens(true);
+            }
+        }
         for (vol, frn, body) in docs {
             idx.index_doc(
                 &findx2_content::DocMeta {
@@ -5054,7 +5078,7 @@ mod merged_search_tests {
         let (ini_text, full_text) = findx2_content::pinyin_texts("全文搜索 qw 备注");
         assert!(!ini_text.is_empty() && !full_text.is_empty());
         let ini = tiny_index(&case.path().join("ini"), &[("v", 7, &ini_text)]);
-        let full = tiny_index(&case.path().join("full"), &[("v", 7, &full_text)]);
+        let full = tiny_pinyin_index(&case.path().join("full"), &[("v", 7, &full_text)]);
         let merged = MergedContentSearch {
             main,
             ini: Some(ini),
