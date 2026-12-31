@@ -1304,10 +1304,30 @@ fn pinyin_sequence_query(t: &str) -> String {
 /// 「连续三首字母」都在，不用管 20 音节分块、也不用逐篇解压校验。
 fn initials_query(t: &str) -> String {
     let lower = t.to_ascii_lowercase();
-    let parts = findx2_content::split_pinyin_query_loose(&lower)
-        .map(|(h, _)| h)
-        .unwrap_or_else(|| vec![lower.clone()]);
-    parts.iter().filter_map(|p| p.chars().next()).collect()
+    let mut out = String::new();
+    match findx2_content::split_pinyin_query_loose(&lower) {
+        Some((heads, tail)) => {
+            for p in &heads {
+                if let Some(c) = p.chars().next() {
+                    out.push(c);
+                }
+            }
+            if !tail.is_empty() {
+                // 尾段是「半截音节」（`quanw` 的 `w`）只取首字母；是纯首字母串
+                // （`mact` 的 `ct`）则逐字母收下：`mact` → `mct`。
+                let tail_is_partial_syllable = !findx2_content::syllables_with_prefix(&tail).is_empty();
+                if tail_is_partial_syllable {
+                    if let Some(c) = tail.chars().next() {
+                        out.push(c);
+                    }
+                } else {
+                    out.extend(tail.chars());
+                }
+            }
+        }
+        None => out.push_str(&lower),
+    }
+    out
 }
 
 impl findx2_core::ContentSearch for MergedContentSearch {
@@ -1410,9 +1430,13 @@ impl findx2_core::ContentSearch for MergedContentSearch {
                     }
                 }
                 TokKind::Mixed => {
-                    // 混写（`mchuntian` / `mact`）= 半截首字母 + 全拼。先按「每段首字母」
-                    // 走首字母辅库的 3 阶连写（`mct`），任意位置的「连续三首字母」都能命中，
-                    // 不受 20 音节分块和校验预算限制；命中不到再按全拼音节串补。
+                    // 混写（`mchuntian` = m+chun+tian、`mact` = ma+c+t）：先走全拼辅库的
+                    // 「整词倒排精确腿」——不完整音节按前缀展开成完整音节，相邻音节拼成
+                    // 整词 token 查 posting（`mchuntian` → ma/mi/…+chun+tian 的
+                    // `machuntian` 等），零校验、毫秒级、精确覆盖「马春田」。
+                    // 精确腿零命中（如 `mct` 这类切不出多音节的）才退回首字母辅库的
+                    // 3 阶连写宽召回（`mct`）；宽召回上千篇，命中精确腿时不能掺进来，
+                    // 否则 limit 截断会把真命中挤到后面。
                     // 切不出多音节（`rust` 这类被宽松切分蹭到的英文词）就等价字面，不白付辅库开销。
                     let seq = pinyin_sequence_query(t);
                     if !seq.contains(' ') {
@@ -1421,21 +1445,6 @@ impl findx2_core::ContentSearch for MergedContentSearch {
                             .search_ids_mode(t, probe_cap, content_mode)
                             .map_err(map_err)?;
                     } else {
-                        if let Some(ini) = self.ini.as_ref() {
-                            let iq = initials_query(t);
-                            if iq.len() >= 2 {
-                                let mut got =
-                                    ini.search_pinyin(&iq, aux_cap, false).map_err(map_err)?;
-                                note_aux_marks(
-                                    t,
-                                    true,
-                                    false,
-                                    aux_cap,
-                                    got.iter().map(|(v, f, _)| (v.clone(), *f)),
-                                );
-                                hits.append(&mut got);
-                            }
-                        }
                         if let Some(full) = self.full.as_ref() {
                             let mut got =
                                 full.search_pinyin(&seq, aux_cap, true).map_err(map_err)?;
@@ -1447,6 +1456,24 @@ impl findx2_core::ContentSearch for MergedContentSearch {
                                 got.iter().map(|(v, f, _)| (v.clone(), *f)),
                             );
                             hits.append(&mut got);
+                        }
+                        if hits.is_empty() {
+                            if let Some(ini) = self.ini.as_ref() {
+                                let iq = initials_query(t);
+                                if iq.len() >= 2 {
+                                    let mut got = ini
+                                        .search_pinyin(&iq, aux_cap, false)
+                                        .map_err(map_err)?;
+                                    note_aux_marks(
+                                        t,
+                                        true,
+                                        false,
+                                        aux_cap,
+                                        got.iter().map(|(v, f, _)| (v.clone(), *f)),
+                                    );
+                                    hits.append(&mut got);
+                                }
+                            }
                         }
                     }
                 }
@@ -1533,9 +1560,14 @@ impl findx2_core::ContentSearch for MergedContentSearch {
     }
 }
 
-/// 拼音优先路径的取数上限：辅库候选还要逐篇解压校验（`search_pinyin` 内 `text_for_doc`），
-/// 首屏只需几百条，封顶在这里避免宽泛首字母串再次变秒级。
-const AUX_FIRST_CAP: usize = 500;
+/// 拼音辅库单次查询取数上限。
+///
+/// 整词倒排上线后 `search_pinyin` 是纯 posting 求交、不再逐篇解压校验，成本与
+/// 「取几篇」几乎无关，所以上限从 500 提到 3000：`mct` 这类首字母宽查询有
+/// ~2000 篇真实命中，旧口径随机截 500 篇会把「马春田」的文档截在集合外（召回不全，
+/// 翻页也翻不到）。3000 仍只是单次 posting 解码的毫秒级成本，且核心侧
+/// `CONTENT_FAST_CAP`=5 万本来就要接住这么大的集合。
+const AUX_FIRST_CAP: usize = 3000;
 
 /// 构建刚开始、既无旧库也无已提交新段时的占位查询：立即返回空集合，
 /// 避免落到按盘抽取的慢路径（还要和构建线程抢 IO）。
@@ -5663,6 +5695,30 @@ mod token_route_tests {
             let k = classify_token(q);
             assert!(k != TokKind::Full, "{q} 不该被判成全拼，实得 {k:?}");
         }
+    }
+
+    /// 混写/半截形态的查询序列契约（`content:` 路由到全拼整词倒排的输入）。
+    #[test]
+    fn pinyin_sequence_forms() {
+        use super::{classify_token, initials_query, pinyin_sequence_query};
+        for (q, seq) in [
+            ("mchuntian", "m chun tian"),
+            ("machuntian", "ma chun tian"),
+            ("machunti", "ma chun ti"),
+            ("mchunti", "m chun ti"),
+            ("mchunt", "m chun t"),
+            ("mact", "ma ct"),
+            ("macti", "ma cti"),
+            ("mactd", "ma ctd"),
+        ] {
+            assert_eq!(pinyin_sequence_query(q), seq, "{q}");
+        }
+        assert_eq!(classify_token("machuntian"), TokKind::Full);
+        assert_eq!(classify_token("mchuntian"), TokKind::Mixed);
+        assert_eq!(classify_token("mact"), TokKind::Mixed);
+        assert_eq!(classify_token("mct"), TokKind::Ini);
+        assert_eq!(initials_query("mchuntian"), "mct");
+        assert_eq!(initials_query("mact"), "mct");
     }
 
     /// 真英文 / 带数字的路径串等价字面：不掺拼音，避免噪声。
