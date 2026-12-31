@@ -9,7 +9,14 @@ use super::*;
 
 impl MainWindow {
     pub(crate) fn render_pdf_controls(&self, cx: &Context<Self>) -> impl IntoElement {
-        let page = self.preview_options.page;
+        // 连续页流：页码跟随当前可见首屏页（滚动时实时变化）；页流未同步时退回加载页号。
+        let page = if self.pdf_pages.count > 0 {
+            self.pdf_pages
+                .top_page
+                .min(self.pdf_count.saturating_sub(1))
+        } else {
+            self.preview_options.page
+        };
         h_flex()
             .w_full()
             .flex_shrink_0()
@@ -95,7 +102,7 @@ impl MainWindow {
                     .icon(Icon::default().path("icons/move-horizontal.svg"))
                     .tooltip("适应宽度（0）")
                     .accessibility_label("适宽")
-                    .selected(self.preview_options.fit_width)
+                    .selected(self.pdf_pages.is_fit())
                     .w(px(22.))
                     .h(px(24.))
                     .px_0()
@@ -119,243 +126,268 @@ impl MainWindow {
                     })
             })
     }
-    /// PDF 页面视图：光栅页 + 本页命中黄框（命中上下文与独立预览共用）。
+    /// PDF 连续滚动视图（类 PPT 预览）：所有页纵向堆叠成虚拟列表，
+    /// 可见窗口按需光栅化（只保留视口附近的页图）；命中页叠蓝框、当前命中橙框；
+    /// 页级滚动目标（点命中/翻页按钮）由 `apply_pdf_scroll` 预先下发到列表。
     fn pdf_page_view(
         &mut self,
         state: &PreviewState,
-        docked: bool,
+        _docked: bool,
         tokens: FindxTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(pdf) = state.pdf else {
+        if state.pdf.is_none() {
             return div().into_any_element();
-        };
-        let Some(image) = state.image.clone() else {
-            return div()
+        }
+        if self.pdf_pages.count == 0 || self.pdf_pages.path.is_empty() {
+            return v_flex()
+                .w_full()
+                .h_full()
                 .p_3()
                 .text_sm()
                 .text_color(tokens.text_secondary)
                 .child("PDF 页面不可用")
                 .into_any_element();
-        };
-        let (_, _, width, height) = self
-            .pdf_page_geometry(state, docked)
-            .unwrap_or((1.0, 1.0, pdf.width.max(1.0), pdf.height.max(1.0)));
-        let pan = self.preview_pan;
-        let show_hl = docked
-            && state.pdf_hl_page == Some(pdf.page)
-            && state
-                .pdf_hl_path
-                .as_deref()
-                .zip(state.meta.as_ref().map(|m| m.path.as_str()))
-                .is_some_and(|(a, b)| a == b);
-        let hl = if show_hl {
-            state.pdf_highlights.clone()
-        } else {
-            Vec::new()
-        };
-        // 当前选中的命中在本页的第几个框（用于高亮区分）。
-        let active_box = if docked {
-            self.pdf_hit_pages
-                .as_ref()
-                .and_then(|(entry, g, pages)| {
-                    if *g != self.search_gen {
-                        return None;
-                    }
-                    if *entry != self.active_workspace_hit()?.entry_idx {
-                        return None;
-                    }
-                    if pages.get(self.snippet_window).copied() != Some(pdf.page) {
-                        return None;
-                    }
-                    let first = pages.iter().position(|&p| p == pdf.page)?;
-                    Some(self.snippet_window.saturating_sub(first))
-                })
-        } else {
-            None
-        };
-        let sx = width / pdf.width.max(1.);
-        let sy = height / pdf.height.max(1.);
-        let mut stack = div().relative().child(
-            img(image)
-                .w(px(width))
-                .h(px(height))
-                .object_fit(ObjectFit::Contain),
-        );
-        for (i, r) in hl.iter().enumerate() {
-            let (w, h) = ((r[2] - r[0]) * sx, (r[3] - r[1]) * sy);
-            if w <= 0. || h <= 0. {
-                continue;
-            }
-            let active = active_box == Some(i);
-            let mut box_el = div()
-                .absolute()
-                .left(px(r[0] * sx))
-                .top(px(r[1] * sy))
-                .w(px(w))
-                .h(px(h));
-            box_el = if active {
-                box_el
-                    .bg(rgba(0xffa00044))
-                    .border_2()
-                    .border_color(rgba(0xff7a00ff))
-            } else {
-                box_el
-                    .bg(rgba(0x4a90e233))
-                    .border_1()
-                    .border_color(rgba(0x2f6fe0ff))
-            };
-            stack = stack.child(box_el);
         }
-        let mut col = v_flex().p_3().gap_1();
-        if !docked {
-            if let Some(note) = &state.image_note {
-                col = col.child(
-                    div()
-                        .text_xs()
-                        .text_color(tokens.text_tertiary)
-                        .child(note.clone()),
-                );
-            }
+        let count = self.pdf_pages.count as usize;
+        let (avail_w, page_w, edge) = self.pdf_layout();
+        self.pdf_pages.layout_w = page_w;
+        self.pdf_pages.edge = edge;
+
+        // gpui 的 list 在首次布局（宽度未知）或宽度变化时会清掉所有 height hint：
+        // 之后滚动条/跳转只剩「已测量项」的尺寸。这里补一次统一高度提示（同 docx）：
+        // 先用 reset 时的 hint 顶一帧，布局后 max_offset 变小了再补，避免每帧重建。
+        if (self.pdf_pages.hint_w - page_w).abs() > 0.5 {
+            self.pdf_pages.hint_w = page_w;
+            self.pdf_pages.hint_restored = false;
         }
-        if !state.pdf_highlights.is_empty() && show_hl {
-            let total_hits = self.pdf_hit_pages.as_ref().map(|(_, _, p)| p.len()).unwrap_or(0);
-            // 命中页数还没到（页号请求在途）时不显示 "命中 1/0" 这种自相矛盾的分数。
-            let hits_note = if total_hits > 0 {
-                format!(
-                    "命中 {}/{} · ",
-                    (self.snippet_window + 1).min(total_hits),
-                    total_hits
-                )
-            } else {
-                String::new()
-            };
-            col = col.child(
-                div()
-                    .text_xs()
-                    .text_color(tokens.text_tertiary)
-                    .child(format!(
-                        "{hits_note}第 {}/{} 页 · 本页 {} 个框{}",
-                        pdf.page + 1,
-                        pdf.count,
-                        state.pdf_highlights.len(),
-                        if active_box.is_some() {
-                            "（当前命中已框出）"
-                        } else {
-                            "（未定位到本页命中）"
-                        }
-                    )),
-            );
-        }
-        let bounds_cell = self.preview_view_bounds.clone();
-        let bounds_dirty = std::rc::Rc::new(std::cell::Cell::new(false));
-        let bounds_dirty_paint = bounds_dirty.clone();
-        let zoom_owner = cx.entity();
-        div()
-            .relative()
-            .w_full()
-            .h_full()
-            .min_h_0()
-            .min_w_0()
-            .key_context("PreviewZoom")
-            .track_focus(&self.preview_zoom_focus)
-            .on_action(cx.listener(|this, _: &PreviewResetZoom, _, cx| {
-                this.preview_reset_zoom(cx);
-            }))
-            // 普通滚轮保留滚动/翻页语义；只有 Ctrl+滚轮才缩放。
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                if event.modifiers.control {
-                    this.preview_zoom_wheel(event, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.preview_zoom_focus.focus(window, cx);
-                    if event.click_count >= 2 {
-                        this.preview_toggle_zoom(cx);
-                    } else {
-                        this.preview_drag = Some((event.position, this.preview_pan));
-                    }
-                    cx.stop_propagation();
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                let Some((start, base)) = this.preview_drag else {
-                    return;
-                };
-                this.preview_pan = point(
-                    px(f32::from(base.x) + f32::from(event.position.x) - f32::from(start.x)),
-                    px(f32::from(base.y) + f32::from(event.position.y) - f32::from(start.y)),
-                );
+        if !self.pdf_pages.hint_restored && count > 6 {
+            let hint = page_w * self.pdf_pages.slots[0].aspect + crate::pdf_pages::PAGE_GAP;
+            let expected = count as f32 * hint * 0.5;
+            if self.pdf_pages.list.max_offset_for_scrollbar().y < px(expected) {
+                self.pdf_pages
+                    .list
+                    .clone()
+                    .with_uniform_item_height(px(hint));
+                self.pdf_pages.hint_restored = true;
                 cx.notify();
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.preview_drag.take().is_some() {
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.preview_drag.take().is_some() {
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .id("pdf-hit-scroll")
-                    .size_full()
-                    .track_scroll(&self.pdf_scroll)
-                    .overflow_y_scroll()
-                    .overflow_x_scroll()
-                    .child(
-                        col.child(
-                            div()
-                                .relative()
-                                .left(px(f32::from(pan.x)))
-                                .top(px(f32::from(pan.y)))
-                                .child(stack),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(0.))
-                    .right(px(0.))
-                    .bottom(px(0.))
-                    .w(px(12.))
-                    .child(
-                        Scrollbar::vertical(&self.pdf_scroll)
-                            .viewport_from_layout()
-                            .mode(ScrollbarMode::Always)
-                            .styles(|styles| {
-                                styles
-                                    .track(|style| style.bg(tokens.border_soft))
-                                    .thumb(|style| style.bg(tokens.text_tertiary))
-                                    .thumb_hover(|style| style.bg(tokens.text_secondary))
-                                    .thumb_active(|style| style.bg(tokens.accent))
+            }
+        }
+
+        // ---- 可见窗口 → 按需渲染 / 取命中框 / 回收窗口外页图 ----
+        let list_state = self.pdf_pages.list.clone();
+        let top_off = list_state.logical_scroll_top();
+        let vp_h = f32::from(list_state.viewport_bounds().size.height);
+        let top = top_off.item_ix.min(count - 1);
+        let off = f32::from(top_off.offset_in_item);
+        let (lo, hi) = {
+            let slots = &self.pdf_pages.slots;
+            crate::pdf_pages::visible_window(count, top, off, vp_h, |ix| {
+                page_w * slots[ix].aspect + crate::pdf_pages::PAGE_GAP
+            })
+        };
+        self.pdf_pages.view = (lo, hi);
+        self.pdf_pages.top_page = top as u32;
+        for ix in lo..hi {
+            let p = ix as u32;
+            if crate::pdf_pages::needs_render(&self.pdf_pages.slots[ix], edge) {
+                self.request_pdf_page(p, edge, cx);
+            }
+            self.ensure_pdf_boxes(p, cx);
+        }
+        // 只保留视口附近的解码图（长边 1600 的页约 7MB/页）：窗口外释放，滚回来走 PNG 缓存。
+        let keep_lo = lo.saturating_sub(1);
+        let keep_hi = (hi + 2).min(count);
+        self.pdf_pages.evict_outside(keep_lo, keep_hi);
+
+        // ---- 渲染快照（列表闭包只读这份，不借用 self）----
+        let active = self.pdf_active_box();
+        let search_gen = self.search_gen;
+        let items: std::rc::Rc<Vec<crate::pdf_pages::PdfFlowItem>> = std::rc::Rc::new(
+            self.pdf_pages
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(ix, slot)| crate::pdf_pages::PdfFlowItem {
+                    w: page_w,
+                    h: page_w * slot.aspect,
+                    image: slot.image.clone(),
+                    boxes: if slot.boxes_gen == Some(search_gen) {
+                        slot.boxes.clone()
+                    } else {
+                        None
+                    },
+                    boxes_page: slot.boxes_page,
+                    active: active.and_then(|(pg, bi)| (pg as usize == ix).then_some(bi)),
+                    failed: slot.state == crate::pdf_pages::SlotState::Failed,
+                })
+                .collect(),
+        );
+        let list_items = items.clone();
+        let list_tokens = tokens.clone();
+        let list = gpui_kit::list(self.pdf_pages.list.clone(), move |ix, _w, _cx| {
+            let Some(it) = list_items.get(ix) else {
+                return div().into_any_element();
+            };
+            let mut card = div()
+                .relative()
+                .w(px(it.w))
+                .h(px(it.h))
+                .rounded_sm()
+                .overflow_hidden()
+                .bg(list_tokens.surface_raised);
+            if let Some(image) = it.image.clone() {
+                card = card.child(
+                    img(image)
+                        .w(px(it.w))
+                        .h(px(it.h))
+                        .object_fit(ObjectFit::Fill),
+                );
+            } else {
+                card = card.child(
+                    div().size_full().flex().items_center().justify_center().child(
+                        div()
+                            .text_xs()
+                            .text_color(list_tokens.text_tertiary)
+                            .child(if it.failed {
+                                format!("第 {} 页渲染失败", ix + 1)
+                            } else {
+                                format!("正在渲染第 {} 页…", ix + 1)
                             }),
                     ),
-            )
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        let old = bounds_cell.get();
-                        if old.origin != bounds.origin || old.size != bounds.size {
-                            bounds_cell.set(bounds);
-                            bounds_dirty.set(true);
+                );
+            }
+            if let Some(boxes) = it.boxes.as_ref() {
+                let (pw, ph) = it.boxes_page;
+                if pw > 1.0 && ph > 1.0 {
+                    let sx = it.w / pw;
+                    let sy = it.h / ph;
+                    for (i, r) in boxes.iter().enumerate() {
+                        let (bw, bh) = ((r[2] - r[0]) * sx, (r[3] - r[1]) * sy);
+                        if bw <= 0. || bh <= 0. {
+                            continue;
                         }
-                    },
-                    move |_, _, _, cx| {
-                        if bounds_dirty_paint.replace(false) {
-                            let _ = zoom_owner.update(cx, |_, cx| cx.notify());
-                        }
-                    },
+                        let b = div()
+                            .absolute()
+                            .left(px(r[0] * sx))
+                            .top(px(r[1] * sy))
+                            .w(px(bw))
+                            .h(px(bh));
+                        card = card.child(if it.active == Some(i) {
+                            b.bg(rgba(0xffa00044))
+                                .border_2()
+                                .border_color(rgba(0xff7a00ff))
+                        } else {
+                            b.bg(rgba(0x4a90e233)).border_1().border_color(rgba(0x2f6fe0ff))
+                        });
+                    }
+                }
+            }
+            div()
+                .w_full()
+                .min_w_0()
+                .pb(px(crate::pdf_pages::PAGE_GAP))
+                .flex()
+                .justify_center()
+                .child(card)
+                .into_any_element()
+        })
+        .size_full()
+        .min_h_0();
+
+        let mut root = v_flex().relative().w_full().h_full().min_h_0().min_w_0();
+        // 命中上下文信息行（页号表到了且属于当前命中文件才显示）。
+        if let Some((entry, g, pages)) = self.pdf_hit_pages.as_ref() {
+            if *g == self.search_gen
+                && !pages.is_empty()
+                && self
+                    .active_workspace_hit()
+                    .is_some_and(|h| h.entry_idx == *entry)
+            {
+                let total = pages.len();
+                let cur = (self.snippet_window + 1).min(total);
+                let page = pages
+                    .get(self.snippet_window)
+                    .copied()
+                    .unwrap_or(self.pdf_pages.top_page);
+                root = root.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_3()
+                        .pt_1()
+                        .text_xs()
+                        .text_color(tokens.text_tertiary)
+                        .child(format!(
+                            "命中 {cur}/{total} · 第 {}/{} 页",
+                            page + 1,
+                            self.pdf_count.max(1)
+                        )),
+                );
+            }
+        }
+        // 「100%」时页宽可能超过栏宽：外层横向滚动（纵向仍由虚拟列表自己滚）。
+        let content_w = (page_w + 24.).max(avail_w + 24.);
+        root.child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(
+                    div()
+                        .id("pdf-flow-hscroll")
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .right(px(14.))
+                        .bottom(px(0.))
+                        .track_scroll(&self.pdf_hscroll)
+                        .overflow_x_scroll()
+                        .child(
+                            div()
+                                .w(px(content_w))
+                                .h_full()
+                                .min_h_0()
+                                .child(list),
+                        ),
                 )
-                .absolute()
-                .inset_0(),
-            )            .into_any_element()
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.))
+                        .right(px(0.))
+                        .bottom(px(0.))
+                        .w(px(12.))
+                        .child(
+                            Scrollbar::vertical(&self.pdf_pages.list)
+                                .viewport_from_layout()
+                                .mode(ScrollbarMode::Always)
+                                .styles(|styles| {
+                                    styles
+                                        .track(|style| style.bg(tokens.border_soft))
+                                        .thumb(|style| style.bg(tokens.text_tertiary))
+                                        .thumb_hover(|style| style.bg(tokens.text_secondary))
+                                        .thumb_active(|style| style.bg(tokens.accent))
+                                }),
+                        ),
+                ),
+        )
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+            if !event.modifiers.control {
+                return;
+            }
+            let steps = match event.delta {
+                ScrollDelta::Lines(p) => f32::from(p.y),
+                ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+            };
+            if steps.abs() < 0.01 {
+                return;
+            }
+            let z = this.pdf_pages.zoom * 1.15_f32.powf(steps);
+            this.pdf_set_zoom(z, cx);
+            cx.stop_propagation();
+        }))
+        .into_any_element()
     }
 
     /// 音视频共用的一行控件：圆形播放、时间、进度、打开。
@@ -2706,12 +2738,12 @@ impl MainWindow {
                     )
                     .into_any_element()
             } else if self.preview.pdf.is_some() {
-                div()
-                    .id("pdf-page-scroll")
+                // PDF 连续页流自带虚拟列表滚动（含滚动条），不能再套外层滚动容器。
+                v_flex()
+                    .id("pdf-page-flow")
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .overflow_scrollbar()
                     .child(body)
                     .into_any_element()
             } else if scrollable_body {

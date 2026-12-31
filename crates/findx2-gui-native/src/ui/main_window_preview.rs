@@ -2120,6 +2120,8 @@ impl MainWindow {
 
     /// 跳到 PDF 第 h 个命中所在的页（与摘要窗口同序）。
     /// 页号表按 (entry, search_gen) 缓存，第一次请求后本地直接命中。
+    /// 连续页流下不重载预览：下发页级滚动目标；命中框到了 `apply_pdf_scroll`
+    /// 再把框精确滚到视口 30% 处。
     pub(crate) fn goto_pdf_hit(&mut self, entry_idx: u32, h: usize, cx: &mut Context<Self>) {
         self.snippet_window = h;
         self.pdf_scroll_to = Some(h);
@@ -2127,29 +2129,16 @@ impl MainWindow {
             use std::io::Write as _;
             let _ = writeln!(
                 std::io::stderr(),
-                "[pdf] goto entry={entry_idx} h={h} cur_page={} cached={}",
-                self.pdf_options.page,
-                self.pdf_hit_pages.is_some()
+                "[pdf] goto entry={entry_idx} h={h} pages={} flow={}",
+                self.pdf_pages.count, self.pdf_pages.path
             );
         }
         if let Some((e, g, pages)) = self.pdf_hit_pages.as_ref() {
             if *e == entry_idx && *g == self.search_gen {
                 let page = pages.get(h).copied().unwrap_or(0);
-                if self.preview.pdf.is_some()
-                    && self.pdf_options.page == page
-                    && self.preview.pdf.map(|p| p.page) == Some(page)
-                {
-                    // 已经在目标页：只滚到命中框。
-                    self.pdf_jump_pending = None;
-                    cx.notify();
-                    return;
-                }
-                self.pdf_options.page = page;
-                // 位图还没加载完也先记下目标页，加载完成回调会再进来一次。
-                self.pdf_jump_pending = Some((entry_idx, h));
-                self.request_preview(cx, false);
-                // request_preview 会用搜索命中的 snippet_window 覆盖，重置回目标命中。
-                self.snippet_window = h;
+                self.pdf_jump_pending = None;
+                self.pdf_pages.jump_page(page);
+                self.ensure_pdf_boxes(page, cx);
                 cx.notify();
                 return;
             }
@@ -2216,57 +2205,42 @@ impl MainWindow {
         );
     }
 
-    /// 把 PDF 页面视图滚到「当前命中框」附近（命中框可能在同一页多次出现）。
+    /// 把 PDF 连续页流滚到目标：先应用页级目标（点命中/翻页按钮下发），
+    /// 命中框到达后再精确定位到当前命中框（页内像素 → 列表锚点：
+    /// item 顶 + 页内偏移，框落在视口 30% 高度处）。
     pub(crate) fn apply_pdf_scroll(&mut self) {
-        let (Some(pdf), Some(h)) = (self.preview.pdf, self.pdf_scroll_to) else {
-            return;
-        };
-        let Some((entry, g, pages)) = self.pdf_hit_pages.as_ref() else {
-            return;
-        };
-        if *g != self.search_gen {
+        if self.pdf_pages.count == 0 {
             return;
         }
-        let Some(hit) = self.active_workspace_hit() else {
-            return;
-        };
-        if *entry != hit.entry_idx {
-            return;
+        let count = self.pdf_pages.count;
+        // 1) 命中框级精确定位（框还没回来就保留待办，下一帧再试）。
+        if let Some(h) = self.pdf_scroll_to {
+            if let Some((page, y)) = self.pdf_box_target(h) {
+                let vh = f32::from(self.pdf_pages.list.viewport_bounds().size.height);
+                let off = if vh > 1.0 { (y - vh * 0.3).max(0.0) } else { y };
+                self.pdf_pages.scroll_to = Some(crate::pdf_pages::PdfScrollTarget {
+                    page,
+                    offset: Some(off),
+                });
+                self.pdf_scroll_to = None;
+                {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[pdf-scroll] h={h} page={page} box_y={y:.1} vh={vh:.1} off={off:.1}"
+                    );
+                }
+            }
         }
-        if pages.get(h).copied() != Some(pdf.page) {
-            return;
+        // 2) 应用滚动目标（列表锚点）。
+        if let Some(t) = self.pdf_pages.scroll_to.take() {
+            let page = t.page.min(count.saturating_sub(1)) as usize;
+            let off = t.offset.unwrap_or(0.0).max(0.0);
+            self.pdf_pages.list.scroll_to(gpui_kit::ListOffset {
+                item_ix: page,
+                offset_in_item: px(off),
+            });
         }
-        let Some(first) = pages.iter().position(|&p| p == pdf.page) else {
-            return;
-        };
-        let bi = h.saturating_sub(first);
-        let vh = self.pdf_scroll.bounds().size.height.as_f32();
-        let Some(r) = self.preview.pdf_highlights.get(bi).cloned() else {
-            // 框还没回来（本页框是异步取的）：保留待办，下一帧再试。
-            return;
-        };
-        if vh <= 1.0 {
-            // 页面视图还没布局出来：set_offset 会被首次布局清掉，保留待办。
-            return;
-        }
-        let width = if self.preview_options.fit_width {
-            (self.actual_preview_width - 24.).max(120.)
-        } else {
-            pdf.width * self.preview_options.zoom
-        };
-        let height = width * pdf.height / pdf.width.max(1.);
-        let y = r[1] * height / pdf.height.max(1.);
-        let target = (y - vh * 0.3).max(0.0);
-        self.pdf_scroll
-            .set_offset(gpui::point(gpui::px(0.), gpui::px(-target)));
-        {
-            use std::io::Write as _;
-            let _ = writeln!(
-                std::io::stderr(),
-                "[pdf-scroll] h={h} box_y={y:.1} vh={vh:.1} target={target:.1}"
-            );
-        }
-        self.pdf_scroll_to = None;
     }
 
     /// 应用待定位的命中格：纵向滚到行 + 横向把命中列滚进视口。
@@ -2503,7 +2477,8 @@ impl MainWindow {
         self.refresh_list_cache(cx);
     }
 
-    /// 取自渲染 PDF 当前页的命中框（高亮黄框用；失败/无命中静默无高亮）。
+    /// 取自渲染 PDF 某页的命中框（高亮框用；失败/无命中静默无高亮）。
+    /// 结果写进连续页流槽位：`boxes_gen` 先乐观置位（在途），回包按 token 验票防串文档。
     pub(crate) fn fetch_pdf_boxes(&mut self, entry_idx: u32, page: u32, path: String, cx: &mut Context<Self>) {
         if self.workspace.mode != ViewMode::Search || self.preview_file.is_some() {
             return;
@@ -2515,6 +2490,12 @@ impl MainWindow {
             .session
             .read_with(cx, |s, _| (s.endpoint.clone(), s.ipc.clone()));
         let search_gen_at_req = self.search_gen;
+        let token = self.pdf_pages.token;
+        if self.pdf_pages.path == path {
+            if let Some(slot) = self.pdf_pages.slot_mut(page) {
+                slot.boxes_gen = Some(search_gen_at_req);
+            }
+        }
         cx.spawn(async move |this, cx| {
             let result = ipc
                 .request(
@@ -2529,8 +2510,8 @@ impl MainWindow {
                 .unwrap_or_else(|_| Err("IPC 通道已关闭".into()));
             let Ok(findx2_ipc::IpcResponse::ContentPdfBoxes {
                 rects,
-                page_w: _,
-                page_h: _,
+                page_w,
+                page_h,
             }) = result
             else {
                 return;
@@ -2539,15 +2520,12 @@ impl MainWindow {
                 if this.search_gen != search_gen_at_req {
                     return;
                 }
-                let cur = this.preview.pdf.map(|p| p.page);
-                let cur_path = this.preview.meta.as_ref().map(|m| m.path.clone());
-                if cur == Some(page) && cur_path.as_deref() == Some(path.as_str()) {
-                    this.preview.pdf_highlights = rects;
-                    this.preview.pdf_hl_page = Some(page);
-                    this.preview.pdf_hl_path = Some(path);
-                    this.preview.pdf_hl_gen = Some(search_gen_at_req);
-                    cx.notify();
+                if this.pdf_pages.token != token || this.pdf_pages.path != path {
+                    return;
                 }
+                this.pdf_pages
+                    .set_boxes(page, rects, (page_w, page_h), search_gen_at_req);
+                cx.notify();
             });
         })
         .detach();

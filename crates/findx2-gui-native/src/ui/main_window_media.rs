@@ -10,13 +10,19 @@ use super::*;
 impl MainWindow {
     pub(crate) fn preview_scroll_page(&mut self, dir: isize, cx: &mut Context<Self>) {
         if self.preview.pdf.is_some() {
-            let b = self.preview_view_bounds.get();
-            let viewport = f32::from(b.size.height).max(120.0);
-            let offset = self.pdf_scroll.offset();
-            let max = self.pdf_scroll.max_offset();
-            let y = (f32::from(offset.y) - dir as f32 * viewport * 0.9)
-                .clamp(-f32::from(max.y), 0.0);
-            self.pdf_scroll.set_offset(point(offset.x, px(y)));
+            if self.pdf_pages.count > 0 {
+                // 连续页流：PageUp/PageDown 让虚拟列表翻一屏。
+                let vh = f32::from(self.pdf_pages.list.viewport_bounds().size.height).max(120.0);
+                self.pdf_pages.list.scroll_by(px(dir as f32 * vh * 0.9));
+            } else {
+                let b = self.preview_view_bounds.get();
+                let viewport = f32::from(b.size.height).max(120.0);
+                let offset = self.pdf_scroll.offset();
+                let max = self.pdf_scroll.max_offset();
+                let y = (f32::from(offset.y) - dir as f32 * viewport * 0.9)
+                    .clamp(-f32::from(max.y), 0.0);
+                self.pdf_scroll.set_offset(point(offset.x, px(y)));
+            }
         } else if matches!(self.preview.kind, PreviewKind::Image) {
             let b = self.preview_view_bounds.get();
             let viewport = f32::from(b.size.height).max(120.0);
@@ -1207,6 +1213,10 @@ impl MainWindow {
             self.pdf_hit_pages = None;
             self.pdf_jump_pending = None;
             self.pdf_scroll_to = None;
+            // 连续页流：缩放回适宽、横滚归零；页槽在对齐新文档时整体重建。
+            self.pdf_pages.zoom = 1.0;
+            self.pdf_pages.scroll_to = None;
+            self.pdf_hscroll.set_offset(point(px(0.), px(0.)));
             self.system_preview = false;
             // 换文件：缩放/平移回到「适配」，避免新图沿用上一张的视口。
             self.preview_zoom = 1.0;
@@ -1439,23 +1449,13 @@ impl MainWindow {
                     .meta
                     .as_ref()
                     .is_some_and(|m| crate::remote::is_remote_path(&m.path));
-                // 自渲染 PDF 页：顺手取本页命中框（翻页重载也会经过这里）。
-                // 预取（request 时并行发出）通常已命中：仅当框缺失/过期
-                //（页被钳制、查询已换代）才按实际页补一次，避免重复请求。
+                // 自渲染 PDF 页：对齐连续页流状态（换文档才重建槽位），
+                // 首屏光栅（本次加载的页）直接入槽，其余页由可见窗口按需渲染。
                 if !preview_remote
                     && let (Some(pdf), Some(meta)) =
                         (this.preview.pdf, this.preview.meta.clone())
                 {
-                    let hl_fresh = this.preview.pdf_hl_path.as_deref()
-                        == Some(meta.path.as_str())
-                        && this.preview.pdf_hl_page == Some(pdf.page)
-                        && this.preview.pdf_hl_gen == Some(this.search_gen);
-                    if !hl_fresh {
-                        if let Some(h) = this.active_workspace_hit() {
-                            let (idx, path) = (h.entry_idx, meta.path.clone());
-                            this.fetch_pdf_boxes(idx, pdf.page, path, cx);
-                        }
-                    }
+                    this.sync_pdf_pages(pdf, &meta.path);
                 } else if this.preview.kind == PreviewKind::Image && !preview_remote {
                     // 图片：取 OCR 行框用于预览定位（首次/换图/换查询才请求）。
                     if let (Some(meta), Some(h)) =

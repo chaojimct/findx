@@ -704,11 +704,7 @@ pub async fn load_preview_with_options(
             crate::preview_worker::Request::Pdf {
                 path: path.to_owned(),
                 page: options.page,
-                edge: if options.fit_width {
-                    1600
-                } else {
-                    (1600. * options.zoom).clamp(400., 3072.) as u32
-                },
+                edge: pdf_edge(&options),
             }
         } else {
             crate::preview_worker::Request::Text {
@@ -1093,6 +1089,22 @@ pub(crate) fn decode_image_bytes(bytes: &[u8], file_len: u64) -> Result<LoadedIm
         file_len,
         note,
     })
+}
+
+/// 解码一页 PDF 光栅 PNG（连续页流按需渲染用；`LoadImage` 字段私有，给个口子）。
+pub(crate) fn decode_page_png(bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
+    let loaded = decode_image_bytes(bytes, bytes.len() as u64)?;
+    Ok(loaded.image)
+}
+
+/// 首屏页（`request_preview` 那一次）的光栅长边：与连续页流的档位无关，
+/// 记录该页图的 edge 用，避免首屏页立刻被判「档位不够」再渲染一遍。
+pub(crate) fn pdf_edge(options: &crate::preview_worker::PdfOptions) -> u32 {
+    if options.fit_width {
+        1600
+    } else {
+        (1600. * options.zoom).clamp(400., 3072.) as u32
+    }
 }
 
 struct LoadedText {

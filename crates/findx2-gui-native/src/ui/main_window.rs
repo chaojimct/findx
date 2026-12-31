@@ -12,6 +12,8 @@ mod main_window_media;
 mod main_window_preview;
 #[path = "main_window_quicklook.rs"]
 mod main_window_quicklook;
+#[path = "main_window_pdf.rs"]
+mod main_window_pdf;
 #[path = "file_actions.rs"]
 mod file_actions;
 #[path = "dual_pane.rs"]
@@ -640,6 +642,10 @@ pub struct MainWindow {
     pdf_jump_pending: Option<(u32, usize)>,
     pdf_scroll: gpui_kit::ScrollHandle,
     pdf_scroll_to: Option<usize>,
+    /// PDF 连续页流（类 PPT 预览）：所有页纵向堆叠 + 可见窗口按需光栅化。
+    pdf_pages: crate::pdf_pages::PdfPages,
+    /// PDF 连续页流的横向滚动句柄（放大超过栏宽时横滚）。
+    pdf_hscroll: gpui_kit::ScrollHandle,
     /// 搜索选项：区分大小写（Aa）。标题搜索精确生效；全文搜索后置过滤。
     search_match_case: bool,
     /// 搜索结果表头排序：(列, 降序)。None = 引擎默认（含启动历史加权）。
@@ -1112,6 +1118,8 @@ impl MainWindow {
             pdf_jump_pending: None,
             pdf_scroll: gpui_kit::ScrollHandle::new(),
             pdf_scroll_to: None,
+            pdf_pages: crate::pdf_pages::PdfPages::new(),
+            pdf_hscroll: gpui_kit::ScrollHandle::new(),
             search_match_case: false,
             search_sort_spec: None,
             search_exact: false,
@@ -1990,39 +1998,54 @@ impl MainWindow {
     }
 
 
+    /// PDF 工具栏动作：连续页流模式下图页按钮 = 滚到对应页顶，缩放 = 改页宽
+    /// （不重载预览；位图档位不够时可见页自动升档重渲染）。
     fn pdf_action(&mut self, action: &str, cx: &mut Context<Self>) {
-        if !self.preview_is_current() || self.pdf_count == 0 { return; }
-        let previous_page = self.pdf_options.page;
-        let previous_edge = if self.pdf_options.fit_width {
-            1600u32
-        } else {
-            (1600. * self.pdf_options.zoom).clamp(400., 3072.) as u32
-        };
+        if !self.preview_is_current() || self.pdf_count == 0 {
+            return;
+        }
+        let count = self.pdf_count;
+        if self.pdf_pages.count == 0 {
+            // 页流还没同步（预览还在加载）：沿用旧的「按页重载」兜底。
+            let previous_page = self.pdf_options.page;
+            match action {
+                "first" => self.pdf_options.page = 0,
+                "previous" => self.pdf_options.navigate(-1, count),
+                "next" => self.pdf_options.navigate(1, count),
+                "last" => self.pdf_options.page = count.saturating_sub(1),
+                "minus" => self.pdf_options.scale(1. / 1.25),
+                "plus" => self.pdf_options.scale(1.25),
+                "fit" => self.pdf_options.fit_width = true,
+                "actual" => {
+                    self.pdf_options.fit_width = false;
+                    self.pdf_options.zoom = 1.;
+                }
+                _ => return,
+            }
+            if self.pdf_options.page != previous_page {
+                self.request_preview(cx, false);
+            } else {
+                self.preview_options = self.pdf_options;
+            }
+            cx.notify();
+            return;
+        }
+        let top = self.pdf_pages.top_page.min(count.saturating_sub(1));
         match action {
-            "first" => self.pdf_options.page = 0,
-            "previous" => self.pdf_options.navigate(-1, self.pdf_count),
-            "next" => self.pdf_options.navigate(1, self.pdf_count),
-            "last" => self.pdf_options.page = self.pdf_count.saturating_sub(1),
-            "minus" => self.pdf_options.scale(1. / 1.25),
-            "plus" => self.pdf_options.scale(1.25),
-            "fit" => self.pdf_options.fit_width = true,
+            "first" => self.pdf_pages.jump_page(0),
+            "previous" => self.pdf_pages.jump_page(top.saturating_sub(1)),
+            "next" => self.pdf_pages.jump_page((top + 1).min(count - 1)),
+            "last" => self.pdf_pages.jump_page(count - 1),
+            "minus" => self.pdf_set_zoom(self.pdf_pages.zoom / 1.25, cx),
+            "plus" => self.pdf_set_zoom(self.pdf_pages.zoom * 1.25, cx),
+            "fit" => self.pdf_set_zoom(1.0, cx),
             "actual" => {
-                self.pdf_options.fit_width = false;
-                self.pdf_options.zoom = 1.;
+                // 「100%」= 页面按 pt 折 px 的原始宽度（相对适宽倍率换算）。
+                let avail = (self.actual_preview_width - 14. - 24.).max(120.);
+                let base = self.pdf_pages.base_w.max(120.);
+                self.pdf_set_zoom(base / avail, cx);
             }
             _ => return,
-        }
-        let edge = if self.pdf_options.fit_width {
-            1600u32
-        } else {
-            (1600. * self.pdf_options.zoom).clamp(400., 3072.) as u32
-        };
-        // Fit/100%/zoom can relayout the current raster immediately. Reload only when
-        // the page changed or a sharper (or smaller) decode is actually required.
-        if self.pdf_options.page != previous_page || edge != previous_edge {
-            self.request_preview(cx, false);
-        } else {
-            self.preview_options = self.pdf_options;
         }
         cx.notify();
     }
