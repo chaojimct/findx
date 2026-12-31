@@ -243,6 +243,13 @@ impl MainWindow {
         };
         self.pdf_pages.view = (lo, hi);
         self.pdf_pages.top_page = top as u32;
+        // 页卡 bounds 是渲染时 canvas prepaint 写入的：滚出可见窗口的页不会再刷新，
+        // 旧坐标会盖在现在的页上（跳页后点选区选到上一页的文字）。这里只保留可见页。
+        for ix in 0..self.pdf_pages.bounds.len() {
+            if ix < lo || ix >= hi {
+                self.pdf_pages.bounds[ix] = None;
+            }
+        }
         for ix in lo..hi {
             let p = ix as u32;
             if crate::pdf_pages::needs_render(&self.pdf_pages.slots[ix], edge) {

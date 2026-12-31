@@ -451,6 +451,18 @@ fn build_text_lines(mut glyphs: Vec<RawGlyphBox>, page_w: f32, page_h: f32) -> V
                     .unwrap_or(std::cmp::Ordering::Equal),
             )
     });
+    // 有些 PDF 把同一字形画两遍（描边+填充 / 双重输出，如「月月」「目目录录」）。
+    // 同字符、同位置（cx 几乎重合）的重复字形只留一个，否则复制出来的文字会成双。
+    let mut deduped: Vec<RawGlyphBox> = Vec::with_capacity(glyphs.len());
+    for g in glyphs {
+        let dup = deduped.iter().rev().take_while(|p| {
+            p.cy >= g.cy - g.size.max(p.size) * 0.55
+        }).any(|p| p.text == g.text && (p.x0 - g.x0).abs() <= g.size.max(p.size) * 0.08);
+        if !dup {
+            deduped.push(g);
+        }
+    }
+    let glyphs = deduped;
     // 按基线/字高聚类成行。
     let mut lines: Vec<RawLineBox> = Vec::new();
     for g in glyphs {
@@ -754,6 +766,25 @@ mod tests {
         let png = page.to_png().expect("encode png");
         assert!(png.starts_with(b"\x89PNG"));
         assert!(png.len() > 100);
+    }
+
+    #[test]
+    fn duplicate_overprinted_glyphs_are_deduped() {
+        let g = |ch: &str, x: f32| RawGlyphBox {
+            text: ch.to_string(),
+            x0: x,
+            x1: x + 30.0,
+            cy: 100.0,
+            top: 85.0,
+            bottom: 110.0,
+            size: 24.0,
+        };
+        // 描边+填充把每个字画两遍：「月月」「亮亮」只能留一个
+        let glyphs = vec![g("月", 100.0), g("月", 100.0), g("亮", 130.0), g("亮", 130.0)];
+        let lines = build_text_lines(glyphs, 600.0, 800.0);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "月亮");
+        assert_eq!(lines[0].words.len(), 2);
     }
 
     #[test]

@@ -356,6 +356,21 @@ fn uses_latin_word_spacing(c: char) -> bool {
     }
 }
 
+/// 中英文标点（全角标点、中文标点、通用标点）。标点两侧一律不补空格：
+/// 「一年之计在于春，一日之计在于晨」拼出来不能带「春 ， 一日」。
+fn is_cjk_punct_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3000}'..='\u{303F}'
+            | '\u{FF01}'..='\u{FF20}'
+            | '\u{FF3B}'..='\u{FF40}'
+            | '\u{FF5B}'..='\u{FF65}'
+            | '\u{2010}'..='\u{2027}'
+            | '\u{2030}'..='\u{205E}'
+            | '\u{00B7}'
+    ) || matches!(c, '…' | '—' | '～')
+}
+
 fn should_insert_space_between_words(previous_word: &str, next_word: &str) -> bool {
     let (Some(a), Some(b)) = (
         previous_word.chars().last(),
@@ -363,6 +378,9 @@ fn should_insert_space_between_words(previous_word: &str, next_word: &str) -> bo
     ) else {
         return false;
     };
+    if is_cjk_punct_char(a) || is_cjk_punct_char(b) {
+        return false;
+    }
     let a_cjk = is_cjk_char(a);
     let b_cjk = is_cjk_char(b);
     if a_cjk && b_cjk {
@@ -586,5 +604,9 @@ mod tests {
         assert_eq!(join_words(&["你", "好", "世", "界"]), "你好世界");
         assert_eq!(join_words(&["部署", "dev", "环境"]), "部署 dev 环境");
         assert_eq!(join_words(&[" ", ""]), "");
+        // 全角/中文标点两侧不补空格（PDF 常把每个字拆成一个 word）
+        assert_eq!(join_words(&["春", "，", "一日"]), "春，一日");
+        assert_eq!(join_words(&["好", "。"]), "好。");
+        assert_eq!(join_words(&["《", "书", "》"]), "《书》");
     }
 }
