@@ -41,8 +41,13 @@ impl MainWindow {
     }
 
     /// 预览加载完一帧 PDF（`request_preview` 回包）：
-    /// 对齐页流状态（换文档才重建槽位），首屏光栅直接入槽，其余页交给可见窗口。
-    pub(crate) fn sync_pdf_pages(&mut self, pdf: crate::preview::PdfMeta, path: &str) {
+    /// 对齐页流状态（换文档才重建槽位），首屏光栅 + 该页文本层直接入槽，其余页交给可见窗口。
+    pub(crate) fn sync_pdf_pages(
+        &mut self,
+        pdf: crate::preview::PdfMeta,
+        path: &str,
+        lines: &[crate::preview_worker::PdfTextLineWire],
+    ) {
         let aspect = if pdf.width > 1.0 && pdf.height > 1.0 {
             (pdf.height / pdf.width).clamp(0.05, 20.0)
         } else {
@@ -59,7 +64,7 @@ impl MainWindow {
             // request_preview 已按 options 渲染好这一页（见 preview.rs::pdf_edge）。
             let edge = crate::preview::pdf_edge(&self.preview_options);
             self.pdf_pages
-                .insert_image(pdf.page as usize, image, aspect, edge);
+                .insert_image(pdf.page as usize, image, aspect, edge, lines);
         }
     }
 
@@ -92,8 +97,10 @@ impl MainWindow {
                             png,
                             width,
                             height,
+                            lines,
                             ..
-                        }) => crate::preview::decode_page_png(&png).map(|img| (img, width, height)),
+                        }) => crate::preview::decode_page_png(&png)
+                            .map(|img| (img, width, height, lines)),
                         Ok(_) => Err("PDF 引擎返回了意外结果".to_string()),
                         Err(e) => Err(e),
                     }
@@ -190,5 +197,134 @@ impl MainWindow {
         let scale = page_w / page_w_pt;
         let y = ((r[1] + r[3]) * 0.5) * scale; // 框纵向中点
         Some((page, y))
+    }
+
+    /// 窗口坐标 → 该页归一化坐标（0..1）。页卡窗口 bounds 由渲染时 canvas 记录。
+    fn pdf_page_normalized(&self, page: u32, pos: (f32, f32)) -> Option<(f32, f32)> {
+        let b = (*self.pdf_pages.bounds.get(page as usize)?)?;
+        let (w, h) = (b[2], b[3]);
+        if w <= 1.0 || h <= 1.0 {
+            return None;
+        }
+        Some((
+            ((pos.0 - b[0]) / w).clamp(0.0, 1.0),
+            ((pos.1 - b[1]) / h).clamp(0.0, 1.0),
+        ))
+    }
+
+    /// 窗口坐标下命中的可视页（几何命中）：必须落在页流视口内、且落在某一可见页卡的
+    /// 窗口 bounds 里。不依赖 gpui hitbox —— 列表项里的 hitbox 在我们的列表滚动结构下
+    /// 收不到按下事件，所以窗口级鼠标监听自己在几何上做命中（同 gpui-base 文本选区）。
+    pub(crate) fn pdf_pointer_page(&self, pos: (f32, f32)) -> Option<u32> {
+        let vb = self.pdf_pages.view_bounds?;
+        if pos.0 < vb[0]
+            || pos.0 > vb[0] + vb[2]
+            || pos.1 < vb[1]
+            || pos.1 > vb[1] + vb[3]
+        {
+            return None;
+        }
+        let (lo, hi) = self.pdf_pages.view;
+        for ix in lo..hi {
+            if let Some(Some(b)) = self.pdf_pages.bounds.get(ix)
+                && pos.0 >= b[0]
+                && pos.0 <= b[0] + b[2]
+                && pos.1 >= b[1]
+                && pos.1 <= b[1] + b[3]
+            {
+                return Some(ix as u32);
+            }
+        }
+        None
+    }
+
+    /// 窗口级鼠标移动：选区正在拖动时把焦点跟到指针（越界由归一化坐标 clamp）。
+    pub(crate) fn pdf_pointer_move(&mut self, pos: (f32, f32), cx: &mut Context<Self>) {
+        let Some(sel) = self.pdf_pages.sel else {
+            return;
+        };
+        if !sel.dragging {
+            return;
+        }
+        self.pdf_select_drag(sel.page, pos, cx);
+    }
+
+    /// 窗口级鼠标松开：结束拖动。
+    pub(crate) fn pdf_pointer_up(&mut self, cx: &mut Context<Self>) {
+        self.pdf_select_end(cx);
+    }
+
+    /// PDF 页内按下鼠标：落点吸附到字格（双击选整行），重置选区。
+    pub(crate) fn pdf_select_press(
+        &mut self,
+        page: u32,
+        pos: (f32, f32),
+        double_click: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let norm = self.pdf_page_normalized(page, pos);
+        let Some((nx, ny)) = norm else {
+            return;
+        };
+        let Some(chars) = self.pdf_pages.slot(page).and_then(|s| s.text.clone()) else {
+            // 文本层还没回来（或扫描版无文本）：清掉旧选区即可。
+            if self.pdf_pages.sel.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        let next = crate::pdf_text::press(page, &chars, nx, ny, double_click);
+        if self.pdf_pages.sel != next {
+            self.pdf_pages.sel = next;
+            cx.notify();
+        }
+    }
+
+    /// PDF 页内拖动：更新选区焦点（只对同一页、正在拖动的选区生效）。
+    pub(crate) fn pdf_select_drag(&mut self, page: u32, pos: (f32, f32), cx: &mut Context<Self>) {
+        let Some(sel) = self.pdf_pages.sel else {
+            return;
+        };
+        if !sel.dragging || sel.page != page {
+            return;
+        }
+        let Some((nx, ny)) = self.pdf_page_normalized(page, pos) else {
+            return;
+        };
+        let Some(chars) = self.pdf_pages.slot(page).and_then(|s| s.text.clone()) else {
+            return;
+        };
+        let next = crate::pdf_text::drag_update(sel, page, &chars, nx, ny);
+        if self.pdf_pages.sel != Some(next) {
+            self.pdf_pages.sel = Some(next);
+            cx.notify();
+        }
+    }
+
+    /// PDF 页内松开鼠标（或其它地方松手）：结束拖动，选区保留。
+    pub(crate) fn pdf_select_end(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.pdf_pages.sel.as_mut()
+            && sel.dragging
+        {
+            sel.dragging = false;
+            cx.notify();
+        }
+    }
+
+    /// PDF 预览当前选中的文字（非 PDF 预览 / 无选区 / 无文本层 → None）。
+    pub(crate) fn pdf_selected_text(&self) -> Option<String> {
+        self.preview.pdf?;
+        self.pdf_pages.selected_text()
+    }
+
+    /// 把 PDF 页内选区写进剪贴板（工具栏「复制选区」按钮与 Ctrl+C 共用）。
+    pub(crate) fn copy_pdf_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.pdf_selected_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.workspace.status = "已复制选中文字".into();
+        cx.notify();
+        true
     }
 }

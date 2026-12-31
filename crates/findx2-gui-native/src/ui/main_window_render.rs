@@ -149,6 +149,24 @@ impl MainWindow {
                     })
             })
             .child(div().flex_1().min_w_0())
+            .when(self.pdf_selected_text().is_some(), |row| {
+                let e = cx.entity();
+                row.child(
+                    Button::new("copy-pdf-selection")
+                        .ghost()
+                        .label("复制选区")
+                        .tooltip("复制选中文字（Ctrl+C）")
+                        .accessibility_label("复制选区")
+                        .h(px(24.))
+                        .px_1()
+                        .text_xs()
+                        .on_click(move |_, _, cx| {
+                            e.update(cx, |this, cx| {
+                                this.copy_pdf_selection(cx);
+                            })
+                        }),
+                )
+            })
             .when_some(hit_tally, |row, tally| {
                 row.child(
                     div()
@@ -240,28 +258,40 @@ impl MainWindow {
         // ---- 渲染快照（列表闭包只读这份，不借用 self）----
         let active = self.pdf_active_box();
         let search_gen = self.search_gen;
+        let sel = self.pdf_pages.sel;
         let items: std::rc::Rc<Vec<crate::pdf_pages::PdfFlowItem>> = std::rc::Rc::new(
             self.pdf_pages
                 .slots
                 .iter()
                 .enumerate()
-                .map(|(ix, slot)| crate::pdf_pages::PdfFlowItem {
-                    w: page_w,
-                    h: page_w * slot.aspect,
-                    image: slot.image.clone(),
-                    boxes: if slot.boxes_gen == Some(search_gen) {
-                        slot.boxes.clone()
-                    } else {
-                        None
-                    },
-                    boxes_page: slot.boxes_page,
-                    active: active.and_then(|(pg, bi)| (pg as usize == ix).then_some(bi)),
-                    failed: slot.state == crate::pdf_pages::SlotState::Failed,
+                .map(|(ix, slot)| {
+                    // 选中页：把选区字格合成高亮带（归一化坐标，渲染时乘页像素宽高）。
+                    let sel_runs = match (sel, slot.text.as_ref()) {
+                        (Some(s), Some(chars)) if s.page as usize == ix => {
+                            crate::pdf_text::selection_runs(chars, s.anchor, s.focus)
+                        }
+                        _ => Vec::new(),
+                    };
+                    crate::pdf_pages::PdfFlowItem {
+                        w: page_w,
+                        h: page_w * slot.aspect,
+                        image: slot.image.clone(),
+                        boxes: if slot.boxes_gen == Some(search_gen) {
+                            slot.boxes.clone()
+                        } else {
+                            None
+                        },
+                        boxes_page: slot.boxes_page,
+                        active: active.and_then(|(pg, bi)| (pg as usize == ix).then_some(bi)),
+                        failed: slot.state == crate::pdf_pages::SlotState::Failed,
+                        sel_runs: std::rc::Rc::new(sel_runs),
+                    }
                 })
                 .collect(),
         );
         let list_items = items.clone();
         let list_tokens = tokens.clone();
+        let page_owner = cx.entity().downgrade();
         let list = gpui_kit::list(self.pdf_pages.list.clone(), move |ix, _w, _cx| {
             let Some(it) = list_items.get(ix) else {
                 return div().into_any_element();
@@ -320,6 +350,50 @@ impl MainWindow {
                     }
                 }
             }
+            // 页内文字选区高亮（蓝带）：字格归一化坐标 → 页像素。
+            for r in it.sel_runs.iter() {
+                let (bw, bh) = ((r[2] - r[0]) * it.w, (r[3] - r[1]) * it.h);
+                if bw <= 0. || bh <= 0. {
+                    continue;
+                }
+                card = card.child(
+                    div()
+                        .absolute()
+                        .left(px(r[0] * it.w))
+                        .top(px(r[1] * it.h))
+                        .w(px(bw))
+                        .h(px(bh))
+                        .bg(rgba(0x3b82f655))
+                        .border_1()
+                        .border_color(rgba(0x60a5fa88)),
+                );
+            }
+            // 页卡窗口坐标记录：鼠标事件是窗口坐标，要减去页卡原点才能换算成页面
+            // 归一化坐标（页内选区的几何命中在窗口级监听里做，见 `pdf_page_view` 根上的 canvas）。
+            let owner_bounds = page_owner.clone();
+            card = card.child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let b = [
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.origin.y),
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                        ];
+                        let _ = owner_bounds.update(cx, |this, _| {
+                            if let Some(slot) = this.pdf_pages.bounds.get_mut(ix)
+                                && *slot != Some(b)
+                            {
+                                *slot = Some(b);
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            );
             div()
                 .w_full()
                 .min_w_0()
@@ -332,11 +406,72 @@ impl MainWindow {
         .size_full()
         .min_h_0();
 
+        // 页内文字选区的窗口级鼠标监听 + 页流视口坐标记录。
+        // 列表项里的 hitbox 收不到按下事件，所以不用命中层 div，改成在根上挂一个铺满的
+        // canvas：prepaint 记视口窗口坐标，paint 时注册 `window.on_mouse_event`，事件里按
+        // `pdf_pages.bounds` 做几何命中（同 gpui-base 文本选区的做法）。
+        let view_owner = cx.entity().downgrade();
+        let ev_down = cx.entity().downgrade();
+        let ev_move = cx.entity().downgrade();
+        let ev_up = cx.entity().downgrade();
+        let view_canvas = canvas(
+            move |bounds, _, cx| {
+                let b = [
+                    f32::from(bounds.origin.x),
+                    f32::from(bounds.origin.y),
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                ];
+                let _ = view_owner.update(cx, |this, _| {
+                    if this.pdf_pages.view_bounds != Some(b) {
+                        this.pdf_pages.view_bounds = Some(b);
+                    }
+                });
+            },
+            move |_, _, window, _cx| {
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if !phase.bubble() || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let pos = (f32::from(event.position.x), f32::from(event.position.y));
+                    let hit = ev_down
+                        .update(cx, |this, _| this.pdf_pointer_page(pos))
+                        .ok()
+                        .flatten();
+                    let Some(page) = hit else {
+                        return;
+                    };
+                    // 点进 PDF 页：窗口级文本选区（docx 等）先清掉，避免 Ctrl+C 串台。
+                    gpui_kit::base::TextSelection::clear(window, cx);
+                    let double_click = event.click_count >= 2;
+                    let _ = ev_down.update(cx, |this, cx| {
+                        this.pdf_select_press(page, pos, double_click, cx);
+                    });
+                });
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+                    if !phase.bubble() {
+                        return;
+                    }
+                    let pos = (f32::from(event.position.x), f32::from(event.position.y));
+                    let _ = ev_move.update(cx, |this, cx| this.pdf_pointer_move(pos, cx));
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                    if !phase.bubble() || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let _ = ev_up.update(cx, |this, cx| this.pdf_pointer_up(cx));
+                });
+            },
+        )
+        .absolute()
+        .inset_0();
+
         let root = v_flex().relative().w_full().h_full().min_h_0().min_w_0();
         // 命中计数已并进上方工具栏（`render_pdf_controls`），这里不再单独占一行。
         // 「100%」时页宽可能超过栏宽：外层横向滚动（纵向仍由虚拟列表自己滚）。
         let content_w = (page_w + 24.).max(avail_w + 24.);
-        root.child(
+        root.child(view_canvas)
+            .child(
             div()
                 .relative()
                 .flex_1()

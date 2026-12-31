@@ -14,6 +14,9 @@ use std::sync::Arc;
 
 use gpui_kit::RenderImage;
 
+use crate::pdf_text::{PdfChar, PdfSel};
+use crate::preview_worker::PdfTextLineWire;
+
 /// 页卡片之间的间距（px）；作为 item 的底部内边距，所以 item 顶 == 页顶。
 pub const PAGE_GAP: f32 = 10.0;
 /// 默认页高宽比（A4 竖版）：首帧还没拿到真实页尺寸前先用它占位。
@@ -59,6 +62,8 @@ pub struct PdfSlot {
     pub boxes_page: (f32, f32),
     /// 框对应的 search_gen（None = 还没取过；Some = 已有或在途）。
     pub boxes_gen: Option<u64>,
+    /// 本页文本层（选区用，归一化字格；随页图一起回收）。
+    pub text: Option<Rc<Vec<PdfChar>>>,
 }
 
 impl PdfSlot {
@@ -71,6 +76,7 @@ impl PdfSlot {
             boxes: None,
             boxes_page: (0.0, 0.0),
             boxes_gen: None,
+            text: None,
         }
     }
 }
@@ -93,6 +99,8 @@ pub struct PdfFlowItem {
     /// 本页里当前命中的框序号（橙框）。
     pub active: Option<usize>,
     pub failed: bool,
+    /// 本页文字选区的高亮带（归一化 `[x0, y0, x1, y1]`；未选中为空）。
+    pub sel_runs: Rc<Vec<[f32; 4]>>,
 }
 
 /// PDF 连续页流状态（挂在 MainWindow 上）。
@@ -119,6 +127,14 @@ pub struct PdfPages {
     pub hint_restored: bool,
     /// 补提示时的显示页宽：宽度变了要重新补。
     pub hint_w: f32,
+    /// 每页卡片的窗口坐标 `[x, y, w, h]`（渲染时由 canvas 记录）：
+    /// 鼠标事件是窗口坐标，靠它换算成页面归一化坐标做落点吸附。
+    pub bounds: Vec<Option<[f32; 4]>>,
+    /// 页流视口（工具栏以下、滚动区）的窗口坐标 `[x, y, w, h]`：
+    /// 只有落在视口内的点才算命中页面（页卡被滚出视口/压在工具栏下的部分不算）。
+    pub view_bounds: Option<[f32; 4]>,
+    /// 当前 PDF 页内文字选区（一次只可能在一页内）。
+    pub sel: Option<PdfSel>,
 }
 
 impl PdfPages {
@@ -139,6 +155,9 @@ impl PdfPages {
             edge: 0,
             hint_restored: false,
             hint_w: 0.0,
+            bounds: Vec::new(),
+            view_bounds: None,
+            sel: None,
         }
     }
 
@@ -181,6 +200,8 @@ impl PdfPages {
             self.slots = (0..count as usize)
                 .map(|_| PdfSlot::new(aspect))
                 .collect();
+            self.bounds = vec![None; count as usize];
+            self.sel = None;
             self.view = (0, 0);
             self.top_page = 0;
             self.scroll_to = None;
@@ -197,7 +218,15 @@ impl PdfPages {
     }
 
     /// 首屏页图（request_preview 已渲染的那页）直接入槽，避免重复渲染。
-    pub fn insert_image(&mut self, ix: usize, image: Arc<RenderImage>, aspect: f32, edge: u32) {
+    /// `lines` 是同一页的文本层（选区用）。
+    pub fn insert_image(
+        &mut self,
+        ix: usize,
+        image: Arc<RenderImage>,
+        aspect: f32,
+        edge: u32,
+        lines: &[PdfTextLineWire],
+    ) {
         if let Some(slot) = self.slots.get_mut(ix) {
             slot.image = Some(image);
             if aspect > 0.05 {
@@ -205,6 +234,7 @@ impl PdfPages {
             }
             slot.edge = edge;
             slot.state = SlotState::Ready;
+            slot.text = Some(Rc::new(crate::pdf_text::flatten(lines)));
         }
     }
 
@@ -213,19 +243,24 @@ impl PdfPages {
         &mut self,
         ix: usize,
         edge: u32,
-        result: Result<(Arc<RenderImage>, f32, f32), String>,
+        result: Result<(Arc<RenderImage>, f32, f32, Vec<PdfTextLineWire>), String>,
     ) {
         let Some(slot) = self.slots.get_mut(ix) else {
             return;
         };
         match result {
-            Ok((image, w, h)) => {
+            Ok((image, w, h, lines)) => {
                 slot.image = Some(image);
                 if w > 1.0 && h > 1.0 {
                     slot.aspect = (h / w).clamp(0.05, 20.0);
                 }
                 slot.edge = edge;
                 slot.state = SlotState::Ready;
+                slot.text = Some(Rc::new(crate::pdf_text::flatten(&lines)));
+                // 同一页文本层换新（升档重渲染）：旧选区下标可能越界/错位，清掉。
+                if self.sel.is_some_and(|s| s.page as usize == ix) {
+                    self.sel = None;
+                }
             }
             Err(_) => {
                 // 已有旧图（升档重渲染失败）就继续用旧图，没有才标失败。
@@ -253,12 +288,13 @@ impl PdfPages {
         }
     }
 
-    /// 回收视口窗口 [lo, hi) 之外的页图 / 失败标记（长边 1600 的页约 7MB）。
+    /// 回收视口窗口 [lo, hi) 之外的页图 / 文本层 / 失败标记（长边 1600 的页约 7MB）。
     pub fn evict_outside(&mut self, lo: usize, hi: usize) {
         for (ix, slot) in self.slots.iter_mut().enumerate() {
             if ix >= lo && ix < hi {
                 continue;
             }
+            slot.text = None;
             if slot.state == SlotState::Ready && slot.image.is_some() {
                 slot.image = None;
                 slot.state = SlotState::Empty;
@@ -266,6 +302,21 @@ impl PdfPages {
                 slot.state = SlotState::Empty;
             }
         }
+        // 选区所在页被回收：清掉选区，避免「看不见的选区」抢走 Ctrl+C。
+        if let Some(sel) = self.sel {
+            let ix = sel.page as usize;
+            if ix < lo || ix >= hi {
+                self.sel = None;
+            }
+        }
+    }
+
+    /// 当前选区文本（选区页没有文本层 / 选区为空时 None）。
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.sel?;
+        let chars = self.slots.get(sel.page as usize)?.text.as_ref()?;
+        let text = crate::pdf_text::selection_text(chars, sel.anchor, sel.focus);
+        (!text.trim().is_empty()).then_some(text)
     }
 }
 
@@ -367,7 +418,7 @@ mod tests {
         pages.reset("a.pdf", 7, 3, 1.41, 595.0, 400.0);
         assert_eq!(pages.slots.len(), 3);
         let img = Arc::new(RenderImage::new(Vec::new()));
-        pages.finish_page(1, 960, Ok((img.clone(), 595.0, 842.0)));
+        pages.finish_page(1, 960, Ok((img.clone(), 595.0, 842.0, Vec::new())));
         assert_eq!(pages.slots[1].state, SlotState::Ready);
         assert!((pages.slots[1].aspect - 842.0 / 595.0).abs() < 1e-4);
         // 失败不覆盖已有位图
@@ -388,12 +439,51 @@ mod tests {
         pages.reset("b.pdf", 8, 2, 1.41, 595.0, 400.0);
         assert_ne!(pages.token, t0);
         assert_eq!(pages.slots.len(), 2);
+        assert_eq!(pages.bounds.len(), 2);
         assert!(pages.slots.iter().all(|s| s.state == SlotState::Empty));
         // 同文档重载：保留已渲染页图
-        pages.finish_page(0, 960, Ok((img, 595.0, 842.0)));
+        pages.finish_page(0, 960, Ok((img, 595.0, 842.0, Vec::new())));
         let t1 = pages.token;
         pages.reset("b.pdf", 8, 2, 1.41, 595.0, 400.0);
         assert_eq!(pages.token, t1);
         assert!(pages.slots[0].image.is_some());
+    }
+
+    #[test]
+    fn text_layer_and_selection_follow_page_lifecycle() {
+        use crate::preview_worker::{PdfTextLineWire, PdfTextWordWire};
+        let mut pages = PdfPages::new();
+        pages.reset("a.pdf", 1, 3, 1.41, 595.0, 400.0);
+        let img = Arc::new(RenderImage::new(Vec::new()));
+        let lines = vec![PdfTextLineWire {
+            t: "你好世界".into(),
+            x: 0.1,
+            y: 0.1,
+            w: 0.4,
+            h: 0.04,
+            words: vec![
+                PdfTextWordWire { t: "你".into(), x: 0.1, y: 0.1, w: 0.1, h: 0.04 },
+                PdfTextWordWire { t: "好".into(), x: 0.2, y: 0.1, w: 0.1, h: 0.04 },
+                PdfTextWordWire { t: "世".into(), x: 0.3, y: 0.1, w: 0.1, h: 0.04 },
+                PdfTextWordWire { t: "界".into(), x: 0.4, y: 0.1, w: 0.1, h: 0.04 },
+            ],
+        }];
+        pages.insert_image(0, img.clone(), 1.41, 960, &lines);
+        let chars = pages.slots[0].text.clone().expect("文本层随首屏页图入槽");
+        assert_eq!(chars.len(), 4);
+        // 拖选「好世」：锚点 1 → 焦点 2
+        pages.sel = Some(PdfSel { page: 0, anchor: 1, focus: 2, dragging: false });
+        assert_eq!(pages.selected_text().as_deref(), Some("好世"));
+        // 升档重渲染落地 → 文本层刷新，旧选区清掉
+        pages.finish_page(0, 1280, Ok((img.clone(), 595.0, 842.0, lines.clone())));
+        assert!(pages.sel.is_none());
+        assert_eq!(pages.selected_text(), None);
+        // 重新选区后把页滚出窗口：文本层/选区一起回收
+        pages.sel = Some(PdfSel { page: 0, anchor: 0, focus: 3, dragging: false });
+        assert_eq!(pages.selected_text().as_deref(), Some("你好世界"));
+        pages.evict_outside(1, 3);
+        assert!(pages.slots[0].text.is_none());
+        assert!(pages.sel.is_none());
+        assert_eq!(pages.selected_text(), None);
     }
 }

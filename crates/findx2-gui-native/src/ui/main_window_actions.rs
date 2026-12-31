@@ -462,6 +462,12 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // PDF 预览的页内文字选区是自绘选区（PDF 光栅页上叠字格，见 `pdf_text`），
+        // 不注册窗口级 TextSelection，所以先问它；没有再看窗口级选区（docx 等）。
+        if self.copy_pdf_selection(cx) {
+            cx.stop_propagation();
+            return true;
+        }
         let text = gpui_kit::base::TextSelection::selected_text(window, cx)
             .trim()
             .to_string();

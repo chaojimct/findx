@@ -42,6 +42,49 @@ pub enum Request {
     Pdf { path: String, page: u32, edge: u32 },
     Text { path: String, ext: String },
 }
+/// PDF 文本层词框（坐标相对页面 0..1，原点左上）——预览页内选字/复制用。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct PdfTextWordWire {
+    pub t: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+/// PDF 文本层行框（坐标相对页面 0..1，原点左上）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct PdfTextLineWire {
+    pub t: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// 词框；旧版 worker 缺省（`#[serde(default)]`）时按整行盒切字。
+    #[serde(default)]
+    pub words: Vec<PdfTextWordWire>,
+}
+impl PdfTextLineWire {
+    fn from_model(l: xdoc_model::pdf::PdfTextLine) -> Self {
+        Self {
+            t: l.text,
+            x: l.x,
+            y: l.y,
+            w: l.w,
+            h: l.h,
+            words: l
+                .words
+                .into_iter()
+                .map(|w| PdfTextWordWire {
+                    t: w.text,
+                    x: w.x,
+                    y: w.y,
+                    w: w.w,
+                    h: w.h,
+                })
+                .collect(),
+        }
+    }
+}
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Output {
     Pdf {
@@ -49,6 +92,8 @@ pub enum Output {
         count: u32,
         width: f32,
         height: f32,
+        /// 该页文本层（选区/复制用；扫描版 PDF 为空）。
+        lines: Vec<PdfTextLineWire>,
     },
     Text(String),
 }
@@ -67,40 +112,48 @@ enum OutputHead {
         count: u32,
         width: f32,
         height: f32,
+        #[serde(default)]
+        lines: Vec<PdfTextLineWire>,
     },
     Text(String),
+}
+
+/// 一页的缓存内容（光栅 PNG + 页信息 + 文本层）。
+#[derive(Clone, Debug)]
+struct CachedPage {
+    png: Vec<u8>,
+    count: u32,
+    width: f32,
+    height: f32,
+    lines: Vec<PdfTextLineWire>,
 }
 
 /// Rendered-page cache:翻页/重选不再起新进程。Keyed by file identity +
 /// page + render edge; stat-checked on lookup so edits invalidate.
 struct PageCache {
     order: std::collections::VecDeque<(String, u64, u64, u32, u32)>,
-    map: std::collections::HashMap<(String, u64, u64, u32, u32), (Vec<u8>, u32, f32, f32)>,
+    map: std::collections::HashMap<(String, u64, u64, u32, u32), CachedPage>,
     bytes: usize,
 }
 impl PageCache {
     const MAX_BYTES: usize = 48 * 1024 * 1024;
     const MAX_PAGES: usize = 24;
-    fn get(&mut self, key: &(String, u64, u64, u32, u32)) -> Option<(Vec<u8>, u32, f32, f32)> {
+    fn get(&mut self, key: &(String, u64, u64, u32, u32)) -> Option<CachedPage> {
         self.map.get(key).cloned()
     }
-    fn put(
-        &mut self,
-        key: (String, u64, u64, u32, u32),
-        value: (Vec<u8>, u32, f32, f32),
-    ) {
+    fn put(&mut self, key: (String, u64, u64, u32, u32), value: CachedPage) {
         if self.map.contains_key(&key) {
             return;
         }
-        self.bytes += value.0.len();
+        self.bytes += value.png.len();
         self.order.push_back(key.clone());
         self.map.insert(key, value);
         while self.bytes > Self::MAX_BYTES || self.map.len() > Self::MAX_PAGES {
             let Some(old) = self.order.pop_front() else {
                 break;
             };
-            if let Some((png, _, _, _)) = self.map.remove(&old) {
-                self.bytes = self.bytes.saturating_sub(png.len());
+            if let Some(page) = self.map.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(page.png.len());
             }
         }
     }
@@ -135,6 +188,7 @@ pub fn decode_response(bytes: &[u8]) -> Result<Output, String> {
             count,
             width,
             height,
+            lines,
         }) => {
             let body = &bytes[nl + 1..];
             if body.len() != png_len {
@@ -148,6 +202,7 @@ pub fn decode_response(bytes: &[u8]) -> Result<Output, String> {
                 count,
                 width,
                 height,
+                lines,
             })
         }
     }
@@ -172,12 +227,13 @@ pub async fn run(request: Request, cancel: Cancel, timeout: Duration) -> Result<
                 *edge,
             );
             if let Ok(mut cache) = pdf_cache().lock() {
-                if let Some((png, count, width, height)) = cache.get(&key) {
+                if let Some(page) = cache.get(&key) {
                     return Ok(Output::Pdf {
-                        png,
-                        count,
-                        width,
-                        height,
+                        png: page.png,
+                        count: page.count,
+                        width: page.width,
+                        height: page.height,
+                        lines: page.lines,
                     });
                 }
             }
@@ -187,15 +243,26 @@ pub async fn run(request: Request, cancel: Cancel, timeout: Duration) -> Result<
                     count,
                     width,
                     height,
+                    lines,
                 }) => {
                     if let Ok(mut cache) = pdf_cache().lock() {
-                        cache.put(key, (png.clone(), count, width, height));
+                        cache.put(
+                            key,
+                            CachedPage {
+                                png: png.clone(),
+                                count,
+                                width,
+                                height,
+                                lines: lines.clone(),
+                            },
+                        );
                     }
                     return Ok(Output::Pdf {
                         png,
                         count,
                         width,
                         height,
+                        lines,
                     });
                 }
                 other => return other,
@@ -303,17 +370,26 @@ pub fn worker_main() {
             }
             Request::Pdf { path, page, edge } => {
                 // hayro 为纯 Rust 跨平台光栅，三平台共用同一条路径。
-                crate::document_preview::pdf_page(std::path::Path::new(&path), page, edge).map(
-                    |(png, count, width, height)| {
-                        let head = OutputHead::Pdf {
-                            png_len: png.len(),
-                            count,
-                            width,
-                            height,
-                        };
-                        (head, Some(png))
-                    },
+                // 同一份文档只加载一次：光栅 + 该页文本层（预览选字用）一起回传。
+                crate::document_preview::pdf_page_with_text(
+                    std::path::Path::new(&path),
+                    page,
+                    edge,
                 )
+                .map(|(png, count, width, height, lines)| {
+                    let lines: Vec<PdfTextLineWire> = lines
+                        .into_iter()
+                        .map(PdfTextLineWire::from_model)
+                        .collect();
+                    let head = OutputHead::Pdf {
+                        png_len: png.len(),
+                        count,
+                        width,
+                        height,
+                        lines,
+                    };
+                    (head, Some(png))
+                })
             }
         }
     };
@@ -362,27 +438,44 @@ mod tests {
         // Pdf head: header + raw bytes (not a JSON integer array: the old
         // 2 MiB PNG used to balloon to ~7 MiB of JSON).
         let png: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        let lines = vec![PdfTextLineWire {
+            t: "你好".into(),
+            x: 0.1,
+            y: 0.2,
+            w: 0.3,
+            h: 0.04,
+            words: vec![PdfTextWordWire {
+                t: "你".into(),
+                x: 0.1,
+                y: 0.2,
+                w: 0.05,
+                h: 0.04,
+            }],
+        }];
         let raw = framed(
             &OutputHead::Pdf {
                 png_len: png.len(),
                 count: 7,
                 width: 100.0,
                 height: 200.0,
+                lines: lines.clone(),
             },
             &png,
         );
         // Sanity: wire size stays close to payload size, not ~3.5x.
-        assert!(raw.len() < png.len() + 256);
+        assert!(raw.len() < png.len() + 512);
         match decode_response(&raw).unwrap() {
             Output::Pdf {
                 png: back,
                 count,
                 width,
                 height,
+                lines: back_lines,
             } => {
                 assert_eq!(back, png);
                 assert_eq!(count, 7);
                 assert_eq!((width, height), (100.0, 200.0));
+                assert_eq!(back_lines, lines);
             }
             _ => panic!("expected pdf"),
         }
@@ -394,10 +487,22 @@ mod tests {
                 count: 1,
                 width: 1.0,
                 height: 1.0,
+                lines: Vec::new(),
             },
             &[0u8; 4],
         );
         assert!(decode_response(&short).is_err());
+        // 旧格式头（没有 lines 字段）也能解析：文本层按空处理。
+        let mut legacy = serde_json::to_vec(&Ok::<_, String>(serde_json::json!({
+            "Pdf": {"png_len": 4, "count": 1, "width": 1.0, "height": 1.0}
+        })))
+        .unwrap();
+        legacy.push(b'\n');
+        legacy.extend_from_slice(&[1, 2, 3, 4]);
+        match decode_response(&legacy).unwrap() {
+            Output::Pdf { lines, .. } => assert!(lines.is_empty()),
+            _ => panic!("expected pdf"),
+        }
         // Engine error propagates.
         let mut err = serde_json::to_vec(&Err::<OutputHead, String>("boom".into())).unwrap();
         err.push(b'\n');
@@ -412,7 +517,16 @@ mod tests {
         };
         let key = |i: u64| ("p".to_string(), 1u64, 2u64, i as u32, 1600u32);
         for i in 0..(PageCache::MAX_PAGES as u64 + 4) {
-            cache.put(key(i), (vec![i as u8; 64], 3, 10.0, 10.0));
+            cache.put(
+                key(i),
+                CachedPage {
+                    png: vec![i as u8; 64],
+                    count: 3,
+                    width: 10.0,
+                    height: 10.0,
+                    lines: Vec::new(),
+                },
+            );
         }
         assert!(cache.map.len() <= PageCache::MAX_PAGES);
         assert!(cache.get(&key(PageCache::MAX_PAGES as u64 + 3)).is_some());

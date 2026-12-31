@@ -35,6 +35,7 @@ pub mod drop_clipboard;
 
 pub mod preview_worker;
 pub mod pdf_pages;
+pub mod pdf_text;
 
 #[cfg(windows)]
 pub mod office_host;

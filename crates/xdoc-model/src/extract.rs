@@ -206,6 +206,32 @@ pub fn pdf_first_page(path: &Path) -> Result<(Vec<u8>, u32), String> {
     pdf_page(path, 0, crate::pdf::DEFAULT_MAX_EDGE).map(|(bytes, count, _, _)| (bytes, count))
 }
 
+/// PDF 单页光栅 + 文本层（预览页内选字/复制用）。
+///
+/// 文档只加载一次：同一份 [`crate::pdf::PdfDocument`] 既渲染页面又抽取该页文本行，
+/// 避免为了拿文本层把整份 PDF 再解析一遍。返回
+/// `(png, 总页数, 页面宽 pt, 页面高 pt, 文本行)`；文本行坐标是相对页面的 0..1
+/// 归一化值，与光栅页同向（可直接叠在显示页上）。扫描版 PDF 文本行为空。
+#[cfg(feature = "pdf")]
+pub fn pdf_page_with_text(
+    path: &Path,
+    page_index: u32,
+    max_edge: u32,
+) -> Result<(Vec<u8>, u32, f32, f32, Vec<crate::pdf::PdfTextLine>), String> {
+    let doc = crate::pdf::PdfDocument::load(path)?;
+    let page = doc.render_page(page_index, max_edge)?;
+    let png = page.to_png()?;
+    // 越界请求被 render_page 夹紧到最后一页，文本层必须取同一页。
+    let lines = doc.extract_text_lines(page.page_index).unwrap_or_default();
+    Ok((
+        png,
+        page.page_count,
+        page.page_width_pt,
+        page.page_height_pt,
+        lines,
+    ))
+}
+
 #[cfg(test)]
 
 mod tests {

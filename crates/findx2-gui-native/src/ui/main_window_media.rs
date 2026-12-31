@@ -1455,7 +1455,8 @@ impl MainWindow {
                     && let (Some(pdf), Some(meta)) =
                         (this.preview.pdf, this.preview.meta.clone())
                 {
-                    this.sync_pdf_pages(pdf, &meta.path);
+                    let lines = std::mem::take(&mut this.preview.pdf_text);
+                    this.sync_pdf_pages(pdf, &meta.path, &lines);
                 } else if this.preview.kind == PreviewKind::Image && !preview_remote {
                     // 图片：取 OCR 行框用于预览定位（首次/换图/换查询才请求）。
                     if let (Some(meta), Some(h)) =

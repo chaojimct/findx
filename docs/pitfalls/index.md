@@ -148,3 +148,11 @@
 - **文件头别随手改固定高度**：把两行头压到 `h(px(44.))` 时第二行会溢出到正文上（视觉上像正文被裁一半）；反过来把文件名+元信息塞进**同一行** h_flex，本仓库的 `flex_1().min_w_0().text_ellipsis()` 会被压成「..」（连 `w_full` 内层包一层也救不回来）。要压高度就保住「两行 + 固定 56」这一形态。
 - **Ctrl+C 复制选中文字**：预览里的文字选中是 xdoc-gpui `SelectableStyledText` 给的（`TextSelection` 窗口级注册，跨块按 `document_order` 拼阅读序），复制是 `gpui-base` `Root::on_action_copy`。但 FindX 自己在 `FILE_SHORTCUT_CONTEXT` 里绑了 `ctrl-c → ContextCopy`（开文件复制），会先抢到键：必须在 `ContextCopy` 分支最前面 `copy_preview_selection(...)`，非空则写剪贴板 + `stop_propagation()`，为空才落回文件复制。搜索框内 Ctrl+C 仍走 Input 自己的复制，不受影响。
 - **本机 `powershell -File scripts/check_repo.ps1` 会报 `Missing closing '}'`**：Windows PowerShell 5.1 按 ANSI 读 UTF-8 无 BOM 脚本，中文注释被解成怪字符把字符串打断；用 `pwsh -NoProfile -File scripts/check_repo.ps1`（PowerShell 7）跑即可，脚本本身不用改。
+
+## PDF 文本层选区（2026-12-31）
+
+- **现象**：PDF 连续页流里给每页挂命中层 div（`.id(...).on_mouse_down`，甚至只在 `.id()` 上挂 card 级 `on_mouse_down`）真机**收不到任何 mouse_down**（日志只有根 `on_mouse_up`），拖选永远为空。
+- **根因**：gpui-pre 的列表项在 `List::paint` 里包着 `with_content_mask` 绘制，项内 hitbox 的命中/hover 过滤（`hitbox.is_hovered(window)` + `bindings∩content_mask`）在这套「外层横向 overflow_x_scroll + `gpui_kit::list` 虚拟列表」结构下不成立；而 `Window::dispatch_mouse_event` 对 `window.on_mouse_event` 装的**窗口级监听**是无条件逐个调用的（`mouse_listeners` 全部走一遍，bubble 阶段逆序）。
+- **约定**：PDF 页内选区（`pdf_text.rs` 纯逻辑：字格 `PdfChar` / `nearest_char` / `press` 双击整行 / `drag_update` / `selection_runs` / `selection_text`）的鼠标命中改走窗口级监听：`pdf_page_view` 根上挂一个铺满的 `canvas`，prepaint 记 `pdf_pages.view_bounds`，paint 里注册 `MouseDown/MouseMove/MouseUp`（`!phase.bubble()` 直接 return）；每页卡内再挂一个 `canvas` 记 `pdf_pages.bounds[ix]`（页卡窗口坐标）。事件里 `pdf_pointer_page(pos)` 先看是否落在 `view_bounds` 内、再在 `view.lo..hi` 的 `bounds[ix]` 里找页，`pdf_page_normalized` 换算归一化坐标喂 `pdf_text`。不要再用页内命中 div。
+- **细节**：`MouseDown` 命中 PDF 页后先 `gpui_base::TextSelection::clear(window, cx)` 清掉 docx 等窗口级文本选区，再 `pdf_select_press`；`copy_preview_selection` 先 `copy_pdf_selection`（工具栏「复制选区」按钮同一函数）再落回 `TextSelection`。`finish_page` 收到新文本层、`evict_outside` 回收页时都清该页选区；`pdf_pages.reset` 清 `bounds`/`sel`。
+- **临时调试**：`pdf_dbg` 写 `%TEMP%\findx-pdf-sel.log` 只用于真机取证，验收后必须删干净（本轮已删）。

@@ -74,6 +74,8 @@ pub struct PreviewState {
     #[cfg(windows)]
     pub native: Option<crate::office_host::NativeClient>,
     pub pdf: Option<PdfMeta>,
+    /// 首屏光栅那一页的文本层（PDF 选区/复制用；扫描版为空）。
+    pub pdf_text: Vec<crate::preview_worker::PdfTextLineWire>,
     /// 自渲染 PDF 页的命中框（点坐标，左上原点；与 `pdf` 同页同文件才展示）。
     pub pdf_highlights: Vec<[f32; 4]>,
     pub pdf_hl_page: Option<u32>,
@@ -141,6 +143,7 @@ impl PreviewState {
             #[cfg(windows)]
             native: None,
             pdf: None,
+            pdf_text: Vec::new(),
             pdf_highlights: Vec::new(),
             pdf_hl_page: None,
             pdf_hl_path: None,
@@ -173,6 +176,7 @@ impl PreviewState {
             #[cfg(windows)]
             native: None,
             pdf: None,
+            pdf_text: Vec::new(),
             pdf_highlights: Vec::new(),
             pdf_hl_page: None,
             pdf_hl_path: None,
@@ -718,6 +722,7 @@ pub async fn load_preview_with_options(
                 count,
                 width,
                 height,
+                lines,
             }) => match decode_image_bytes(&png, png.len() as u64) {
                 Ok(image) => {
                     apply_image(&mut state, image);
@@ -731,6 +736,7 @@ pub async fn load_preview_with_options(
                         width,
                         height,
                     });
+                    state.pdf_text = lines;
                     state.image_note = Some(format!(
                         "PDF 第 {} / {count} 页",
                         options.page.min(count.saturating_sub(1)) + 1
