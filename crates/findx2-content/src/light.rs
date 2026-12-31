@@ -152,7 +152,7 @@ fn encode_text_record(text: &str) -> Result<Vec<u8>> {
                 while win_end < raw.len() && !text.is_char_boundary(win_end) {
                     win_end += 1;
                 }
-                let grams = analyze_grams_inner(&text[start..win_end], true, true);
+                let grams = analyze_grams_inner(&text[start..win_end], true, true, false);
                 let bytes = ((grams.len() * TEXT_BLOOM_BITS_PER_GRAM + 7) / 8).max(8);
                 bloom = vec![0u8; bytes];
                 for g in grams {
@@ -315,6 +315,14 @@ const TAG_ASCII_SHORT: u64 = 4 << 62;
 const TAG_ASCII_PREFIX: u64 = 5 << 62;
 /// CJK 相邻三字（只进块级布隆，不进倒排，用于压掉「字对分散同块」的假阳性）。
 const TAG_CJK_TRI: u64 = 6 << 62;
+/// ≥3 字节 ASCII 字母数字**整词**的 62 位哈希（整词 token 倒排）。
+///
+/// 为什么单独要有它：ASCII 3-gram 在拼音文本这种小字母表语料里严重饱和——64KB 块
+/// 里几乎所有三元组都出现过，块布隆与 posting 都筛不掉巨文档（实测 `content:machuntian`
+/// 候选 2629 篇里 565 篇 >1MB 巨文档，校验要解压 685MB，热缓存也要 137ms）。
+/// 整词倒排让「音节/连写 token 是否存在」直接由 posting 精确回答：查询即求交，零校验。
+/// 1–2 字节的短词沿用已有的 `TAG_ASCII_SHORT`（`ascii_token_key` 统一两条路）。
+pub const TAG_ASCII_WORD: u64 = 7 << 62;
 const CP_BITS: u32 = 21;
 const CP_MASK: u64 = (1 << CP_BITS) - 1;
 
@@ -346,6 +354,55 @@ fn ascii_raw_token(tag: u64, bytes: &[u8]) -> u64 {
         raw = (raw << 8) | *b as u64;
     }
     tag | ((bytes.len() as u64) << 16) | raw
+}
+
+const WORD_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const WORD_FNV_PRIME: u64 = 0x100_0000_01b3;
+
+#[inline]
+fn word_hash_step(h: u64, b: u8) -> u64 {
+    (h ^ (b.to_ascii_lowercase() as u64)).wrapping_mul(WORD_FNV_PRIME)
+}
+
+/// FNV 之后的 splitmix64 终混：让截断到 62 位的键分布更匀（词表 700 万级也不撞）。
+#[inline]
+fn word_hash_finish(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    h & ((1u64 << 62) - 1)
+}
+
+/// ≥3 字节 ASCII 字母数字**整词**的倒排键（`machuntian` / `chun` / `mct`）。
+///
+/// 建库（`analyze_grams_inner` 的 `include_short_tokens` 分支）与查询必须共用这一条
+/// 哈希口径：一旦漂移，整词 posting 永远查不到（且不会报错，只会静默零命中）。
+pub fn ascii_word_token(word: &str) -> Option<u64> {
+    let bytes = word.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 64 || !bytes.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut h = WORD_FNV_OFFSET;
+    for &b in bytes {
+        h = word_hash_step(h, b);
+    }
+    Some(TAG_ASCII_WORD | word_hash_finish(h))
+}
+
+/// 整词倒排键统一入口：1–2 字节短词沿用 `TAG_ASCII_SHORT`（既有短词 token），
+/// ≥3 字节走 `TAG_ASCII_WORD`。非 ASCII 字母数字或超长（>64）返回 None。
+pub fn ascii_token_key(word: &str) -> Option<u64> {
+    let bytes = word.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || !bytes.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    if bytes.len() < 3 {
+        let lower: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
+        return Some(ascii_short_token(&lower));
+    }
+    ascii_word_token(word)
 }
 
 fn ascii_prefix_tokens(out: &mut Vec<u64>, bytes: &[u8]) {
@@ -405,7 +462,7 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
-fn flush_ascii(buf: &mut Vec<u8>, out: &mut Vec<u64>, include_short_tokens: bool) {
+fn flush_ascii(buf: &mut Vec<u8>, out: &mut Vec<u64>, include_short_tokens: bool, words: bool) {
     if buf.is_empty() {
         return;
     }
@@ -426,6 +483,12 @@ fn flush_ascii(buf: &mut Vec<u8>, out: &mut Vec<u64>, include_short_tokens: bool
             ascii_prefix_tokens(out, word);
             if word.len() < 3 {
                 out.push(ascii_short_token(word));
+            } else if words {
+                if let Ok(w) = std::str::from_utf8(word) {
+                    if let Some(tok) = ascii_word_token(w) {
+                        out.push(tok);
+                    }
+                }
             }
         }
     }
@@ -440,7 +503,13 @@ fn flush_ascii(buf: &mut Vec<u8>, out: &mut Vec<u64>, include_short_tokens: bool
 
 /// 流式 gram 提取：ASCII 语料（代码/日志）按字节单趟滚动生成 3-gram，不再先攒一份
 /// 规范化 ASCII 缓冲再二次扫描；短词/前缀 token 在扫描时顺带产生，输出集合与旧实现一致。
-fn analyze_grams_inner(text: &str, include_short_tokens: bool, include_cjk_tri: bool) -> Vec<u64> {
+/// `words=true` 时额外给 ≥3 字节的 ASCII 整词写 `TAG_ASCII_WORD`（拼音辅库专用）。
+fn analyze_grams_inner(
+    text: &str,
+    include_short_tokens: bool,
+    include_cjk_tri: bool,
+    words: bool,
+) -> Vec<u64> {
     let mut out = Vec::with_capacity(text.len() / 2 + 8);
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -451,13 +520,22 @@ fn analyze_grams_inner(text: &str, include_short_tokens: bool, include_cjk_tri: 
     let mut prev2_cjk: Option<u64> = None;
     let mut word = [0u8; 2];
     let mut word_len = 0usize;
+    let mut word_hash = WORD_FNV_OFFSET;
 
     #[inline]
-    fn flush_word(out: &mut Vec<u64>, word: &[u8; 2], word_len: &mut usize) {
-        if *word_len > 0 && *word_len < 3 {
-            out.push(ascii_short_token(&word[..*word_len]));
+    fn flush_word(
+        out: &mut Vec<u64>,
+        word: &[u8; 2],
+        word_len: usize,
+        word_hash: u64,
+        words: bool,
+    ) {
+        if word_len > 0 && word_len < 3 {
+            out.push(ascii_short_token(&word[..word_len]));
+        } else if words && word_len >= 3 {
+            // 整词 token（与 `ascii_word_token` 同一 FNV 口径 + 同一后缀）。
+            out.push(TAG_ASCII_WORD | word_hash_finish(word_hash));
         }
-        *word_len = 0;
     }
 
     while i < bytes.len() {
@@ -497,13 +575,17 @@ fn analyze_grams_inner(text: &str, include_short_tokens: bool, include_cjk_tri: 
                     if word_len == 0 {
                         word[0] = nb;
                         out.push(ascii_raw_token(TAG_ASCII_PREFIX, &word[..1]));
+                        word_hash = WORD_FNV_OFFSET;
                     } else if word_len == 1 {
                         word[1] = nb;
                         out.push(ascii_raw_token(TAG_ASCII_PREFIX, &word[..2]));
                     }
+                    word_hash = word_hash_step(word_hash, nb);
                     word_len += 1;
                 } else if word_len > 0 {
-                    flush_word(&mut out, &word, &mut word_len);
+                    flush_word(&mut out, &word, word_len, word_hash, words);
+                    word_len = 0;
+                    word_hash = WORD_FNV_OFFSET;
                 }
             }
         } else {
@@ -513,7 +595,9 @@ fn analyze_grams_inner(text: &str, include_short_tokens: bool, include_cjk_tri: 
             wlen = 0;
             last_norm = None;
             if include_short_tokens && word_len > 0 {
-                flush_word(&mut out, &word, &mut word_len);
+                flush_word(&mut out, &word, word_len, word_hash, words);
+                word_len = 0;
+                word_hash = WORD_FNV_OFFSET;
             }
             if is_cjk(ch) {
                 let cp = ch as u64;
@@ -540,7 +624,7 @@ fn analyze_grams_inner(text: &str, include_short_tokens: bool, include_cjk_tri: 
         }
     }
     if include_short_tokens && word_len > 0 {
-        flush_word(&mut out, &word, &mut word_len);
+        flush_word(&mut out, &word, word_len, word_hash, words);
     }
 
     out.sort_unstable();
@@ -550,13 +634,13 @@ fn analyze_grams_inner(text: &str, include_short_tokens: bool, include_cjk_tri: 
 
 /// 旧实现仅保留作等价性测试参考。
 #[cfg(test)]
-fn analyze_grams_reference(text: &str, include_short_tokens: bool) -> Vec<u64> {
+fn analyze_grams_reference(text: &str, include_short_tokens: bool, words: bool) -> Vec<u64> {
     let mut out = Vec::new();
     let mut ascii = Vec::new();
     let mut prev_cjk: Option<u64> = None;
     for ch in text.chars() {
         if is_cjk(ch) {
-            flush_ascii(&mut ascii, &mut out, include_short_tokens);
+            flush_ascii(&mut ascii, &mut out, include_short_tokens, words);
             let cp = ch as u64;
             out.push(TAG_CJK | cp);
             if let Some(prev) = prev_cjk {
@@ -580,11 +664,11 @@ fn analyze_grams_reference(text: &str, include_short_tokens: bool) -> Vec<u64> {
                 ascii.push(byte);
             }
         } else {
-            flush_ascii(&mut ascii, &mut out, include_short_tokens);
+            flush_ascii(&mut ascii, &mut out, include_short_tokens, words);
             prev_cjk = None;
         }
     }
-    flush_ascii(&mut ascii, &mut out, include_short_tokens);
+    flush_ascii(&mut ascii, &mut out, include_short_tokens, words);
     out.sort_unstable();
     out.dedup();
     out
@@ -592,7 +676,15 @@ fn analyze_grams_reference(text: &str, include_short_tokens: bool) -> Vec<u64> {
 
 /// 建库侧 gram：CJK 单字/相邻字对、ASCII 3-gram + 短词/前缀 token。
 pub fn analyze_grams(text: &str) -> Vec<u64> {
-    analyze_grams_inner(text, true, false)
+    analyze_grams_inner(text, true, false, false)
+}
+
+/// 建库侧 gram（拼音辅库专用）：在 `analyze_grams` 基础上再加 ASCII **整词** 倒排键
+/// （`TAG_ASCII_WORD`）。拼音辅库正文是空格分隔的音节/连写 token（`ma chun tian
+/// machun chuntian machuntian`），查询只需整词求交；`search_pinyin` 的多音节/单音节
+/// 全拼走这条倒排，不再靠 3-gram 候选 + 逐篇解压校验（见 `TAG_ASCII_WORD` 注释）。
+pub fn analyze_grams_aux(text: &str) -> Vec<u64> {
+    analyze_grams_inner(text, true, false, true)
 }
 
 /// 块级布隆判定用 gram（查询侧）：在字/字对之上再加 CJK 三字 shingle。
@@ -602,7 +694,7 @@ pub fn analyze_grams(text: &str) -> Vec<u64> {
 /// 13% 块通过 → 单次查询解压 2235 个块），加上「税务管」「务管理」两个三字
 /// shingle 后只有真正连续出现才可能通过。
 pub fn analyze_block_bloom_grams(text: &str) -> Vec<u64> {
-    analyze_grams_inner(text, false, true)
+    analyze_grams_inner(text, false, true, false)
 }
 
 /// 查询侧 gram：整串只有 1–2 字节 ASCII 单词时走短词 token（Tantivy 整词语义），
@@ -619,7 +711,7 @@ pub fn analyze_query_grams(text: &str) -> Vec<u64> {
         let lower = trimmed.to_ascii_lowercase();
         return vec![ascii_short_token(lower.as_bytes())];
     }
-    analyze_grams_inner(text, false, false)
+    analyze_grams_inner(text, false, false, false)
 }
 
 fn read_u32(bytes: &[u8], off: usize) -> Result<u32> {
@@ -838,11 +930,24 @@ pub struct LightIndexBuilder {
     postings: PostingShards,
     /// 每个唯一 print 一份压缩文本记录（raw_len + crc32 + zstd）。
     print_texts: Vec<Vec<u8>>,
+    /// 是否为 ASCII 整词写 `TAG_ASCII_WORD` 倒排键（见该常量注释）。
+    ///
+    /// 只有拼音辅库需要（正文是空格分隔的音节/连写 token，查询全是整词求交）；
+    /// 主内容库不开——它多 30GB 源码/日志正文，整词倒排会白涨 1–2GB 而查询用不上。
+    word_tokens: bool,
 }
 
 impl LightIndexBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 构建带整词倒排的段（拼音辅库专用，见 `word_tokens` 字段）。
+    pub fn new_with_word_tokens() -> Self {
+        Self {
+            word_tokens: true,
+            ..Self::default()
+        }
     }
 
     pub fn doc_count(&self) -> u32 {
@@ -871,7 +976,12 @@ impl LightIndexBuilder {
         self.doc_prints.push(print_id);
 
         if is_new {
-            for gram in analyze_grams(text) {
+            let words = self.word_tokens;
+            for gram in if words {
+                analyze_grams_aux(text)
+            } else {
+                analyze_grams(text)
+            } {
                 let list = self.postings.list_for(gram);
                 // 同一 print 的 doc 可能重复出现；倒排只记录 print 一次。
                 if list.last().copied() != Some(print_id) {
@@ -890,12 +1000,25 @@ impl LightIndexBuilder {
     /// `add_document` 完全一致（单测按输出字节比对）。倒排表在 `finish` 写出前
     /// 统一排序去重，保证二分查询对 posting 单调性的要求。
     pub fn build_parallel(docs: &[(u64, &str)]) -> Result<Self> {
+        Self::build_parallel_with(docs, false)
+    }
+
+    /// 同 `build_parallel`，`word_tokens=true` 时给每个 print 额外写整词倒排
+    /// （拼音辅库专用，见 `analyze_grams_aux`）。
+    pub fn build_parallel_with(docs: &[(u64, &str)], word_tokens: bool) -> Result<Self> {
+        let new_builder = || {
+            if word_tokens {
+                Self::new_with_word_tokens()
+            } else {
+                Self::new()
+            }
+        };
         // 16 路局部构建 + 16 个 postings 分片并行归并：相比 8 路，局部构建再降约
         // 1/4，同时保留 4 个逻辑核给服务/抽取 IO；20 路收益很小（4.64s vs 4.73s）且
         // 更容易和前台/抽取线程抢 CPU，默认封顶 16。
         let workers = rayon::current_num_threads().clamp(1, 16);
         if docs.len() < 256 || workers <= 1 {
-            let mut b = Self::new();
+            let mut b = new_builder();
             for &(key, text) in docs {
                 b.add_document(key, text)?;
             }
@@ -905,7 +1028,7 @@ impl LightIndexBuilder {
         let locals: Vec<Result<Self>> = docs
             .par_chunks(chunk)
             .map(|part| {
-                let mut b = Self::new();
+                let mut b = new_builder();
                 for &(key, text) in part {
                     b.add_document(key, text)?;
                 }
@@ -914,7 +1037,7 @@ impl LightIndexBuilder {
             .collect();
         // 先按局部顺序合并 print/文本映射（保证全局 print id 与串行完全一致），
         // 再把各局部 postings 按分片并行合并；输出在 finish 还会按 gram 排序编码。
-        let mut out = Self::new();
+        let mut out = new_builder();
         let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(locals.len());
         let mut shards_to_merge: Vec<Vec<(usize, FastMap<u64, Vec<u32>>)>> = (0..POSTING_SHARDS)
             .map(|_| Vec::with_capacity(locals.len()))
@@ -1728,6 +1851,31 @@ impl LightIndex {
         Ok(candidates)
     }
 
+    /// 倒排字典里是否存在属于 `tag` 段的键（`key` 的高位 tag == `tag`）。
+    ///
+    /// 用来识别旧版拼音辅库（没有 `TAG_ASCII_WORD` 整词倒排）：新查询走整词求交
+    /// 在旧库上会静默零命中，打开辅库时必须能查出来。
+    pub fn has_gram_tag(&self, tag: u64) -> bool {
+        let low_mask = (1u64 << 62) - 1;
+        let mut lo = 0usize;
+        let mut hi = self.gram_count as usize;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let Ok(key) = self.u64_at(self.off_gram_keys + 8 * mid as u64) else {
+                return false;
+            };
+            if key < tag {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo >= self.gram_count as usize {
+            return false;
+        }
+        matches!(self.u64_at(self.off_gram_keys + 8 * lo as u64), Ok(key) if key <= (tag | low_mask))
+    }
+
     /// 满足全部 gram（AND）的候选 print 所对应的 doc_id（段内局部 doc id）。
     pub fn candidate_docs_for_grams(&self, grams: &[u64], limit: usize) -> Result<Vec<u32>> {
         if limit == 0 || grams.is_empty() {
@@ -2007,11 +2155,13 @@ mod tests {
         ];
         for text in samples {
             for include_short in [false, true] {
-                assert_eq!(
-                    analyze_grams_inner(text, include_short, false),
-                    analyze_grams_reference(text, include_short),
-                    "streaming analyzer diverged for {text:?} include_short={include_short}"
-                );
+                for words in [false, true] {
+                    assert_eq!(
+                        analyze_grams_inner(text, include_short, false, words),
+                        analyze_grams_reference(text, include_short, words),
+                        "streaming analyzer diverged for {text:?} include_short={include_short} words={words}"
+                    );
+                }
             }
         }
     }

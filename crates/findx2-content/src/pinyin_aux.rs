@@ -52,7 +52,7 @@ pub struct AuxStats {
 pub fn open_aux(index_bin: &std::path::Path) -> (Option<ContentIndex>, Option<ContentIndex>) {
     let ini = aux_dir_for(index_bin, AUX_INITIALS_SUFFIX);
     let full = aux_dir_for(index_bin, AUX_FULL_SUFFIX);
-    let open_if_compat = |dir: &std::path::PathBuf| -> Option<ContentIndex> {
+    let open_if_compat = |dir: &std::path::PathBuf, require_word_tokens: bool| -> Option<ContentIndex> {
         if !dir.join("meta.json").is_file() {
             return None;
         }
@@ -80,9 +80,23 @@ pub fn open_aux(index_bin: &std::path::Path) -> (Option<ContentIndex>, Option<Co
                 return None;
             }
         }
-        open_or_create(dir).ok()
+        let ci = open_or_create(dir).ok()?;
+        if let ContentIndex::Light(l) = &ci {
+            if require_word_tokens {
+                // 全拼辅库查询走 `TAG_ASCII_WORD` 整词倒排求交（见
+                // `LightContentIndex::search_pinyin`）：旧版辅库只有 3-gram、没有
+                // 整词 posting，新查询在其上会静默零命中——必须识别并拒挂
+                // （日志显示「未建」，由部署/重建流程重建辅库）。
+                if l.stats().prints > 0 && !l.has_word_tokens() {
+                    return None;
+                }
+                // 之后经此句柄的写入（增量 upsert）必须继续写整词倒排。
+                l.set_word_tokens(true);
+            }
+        }
+        Some(ci)
     };
-    (open_if_compat(&ini), open_if_compat(&full))
+    (open_if_compat(&ini, false), open_if_compat(&full, true))
 }
 
 // ── 拼音字母表：已抽到 `findx2-pinyin`（全仓唯一实现）────────────────────────
@@ -95,7 +109,7 @@ pub fn open_aux(index_bin: &std::path::Path) -> (Option<ContentIndex>, Option<Co
 pub use findx2_pinyin::{
     full_text, fuzzy_variants, initials_text, is_cjk, is_pinyin_syllable, pinyin_of,
     pinyin_of_fast, pinyin_texts, pinyin_texts_reference, plain_ascii, split_pinyin_query,
-    split_pinyin_query_loose, CHUNK_SYLLABLES, MAX_FULL_CHARS,
+    split_pinyin_query_loose, syllables_with_prefix, CHUNK_SYLLABLES, MAX_FULL_CHARS,
 };
 
 /// 从主索引倒排回填拼音辅库（initials + full 一次走完）。

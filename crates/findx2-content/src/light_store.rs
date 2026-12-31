@@ -831,6 +831,9 @@ pub struct LightContentIndex {
     snippet_slow: Mutex<HashSet<u64>>,
     text_cache: Mutex<TextCache>,
     doctext: Arc<crate::doctext::DocTextStore>,
+    /// 写段时是否给 ASCII 整词写倒排（`light::analyze_grams_aux`）。拼音辅库专用：
+    /// 由 `open_aux` 与辅库重建入口打开；主内容库保持 false，不白涨体积。
+    word_tokens: AtomicBool,
 }
 
 /// 轻量内容索引运行期统计（验收/巡检用）。
@@ -892,7 +895,27 @@ impl LightContentIndex {
             snippet_slow: Mutex::new(HashSet::new()),
             text_cache: Mutex::new(TextCache::default()),
             doctext,
+            word_tokens: AtomicBool::new(false),
         })
+    }
+
+    /// 打开/关闭「ASCII 整词倒排」（拼音辅库专用，见 `light::analyze_grams_aux`）。
+    /// 只影响本实例之后写出的段（`commit` / `merge_segments`）；必须在写入前设置。
+    pub fn set_word_tokens(&self, on: bool) {
+        self.word_tokens.store(on, Ordering::Relaxed);
+    }
+
+    pub fn word_tokens_enabled(&self) -> bool {
+        self.word_tokens.load(Ordering::Relaxed)
+    }
+
+    /// 该索引的段里是否存在任意整词倒排键（`TAG_ASCII_WORD` 前缀）。
+    ///
+    /// 用来识别「旧版辅库」：升级前建的拼音辅库只有 3-gram，没有整词 posting，
+    /// 新查询走整词求交会静默零命中——必须在打开辅库时检查出来并触发重建/拒绝挂载。
+    pub fn has_word_tokens(&self) -> bool {
+        let state = self.state.read();
+        state.segments.iter().any(|seg| seg.index.has_gram_tag(crate::light::TAG_ASCII_WORD))
     }
 
     fn load_state(
@@ -1141,7 +1164,10 @@ impl LightContentIndex {
                 .iter()
                 .map(|(key, doc)| (*key, doc.text.as_str()))
                 .collect();
-            let builder = LightIndexBuilder::build_parallel(&doc_refs)?;
+            let builder = LightIndexBuilder::build_parallel_with(
+                &doc_refs,
+                self.word_tokens.load(Ordering::Relaxed),
+            )?;
             let mut meta_builder = SegmentMetaBuilder::new();
             for (_, doc) in &new_docs {
                 meta_builder.push(doc.meta.clone());
@@ -1267,6 +1293,26 @@ impl LightContentIndex {
             generation: st.manifest.generation,
             tombstones: st.tombstones.len(),
         }
+    }
+
+    /// 文本块统计（诊断用，不解压）：(prints, prints_raw_gt_1m, 原文总字节, 块布隆总字节)。
+    /// 用来看清「块布隆剪枝」的成本来源：巨文档的块布隆有多大、占比多高。
+    pub fn text_bloom_stats(&self) -> (u64, u64, u64, u64) {
+        let st = self.state.read();
+        let (mut prints, mut big, mut raw_sum, mut bloom_sum) = (0u64, 0u64, 0u64, 0u64);
+        for seg in &st.segments {
+            for p in 0..seg.index.print_count() {
+                if let Ok((_blocks, raw, bloom)) = seg.index.print_text_stats(p) {
+                    prints += 1;
+                    raw_sum += raw;
+                    bloom_sum += bloom;
+                    if raw > 1_000_000 {
+                        big += 1;
+                    }
+                }
+            }
+        }
+        (prints, big, raw_sum, bloom_sum)
     }
 
     /// 删除 manifest 未引用的段/墓碑/临时文件；旧段仍被 manifest 引用时保留。
@@ -1510,7 +1556,10 @@ impl LightContentIndex {
             .iter()
             .map(|(key, _, text)| (*key, text.as_str()))
             .collect();
-        let builder = LightIndexBuilder::build_parallel(&doc_refs)?;
+        let builder = LightIndexBuilder::build_parallel_with(
+            &doc_refs,
+            self.word_tokens.load(Ordering::Relaxed),
+        )?;
         let mut meta_builder = SegmentMetaBuilder::new();
         for (_, record, _) in &docs {
             meta_builder.push(record.clone());
@@ -2183,8 +2232,9 @@ impl LightContentIndex {
         }
     }
 
-    /// 拼音辅库查询：`for_full` 区分全拼（音节连写，严格连续/尾部前缀）与首字母
-    /// （前缀 OR）。主库/辅库都是同一 LightContentIndex，只是 body 文本不同。
+    /// 拼音辅库查询：`for_full=true` 全拼走整词倒排精确求交（见 [`Self::search_pinyin_full`]）；
+    /// `for_full=false` 首字母走 3 阶连写 gram 求交（宽召回）。主库/辅库都是同一
+    /// LightContentIndex，只是 body 文本不同。
     pub fn search_pinyin(
         &self,
         query_text: &str,
@@ -2204,63 +2254,304 @@ impl LightContentIndex {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
+        if for_full {
+            let terms = Self::normalize_full_terms(&terms);
+            return Self::search_pinyin_full(&state, &terms, limit);
+        }
+        // 首字母侧：候选 = 3 阶连写 gram 求交（`mct` = 连续三个首字母），命中即收，
+        // 不再逐篇解压校验（旧口径校验 200 篇要解压 200 次，实测 `content:mct` 865ms）。
+        // 代价是跨音节边界的偶发三连带少量误报，首字母查询本来就是宽召回。
+        let scan_cap = limit.saturating_mul(8).max(2_000);
         let mut hits: Vec<(String, u64, f32)> = Vec::new();
         let mut seen_keys: HashSet<u64> = HashSet::new();
-        // 拼音候选逐条还要「解压正文 + 全文转拼音」二次确认（单篇 ~1ms），
-        // 旧口径 scan_cap=limit*24（下限 2 万）会让宽泛拼音串在多段间累加扫到几万篇，
-        // 又是几十秒（实测 content:machuntian 走拼音路径同样 50s+）。
-        // 按「够填当页」封顶：每段候选 2 千、累计校验篇数 2000。
-        let scan_cap = limit.saturating_mul(8).max(2_000);
-        let mut check_budget: usize = limit.saturating_mul(4).clamp(96, 320);
         for seg in state.segments.iter().rev() {
-            if check_budget == 0 || hits.len() >= limit {
+            if hits.len() >= limit {
                 break;
             }
-            let candidates = pinyin_candidates_in_segment(seg, &terms, for_full, scan_cap)?;
-            if !for_full {
-                // 首字母侧不再逐篇解压校验：3 阶连写 gram 已经表达「连续三首字母」，
-                // 命中即足够；旧口径校验 200 篇要解压 200 次（实测 `content:mct` 865ms）。
-                // 代价是「跨音节边界的偶发三连」会带少量误报，首字母查询本来就是宽召回。
-                for doc_id in candidates {
-                    if hits.len() >= limit {
-                        break;
-                    }
-                    let Ok(record) = seg.meta.record(doc_id) else {
-                        continue;
-                    };
-                    let key = doc_key(&record.volume_id, record.frn);
-                    if seen_keys.insert(key) {
-                        hits.push((record.volume_id, record.frn, 1.0));
-                    }
-                }
-                continue;
-            }
-            let batch: Vec<u32> = candidates.into_iter().take(check_budget).collect();
-            check_budget -= batch.len();
-            // 候选是「模糊音节前缀」粗召回，必须逐篇解压正文 + 全文转拼音二次确认；
-            // 单篇 ~5ms，串行扫 1000 篇就是 5s（实测 content:machuntian 11s）。
-            // 这里按批并行（rayon），把校验摊到多核上。
-            let scored: Vec<(String, u64, f32)> = batch
-                .par_iter()
-                .filter_map(|&doc_id| {
-                    let record = seg.meta.record(doc_id).ok()?;
-                    let text = seg.index.text_for_doc(doc_id).ok()?;
-                    let score = pinyin_text_score(&text, &terms, for_full)?;
-                    Some((record.volume_id, record.frn, score))
-                })
-                .collect();
-            for (v, f, s) in scored {
+            let candidates = pinyin_candidates_in_segment(seg, &terms, scan_cap)?;
+            for doc_id in candidates {
                 if hits.len() >= limit {
                     break;
                 }
-                let key = doc_key(&v, f);
+                let Ok(record) = seg.meta.record(doc_id) else {
+                    continue;
+                };
+                let key = doc_key(&record.volume_id, record.frn);
                 if seen_keys.insert(key) {
-                    hits.push((v, f, s));
+                    hits.push((record.volume_id, record.frn, 1.0));
                 }
             }
         }
-        hits.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    /// 全拼查询词条归一成「音节 / 半截音节」列表：
+    /// - 连续拼接的全拼（`machuntian`）按 strict/loose 切分成音节（`ma chun tian`）；
+    /// - 带半截尾音（`machunti` → `ma chun ti`）保留尾段，后面按前缀展开；
+    /// - 混写（`mchuntian` → `m chun tian`、`mact` → `ma c t`）同样拆开，单字母
+    ///   交给前缀展开（`m` → ma/me/mi…）；
+    /// - 已经是音节（`chun`）或切不动（`xyz`/`abc123`）的原样保留，由后续步骤处理。
+    fn normalize_full_terms(chunks: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(chunks.len() + 2);
+        for chunk in chunks {
+            if crate::pinyin_aux::is_pinyin_syllable(chunk) {
+                out.push(chunk.clone());
+                continue;
+            }
+            if !chunk.bytes().all(|b| b.is_ascii_lowercase()) {
+                // 含数字等非纯小写字母的词条不切分、不展开（交给精确路直接判空）。
+                out.push(chunk.clone());
+                continue;
+            }
+            let split = crate::pinyin_aux::split_pinyin_query(chunk)
+                .or_else(|| crate::pinyin_aux::split_pinyin_query_loose(chunk));
+            match split {
+                Some((heads, tail))
+                    if !heads.is_empty() && (heads.len() >= 2 || !tail.is_empty()) =>
+                {
+                    out.extend(heads);
+                    if !tail.is_empty() {
+                        split_tail_into(&tail, &mut out);
+                    }
+                }
+                // 切不动（`qw` 这种纯首字母串，由首字母辅库负责；`xyz`/`abc123`
+                // 这类非拼音串）原样保留，不拆成单字母乱展开。
+                // 例外：前面已经切出真实音节（`ma ct` 的 `ct`）时，这里的「切不动」
+                // 其实是「纯首字母尾串」，按 split_tail_into 拆开交给前缀展开。
+                _ => {
+                    let has_head = out
+                        .iter()
+                        .any(|x| crate::pinyin_aux::is_pinyin_syllable(x));
+                    if has_head {
+                        split_tail_into(chunk, &mut out);
+                    } else {
+                        out.push(chunk.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 全拼查询的整词倒排求交（`search_pinyin` 的 `for_full=true` 分支）。
+    ///
+    /// 辅库正文的 token 形态（`findx2_pinyin::pinyin_texts`）：音节流 + 2 阶连写 +
+    /// 3 阶连写。查询的「相邻音节」在索引里就是一个整词 token：
+    /// `ma chun tian` → `machuntian`（3 阶）；`ma chun` → `machun`（2 阶）；
+    /// `chun` → `chun`（单音节）。直接查 posting 即精确命中（同音相邻音节全收，
+    /// 与 `content:马春田` 的召回对齐），不展开候选、不解压正文。
+    ///
+    /// 历史教训：旧实现用 3-gram 求候选再逐篇解压正文确认。拼音文本字母表只有
+    /// a–z+空格，3-gram 在 64KB 块里几乎全饱和，块布隆/文档 3-gram 都筛不掉
+    /// >1MB 的巨文档（198 篇候选里一半是巨文档），校验一次要解压 685MB：
+    /// 实测 `ma chun tian` 候选 2629 篇、热缓存 137ms、冷盘 10s。
+    ///
+    /// 输入形态（用户口径：`machuntian`/`mchuntian`/`mct`/`mact` 都要能搜到）：
+    /// - 完整音节直接用；不完整音节（混写首字母 `m`、半截尾音 `ti`）用
+    ///   `syllables_with_prefix` 展开（`m` → ma/me/mi…；`ti` → ti/tian/tiao…）；
+    /// - 展开后逐组合查 posting 取并集，组合数封顶 `FULL_COMBOS_CAP`
+    ///   （`ma c t` = 33×19=627 组仍可走；更多首字母交给首字母辅库）；
+    /// - ≥4 音节按相邻 3 音节窗口拆成多个 token 求交（`ma chun tian xi` →
+    ///   `machuntian` ∩ `chuntianxi`）；
+    /// - 精确路零命中时做一轮单音节模糊音替换兜底（z/zh、an/ang、n/l…）。
+    fn search_pinyin_full(
+        state: &LoadedState,
+        terms: &[String],
+        limit: usize,
+    ) -> Result<Vec<(String, u64, f32)>> {
+        let hits = Self::pinyin_full_lookup(state, terms, limit)?;
+        if !hits.is_empty() || terms.len() > 3 {
+            return Ok(hits);
+        }
+        // 模糊音兜底（仅精确路零命中时；逐位置替换一个完整音节）：
+        // `zhan san` → `zhang san` 这类模糊音仍能召回。
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut out: Vec<(String, u64, f32)> = Vec::new();
+        for i in 0..terms.len() {
+            if !crate::pinyin_aux::is_pinyin_syllable(&terms[i]) {
+                continue;
+            }
+            for v in crate::pinyin_aux::fuzzy_variants(&terms[i]) {
+                if v == terms[i] {
+                    continue;
+                }
+                let mut alt: Vec<String> = terms.to_vec();
+                alt[i] = v.to_string();
+                for (vid, frn, score) in Self::pinyin_full_lookup(state, &alt, limit)? {
+                    if seen.insert(doc_key(&vid, frn)) {
+                        out.push((vid, frn, score));
+                    }
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `search_pinyin_full` 的一次精确求交：每个词条必须是完整音节或可前缀展开
+    /// 的不完整音节，「相邻音节」按窗口拼成整词 token 查 posting。
+    fn pinyin_full_lookup(
+        state: &LoadedState,
+        terms: &[String],
+        limit: usize,
+    ) -> Result<Vec<(String, u64, f32)>> {
+        // 词条 → 候选音节列表
+        let k = terms.len();
+        let mut choices: Vec<Vec<String>> = Vec::with_capacity(k);
+        let mut combos: usize = 1;
+        for (i, t) in terms.iter().enumerate() {
+            let list: Vec<String> = if crate::pinyin_aux::is_pinyin_syllable(t) {
+                if i + 1 == k && k >= 2 {
+                    // 末音节可能没打完（`machunti` 的 `ti` 应命中 `tian`；`ma chun ti`
+                    // 同理）：按前缀把 ti/tian/tiao/tie/ting 全收。完整音节本身是前缀
+                    // 表的第一项，所以列表总包含它自己。单音节查询（`k == 1`）不收，
+                    // 避免 `ma` 无故扩大成 mai/man/mang/mao。
+                    crate::pinyin_aux::syllables_with_prefix(t)
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect()
+                } else {
+                    vec![t.clone()]
+                }
+            } else {
+                // 非全小写字母（如数字串）没有音节可展开 → 直接无命中
+                if !t.bytes().all(|b| b.is_ascii_lowercase()) {
+                    return Ok(Vec::new());
+                }
+                crate::pinyin_aux::syllables_with_prefix(t)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            };
+            if list.is_empty() {
+                return Ok(Vec::new());
+            }
+            combos = combos.saturating_mul(list.len());
+            choices.push(list);
+        }
+        // 组合数上限：`ma c t`（ma + 两个首字母）= 33×19 = 627 组仍可承受；
+        // 三个单字母（`m c t`，纯首字母）展开 = 约 21×33×19 ≈ 1.3 万组——
+        // 只做 posting 查表，实测仍在几十毫秒内，放开到 2 万让「首字母 = 音节首字母」
+        // 的精确求交可用；再大（≥4 个首字母混写）不走这条精确路，由首字母辅库宽召回兜底。
+        const FULL_COMBOS_CAP: usize = 1_024;
+        const SINGLE_LETTER_TRIPLE_CAP: usize = 20_000;
+        let all_single_letter = terms.len() <= 3 && terms.iter().all(|t| t.len() == 1);
+        let combo_cap = if all_single_letter {
+            SINGLE_LETTER_TRIPLE_CAP
+        } else {
+            FULL_COMBOS_CAP
+        };
+        if combos > combo_cap {
+            return Ok(Vec::new());
+        }
+        let win = k.min(3);
+        let n_windows = k - win + 1;
+        // 多窗口求交 / 多音节组合并集时每个窗口的候选要留余量：token posting 不保证同序，
+        // 若某窗口只取前 limit 篇，交集/并集会在 key 展开中途被截断漏掉真命中
+        // （`mact` 曾在 ma+chun+tian 之前的组合填满 3000 篇，15 篇马春田漏 2 篇）。
+        let cap = if n_windows > 1 || combos > 1 {
+            limit.saturating_mul(16).max(2_048)
+        } else {
+            limit
+        };
+        let mut hits: Vec<(String, u64, f32)> = Vec::new();
+        let mut seen_keys: HashSet<u64> = HashSet::new();
+        for seg in state.segments.iter().rev() {
+            if hits.len() >= limit {
+                break;
+            }
+            // 逐窗口：该窗口内所有音节组合的整词 token posting 并集（段内 doc_id）
+            let mut windows: Vec<HashSet<u32>> = Vec::with_capacity(n_windows);
+            for wi in 0..n_windows {
+                let a = &choices[wi];
+                let b = choices.get(wi + 1);
+                let c = choices.get(wi + 2);
+                let mut keys: Vec<u64> = Vec::new();
+                let mut buf = String::new();
+                match (b, c) {
+                    (Some(b), Some(c)) if win == 3 => {
+                        for x0 in a {
+                            for x1 in b {
+                                for x2 in c {
+                                    buf.clear();
+                                    buf.push_str(x0);
+                                    buf.push_str(x1);
+                                    buf.push_str(x2);
+                                    if let Some(key) = crate::light::ascii_token_key(&buf) {
+                                        keys.push(key);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (Some(b), _) => {
+                        for x0 in a {
+                            for x1 in b {
+                                buf.clear();
+                                buf.push_str(x0);
+                                buf.push_str(x1);
+                                if let Some(key) = crate::light::ascii_token_key(&buf) {
+                                    keys.push(key);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for x0 in a {
+                            if let Some(key) = crate::light::ascii_token_key(x0) {
+                                keys.push(key);
+                            }
+                        }
+                    }
+                }
+                // 去重但保留「展开顺序」：音节表按字母序，`m`→ma/mai/man/… 先展开
+                // 自然的组合（`mchuntian` 的 ma+chun+tian 排在前面）；命中 doc 数
+                // 达到 cap 提前收尾时不会被哈希序随机丢掉。
+                let mut seen_local: HashSet<u64> = HashSet::with_capacity(keys.len());
+                keys.retain(|key| seen_local.insert(*key));
+                let mut docs: HashSet<u32> = HashSet::new();
+                'keys: for key in keys {
+                    for d in seg.index.candidate_docs_for_grams(&[key], cap)? {
+                        docs.insert(d);
+                        if docs.len() >= cap {
+                            break 'keys;
+                        }
+                    }
+                }
+                if docs.is_empty() {
+                    windows.clear();
+                    break;
+                }
+                windows.push(docs);
+            }
+            if windows.is_empty() {
+                continue;
+            }
+            // 多窗口求交（从最小集合起筛）
+            windows.sort_by_key(|w| w.len());
+            let mut cand: Vec<u32> = windows[0].iter().copied().collect();
+            for w in &windows[1..] {
+                cand.retain(|d| w.contains(d));
+                if cand.is_empty() {
+                    break;
+                }
+            }
+            cand.sort_unstable();
+            for doc_id in cand {
+                if hits.len() >= limit {
+                    break;
+                }
+                let Ok(record) = seg.meta.record(doc_id) else {
+                    continue;
+                };
+                let key = doc_key(&record.volume_id, record.frn);
+                if seen_keys.insert(key) {
+                    hits.push((record.volume_id, record.frn, 1.0));
+                }
+            }
+        }
         Ok(hits)
     }
 
@@ -2842,145 +3133,62 @@ fn intersect_doc_sets(a: Vec<u32>, b: &[u32]) -> Vec<u32> {
     a.into_iter().filter(|d| bset.contains(d)).collect()
 }
 
-fn pinyin_candidates_in_segment(
-    seg: &LoadedSegment,
-    terms: &[String],
-    for_full: bool,
-    cap: usize,
-) -> Result<Vec<u32>> {
-    let seg_docs = seg.index.doc_count();
-    let all_docs = || (0..seg_docs).collect::<Vec<u32>>();
+/// 把切分剩下的尾串拆成「单字母序列 (+ 可选尾前缀)」：
+/// `ct` → c, t；`cti` → c, ti；`ctd` → c, t, d。
+///
+/// 切分器（`split_pinyin_query`）对 `mact` 只给出 (`["ma"], "ct")`——尾串 `ct`
+/// 是两个首字母，不是音节前缀（没有 `ct*` 音节）。不拆的话
+/// `syllables_with_prefix("ct")` 为空，整条查询会静默零命中。每个单字母在后续
+/// 展开成「该字母开头的所有音节」（`c` → ca/ce/cha/…/chun/cuo；`t` → ta/…/tian/…），
+/// 于是 `mact` → `ma c t` → 展开后能命中 `ma+chun+tian`（马春田）。
+fn split_tail_into(tail: &str, out: &mut Vec<String>) {
+    let bytes = tail.as_bytes();
+    let is_prefix = |s: &str| !crate::pinyin_aux::syllables_with_prefix(s).is_empty();
+    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_lowercase()) || is_prefix(tail) {
+        out.push(tail.to_string());
+        return;
+    }
+    // 找最小切点 i：前 i 个字母各自能作单字母音节（存在以它开头的音节），
+    // 余下 `tail[i..]` 是合法音节前缀（`d`/`ti`/`t` 都算）。
+    for i in 1..bytes.len() {
+        let head_ok = bytes[..i].iter().all(|b| is_prefix(&(*b as char).to_string()));
+        if head_ok && is_prefix(&tail[i..]) {
+            for b in &bytes[..i] {
+                out.push((*b as char).to_string());
+            }
+            out.push(tail[i..].to_string());
+            return;
+        }
+    }
+    out.push(tail.to_string());
+}
+
+fn pinyin_candidates_in_segment(seg: &LoadedSegment, terms: &[String], cap: usize) -> Result<Vec<u32>> {
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    if !for_full {
-        // 首字母侧：先按 3 阶连写（`mct`）求交——任意位置的「连续三首字母」都能命中，
-        // 不再受 20 音节分块的块首限制。命中不了（辅库还没写完 gram）再回退旧前缀 OR。
-        let mut lseq: Vec<String> = Vec::new();
-        if terms
-            .iter()
-            .all(|t| t.chars().all(|c| c.is_ascii_alphabetic()))
-        {
-            lseq = if terms.len() > 1 {
-                terms.to_vec()
-            } else {
-                terms[0].chars().map(|c| c.to_string()).collect()
-            };
-        }
-        if lseq.len() >= 3 {
-            let docs = ngram_and_docs(seg, &lseq, 3)?;
-            if !docs.is_empty() {
-                return Ok(docs.into_iter().take(cap).collect());
-            }
-        }
-        // 回退：单 token 前缀 OR（旧路径）。
-        let mut union = Vec::new();
-        let mut seen = HashSet::new();
-        for t in terms {
-            for d in prefix_candidate_docs(seg, t, cap)? {
-                if seen.insert(d) {
-                    union.push(d);
-                    if union.len() >= cap {
-                        return Ok(union);
-                    }
-                }
-            }
-        }
-        return Ok(union);
+    // 首字母侧：先按 3 阶连写（`mct`）求交——任意位置的「连续三首字母」都能命中，
+    // 不再受 20 音节分块的块首限制。命中不了（辅库还没写完 gram）再回退旧前缀 OR。
+    // （全拼侧不走这里：见 `LightContentIndex::search_pinyin` 的整词倒排路径。）
+    let mut lseq: Vec<String> = Vec::new();
+    if terms.iter().all(|t| t.chars().all(|c| c.is_ascii_alphabetic())) {
+        lseq = if terms.len() > 1 {
+            terms.to_vec()
+        } else {
+            terms[0].chars().map(|c| c.to_string()).collect()
+        };
     }
-    if terms.len() > 1 {
-        // 多音节按「连写 n-gram 连续」求交：`ma chun tian` 要求 machun/chuntian
-        // （或 3 阶 machuntian）真的相邻，不是「三个音节都在篇内」。
-        let docs = ngram_and_docs(seg, terms, terms.len().clamp(2, 3))?;
+    if lseq.len() >= 3 {
+        let docs = ngram_and_docs(seg, &lseq, 3)?;
         if !docs.is_empty() {
-            return Ok(docs);
+            return Ok(docs.into_iter().take(cap).collect());
         }
-        // 回退：逐音节 AND 求交（旧路径）。
-        let mut acc: Option<HashSet<u32>> = None;
-        for t in terms {
-            let set: HashSet<u32> = prefix_candidate_docs(seg, t, cap)?.into_iter().collect();
-            let next: HashSet<u32> = match acc {
-                None => set,
-                Some(prev) => prev.intersection(&set).copied().collect(),
-            };
-            let empty = next.is_empty();
-            acc = Some(next);
-            if empty {
-                break;
-            }
-        }
-        let mut v: Vec<u32> = acc.unwrap_or_default().into_iter().collect();
-        v.sort_unstable();
-        return Ok(v);
     }
-    let t = &terms[0];
-    let Some((heads, tail)) = crate::pinyin_aux::split_pinyin_query(t).or_else(|| {
-        // 首字母 + 全拼混写（`mchuntian`）：严格切分失败时按宽松切分再试一次，
-        // 单字母音节在下面按前缀展开（`m` → ma/me/mi…），保住召回。
-        crate::pinyin_aux::split_pinyin_query_loose(t)
-    }) else {
-        return prefix_candidate_docs(seg, t, cap);
-    };
-    if heads.is_empty() || (heads.len() < 2 && tail.is_empty()) {
-        // 单音节整词：直接前缀候选（模糊音由验证侧兜底；单音节模糊需求低）。
-        return prefix_candidate_docs(seg, t, cap);
-    }
-    if heads.len() >= 2 && tail.is_empty() {
-        // 连写多音节（`machuntian`）→ 连写 n-gram 求交：3 音节用 3 阶一次命中，
-        // 不再拉「含 ma、含 chun、含 tian」的大交集然后逐篇解压校验。
-        let docs = ngram_and_docs(seg, &heads, heads.len().clamp(2, 3))?;
-        if !docs.is_empty() {
-            return Ok(docs.into_iter().take(cap.max(2_000)).collect());
-        }
-        // 回退：下面的逐音节前缀交集（辅库还没写 gram 时）。
-    }
-    // 连写多音节（或单音节 + 半截尾音）：模糊音展开候选（上限 16 组合）：
-    // 每音节精确 + 模糊变体取交集后并集；尾音作为前缀候选再交集。
-    let mut combos: Vec<Vec<String>> = vec![Vec::new()];
-    for h in &heads {
-        let mut opts = vec![h.clone()];
-        for v in crate::pinyin_aux::fuzzy_variants(h) {
-            if !opts.iter().any(|x| x == v) {
-                opts.push(v.to_string());
-            }
-        }
-        if combos.len() * opts.len() > 16 {
-            combos.clear();
-            combos.push(heads.clone());
-            break;
-        }
-        let mut next = Vec::new();
-        for c in &combos {
-            for o in &opts {
-                let mut n = c.clone();
-                n.push(o.clone());
-                next.push(n);
-            }
-        }
-        combos = next;
-    }
+    // 回退：单 token 前缀 OR（旧路径）。
     let mut union = Vec::new();
     let mut seen = HashSet::new();
-    for combo in combos {
-        let mut cand: Option<Vec<u32>> = None;
-        for h in &combo {
-            let docs = prefix_candidate_docs(seg, h, seg_docs as usize)?;
-            cand = Some(match cand {
-                None => docs,
-                Some(prev) => intersect_doc_sets(prev, &docs),
-            });
-            if cand.as_ref().is_some_and(|c| c.is_empty()) {
-                break;
-            }
-        }
-        if !tail.is_empty() {
-            if let Some(mut cur) = cand.take() {
-                let docs = prefix_candidate_docs(seg, &tail, seg_docs as usize)?;
-                cur = intersect_doc_sets(cur, &docs);
-                cand = Some(cur);
-            }
-        }
-        for d in cand.unwrap_or_default() {
+    for t in terms {
+        for d in prefix_candidate_docs(seg, t, cap)? {
             if seen.insert(d) {
                 union.push(d);
                 if union.len() >= cap {
@@ -2989,9 +3197,9 @@ fn pinyin_candidates_in_segment(
             }
         }
     }
-    let _ = all_docs;
     Ok(union)
 }
+
 
 /// n 阶连写 n-gram「连续」求交：`seq = ["ma","chun","tian"]`、n=3 →
 /// 查 `machuntian`（按 3-gram 包含匹配）。
@@ -3057,97 +3265,6 @@ fn and_prefix_docs(seg: &LoadedSegment, grams: &[String], cap: usize) -> Result<
         }
     }
     Ok(acc.unwrap_or_default())
-}
-
-fn fuzzy_eq(a: &str, b: &str) -> bool {
-    a == b || crate::pinyin_aux::fuzzy_variants(b).iter().any(|v| *v == a)
-}
-
-/// 首字母音节（长度 1）按前缀比，完整音节按模糊音比。
-fn head_matches_token(tok: &str, head: &str) -> bool {
-    if head.chars().count() == 1 {
-        return tok.starts_with(head)
-            || crate::pinyin_aux::fuzzy_variants(head)
-                .iter()
-                .any(|v| tok.starts_with(v));
-    }
-    fuzzy_eq(tok, head)
-}
-
-fn pinyin_text_score(text: &str, terms: &[String], for_full: bool) -> Option<f32> {
-    let toks: Vec<&str> = text.split_whitespace().collect();
-    if toks.is_empty() {
-        return None;
-    }
-    if !for_full {
-        // 首字母侧：每个词条都要在该篇首字母串里出现（AND）。
-        let mut score = 0.0f32;
-        for q in terms {
-            if toks.iter().any(|t| t.starts_with(q.as_str())) {
-                score += 1.0;
-            } else {
-                return None;
-            }
-        }
-        return (score > 0.0).then_some(score);
-    }
-    if terms.len() > 1 {
-        // 全拼多词条（`ma chun tian`）：全部命中才算，得分 = 命中音节数。
-        let mut score = 0.0f32;
-        for q in terms {
-            if toks.iter().any(|t| t.starts_with(q.as_str())) {
-                score += 1.0;
-            } else {
-                return None;
-            }
-        }
-        return (score > 0.0).then_some(score);
-    }
-    let q = &terms[0];
-    // 严格切分失败时用宽松切分（首字母+全拼混写，`mchuntian`）。
-    let split = crate::pinyin_aux::split_pinyin_query(q)
-        .or_else(|| crate::pinyin_aux::split_pinyin_query_loose(q));
-    if let Some((heads, tail)) = split {
-        if !heads.is_empty() && (heads.len() >= 2 || !tail.is_empty()) {
-            if tail.is_empty() {
-                // 连续音节序列（单字母按前缀、完整音节按模糊音）。
-                if toks.len() < heads.len() {
-                    return None;
-                }
-                let mut matched = false;
-                for i in 0..=toks.len() - heads.len() {
-                    if heads
-                        .iter()
-                        .enumerate()
-                        .all(|(j, h)| head_matches_token(toks[i + j], h))
-                    {
-                        matched = true;
-                        break;
-                    }
-                }
-                return matched.then_some(1.0);
-            }
-            // 尾部半音节：所有 heads 存在 + 某个 token 以 tail 为前缀。
-            let all_heads = heads
-                .iter()
-                .all(|h| toks.iter().any(|t| head_matches_token(t, h)));
-            let tail_ok = toks.iter().any(|t| t.starts_with(tail.as_str()));
-            return (all_heads && tail_ok).then_some(1.0);
-        }
-        // 单音节 + 无尾音：按该音节前缀匹配（例如 quan -> quan wen）。
-        if heads.len() == 1 && tail.is_empty() {
-            let h = &heads[0];
-            if toks.iter().any(|t| t.starts_with(h.as_str())) {
-                return Some(1.0);
-            }
-            return None;
-        }
-    }
-    if toks.iter().any(|t| t.starts_with(q.as_str())) {
-        Some(1.0)
-    } else {
-        None
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3260,6 +3377,11 @@ fn build_pinyin_aux_into(
     let main = LightContentIndex::open_reader(main_dir)?;
     let aux_ini = crate::index::open_or_create(ini_dir)?;
     let aux_full = crate::index::open_or_create(full_dir)?;
+    // 全拼辅库写入必须开整词倒排（`search_pinyin` 全拼路径靠 `TAG_ASCII_WORD` 精确求交）；
+    // 首字母辅库不写整词（正文是 20 音节块 + 3 字母窗口，整词无意义还白涨体积）。
+    if let crate::index::ContentIndex::Light(l) = &aux_full {
+        l.set_word_tokens(true);
+    }
     let mut st = crate::pinyin_aux::AuxStats::default();
     let mut scanned = 0u64;
     // 批内并行解压正文（之前是单线程逐篇 decode 1.07M 篇，约占辅库重建的大头），
@@ -3409,6 +3531,27 @@ mod tests {
             tags: Vec::new(),
             fingerprint: None,
         }
+    }
+
+    /// 全拼词条归一的形态矩阵：连写切音节、半截尾音保留、混写单字母不拆、
+    /// 全拼 + 首字母尾串（`ma ct`）拆成单字母。
+    #[test]
+    fn normalize_full_terms_forms() {
+        let n = |v: &[&str]| -> Vec<String> {
+            LightContentIndex::normalize_full_terms(
+                &v.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(n(&["machuntian"]), ["ma", "chun", "tian"]);
+        assert_eq!(n(&["ma", "chun", "tian"]), ["ma", "chun", "tian"]);
+        assert_eq!(n(&["machunti"]), ["ma", "chun", "ti"]);
+        assert_eq!(n(&["m", "chun", "tian"]), ["m", "chun", "tian"]);
+        assert_eq!(n(&["ma", "ct"]), ["ma", "c", "t"]);
+        assert_eq!(n(&["ma", "cti"]), ["ma", "c", "ti"]);
+        assert_eq!(n(&["ma", "ctd"]), ["ma", "c", "t", "d"]);
+        // 纯首字母串不拆（首字母辅库负责）
+        assert_eq!(n(&["qw"]), ["qw"]);
+        assert_eq!(n(&["mct"]), ["mct"]);
     }
 
     /// 冷查询口径：新进程 open_reader + 首次查询的真实成本。
