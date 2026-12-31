@@ -451,422 +451,103 @@ pub fn fuzzy_variants(syl: &str) -> Vec<&'static str> {
     out
 }
 
-/// 标准无调拼音节集合（含 `lv`/`nv`/`lue`/`nue` 写法；`ü` 按 `v` 归一）。
+/// 标准无调拼音节集合（含 `lv`/`nv`/`lue`/`nue` 写法；`ü` 按 `v` 归一），**按字节序升序**，
+/// 供 `is_pinyin_syllable` 二分查找与 `syllables_with_prefix` 前缀枚举共用。
 ///
 /// 覆盖 GB/T 16159 常用音节 + 口语残留（`dei`/`den`/`kei`/`lo` 等），贪心最长
 /// 匹配够用；漏收的生僻拼写走“已切分头 + 尾部前缀”降级，不会零命中。
+const SYLLABLES: &[&str] = &[
+    "a", "ai", "an", "ang", "ao", "ba",
+    "bai", "ban", "bang", "bao", "bei", "ben",
+    "beng", "bi", "bian", "biao", "bie", "bin",
+    "bing", "bo", "bu", "ca", "cai", "can",
+    "cang", "cao", "ce", "cen", "ceng", "cha",
+    "chai", "chan", "chang", "chao", "che", "chen",
+    "cheng", "chi", "chong", "chou", "chu", "chuai",
+    "chuan", "chuang", "chui", "chun", "chuo", "ci",
+    "cong", "cou", "cu", "cuan", "cui", "cun",
+    "cuo", "da", "dai", "dan", "dang", "dao",
+    "de", "dei", "den", "deng", "di", "dian",
+    "diao", "die", "ding", "diu", "dong", "dou",
+    "du", "duan", "dui", "dun", "duo", "e",
+    "ei", "en", "eng", "er", "fa", "fan",
+    "fang", "fei", "fen", "feng", "fo", "fou",
+    "fu", "ga", "gai", "gan", "gang", "gao",
+    "ge", "gei", "gen", "geng", "gong", "gou",
+    "gu", "gua", "guai", "guan", "guang", "gui",
+    "gun", "guo", "ha", "hai", "han", "hang",
+    "hao", "he", "hei", "hen", "heng", "hong",
+    "hou", "hu", "hua", "huai", "huan", "huang",
+    "hui", "hun", "huo", "ji", "jia", "jian",
+    "jiang", "jiao", "jie", "jin", "jing", "jiong",
+    "jiu", "ju", "juan", "jue", "jun", "ka",
+    "kai", "kan", "kang", "kao", "ke", "kei",
+    "ken", "keng", "kong", "kou", "ku", "kua",
+    "kuai", "kuan", "kuang", "kui", "kun", "kuo",
+    "la", "lai", "lan", "lang", "lao", "le",
+    "lei", "leng", "li", "lia", "lian", "liang",
+    "liao", "lie", "lin", "ling", "liu", "long",
+    "lou", "lu", "luan", "lue", "lun", "luo",
+    "lv", "ma", "mai", "man", "mang", "mao",
+    "me", "mei", "men", "meng", "mi", "mian",
+    "miao", "mie", "min", "ming", "miu", "mo",
+    "mou", "mu", "na", "nai", "nan", "nang",
+    "nao", "ne", "nei", "nen", "neng", "ni",
+    "nian", "niang", "niao", "nie", "nin", "ning",
+    "niu", "nong", "nou", "nu", "nuan", "nue",
+    "nun", "nuo", "nv", "o", "ou", "pa",
+    "pai", "pan", "pang", "pao", "pei", "pen",
+    "peng", "pi", "pian", "piao", "pie", "pin",
+    "ping", "po", "pou", "pu", "qi", "qia",
+    "qian", "qiang", "qiao", "qie", "qin", "qing",
+    "qiong", "qiu", "qu", "quan", "que", "qun",
+    "ran", "rang", "rao", "re", "ren", "reng",
+    "ri", "rong", "rou", "ru", "ruan", "rui",
+    "run", "ruo", "sa", "sai", "san", "sang",
+    "sao", "se", "sen", "seng", "sha", "shai",
+    "shan", "shang", "shao", "she", "shei", "shen",
+    "sheng", "shi", "shou", "shu", "shua", "shuai",
+    "shuan", "shuang", "shui", "shun", "shuo", "si",
+    "song", "sou", "su", "suan", "sui", "sun",
+    "suo", "ta", "tai", "tan", "tang", "tao",
+    "te", "tei", "teng", "ti", "tian", "tiao",
+    "tie", "ting", "tong", "tou", "tu", "tuan",
+    "tui", "tun", "tuo", "wa", "wai", "wan",
+    "wang", "wei", "wen", "weng", "wo", "wu",
+    "xi", "xia", "xian", "xiang", "xiao", "xie",
+    "xin", "xing", "xiong", "xiu", "xu", "xuan",
+    "xue", "xun", "ya", "yan", "yang", "yao",
+    "ye", "yi", "yin", "ying", "yo", "yong",
+    "you", "yu", "yuan", "yue", "yun", "za",
+    "zai", "zan", "zang", "zao", "ze", "zei",
+    "zen", "zeng", "zha", "zhai", "zhan", "zhang",
+    "zhao", "zhe", "zhei", "zhen", "zheng", "zhi",
+    "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan",
+    "zhuang", "zhui", "zhun", "zhuo", "zi", "zong",
+    "zou", "zu", "zuan", "zui", "zun", "zuo",
+];
+
 pub fn is_pinyin_syllable(s: &str) -> bool {
-    matches!(
-        s,
-        "a" | "ai"
-            | "an"
-            | "ang"
-            | "ao"
-            | "ba"
-            | "bai"
-            | "ban"
-            | "bang"
-            | "bao"
-            | "bei"
-            | "ben"
-            | "beng"
-            | "bi"
-            | "bian"
-            | "biao"
-            | "bie"
-            | "bin"
-            | "bing"
-            | "bo"
-            | "bu"
-            | "ca"
-            | "cai"
-            | "can"
-            | "cang"
-            | "cao"
-            | "ce"
-            | "cen"
-            | "ceng"
-            | "cha"
-            | "chai"
-            | "chan"
-            | "chang"
-            | "chao"
-            | "che"
-            | "chen"
-            | "cheng"
-            | "chi"
-            | "chong"
-            | "chou"
-            | "chu"
-            | "chuai"
-            | "chuan"
-            | "chuang"
-            | "chui"
-            | "chun"
-            | "chuo"
-            | "ci"
-            | "cong"
-            | "cou"
-            | "cu"
-            | "cuan"
-            | "cui"
-            | "cun"
-            | "cuo"
-            | "da"
-            | "dai"
-            | "dan"
-            | "dang"
-            | "dao"
-            | "de"
-            | "dei"
-            | "den"
-            | "deng"
-            | "di"
-            | "dian"
-            | "diao"
-            | "die"
-            | "ding"
-            | "diu"
-            | "dong"
-            | "dou"
-            | "du"
-            | "duan"
-            | "dui"
-            | "dun"
-            | "duo"
-            | "e"
-            | "ei"
-            | "en"
-            | "eng"
-            | "er"
-            | "fa"
-            | "fan"
-            | "fang"
-            | "fei"
-            | "fen"
-            | "feng"
-            | "fo"
-            | "fou"
-            | "fu"
-            | "ga"
-            | "gai"
-            | "gan"
-            | "gang"
-            | "gao"
-            | "ge"
-            | "gei"
-            | "gen"
-            | "geng"
-            | "gong"
-            | "gou"
-            | "gu"
-            | "gua"
-            | "guai"
-            | "guan"
-            | "guang"
-            | "gui"
-            | "gun"
-            | "guo"
-            | "ha"
-            | "hai"
-            | "han"
-            | "hang"
-            | "hao"
-            | "he"
-            | "hei"
-            | "hen"
-            | "heng"
-            | "hong"
-            | "hou"
-            | "hu"
-            | "hua"
-            | "huai"
-            | "huan"
-            | "huang"
-            | "hui"
-            | "hun"
-            | "huo"
-            | "ji"
-            | "jia"
-            | "jian"
-            | "jiang"
-            | "jiao"
-            | "jie"
-            | "jin"
-            | "jing"
-            | "jiong"
-            | "jiu"
-            | "ju"
-            | "juan"
-            | "jue"
-            | "jun"
-            | "ka"
-            | "kai"
-            | "kan"
-            | "kang"
-            | "kao"
-            | "ke"
-            | "kei"
-            | "ken"
-            | "keng"
-            | "kong"
-            | "kou"
-            | "ku"
-            | "kua"
-            | "kuai"
-            | "kuan"
-            | "kuang"
-            | "kui"
-            | "kun"
-            | "kuo"
-            | "la"
-            | "lai"
-            | "lan"
-            | "lang"
-            | "lao"
-            | "le"
-            | "lei"
-            | "leng"
-            | "li"
-            | "lia"
-            | "lian"
-            | "liang"
-            | "liao"
-            | "lie"
-            | "lin"
-            | "ling"
-            | "liu"
-            | "long"
-            | "lou"
-            | "lu"
-            | "luan"
-            | "lun"
-            | "luo"
-            | "lue"
-            | "lv"
-            | "ma"
-            | "mai"
-            | "man"
-            | "mang"
-            | "mao"
-            | "me"
-            | "mei"
-            | "men"
-            | "meng"
-            | "mi"
-            | "mian"
-            | "miao"
-            | "mie"
-            | "min"
-            | "ming"
-            | "miu"
-            | "mo"
-            | "mou"
-            | "mu"
-            | "na"
-            | "nai"
-            | "nan"
-            | "nang"
-            | "nao"
-            | "ne"
-            | "nei"
-            | "nen"
-            | "neng"
-            | "ni"
-            | "nian"
-            | "niang"
-            | "niao"
-            | "nie"
-            | "nin"
-            | "ning"
-            | "niu"
-            | "nong"
-            | "nou"
-            | "nu"
-            | "nuan"
-            | "nun"
-            | "nuo"
-            | "nue"
-            | "nv"
-            | "o"
-            | "ou"
-            | "pa"
-            | "pai"
-            | "pan"
-            | "pang"
-            | "pao"
-            | "pei"
-            | "pen"
-            | "peng"
-            | "pi"
-            | "pian"
-            | "piao"
-            | "pie"
-            | "pin"
-            | "ping"
-            | "po"
-            | "pou"
-            | "pu"
-            | "qi"
-            | "qia"
-            | "qian"
-            | "qiang"
-            | "qiao"
-            | "qie"
-            | "qin"
-            | "qing"
-            | "qiong"
-            | "qiu"
-            | "qu"
-            | "quan"
-            | "que"
-            | "qun"
-            | "ran"
-            | "rang"
-            | "rao"
-            | "re"
-            | "ren"
-            | "reng"
-            | "ri"
-            | "rong"
-            | "rou"
-            | "ru"
-            | "ruan"
-            | "rui"
-            | "run"
-            | "ruo"
-            | "sa"
-            | "sai"
-            | "san"
-            | "sang"
-            | "sao"
-            | "se"
-            | "sen"
-            | "seng"
-            | "sha"
-            | "shai"
-            | "shan"
-            | "shang"
-            | "shao"
-            | "she"
-            | "shei"
-            | "shen"
-            | "sheng"
-            | "shi"
-            | "shou"
-            | "shu"
-            | "shua"
-            | "shuai"
-            | "shuan"
-            | "shuang"
-            | "shui"
-            | "shun"
-            | "shuo"
-            | "si"
-            | "song"
-            | "sou"
-            | "su"
-            | "suan"
-            | "sui"
-            | "sun"
-            | "suo"
-            | "ta"
-            | "tai"
-            | "tan"
-            | "tang"
-            | "tao"
-            | "te"
-            | "tei"
-            | "teng"
-            | "ti"
-            | "tian"
-            | "tiao"
-            | "tie"
-            | "ting"
-            | "tong"
-            | "tou"
-            | "tu"
-            | "tuan"
-            | "tui"
-            | "tun"
-            | "tuo"
-            | "wa"
-            | "wai"
-            | "wan"
-            | "wang"
-            | "wei"
-            | "wen"
-            | "weng"
-            | "wo"
-            | "wu"
-            | "xi"
-            | "xia"
-            | "xian"
-            | "xiang"
-            | "xiao"
-            | "xie"
-            | "xin"
-            | "xing"
-            | "xiong"
-            | "xiu"
-            | "xu"
-            | "xuan"
-            | "xue"
-            | "xun"
-            | "ya"
-            | "yan"
-            | "yang"
-            | "yao"
-            | "ye"
-            | "yi"
-            | "yin"
-            | "ying"
-            | "yo"
-            | "yong"
-            | "you"
-            | "yu"
-            | "yuan"
-            | "yue"
-            | "yun"
-            | "za"
-            | "zai"
-            | "zan"
-            | "zang"
-            | "zao"
-            | "ze"
-            | "zei"
-            | "zen"
-            | "zeng"
-            | "zha"
-            | "zhai"
-            | "zhan"
-            | "zhang"
-            | "zhao"
-            | "zhe"
-            | "zhei"
-            | "zhen"
-            | "zheng"
-            | "zhi"
-            | "zhong"
-            | "zhou"
-            | "zhu"
-            | "zhua"
-            | "zhuai"
-            | "zhuan"
-            | "zhuang"
-            | "zhui"
-            | "zhun"
-            | "zhuo"
-            | "zi"
-            | "zong"
-            | "zou"
-            | "zu"
-            | "zuan"
-            | "zui"
-            | "zun"
-            | "zuo"
-    )
+    SYLLABLES.binary_search(&s).is_ok()
 }
+
+/// 按前缀枚举音节（`m` → ma/me/mi…；`chunti` → chuntian…；无匹配返回空）。
+///
+/// 全拼辅库按整词 token 精确求交：查询里出现不完整音节（半截尾音 `machunti`、
+/// 混写里的单个首字母 `mchuntian` 的 `m`）时，用这里展开成完整音节逐个查 posting，
+/// 而不是解压正文逐篇做模糊校验。
+pub fn syllables_with_prefix(prefix: &str) -> Vec<&'static str> {
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Vec::new();
+    }
+    let start = SYLLABLES.partition_point(|s| *s < prefix);
+    SYLLABLES[start..]
+        .iter()
+        .take_while(|s| s.starts_with(prefix))
+        .copied()
+        .collect()
+}
+
 
 /// 连写全拼切音节（如 `quanwen` → 头 `["quan"]` + 尾 `"wen"` 全切；`quanwe` →
 /// 头 `["quan"]` + 尾 `"we"` 待补全；`qw` → `None` 走首字母正则）。
@@ -934,21 +615,26 @@ pub fn split_pinyin_query_loose(q: &str) -> Option<(Vec<String>, String)> {
     // 开头 lead 个字符当作首字母、其余当作全拼音节（`mchuntian` = m + chuntian）。
     for lead in 1..q.len() {
         let rest = &q[lead..];
-        let rest_heads: Vec<String> = if let Some((h, tail)) = split_pinyin_query(rest) {
-            // 尾部半音节太模糊（`quan` + `w`），混写场景不接。
-            if !tail.is_empty() {
+        let (rest_heads, rest_tail): (Vec<String>, String) =
+            if let Some((h, tail)) = split_pinyin_query(rest) {
+                // 尾部半音节（`mchunt` = m + chun + t、`mchunti` = m + chun + ti）：
+                // 只要尾巴不超过 3 个字母就收下，交给调用方按前缀展开；太长的尾巴
+                // （`quanw` 那类）混写场景仍不接。
+                if !tail.is_empty()
+                    && !(tail.len() <= 3 && tail.chars().all(|c| c.is_ascii_alphabetic()))
+                {
+                    continue;
+                }
+                (h, tail)
+            } else if is_pinyin_syllable(rest) {
+                (vec![rest.to_string()], String::new())
+            } else {
                 continue;
-            }
-            h
-        } else if is_pinyin_syllable(rest) {
-            vec![rest.to_string()]
-        } else {
-            continue;
-        };
+            };
         let mut heads: Vec<String> = q[..lead].chars().map(|c| c.to_string()).collect();
         heads.extend(rest_heads);
         if heads.len() >= 2 {
-            return Some((heads, String::new()));
+            return Some((heads, rest_tail));
         }
     }
     // 全拼在前 + 尾部首字母串（`mact` = ma + c + t，即「马春田」的首字全拼 + 后两字首字母）。
@@ -1076,5 +762,22 @@ mod ascii_contract_tests {
         for c in ['A', '$', '\u{3400}', '\u{3042}', '\u{AC00}', '\u{20000}'] {
             assert_eq!(pinyin_of_fast(c), pinyin_of(c), "U+{:04X}", c as u32);
         }
+    }
+
+    /// 音节表必须严格字节序升序（二分查找的前提），前缀枚举要能覆盖首字母
+    /// （`m` → ma/me/mi…）和半截尾音（`chunti` → chuntian）。
+    #[test]
+    fn syllable_table_sorted_and_prefix_enumeration() {
+        assert!(SYLLABLES.windows(2).all(|w| w[0] < w[1]), "SYLLABLES 未按字节序升序");
+        assert!(is_pinyin_syllable("chun") && is_pinyin_syllable("lv") && !is_pinyin_syllable("xx"));
+        let m = syllables_with_prefix("m");
+        assert!(m.contains(&"ma") && m.contains(&"mo") && m.contains(&"mu"));
+        assert!(m.iter().all(|s| s.starts_with('m')));
+        // 半截尾音：`ti` → ti/tian/tiao/tie/ting；没有匹配的前缀返回空。
+        assert_eq!(
+            syllables_with_prefix("ti"),
+            vec!["ti", "tian", "tiao", "tie", "ting"]
+        );
+        assert!(syllables_with_prefix("qqq").is_empty());
     }
 }
