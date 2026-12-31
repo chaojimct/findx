@@ -9,6 +9,29 @@ use super::*;
 
 impl MainWindow {
     pub(crate) fn render_pdf_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        let tokens = Self::tokens(cx);
+        // 命中计数并进这条工具栏（右对齐），不再单独占一行：预览头部保持两条。
+        // 优先用命中自带的 `snippet_total`（PDF 常为 0），再退回页号表长度。
+        let hit_tally = if self.preview_is_current() {
+            self.active_workspace_hit().and_then(|h| {
+                let fallback = self
+                    .pdf_hit_pages
+                    .as_ref()
+                    .filter(|(e, g, pages)| {
+                        *e == h.entry_idx && *g == self.search_gen && !pages.is_empty()
+                    })
+                    .map(|(_, _, pages)| pages.len());
+                let total = match (h.snippet_total, fallback) {
+                    (n, _) if n > 0 => n as usize,
+                    (_, Some(n)) => n,
+                    _ => return None,
+                };
+                let cur = (h.snippet_window + 1).min(total);
+                Some(format!("命中 {cur}/{total}"))
+            })
+        } else {
+            None
+        };
         // 连续页流：页码跟随当前可见首屏页（滚动时实时变化）；页流未同步时退回加载页号。
         let page = if self.pdf_pages.count > 0 {
             self.pdf_pages
@@ -124,6 +147,20 @@ impl MainWindow {
                     .on_click(move |_, _, cx| {
                         e.update(cx, |this, cx| this.pdf_action("actual", cx))
                     })
+            })
+            .child(div().flex_1().min_w_0())
+            .when_some(hit_tally, |row, tally| {
+                row.child(
+                    div()
+                        .id("pdf-hit-tally")
+                        .role(gpui_kit::accesskit::Role::Label)
+                        .aria_label(tally.clone())
+                        .flex_shrink_0()
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .text_color(tokens.text_tertiary)
+                        .child(tally),
+                )
             })
     }
     /// PDF 连续滚动视图（类 PPT 预览）：所有页纵向堆叠成虚拟列表，
@@ -295,36 +332,8 @@ impl MainWindow {
         .size_full()
         .min_h_0();
 
-        let mut root = v_flex().relative().w_full().h_full().min_h_0().min_w_0();
-        // 命中上下文信息行（页号表到了且属于当前命中文件才显示）。
-        if let Some((entry, g, pages)) = self.pdf_hit_pages.as_ref() {
-            if *g == self.search_gen
-                && !pages.is_empty()
-                && self
-                    .active_workspace_hit()
-                    .is_some_and(|h| h.entry_idx == *entry)
-            {
-                let total = pages.len();
-                let cur = (self.snippet_window + 1).min(total);
-                let page = pages
-                    .get(self.snippet_window)
-                    .copied()
-                    .unwrap_or(self.pdf_pages.top_page);
-                root = root.child(
-                    div()
-                        .flex_shrink_0()
-                        .px_3()
-                        .pt_1()
-                        .text_xs()
-                        .text_color(tokens.text_tertiary)
-                        .child(format!(
-                            "命中 {cur}/{total} · 第 {}/{} 页",
-                            page + 1,
-                            self.pdf_count.max(1)
-                        )),
-                );
-            }
-        }
+        let root = v_flex().relative().w_full().h_full().min_h_0().min_w_0();
+        // 命中计数已并进上方工具栏（`render_pdf_controls`），这里不再单独占一行。
         // 「100%」时页宽可能超过栏宽：外层横向滚动（纵向仍由虚拟列表自己滚）。
         let content_w = (page_w + 24.).max(avail_w + 24.);
         root.child(
@@ -2127,12 +2136,13 @@ impl MainWindow {
                 let entity = cx.entity();
                 let on = self.system_preview;
                 h_flex()
+                    // 固定 56px 两行（文件名 / 元信息+标签）：行高和面板其它 44px 控件对齐，
+                    // 又不至于把第二行挤到正文上去。
                     .h(px(56.))
                     .w_full()
                     .min_w_0()
                     .flex_shrink_0()
                     .px_3()
-                    .py_2()
                     .gap_2()
                     .items_center()
                     .border_b_1()
@@ -2141,60 +2151,55 @@ impl MainWindow {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
                             .child(
                                 div()
                                     .id("preview-filename")
                                     .role(gpui_kit::accesskit::Role::Label)
                                     .aria_label(meta.name.clone())
+                                    .aria_description(meta.path.clone())
                                     .w_full()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .text_sm()
-                                    .aria_description(meta.path.clone())
                                     .child(meta.name.clone()),
                             )
+                            // 元信息与标签同一行：头部只占两条文字高度，不再为标签多开一行。
                             .child(
-                                div()
+                                h_flex()
                                     .w_full()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_xs()
-                                    .text_color(tokens.text_secondary)
-                                    .child(preview::format_meta_line(meta)),
-                            )
-                            .when(!preview_tags.is_empty(), |v| {
-                                v.child(
-                                    h_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .gap_2()
-                                        .overflow_hidden()
-                                        .children(preview_tags.iter().map(|tag| {
-                                            h_flex()
-                                                .gap_1()
-                                                .flex_shrink_0()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .w(px(6.))
-                                                        .h(px(6.))
-                                                        .rounded_full()
-                                                        .bg(rgba((tag.color.rgb() << 8) | 0xff)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(tokens.text_tertiary)
-                                                        .child(tag.name.clone()),
-                                                )
-                                        })),
-                                )
-                            }),
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .text_color(tokens.text_secondary)
+                                            .child(preview::format_meta_line(meta)),
+                                    )
+                                    .children(preview_tags.iter().map(|tag| {
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .w(px(6.))
+                                                    .h(px(6.))
+                                                    .rounded_full()
+                                                    .bg(rgba((tag.color.rgb() << 8) | 0xff)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(tokens.text_tertiary)
+                                                    .child(tag.name.clone()),
+                                            )
+                                    })),
+                            ),
                     )
                     // 系统版式入口固定在文件头右侧（只有支持的格式才出现）。
                     .when(can_system, |h| {

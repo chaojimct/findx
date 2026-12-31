@@ -2903,9 +2903,13 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &ContextCopyPath, window, cx| {
                 this.context_action(3, window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &ContextCopy, window, cx| this.context_action(4, window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &ContextCopy, window, cx| {
+                // 预览里拖选了文字：先复制选区文字，别让文件复制抢走 Ctrl+C。
+                if this.copy_preview_selection(window, cx) {
+                    return;
+                }
+                this.context_action(4, window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &ContextCut, window, cx| this.context_action(5, window, cx)),
             )

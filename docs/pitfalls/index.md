@@ -140,3 +140,11 @@
 - **gpui `ListState` 两个坑**：① 首次 prepaint / 宽度变化会把所有 item 变 `Unmeasured{size_hint:None}` 清掉 uniform height 提示，列表总高只剩估计值；渲染里发现 `max_offset_for_scrollbar().y < count*hint*0.5` 时补一次 `with_uniform_item_height`（用 `hint_restored` 防重复 notify）。② `reset()` 到下次 paint 前 `scroll()` 直接丢事件（`if self.reset || delta.y == 0 return`），换文档 reset 后第一下滚轮没反应属正常；`scroll_to` 设 anchor 对未测量项也生效。
 - **页尺寸与命中框**：worker `Output::Pdf` 的 width/height 是 **pt**（595×841.9），只用作页高宽比；命中框按 `w/boxes_page.0`、`h/boxes_page.1` 换算。渲染长边按 `EDGE_LEVELS=[640,960,1280,1600,2048]` 经 `quantize_edge` 向上取档（升档重渲染旧图顶着、降档沿用旧图防闪）；`evict_outside(lo-1, hi+2)` 释放窗口外位图，滚回由 worker 进程内 `PDF_CACHE`(48MB/24 页) 兜底。
 - **源码扫描约束**：`render_pdf_controls`→`render_archive_entry_layout` 区间不得出现 `self.pdf_options`（`async_chrome_tests`）；`pdf_page_view` 渲染时 `self.preview` 已被 `mem::replace` 挪走，只能读 `self.pdf_pages` / `self.preview_options` / `self.pdf_hit_pages` 等字段。
+
+## 预览面板层数 / 文本选中复制（2026-12-31）
+
+- **现象**：PDF 预览顶部一条文件名头 + 一条 PDF 页码/缩放工具栏 + 一条「命中 1/1 · 第 2/25 页」信息行，三层叠着压缩正文高度。
+- **约定**：命中计数并进 PDF 工具栏右端（`#pdf-hit-tally`，`命中 cur/total`），`pdf_page_view` 内不再单开信息行；文件头保持 56px 两行（文件名 / 元信息+标签同一行）。计数来源优先 `SearchHitDto.snippet_total`（PDF 常为 0），再退回 `pdf_hit_pages.len()`——后者只在点命中跳页后才填充，所以首屏没点命中时可能暂不显示计数，这是既有行为不是退化。
+- **文件头别随手改固定高度**：把两行头压到 `h(px(44.))` 时第二行会溢出到正文上（视觉上像正文被裁一半）；反过来把文件名+元信息塞进**同一行** h_flex，本仓库的 `flex_1().min_w_0().text_ellipsis()` 会被压成「..」（连 `w_full` 内层包一层也救不回来）。要压高度就保住「两行 + 固定 56」这一形态。
+- **Ctrl+C 复制选中文字**：预览里的文字选中是 xdoc-gpui `SelectableStyledText` 给的（`TextSelection` 窗口级注册，跨块按 `document_order` 拼阅读序），复制是 `gpui-base` `Root::on_action_copy`。但 FindX 自己在 `FILE_SHORTCUT_CONTEXT` 里绑了 `ctrl-c → ContextCopy`（开文件复制），会先抢到键：必须在 `ContextCopy` 分支最前面 `copy_preview_selection(...)`，非空则写剪贴板 + `stop_propagation()`，为空才落回文件复制。搜索框内 Ctrl+C 仍走 Input 自己的复制，不受影响。
+- **本机 `powershell -File scripts/check_repo.ps1` 会报 `Missing closing '}'`**：Windows PowerShell 5.1 按 ANSI 读 UTF-8 无 BOM 脚本，中文注释被解成怪字符把字符串打断；用 `pwsh -NoProfile -File scripts/check_repo.ps1`（PowerShell 7）跑即可，脚本本身不用改。

@@ -451,6 +451,30 @@ impl MainWindow {
         self.apply_preview_command(command, event.is_held, cx)
     }
 
+    /// 预览里有文字选区时把选区文本写进剪贴板，返回是否命中。
+    ///
+    /// docx / pptx / xlsx / md 预览用 `xdoc-gpui` 的 `SelectableStyledText` 渲染，
+    /// 已注册窗口级 `TextSelection`；但 `ctrl-c` 在本窗口被 `FILE_SHORTCUT_CONTEXT`
+    /// 绑到了 `ContextCopy`（应用内复制文件），会抢在为文本复制之前。
+    /// 所以复制类动作先问一次「窗口里有没有文字选区」。
+    pub(crate) fn copy_preview_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let text = gpui_kit::base::TextSelection::selected_text(window, cx)
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.workspace.status = "已复制选中文字".into();
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
     /// 预览命令的共享实现：主窗口快捷键与 Space 浮层窗口都走这里。
     pub(crate) fn apply_preview_command(
         &mut self,
