@@ -17,11 +17,17 @@
 //! - `pdf-worker` receives `FINDX_OCR_ENABLED` / `FINDX_OCR_DIR` from the pool
 //!   and calls [`init_from_env`] at startup (see `pdf_pool`).
 
+//!
+//! 引擎与解码/行切分在共享库 `xdoc_ocr::rapid`（xdoc 仓库，独立于本 App）；
+//! 这里只保留 FindX 的业务壳：组件清单/开关/模型目录、进程内单引擎缓存、
+//! 图片尺寸闸门、PDF 页/图片的行框与索引文本约定。
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 
 use parking_lot::Mutex;
+use xdoc_ocr::rapid::{OcrPixelLine, RapidOcrEngine};
 
 use crate::{Error, Result};
 
@@ -153,39 +159,22 @@ pub fn component_ready(dir: &Path) -> std::result::Result<(), String> {
 
 struct Engine {
     dir: PathBuf,
-    ocr: rapidocr_core::RapidOcr,
-    _runtime: rapidocr_core::runtime::OcrRuntime,
+    ocr: RapidOcrEngine,
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 
 fn build_engine(dir: &Path) -> std::result::Result<Engine, String> {
-    use rapidocr_core::model::{ModelCache, ModelDownloadMode, PPOCRV6_SMALL};
-    use rapidocr_core::runtime::OcrRuntime;
-
     component_ready(dir)?;
-    let runtime = OcrRuntime::load_from(dir.join("onnxruntime.dll"))
-        .map_err(|e| format!("加载 ONNX Runtime 失败：{e}"))?;
-    let cache = ModelCache::new(dir);
-    cache
-        .ensure_model_set(&PPOCRV6_SMALL, ModelDownloadMode::Never)
-        .map_err(|e| format!("OCR 模型校验失败：{e}"))?;
-    let mut cfg = cache.config_for(&PPOCRV6_SMALL);
-    // Background work: keep two cores for the rest of the machine.
-    cfg.inference.intra_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 2))
-        .unwrap_or(2);
-    let ocr = rapidocr_core::RapidOcr::new_with_runtime(cfg, &runtime)
-        .map_err(|e| format!("初始化 OCR 引擎失败：{e}"))?;
+    let ocr = RapidOcrEngine::from_component_dir(dir).map_err(|e| e.to_string())?;
     Ok(Engine {
         dir: dir.to_path_buf(),
         ocr,
-        _runtime: runtime,
     })
 }
 
 fn with_engine<T>(
-    f: impl FnOnce(&mut Engine) -> std::result::Result<T, String>,
+    f: impl FnOnce(&mut RapidOcrEngine) -> std::result::Result<T, String>,
 ) -> std::result::Result<T, String> {
     if !enabled() {
         return Err("OCR 未启用".into());
@@ -195,16 +184,11 @@ fn with_engine<T>(
     if guard.as_ref().is_none_or(|e| e.dir != dir) {
         *guard = Some(build_engine(&dir)?);
     }
-    f(guard.as_mut().expect("engine just initialized"))
+    f(&mut guard.as_mut().expect("engine just initialized").ocr)
 }
 
 /// One recognized line with its axis-aligned box in image pixels.
-#[derive(Clone, Debug)]
-pub struct OcrLineBox {
-    pub text: String,
-    /// `[x0, y0, x1, y1]`, top-left origin, image pixel coordinates.
-    pub bbox: [f32; 4],
-}
+pub type OcrLineBox = OcrPixelLine;
 
 /// OCR result with per-line boxes (used for image preview highlights).
 #[derive(Clone, Debug)]
@@ -212,31 +196,6 @@ pub struct ImageOcr {
     pub width: u32,
     pub height: u32,
     pub lines: Vec<OcrLineBox>,
-}
-
-fn line_boxes(out: rapidocr_core::types::OcrOutput) -> Vec<OcrLineBox> {
-    let mut lines = Vec::with_capacity(out.lines.len());
-    for line in out.lines {
-        let text = line.text.trim().to_string();
-        if text.is_empty() {
-            continue;
-        }
-        let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
-        let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for p in line.bbox.points {
-            x0 = x0.min(p[0]);
-            y0 = y0.min(p[1]);
-            x1 = x1.max(p[0]);
-            y1 = y1.max(p[1]);
-        }
-        if x1 > x0 && y1 > y0 {
-            lines.push(OcrLineBox {
-                text,
-                bbox: [x0, y0, x1, y1],
-            });
-        }
-    }
-    lines
 }
 
 /// Approximate horizontal fraction (0..1) of a line for a byte span.
@@ -294,18 +253,11 @@ pub fn join_ocr_lines(lines: &[OcrLineBox]) -> String {
     text
 }
 
-fn join_lines(out: rapidocr_core::types::OcrOutput) -> String {
-    join_ocr_lines(&line_boxes(out))
-}
-
 /// OCR an already decoded RGB image (used for rendered PDF pages).
 pub fn ocr_rgb(image: &image::RgbImage) -> std::result::Result<String, String> {
-    with_engine(|e| {
-        let out = e
-            .ocr
-            .run_image(image)
-            .map_err(|err| format!("OCR 识别失败：{err}"))?;
-        Ok(join_lines(out))
+    with_engine(|ocr| {
+        let lines = ocr.recognize_rgb_boxes(image).map_err(|e| e.to_string())?;
+        Ok(join_ocr_lines(&lines))
     })
 }
 
@@ -338,15 +290,8 @@ pub fn ocr_image_boxes(path: &Path) -> Result<ImageOcr> {
             format!("图片分辨率过大（{width}x{height}），跳过 OCR"),
         ));
     }
-    let out = with_engine(|e| {
-        let out = e
-            .ocr
-            .run_path(path)
-            .map_err(|err| format!("OCR 识别失败：{err}"))?;
-        Ok(out)
-    })
-    .map_err(|e| Error::Extract(path.display().to_string(), e))?;
-    let lines = line_boxes(out);
+    let lines = with_engine(|ocr| ocr.recognize_path_boxes(path).map_err(|e| e.to_string()))
+        .map_err(|e| Error::Extract(path.display().to_string(), e))?;
     if lines.is_empty() {
         return Err(Error::Extract(
             path.display().to_string(),
@@ -414,12 +359,9 @@ pub fn ocr_image(path: &Path) -> Result<String> {
             ));
         }
     }
-    let text = with_engine(|e| {
-        let out = e
-            .ocr
-            .run_path(path)
-            .map_err(|err| format!("OCR 识别失败：{err}"))?;
-        Ok(join_lines(out))
+    let text = with_engine(|ocr| {
+        let lines = ocr.recognize_path_boxes(path).map_err(|e| e.to_string())?;
+        Ok(join_ocr_lines(&lines))
     })
     .map_err(|e| Error::Extract(path.display().to_string(), e))?;
     if text.trim().is_empty() {
