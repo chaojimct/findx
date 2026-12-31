@@ -1986,12 +1986,15 @@ impl MainWindow {
                         }
                     }
                     Err(error) => {
+                        // 选中即快照身份：这是后台预检，用户没要求任何写操作。
+                        // 索引里的 size/mtime 过期（WPS 缓存副本、刚保存的文件）时
+                        // 以前会在这里直接把错误写进状态栏，于是「只是点了下一行」
+                        // 底栏就永久挂一句「条目已变化或索引尚未更新；请刷新后重新选择」。
+                        // 现在只留内部标记：真去复制/剪切/拖拽时会重新校验并给出针对性提示。
                         this.file_actions.snapshot_error = Some(error.clone());
                         if this.file_actions.pending_clipboard.take().is_some() {
-                            this.file_actions.summary = error.clone();
+                            this.file_actions.summary = error;
                         }
-                        this.file_actions.summary = error.clone();
-                        this.workspace.status = error;
                     }
                 }
                 cx.notify();

@@ -58,8 +58,12 @@ impl MainWindow {
                     }
                     Err(e) => {
                         this.identity_error = Some(e.clone());
-                        this.file_actions.summary = e.clone();
-                        this.workspace.status = e;
+                        // 不再把这条推到状态栏：索引里的 size/mtime 会过期
+                        // （WPS 缓存副本、刚保存过的文件都会这样），但它只影响
+                        // 「能不能对这个文件执行写操作」，不影响看预览。
+                        // 以前一选中就在底栏永久挂一句「条目已变化或索引尚未更新；
+                        // 请刷新后重新选择」，用户会当成搜索报错。
+                        // 写操作（复制/剪切/移动/删除）各自还会再校验一次并给出针对性提示。
                         this.pause_preview();
                     }
                 }

@@ -553,6 +553,10 @@ pub struct MainWindow {
     full_spans: Vec<[usize; 2]>,
     full_total: u32,
     full_truncated: bool,
+    /// 服务端明确回了「这个文件没有可用正文」（典型：WPS 缓存副本、索引里 size=0
+    /// 的陈旧条目）。为 true 时命中数按 0 显示，不再拿搜索回包里的陈旧
+    /// snippet_total 撑出一个点不开的 "1/1"。
+    content_empty: bool,
     match_list_h: f32,
     split_drag: Option<(f32, f32)>,
     /// docx 块模型（命中上下文富文本自绘：纯 Rust 解析，零外部进程）。
@@ -1055,6 +1059,7 @@ impl MainWindow {
             full_spans: Vec::new(),
             full_total: 0,
             full_truncated: false,
+            content_empty: false,
             match_list_h: 220.0,
             split_drag: None,
             docx_doc: None,
@@ -3836,21 +3841,25 @@ impl MainWindow {
             } else if self.file_actions.summary.is_empty() {
                 self.search_status.to_string()
             } else {
-                format!("{}  {}", self.search_status, self.file_actions.summary)
+                // 用「｜」把「搜索状态」和「文件操作反馈」分开：早先是两个空格直接拼，
+                // 读起来像一句话（“匹配 921 条 … 条目已变化或索引尚未更新”）。
+                format!("{} ｜ {}", self.search_status, self.file_actions.summary)
             }
         } else {
             self.workspace_footer_label()
         };
-        if self.workspace.mode == ViewMode::Search && self.frozen_results.is_some() {
-            let hint = if self.results_pending_while_hovered {
-                "结果已冻结 · 有新结果，移开鼠标后刷新"
-            } else {
-                "结果已冻结（悬停中）"
-            };
+        // 冻结提示只在「悬停期间确实来了新结果」时才提示。
+        // 旧行为是只要鼠标在结果行上就常驻一句“结果已冻结（悬停中）”，
+        // 用户会把它当成报错（悬停本身是正常操作，不该占状态栏）。
+        if self.workspace.mode == ViewMode::Search
+            && self.frozen_results.is_some()
+            && self.results_pending_while_hovered
+        {
+            let hint = "结果已冻结 · 有新结果，移开鼠标后刷新";
             left = if left.is_empty() {
                 hint.to_string()
             } else {
-                format!("{left}  {hint}")
+                format!("{left} ｜ {hint}")
             };
         }
         let left_detail = if self.workspace.mode == ViewMode::Usage {

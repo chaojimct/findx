@@ -220,14 +220,22 @@ impl MainWindow {
         }
         if !state.pdf_highlights.is_empty() && show_hl {
             let total_hits = self.pdf_hit_pages.as_ref().map(|(_, _, p)| p.len()).unwrap_or(0);
+            // 命中页数还没到（页号请求在途）时不显示 "命中 1/0" 这种自相矛盾的分数。
+            let hits_note = if total_hits > 0 {
+                format!(
+                    "命中 {}/{} · ",
+                    (self.snippet_window + 1).min(total_hits),
+                    total_hits
+                )
+            } else {
+                String::new()
+            };
             col = col.child(
                 div()
                     .text_xs()
                     .text_color(tokens.text_tertiary)
                     .child(format!(
-                        "命中 {}/{} · 第 {}/{} 页 · 本页 {} 个框{}",
-                        (self.snippet_window + 1).min(total_hits.max(1)),
-                        total_hits,
+                        "{hits_note}第 {}/{} 页 · 本页 {} 个框{}",
                         pdf.page + 1,
                         pdf.count,
                         state.pdf_highlights.len(),

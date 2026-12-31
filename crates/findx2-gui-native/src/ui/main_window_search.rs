@@ -237,6 +237,9 @@ impl MainWindow {
         self.record_reset("重新查询");
         self.search_selection.clear();
         self.selected = None;
+        // 上一次文件操作/身份核对留下的提示（如「条目已变化或索引尚未更新」）
+        // 不能跟着新查询一直挂在状态栏里，用户会以为是本次搜索报错。
+        self.file_actions.summary.clear();
         self.freeze_preview();
         // 新查询：上一代的 PDF 跳页待办/页号缓存/滚动待办一律作废。
         // pdf_jump_pending 不带代次，残留会让下一次点击被「同目标在途」直接挡掉。

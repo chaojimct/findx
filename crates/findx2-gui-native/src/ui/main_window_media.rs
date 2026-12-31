@@ -1147,6 +1147,7 @@ impl MainWindow {
             self.full_spans.clear();
             self.full_total = 0;
             self.full_truncated = false;
+            self.content_empty = false;
             return;
         }
         let local_file = self.preview_file.is_some() || self.workspace.mode != ViewMode::Search;
@@ -1185,6 +1186,7 @@ impl MainWindow {
             self.full_spans.clear();
             self.full_total = 0;
             self.full_truncated = false;
+            self.content_empty = false;
             self._preview_task = None;
             self._media_play_task = None;
             self.stop_in_app_audio();
@@ -1253,6 +1255,7 @@ impl MainWindow {
             self.full_spans.clear();
             self.full_total = 0;
             self.full_truncated = false;
+            self.content_empty = false;
         }
         // 任何新目标都先清空 docx 状态：非 docx 文件不会走 fetch_docx_blocks，
         // 不清就会渲染上一个 docx 的内容（预览卡住）。

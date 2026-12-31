@@ -433,6 +433,10 @@ impl MainWindow {
             // PDF：全文回包还没到（或超大文件服务端只回前 256KB、没有 spans）时，
             // 用 service 算好的命中页数兜底，命中列表/翻页不会因全文迟到而消失。
             n
+        } else if self.content_empty {
+            // 服务端已明确「没有可用正文」：别再拿搜索回包的旧 snippet_total 当命中数，
+            // 否则会出现「翻页器 1/1 但列表空」的自相矛盾（WPS 缓存副本就是这样）。
+            0
         } else {
             self.snippet_total as usize
         }
@@ -465,6 +469,9 @@ impl MainWindow {
         let total = self.hit_count();
         let label = if total > 0 {
             format!("{}/{}", cur + 1, total)
+        } else if self.list_rows.is_empty() {
+            // 一条正文命中都拿不到：不显示 "1"，否则和下面「空态说明」互相打脸。
+            "0".to_string()
         } else {
             format!("{}", cur + 1)
         };
@@ -1155,8 +1162,24 @@ impl MainWindow {
         let count = rows.len();
 
         if count == 0 {
+            // 空态要说清「为什么没有列表」：最常见的两种是
+            // ① 这条只靠文件名/拼音命中（正文里根本没有那个词）；
+            // ② 该文件还没进内容索引（缓存副本、刚改动、服务端跳过大文件）。
+            let no_content = self.full_spans.is_empty() && self.snippet_list.is_empty();
             let msg = if self.sheet_book.is_some() {
                 "当前表格已解析行内没有命中（可切换「文字摘录」看全文命中）"
+            } else if self.content_loading {
+                "正在解析正文里的命中位置…"
+            } else if no_content
+                && self
+                    .active_workspace_hit()
+                    .is_some_and(|h| h.pinyin_hit)
+            {
+                "这条是文件名/拼音命中，正文里没有匹配"
+            } else if no_content && !self.full_text.is_empty() {
+                "正文里没有匹配"
+            } else if no_content {
+                "该文件暂无可用的内容索引（缓存副本或索引尚未更新）"
             } else {
                 "暂无命中列表"
             };
@@ -1645,6 +1668,7 @@ impl MainWindow {
                 )
                 .await
                 .unwrap_or_else(|_| Err("IPC 通道已关闭".into()));
+            let responded = result.is_ok();
             let Ok(findx2_ipc::IpcResponse::ContentFullText {
                 text,
                 spans,
@@ -1652,9 +1676,40 @@ impl MainWindow {
                 truncated,
             }) = result
             else {
+                // 服务端正常应答但不是「全文」= 这条没有可用正文（索引里 size=0 的
+                // 缓存副本就是这样）。标记一下，命中数按 0 显示，别撑出假的 1/1。
+                if responded {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.search_gen != search_gen_at_req {
+                            return;
+                        }
+                        if this
+                            .active_workspace_hit()
+                            .is_some_and(|h| h.entry_idx == entry_idx)
+                            && this.full_text.is_empty()
+                        {
+                            this.content_empty = true;
+                            this.refresh_list_cache(cx);
+                            cx.notify();
+                        }
+                    });
+                }
                 return;
             };
             if text.is_empty() {
+                let _ = this.update(cx, |this, cx| {
+                    if this.search_gen != search_gen_at_req {
+                        return;
+                    }
+                    if this
+                        .active_workspace_hit()
+                        .is_some_and(|h| h.entry_idx == entry_idx)
+                    {
+                        this.content_empty = true;
+                        this.refresh_list_cache(cx);
+                        cx.notify();
+                    }
+                });
                 return;
             }
             let _ = this.update(cx, |this, cx| {
@@ -1667,6 +1722,8 @@ impl MainWindow {
                     .active_workspace_hit()
                     .is_some_and(|h| h.entry_idx == entry_idx)
                 {
+                    // 服务端回空正文 = 这个文件没有可用内容（缓存副本/陈旧条目）。
+                    this.content_empty = text.is_empty() && total == 0;
                     this.full_text = text;
                     this.full_spans = spans;
                     this.full_total = total;
