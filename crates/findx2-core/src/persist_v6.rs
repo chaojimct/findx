@@ -317,8 +317,7 @@ fn parse_frns(buf: &[u8]) -> Result<Vec<u64>> {
     let n = buf.len() / FRN_SIZE;
     let mut out = vec![0u64; n];
     // LE 假设：x86_64 Windows 小端，磁盘即 LE，直接转写即可。
-    out.as_mut_slice()
-        .copy_from_slice(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u64, n) });
+    out.copy_from_slice(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u64, n) });
     Ok(out)
 }
 

@@ -358,7 +358,7 @@ impl<T: SpillElem> SpillVec<T> {
                 .checked_mul(3)
                 .and_then(|v| v.checked_div(2))
                 .unwrap_or(usize::MAX)
-                .max(current.checked_add(1).unwrap_or(usize::MAX));
+                .max(current.saturating_add(1));
             target.max(grown)
         };
         let Some(new_bytes) = new_cap.checked_mul(elem) else {
