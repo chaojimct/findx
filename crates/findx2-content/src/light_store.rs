@@ -179,6 +179,12 @@ pub struct SegmentMetaBuilder {
     docs: Vec<DocMetaRecord>,
 }
 
+impl Default for SegmentMetaBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SegmentMetaBuilder {
     pub fn new() -> Self {
         Self { docs: Vec::new() }
@@ -329,7 +335,7 @@ impl SegmentMeta {
     }
 
     fn key_at_sorted(&self, pos: u64) -> Result<u64> {
-        Ok(read_u64(&self.mmap, (self.off_keys + 16 * pos) as usize)?)
+        read_u64(&self.mmap, (self.off_keys + 16 * pos) as usize)
     }
 
     fn doc_at_sorted(&self, pos: u64) -> Result<u32> {
@@ -1107,7 +1113,7 @@ impl LightContentIndex {
         None
     }
 
-    fn find_segment<'a>(state: &'a LoadedState, sid: u64) -> Option<&'a LoadedSegment> {
+    fn find_segment(state: &LoadedState, sid: u64) -> Option<&LoadedSegment> {
         state.segments.iter().find(|s| s.def.id == sid)
     }
 
@@ -2976,8 +2982,7 @@ fn score_print_pruned(
         }
         mask
     };
-    let found: Vec<bool>;
-    if words.len() <= 64 {
+    let found: Vec<bool> = if words.len() <= 64 {
         // 先看首个候选块：真实命中通常在首块就找全，直接走，不再解码其余块。
         // 首块没验全（巨文档里常见词散落的布隆伪阳性），其余候选块按 8 块批量
         // 校验：每批只解析一次 500+ 块头，相邻块（含窗口借用下一块 64 字节）只解一次，
@@ -3005,9 +3010,9 @@ fn score_print_pruned(
             }
             idx += take;
         }
-        found = (0..words.len())
+        (0..words.len())
             .map(|i| (found_mask >> i) & 1 != 0)
-            .collect();
+            .collect()
     } else {
         let mut f = vec![false; words.len()];
         for (b, word_ids) in &candidates {
@@ -3032,8 +3037,8 @@ fn score_print_pruned(
                 break;
             }
         }
-        found = f;
-    }
+        f
+    };
     let score = found.iter().filter(|f| **f).count() as f32;
     // 布隆没有假阴性：任何真正出现的词，必然至少让它所在块的布隆通过，且该块窗口
     // （本块 + 后 64 字节，覆盖跨块短语）里能查到（原文或空白/大小写归一后）。

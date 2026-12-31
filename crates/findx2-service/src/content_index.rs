@@ -1230,7 +1230,7 @@ enum TokKind {
 /// 同一个搜索框里用户可能写汉字、全拼、首字母，甚至 `马春田 mct` 这种混搭，
 /// 所以先逐词定性，再分子句查询求交，不能把整串当子串去字面撞。
 fn classify_token(t: &str) -> TokKind {
-    if t.chars().any(|c| !c.is_ascii()) {
+    if !t.is_ascii() {
         return TokKind::Text;
     }
     if !t.chars().all(|c| c.is_ascii_alphabetic()) {
@@ -1321,7 +1321,7 @@ fn initials_query(t: &str) -> String {
                         out.push(c);
                     }
                 } else {
-                    out.extend(tail.chars());
+                    out.push_str(&tail);
                 }
             }
         }
@@ -2804,7 +2804,7 @@ fn mft_data_cache_path(letter: u8) -> Option<std::path::PathBuf> {
 fn env_flag_enabled(v: Option<&str>) -> bool {
     match v.map(str::trim) {
         None => false,
-        Some(s) if s.is_empty() => false,
+        Some("") => false,
         Some(s) => !matches!(
             s.to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no"

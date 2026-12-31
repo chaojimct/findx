@@ -300,10 +300,8 @@ struct BoxesReply {
 /// 受零碎随机读拖累（19:03 全量阶段0 尾段 12m30s，慢于旧整读版 9m49s）。
 /// 曾尝试单块预读缓存，但 pdfium 会在对象表与页数据间反复跳转，把读放大
 /// 推到 34GB。因此所有 PDF 都先顺序 `std::fs::read` 一次再交给 pdfium。
-const WHOLE_READ_PDF_MIN_BYTES: u64 = 0;
-
-fn should_whole_read_pdf(len: u64) -> bool {
-    len >= WHOLE_READ_PDF_MIN_BYTES
+fn should_whole_read_pdf(_len: u64) -> bool {
+    true
 }
 
 /// 用 Rust 打开文件后交给 pdfium：`FPDF_LoadDocument` 在 Windows 上不接受

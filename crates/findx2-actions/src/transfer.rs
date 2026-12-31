@@ -594,7 +594,7 @@ pub fn classify_bus(bus_type: Option<u32>, incurs_seek_penalty: Option<bool>) ->
             Some(false) => DiskKind::SataSsd,
             None => DiskKind::Unknown,
         },
-        0x4 | 0x5 | 0x6 => DiskKind::Hdd,
+        0x4..=0x6 => DiskKind::Hdd,
         0x9 => DiskKind::Network,
         _ => DiskKind::Unknown,
     }

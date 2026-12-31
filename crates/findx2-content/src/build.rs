@@ -2873,9 +2873,11 @@ pub fn retain_unchanged_skipped(
     items: &mut Vec<PlanItem>,
 ) -> u64 {
     let before = items.len();
-    items.retain(|it| match prev.indexed_size_mtime(&it.volume_key, it.frn) {
-        Some((size, mtime)) if size == it.size && mtime == it.mtime => false,
-        _ => true,
+    items.retain(|it| {
+        !matches!(
+            prev.indexed_size_mtime(&it.volume_key, it.frn),
+            Some((size, mtime)) if size == it.size && mtime == it.mtime
+        )
     });
     (before - items.len()) as u64
 }

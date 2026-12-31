@@ -1635,15 +1635,15 @@ impl LightIndex {
             if bi >= n {
                 return Err(Error::Index("light: 文本块越界".into()));
             }
-            if !cache.contains_key(&bi) {
+            if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(bi) {
                 let raw = v2.block_bytes(bi)?;
-                cache.insert(bi, raw);
+                e.insert(raw);
             }
             let mut window = cache.get(&bi).unwrap().clone();
             if bi + 1 < n {
-                if !cache.contains_key(&(bi + 1)) {
+                if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(bi + 1) {
                     let next = v2.block_bytes(bi + 1)?;
-                    cache.insert(bi + 1, next);
+                    e.insert(next);
                 }
                 let next = cache.get(&(bi + 1)).unwrap();
                 let take = next.len().min(TEXT_BLOCK_EXT);
