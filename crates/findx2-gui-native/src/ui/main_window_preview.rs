@@ -40,6 +40,28 @@ impl MainWindow {
         q.contains("content:") || q.contains("utf8content:")
     }
 
+    /// 只取查询串里的内容表达式（`content:…` / `utf8content:…`），去掉 `glob:0`、
+    /// `case:1`、`sort:…` 等修饰符。
+    ///
+    /// service 的 `ContentFullText` / `ContentPdfHitPages` / `ContentSnippets*` 只认内容
+    /// 表达式：带 `glob:0 ` 前缀时它把这些 token 当普通词解析，回包就是空文本 / 空页
+    /// （实测现象：PDF 命中列表整块空白、全文取回 len=0）。
+    pub(crate) fn content_query_only(&self, cx: &App) -> Option<String> {
+        let raw = self.search.read(cx).value().to_string();
+        let q = search_logic::apply_content_mode(&raw, self.effective_content_mode(cx));
+        let low = q.to_ascii_lowercase();
+        let (start, head) = match (low.find("utf8content:"), low.find("content:")) {
+            (Some(i), _) => (i, "utf8content:"),
+            (None, Some(i)) => (i, "content:"),
+            (None, None) => return None,
+        };
+        let body = q.get(start + head.len()..)?.trim();
+        if body.is_empty() {
+            return None;
+        }
+        Some(format!("{head}{body}"))
+    }
+
     /// 命中上下文是否可用（与是否已有异步结果无关）：
     /// 全文检索 + 选中非目录文件。tab 显示与激活态都用这个口径。
     pub(crate) fn hit_ctx_available(&self, cx: &mut Context<Self>) -> bool {
@@ -407,9 +429,26 @@ impl MainWindow {
             && self.sheet_book.is_none()
         {
             self.full_spans.len()
+        } else if let Some(n) = self.pdf_hit_page_count() {
+            // PDF：全文回包还没到（或超大文件服务端只回前 256KB、没有 spans）时，
+            // 用 service 算好的命中页数兜底，命中列表/翻页不会因全文迟到而消失。
+            n
         } else {
             self.snippet_total as usize
         }
+    }
+
+    /// 当前 PDF 的命中页数（entry/查询代次都对得上才算数）。
+    fn pdf_hit_page_count(&self) -> Option<usize> {
+        let (entry_idx, pages_gen, pages) = self.pdf_hit_pages.as_ref()?;
+        if *pages_gen != self.search_gen {
+            return None;
+        }
+        let cur = self.active_workspace_hit()?.entry_idx;
+        if *entry_idx != cur || pages.is_empty() {
+            return None;
+        }
+        Some(pages.len())
     }
 
     pub(crate) fn snippet_pager(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1445,10 +1484,9 @@ impl MainWindow {
         if !self.session.read(cx).settings.content_snippet {
             return;
         }
-        let sent = self.effective_query(cx);
-        if !sent.to_ascii_lowercase().contains("content:") {
+        let Some(sent) = self.content_query_only(cx) else {
             return;
-        }
+        };
         let (endpoint, ipc) = self
             .session
             .read_with(cx, |s, _| (s.endpoint.clone(), s.ipc.clone()));
@@ -1524,15 +1562,13 @@ impl MainWindow {
         if self.snippet_list_loading {
             return;
         }
-        let sent = self.effective_query(cx);
-        if !sent.to_ascii_lowercase().contains("content:") {
+        let Some(sent) = self.content_query_only(cx) else {
             return;
-        }
+        };
         let (endpoint, ipc) = self
             .session
             .read_with(cx, |s, _| (s.endpoint.clone(), s.ipc.clone()));
         let search_gen_at_req = self.search_gen;
-        let model_gen_at_req = self.model_gen;
         self.snippet_list_loading = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1548,13 +1584,17 @@ impl MainWindow {
                 .await
                 .unwrap_or_else(|_| Err("IPC 通道已关闭".into()));
             let _ = this.update(cx, |this, cx| {
+                // loading 必须在任何分支前复位，否则一次代次失配就永久卡在加载态。
+                this.snippet_list_loading = false;
                 // 目标已切走：晚到的旧列表必须丢弃（否则右侧列表卡在上一个文件）。
-                if this.search_gen != search_gen_at_req || this.model_gen != model_gen_at_req {
+                // 只认查询代次，不认 model_gen（PDF 跳页会推进 model_gen）。
+                if this.search_gen != search_gen_at_req {
+                    cx.notify();
                     return;
                 }
-                this.snippet_list_loading = false;
                 let Ok(findx2_ipc::IpcResponse::ContentSnippets { snippets }) = result
                 else {
+                    cx.notify();
                     return;
                 };
                 // 只收本 entry 的窗（service 原样回显 entry_idx；防御性过滤）。
@@ -1587,15 +1627,13 @@ impl MainWindow {
         if !self.session.read(cx).settings.content_snippet {
             return;
         }
-        let sent = self.effective_query(cx);
-        if !sent.to_ascii_lowercase().contains("content:") {
+        let Some(sent) = self.content_query_only(cx) else {
             return;
-        }
+        };
         let (endpoint, ipc) = self
             .session
             .read_with(cx, |s, _| (s.endpoint.clone(), s.ipc.clone()));
         let search_gen_at_req = self.search_gen;
-        let model_gen_at_req = self.model_gen;
         cx.spawn(async move |this, cx| {
             let result = ipc
                 .request(
@@ -1620,7 +1658,9 @@ impl MainWindow {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                if this.search_gen != search_gen_at_req || this.model_gen != model_gen_at_req {
+                // 只认查询代次：PDF 跳页会再走一次 request_preview 推进 model_gen，
+                // 再校验 model_gen 会把刚到手的全文当过期丢掉（右栏恒空）。
+                if this.search_gen != search_gen_at_req {
                     return;
                 }
                 if this
@@ -2060,7 +2100,9 @@ impl MainWindow {
         if self.pdf_jump_pending == Some((entry_idx, h)) {
             return; // 同目标请求在途
         }
-        let sent = self.effective_query(cx);
+        let Some(sent) = self.content_query_only(cx) else {
+            return;
+        };
         let (endpoint, ipc) = self
             .session
             .read_with(cx, |s, _| (s.endpoint.clone(), s.ipc.clone()));
@@ -2409,10 +2451,9 @@ impl MainWindow {
         if self.workspace.mode != ViewMode::Search || self.preview_file.is_some() {
             return;
         }
-        let sent = self.effective_query(cx);
-        if !sent.to_ascii_lowercase().contains("content:") {
+        let Some(sent) = self.content_query_only(cx) else {
             return;
-        }
+        };
         let (endpoint, ipc) = self
             .session
             .read_with(cx, |s, _| (s.endpoint.clone(), s.ipc.clone()));
@@ -2460,10 +2501,9 @@ impl MainWindow {
         if self.workspace.mode != ViewMode::Search || self.preview_file.is_some() {
             return;
         }
-        let sent = self.effective_query(cx);
-        if !sent.to_ascii_lowercase().contains("content:") {
+        let Some(sent) = self.content_query_only(cx) else {
             return;
-        }
+        };
         let (endpoint, ipc) = self
             .session
             .read_with(cx, |s, _| (s.endpoint.clone(), s.ipc.clone()));

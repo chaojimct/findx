@@ -1143,6 +1143,10 @@ impl MainWindow {
             self.snippet_list_open = false;
             self.snippet_list_loading = false;
             self.preview_snippet_view = false;
+            self.full_text.clear();
+            self.full_spans.clear();
+            self.full_total = 0;
+            self.full_truncated = false;
             return;
         }
         let local_file = self.preview_file.is_some() || self.workspace.mode != ViewMode::Search;
@@ -1177,6 +1181,10 @@ impl MainWindow {
             self.snippet_list_open = false;
             self.snippet_list_loading = false;
             self.preview_snippet_view = false;
+            self.full_text.clear();
+            self.full_spans.clear();
+            self.full_total = 0;
+            self.full_truncated = false;
             self._preview_task = None;
             self._media_play_task = None;
             self.stop_in_app_audio();
@@ -1237,10 +1245,15 @@ impl MainWindow {
         // AnyTXT 式：全文检索时默认展开编号列表（内容在上、列表在下）。
         self.snippet_list_open = content_query || hit.snippet_total > 1;
         self.snippet_list_loading = false;
-        self.full_text.clear();
-        self.full_spans.clear();
-        self.full_total = 0;
-        self.full_truncated = false;
+        // 换文件/重新选中才清全文命中；同一文件的换页重绘不清。
+        // 清掉后重新发请求会被后续 request_preview 推进的 model_gen 作废，
+        // PDF 点行后命中列表整块为空正是这个原因。
+        if !same_preview_file || reset_view {
+            self.full_text.clear();
+            self.full_spans.clear();
+            self.full_total = 0;
+            self.full_truncated = false;
+        }
         // 任何新目标都先清空 docx 状态：非 docx 文件不会走 fetch_docx_blocks，
         // 不清就会渲染上一个 docx 的内容（预览卡住）。
         self.content_loading = false;

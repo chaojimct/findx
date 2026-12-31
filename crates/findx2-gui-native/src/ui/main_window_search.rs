@@ -238,6 +238,11 @@ impl MainWindow {
         self.search_selection.clear();
         self.selected = None;
         self.freeze_preview();
+        // 新查询：上一代的 PDF 跳页待办/页号缓存/滚动待办一律作废。
+        // pdf_jump_pending 不带代次，残留会让下一次点击被「同目标在途」直接挡掉。
+        self.pdf_jump_pending = None;
+        self.pdf_hit_pages = None;
+        self.pdf_scroll_to = None;
         self.loading = true;
         self.search_status = "搜索中…".into();
         // 新查询覆盖旧的操作反馈（陈旧的位置/身份警告不再 relevant）。
