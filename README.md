@@ -190,30 +190,28 @@ frns、dirs、ranges、names、dirpaths 与 trigram）。服务启动 `v6_load` 
 > SYSTEM 运行后不再受限）；现在直读走应用层 `$MFT` extent 解析（`mft_read.rs` / `mft_extents.rs`），旧的
 > 「两阶段 `fetch_dir_meta_batched`」只剩 `nt_dir_query.rs` 里的兜底实现。
 
-## 可复用库（xdoc-model / xdoc-gpui / findx2-pinyin）
+## 可复用库（xdoc：独立仓库）
 
-预览与搜索的**通用能力**已抽成三个可独立复用的 crate，不依赖 FindX 的业务/IPC：
+预览与搜索的**通用能力**已抽成三个可独立复用的 crate，位于独立仓库
+**[chaojimct/xdoc](https://github.com/chaojimct/xdoc)**（FindX 以 git tag 依赖）：
 
 | crate | 版本 | 内容 | 依赖 |
 |---|---|---|---|
-| [`findx2-pinyin`](crates/findx2-pinyin) | `0.2.0` | 拼音字母表唯一实现（ü→v 归一化、音节切分） | `pinyin` |
-| [`xdoc-model`](crates/xdoc-model) | `0.2.0` | 文档解析与版式模型（docx/doc/xlsx/xls/pptx/ppt/md/csv/odf/msg/rtf/pdf） | 各格式解析库 |
-| [`xdoc-gpui`](crates/xdoc-gpui) | `0.2.0` | GPUI 文档渲染组件（配色与图片解码由宿主注入） | `gpui-kit =0.9.1` |
+| `findx2-pinyin` | `0.2.0` | 拼音字母表唯一实现（ü→v 归一化、音节切分） | `pinyin` |
+| `xdoc-model` | `0.2.0` | 文档解析与版式模型（docx/doc/xlsx/xls/pptx/ppt/md/csv/odf/msg/rtf/pdf） | 各格式解析库 |
+| `xdoc-gpui` | `0.2.0` | GPUI 文档渲染组件（配色与图片解码由宿主注入） | `gpui-kit =0.9.1` |
 
 ```toml
 # crates.io
 xdoc-gpui = "0.2"
 
-# 或 git（按 tag 固定）
-xdoc-gpui = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.2.0", package = "xdoc-gpui" }
-
-# 或同仓 path
-xdoc-gpui = { path = "../findx/crates/xdoc-gpui" }
+# 或 git（按 tag 固定，FindX 当前用法）
+xdoc-gpui = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.2.0" }
 ```
 
-- 用法与 API：[`crates/xdoc-gpui/README.md`](crates/xdoc-gpui/README.md)
-- **发版 / 升级 gpui-kit / 版本策略 / 失败处置**：[`docs/XDOC-RELEASE-RUNBOOK.md`](docs/XDOC-RELEASE-RUNBOOK.md)
-- 库版本独立于 App 版本（库 `0.2.x`，App `2.8.x`）
+- 用法与 API：[xdoc 仓库 `crates/xdoc-gpui/README.md`](https://github.com/chaojimct/xdoc/blob/main/crates/xdoc-gpui/README.md)
+- **发版 / 升级 gpui-kit / 版本策略 / 失败处置**：[xdoc 仓库 `docs/XDOC-RELEASE-RUNBOOK.md`](https://github.com/chaojimct/xdoc/blob/main/docs/XDOC-RELEASE-RUNBOOK.md)
+- 库版本独立于 App 版本（库 `0.2.x`，App `2.8.x`）；升 tag 后记得 `cargo update -p xdoc-model -p xdoc-gpui -p findx2-pinyin`
 - FindX 原生 GUI 预览已接入 `xdoc-gpui` 的 `render_sheet_progressive` / `render_pptx_deck` / `render_pptx_slide`，并移除应用内重复的 `pptx_layout.rs`
 ## 全文检索 / AI 接口 / WSL（2.5–2.7 新增能力）
 

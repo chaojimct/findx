@@ -6375,19 +6375,21 @@ mod pinyin_fixture_tests {
     #[test]
     fn v_to_umlaut_normalised_to_ascii_lv() {
         // 键盘打不出 ü：索引侧与查询侧统一走 plain_ascii → "lv"。
+        // 注意 pinyin_texts 末尾追加了连写 n-gram（`lvzheng`），这里只断言音节前缀部分。
         let (initials, full) = findx2_pinyin::pinyin_texts("绿证");
-        assert_eq!(full, "lv zheng", "ü 应归一为 v（full={full}）");
-        assert_eq!(initials, "lz");
+        let head: Vec<&str> = full.split(' ').take(2).collect();
+        assert_eq!(head, ["lv", "zheng"], "ü 应归一为 v（full={full}）");
+        assert!(initials.starts_with("lz"), "initials={initials}");
     }
 
     #[test]
     fn common_word_initials_fixture() {
         let (ini, full) = findx2_pinyin::pinyin_texts("计算器");
-        assert_eq!(ini, "jsq");
-        assert_eq!(full, "ji suan qi");
+        assert!(ini.starts_with("jsq"), "initials={ini}");
+        assert!(full.starts_with("ji suan qi"), "full={full}");
         let (ini2, full2) = findx2_pinyin::pinyin_texts("微信");
-        assert_eq!(ini2, "wx");
-        assert_eq!(full2, "wei xin");
+        assert!(ini2.starts_with("wx"), "initials={ini2}");
+        assert!(full2.starts_with("wei xin"), "full={full2}");
     }
 
     #[test]

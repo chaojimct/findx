@@ -6,7 +6,7 @@ license.workspace = true
 description = "findx2 全文内容索引 M0 PoC：文本抽取 + tantivy 倒排（与文件名索引解耦）"
 
 [dependencies]
-findx2-pinyin = { path = "../findx2-pinyin" }
+findx2-pinyin = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.2.0" }
 calamine = "0.38"
 cfb = "0.10"
 tantivy = "0.27"
