@@ -1259,13 +1259,104 @@ pub fn match_hits(text: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
 // 对 ü 的处理漂移（plain() 给 "lü"、查询和索引都是 "lv"），
 // 导致绿/女/吕/律/旅/略 全族「能搜到但预览不高亮」。
 
+/// 拼音查询词 → 「每个汉字一段约束」的序列（与内容索引摘要 `pinyin_spans` 同口径）。
+///
+/// 词元语义（对齐检索侧 `classify_token` / `pinyin_full_lookup`）：
+/// - 完整音节（`ma` / `chun`）：该字拼音相等（含模糊音）；
+/// - 首字母（混写 `mchuntian` 的 `m`、纯首字母串 `mct` 的每个字母）：拼音以该字母开头；
+/// - 半截尾音（`machunti` 的 `ti`）：按前缀匹配（`tian` 也命中）；
+/// - 多音节查询的末音节即使完整也按前缀（检索侧 k≥2 时末位一律前缀展开）；
+/// - 纯英文词（`config` / `rust`）：返回 None，不做拼音对齐。
+struct PinyinUnit {
+    text: String,
+    /// true = 前缀匹配（该字拼音以 text 开头）；false = 整个音节相等（含模糊音）。
+    prefix: bool,
+}
+
+fn pinyin_query_units(q: &str) -> Option<Vec<PinyinUnit>> {
+    use findx2_pinyin::{is_pinyin_syllable, split_pinyin_query, split_pinyin_query_loose};
+    if q.len() < 2 || !q.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    if is_pinyin_syllable(q) || (q.contains('v') && is_pinyin_syllable(&q.replace('v', "u"))) {
+        // 单音节（`ma` / `zang`）：整个音节相等 + 模糊音，不放大成 mai/man/mang。
+        // ü 音节在音节表里写作 u（`lue`/`nue`），`pinyin_of` 给的是 v 写法（`lve`/`nve`），
+        // 两种写法都按单音节精确对齐（`lve` → 略）。
+        return Some(vec![PinyinUnit {
+            text: q.to_string(),
+            prefix: false,
+        }]);
+    }
+    let mut raw: Vec<String> = Vec::new();
+    match split_pinyin_query(q).or_else(|| split_pinyin_query_loose(q)) {
+        Some((heads, tail)) => {
+            raw.extend(heads);
+            if !tail.is_empty() {
+                split_tail_units(&tail, &mut raw);
+            }
+        }
+        None => {
+            // 纯首字母串（`mct` / `bpmf`）：逐字母都按「拼音以该字母开头」。
+            if q.len() <= 12 && !q.chars().any(|c| "aeiouv".contains(c)) {
+                raw.extend(q.chars().map(|c| c.to_string()));
+            } else {
+                return None;
+            }
+        }
+    }
+    let k = raw.len();
+    if k == 0 {
+        return None;
+    }
+    Some(
+        raw.into_iter()
+            .enumerate()
+            .map(|(i, u)| {
+                // 单字母（首字母/尾字母）、非音节半截音、以及多音节查询的末音节
+                // 都按前缀匹配（检索侧 `pinyin_full_lookup` 对 k≥2 的末位一律前缀展开）。
+                let prefix = u.len() == 1 || !is_pinyin_syllable(&u) || (i + 1 == k && k >= 2);
+                PinyinUnit { text: u, prefix }
+            })
+            .collect(),
+    )
+}
+
+/// 尾巴切分（与内容索引 `split_tail_into` 同口径）：整段尾巴能作音节前缀就整段收下
+/// （`ti` / `t` / `chunti`）；否则把能当单字母首字母的前缀逐字母拆开，余下仍是前缀
+/// （`ct` → c + t；`cti` → c + ti）。
+fn split_tail_units(tail: &str, out: &mut Vec<String>) {
+    use findx2_pinyin::syllables_with_prefix;
+    let bytes = tail.as_bytes();
+    let is_prefix = |s: &str| !syllables_with_prefix(s).is_empty();
+    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_lowercase()) || is_prefix(tail) {
+        out.push(tail.to_string());
+        return;
+    }
+    for i in 1..bytes.len() {
+        let head_ok = bytes[..i]
+            .iter()
+            .all(|b| is_prefix(&(*b as char).to_string()));
+        if head_ok && is_prefix(&tail[i..]) {
+            for b in &bytes[..i] {
+                out.push((*b as char).to_string());
+            }
+            out.push(tail[i..].to_string());
+            return;
+        }
+    }
+    out.push(tail.to_string());
+}
+
+/// 拼音对齐（与内容索引摘要 `pinyin_spans` 同口径）：ascii 拼音词 → 原文 CJK 字串。
+/// 覆盖全形态：单音节（`ma`）/ 连写全拼（`machuntian`）/ 混写（`mchuntian` =
+/// `m`+`chun`+`tian`、`mctian` = `m`+`c`+`tian`、`mact` = `ma`+`c`+`t`）/
+/// 纯首字母（`mct`）/ 半截尾音（`machunti`、`mchunti`）。
 fn pinyin_hits(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
-    use findx2_pinyin::pinyin_of;
+    use findx2_pinyin::{fuzzy_variants, pinyin_of};
     struct Item {
         start: usize,
         end: usize,
-        full: String,
-        first: u8,
+        plain: &'static str,
     }
     let mut seq: Vec<Item> = Vec::new();
     for (i, ch) in text.char_indices() {
@@ -1273,40 +1364,48 @@ fn pinyin_hits(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
         let Some((plain, _)) = pinyin_of(ch) else {
             continue;
         };
-        let first = plain.as_bytes().first().copied().unwrap_or(b' ');
         seq.push(Item {
             start: i,
             end: i + ch.len_utf8(),
-            full: plain.to_string(),
-            first,
+            plain,
         });
     }
     if seq.is_empty() {
         return Vec::new();
     }
-    let qb = query.as_bytes();
-    let mut out = Vec::new();
+    let Some(units) = pinyin_query_units(query) else {
+        return Vec::new();
+    };
+    let k = units.len();
+    if k == 0 || k > seq.len() {
+        return Vec::new();
+    }
+    // 每个约束预展开：精确音节带上模糊音变体，前缀约束直接 starts_with。
+    let matchers: Vec<(bool, &str, Vec<&'static str>)> = units
+        .iter()
+        .map(|u| {
+            let alts = if u.prefix {
+                Vec::new()
+            } else {
+                fuzzy_variants(&u.text)
+            };
+            (u.prefix, u.text.as_str(), alts)
+        })
+        .collect();
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     let mut i = 0usize;
-    while i < seq.len() {
-        let mut qi = 0usize;
-        let mut j = i;
-        while j < seq.len() && qi < qb.len() {
-            let it = &seq[j];
-            if qb[qi..].starts_with(it.full.as_bytes()) {
-                qi += it.full.len();
-                j += 1;
-                continue;
+    while i + k <= seq.len() {
+        let ok = matchers.iter().enumerate().all(|(j, (prefix, txt, alts))| {
+            let plain = seq[i + j].plain;
+            if *prefix {
+                plain.starts_with(*txt)
+            } else {
+                plain == *txt || alts.contains(&plain)
             }
-            if qb[qi] == it.first {
-                qi += 1;
-                j += 1;
-                continue;
-            }
-            break;
-        }
-        if qi == qb.len() && j > i {
-            out.push(seq[i].start..seq[j - 1].end);
-            i = j;
+        });
+        if ok {
+            out.push(seq[i].start..seq[i + k - 1].end);
+            i += k;
         } else {
             i += 1;
         }
@@ -1366,6 +1465,30 @@ mod tests {
         let hits2 = match_hits(t, "mct");
         assert_eq!(hits2.len(), 1, "首字母应命中马春天");
         assert_eq!(&t[hits2[0].clone()], "马春天");
+    }
+
+    #[test]
+    fn pinyin_hits_cover_mixed_initials_and_partial_tail() {
+        // 全形态覆盖：与内容索引摘要 pinyin_spans 同口径（用户点名的这些写法都要高亮 马春天）。
+        let t = "我与青松——马春天采访文稿";
+        for q in [
+            "machuntian",
+            "mchuntian",
+            "mctian",
+            "mact",
+            "mct",
+            "machunti",
+            "mchunt",
+            "mchunti",
+            "machunt",
+            "MACHUNTIAN",
+        ] {
+            let hits = match_hits(t, q);
+            assert_eq!(hits.len(), 1, "查询 {q} 应命中马春天，got {hits:?}");
+            assert_eq!(&t[hits[0].clone()], "马春天", "查询 {q} 命中区间不对");
+        }
+        // 纯英文词不做拼音对齐（不误报）。
+        assert!(match_hits(t, "config").is_empty());
     }
 
     #[test]
@@ -1924,7 +2047,10 @@ mod pinyin_ascii_tests {
         assert_eq!(plain_ascii("nü"), "nv");
         assert_eq!(plain_ascii("nüe"), "nve");
         assert_eq!(pinyin_of('绿').map(|p| p.0), Some("lv"));
-        assert_eq!(pinyin_texts("绿证").1, "lv zheng");
+        // 全拼文本末尾会追加 2 阶连写 n-gram（`lv zheng lvzheng`，见 findx2-pinyin::pinyin_texts）；
+        // 这里只钉 ü→v 归一化：单独音节必须是 `lv` 而不是 `lü`。
+        let full = pinyin_texts("绿证").1;
+        assert_eq!(full, "lv zheng lvzheng");
     }
 
     /// 文档内高亮：ü 族拼音必须能命中中文。
