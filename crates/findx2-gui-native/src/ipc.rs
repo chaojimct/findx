@@ -8,6 +8,11 @@ use tokio::net::UnixStream;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::ClientOptions;
 
+/// 管道 SQOS：允许服务端模拟调用者令牌（`SECURITY_IMPERSONATION`，Win32 常量 0x0002_0000）。
+/// 见 `connect_endpoint` 里对「为何不能用 tokio 默认的 IDENTIFICATION」的说明。
+#[cfg(windows)]
+const SECURITY_IMPERSONATION: u32 = 0x0002_0000;
+
 #[derive(Debug, Clone)]
 pub struct SearchOutcome {
     pub hits: Vec<SearchHitDto>,
@@ -317,7 +322,20 @@ async fn connect_endpoint(endpoint: &str) -> IpcResult<tokio::net::windows::name
     const ERROR_PIPE_BUSY: i32 = 231;
     let mut attempts = 0u32;
     loop {
-        match ClientOptions::new().open(endpoint) {
+        // 必须把 SQOS 提到 IMPERSONATION 级别（0x0002_0000）。
+        // tokio 的 `ClientOptions::new()` 默认是 `SECURITY_IDENTIFICATION`
+        // （src/net/windows/named_pipe.rs：`security_qos_flags = SECURITY_IDENTIFICATION
+        // | SECURITY_SQOS_PRESENT`）。IDENTIFICATION 只允许服务端识别调用者身份、
+        // 不允许模拟（Impersonate）该令牌，而 service 侧的内容类请求（`content_full_text`
+        // / `content_snippets*` / `content_pdf_hit_pages` …）要用
+        // `ImpersonateNamedPipeClient` + `AccessCheck` 校验调用者能否读该文件，
+        // 模拟失败即 `CallerToken::deny_all()`，于是所有内容请求恒回空
+        // （现象：预览右栏永远没有命中列表/高亮，普通搜索却正常）。
+        // 实测对照：default(0)/IMPERSONATION 有正文；ANONYMOUS/IDENTIFICATION 恒空。
+        match ClientOptions::new()
+            .security_qos_flags(SECURITY_IMPERSONATION)
+            .open(endpoint)
+        {
             Ok(c) => return Ok(c),
             Err(e) => {
                 attempts += 1;
