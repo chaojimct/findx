@@ -1,5 +1,7 @@
 # FindX 2.0
 
+**简体中文** | [English](README.en.md)
+
 本仓库为 **FindX 下一代（v2）** 的唯一主线：[Rust](https://www.rust-lang.org/) 实现的 Windows 本地文件高速索引与搜索（MFT 全量枚举 + USN Journal 增量），**Everything IPC 兼容**；提供 **CLI、常驻 Windows 服务、原生 GPUI 图形界面**。
 
 > 设计目标：在百万～千万级路径规模下，常规搜索保持毫秒级响应；内存与磁盘占用可对标或优于同场景下的 Everything 体验。
